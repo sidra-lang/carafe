@@ -1,0 +1,403 @@
+// Carafe Layer 1 (`carafe.text`):
+// UTF-8 codepoint boundaries, host-backed cached text shaping/measurement,
+// CJK + word-aware line wrapping, cursor hit-testing, and text editing + IME state.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapLen, mapClear}
+use std.str.{intToStr}
+use carafe.geom.{minInt, maxInt, clampInt}
+
+/// Font family selector.
+pub data FontFamily : Eq {
+    FontSans,
+    FontMono,
+}
+
+/// Complete font specification.
+pub data FontSpec : Eq {
+    family: FontFamily,
+    size: Float,
+    weight: Int,
+}
+
+/// Construct a sans-serif `FontSpec` (normal weight 400).
+pub def fontSans(size: Float): FontSpec = FontSpec {
+    family: FontSans,
+    size: size,
+    weight: 400,
+}
+
+/// Construct a bold sans-serif `FontSpec` (weight 600).
+pub def fontSansBold(size: Float): FontSpec = FontSpec {
+    family: FontSans,
+    size: size,
+    weight: 600,
+}
+
+/// Construct a monospace `FontSpec` (normal weight 400).
+pub def fontMono(size: Float): FontSpec = FontSpec {
+    family: FontMono,
+    size: size,
+    weight: 400,
+}
+
+/// Wire ID for `FontFamily` (`0 = Sans`, `1 = Mono`).
+pub verified def fontFamilyId(f: FontFamily): Int = match f {
+    FontSans -> 0,
+    FontMono -> 1,
+}
+
+/// Host measurement callback: `(text, fontFamilyId, sizePx, weight) -> widthPx`.
+pub type MeasureFn = (String, Int, Float, Int) -> Float
+
+/// Cached text measurer wrapping the active host shaper (CoreText / Web Canvas / headless fallback).
+pub opaque data TextMeasurer {
+    measureFn: MeasureFn,
+    cache: Map String Float,
+}
+
+/// UTF-8 sequence byte length from its leading byte (`1..4`).
+pub verified def utf8LeadLen(b: Int): Int
+    ensures r -> r >= 1 && r <= 4
+= if (b < 0x80) 1
+  else if ((b & 0xE0) == 0xC0) 2
+  else if ((b & 0xF0) == 0xE0) 3
+  else if ((b & 0xF8) == 0xF0) 4
+  else 1
+
+/// Return the next valid UTF-8 codepoint boundary after `idx`.
+pub def utf8Next(s: String, idx: Int): Int = {
+    let n = strLen(s);
+    if (idx >= n) n
+    else if (idx < 0) 0
+    else {
+        let step = utf8LeadLen(strByteAt(s, idx));
+        minInt(n, idx + step)
+    }
+}
+
+/// Return the previous valid UTF-8 codepoint boundary before `idx`.
+pub def utf8Prev(s: String, idx: Int): Int = {
+    let n = strLen(s);
+    if (idx <= 0) 0
+    else {
+        let p = cell (minInt(n, idx) - 1);
+        while (@p > 0 && ((strByteAt(s, @p) & 0xC0) == 0x80)) {
+            p <- @p - 1
+        };
+        @p
+    }
+}
+
+/// Deterministic fallback measurer used in headless unit tests without a platform font engine.
+pub def fallbackMeasure(text: String, familyId: Int, sizePx: Float, weight: Int): Float = {
+    let n = strLen(text);
+    let i = cell 0;
+    let w = cell 0.0;
+    let boldScale = if (weight >= 600) 1.04 else 1.0;
+    while (@i < n) {
+        let b = strByteAt(text, @i);
+        let step = utf8LeadLen(b);
+        let cw = if (familyId == 1) {
+            if (step >= 3) sizePx * 1.0 else sizePx * 0.60
+        } else if (step >= 3) {
+            sizePx * 1.0
+        } else if (b == 32) {
+            sizePx * 0.28
+        } else if (b == 105 || b == 108 || b == 73 || b == 46 || b == 44 || b == 58 || b == 59 || b == 33 || b == 124) {
+            sizePx * 0.28
+        } else if (b == 109 || b == 119 || b == 77 || b == 87) {
+            sizePx * 0.82
+        } else if (b >= 65 && b <= 90) {
+            sizePx * 0.66
+        } else {
+            sizePx * 0.55
+        };
+        w <- @w + cw * boldScale;
+        i <- minInt(n, @i + step)
+    };
+    @w
+}
+
+/// Create a `TextMeasurer` using a host shaper callback.
+pub def measurerNew(fn: MeasureFn): TextMeasurer = TextMeasurer {
+    measureFn: fn,
+    cache: mapNew(),
+}
+
+/// Create a deterministic headless `TextMeasurer` for tests.
+pub def headlessMeasurer(): TextMeasurer = measurerNew(fallbackMeasure)
+
+/// Clear the shaping cache (e.g. on DPR or font change).
+pub def measurerClear(m: TextMeasurer): Void = mapClear(m.cache)
+
+/// Measure exact width of `text` under `font` (cached).
+pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float = {
+    if (strLen(text) == 0) 0.0
+    else {
+        let fid = fontFamilyId(font.family);
+        let szKey = floatToInt(font.size * 10.0 + 0.5);
+        let key = intToStr(fid) + ":" + intToStr(szKey) + ":" + intToStr(font.weight) + ":" + text;
+        match mapGet(m.cache, key) {
+            Some(w) -> w,
+            None -> {
+                if (mapLen(m.cache) >= 4096) {
+                    mapClear(m.cache)
+                };
+                let w = (m.measureFn)(text, fid, font.size, font.weight);
+                mapInsert(m.cache, key, w);
+                w
+            },
+        }
+    }
+}
+
+/// Standard line height for `font`.
+pub verified def lineHeightOf(font: FontSpec): Float = font.size * 1.42
+
+/// Wrap `text` into visual lines fitting within `maxWidth` (`<= 0.0` disables wrapping except `\n`).
+pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec String = {
+    let out: Vec String = vecNew();
+    let n = strLen(text);
+    if (n == 0) {
+        vecPush(out, "");
+        out
+    } else {
+        let lineStart = cell 0;
+        let i = cell 0;
+        let lastBreak = cell (-1);
+        while (@i < n) {
+            let b = strByteAt(text, @i);
+            if (b == 10) {
+                vecPush(out, strSlice(text, @lineStart, @i));
+                i <- @i + 1;
+                lineStart <- @i;
+                lastBreak <- -1
+            } else {
+                let nextI = utf8Next(text, @i);
+                let step = nextI - @i;
+                let cand = strSlice(text, @lineStart, nextI);
+                if (maxWidth > 0.0 && @i > @lineStart && measureText(m, font, cand) > maxWidth) {
+                    if (@lastBreak > @lineStart) {
+                        vecPush(out, strSlice(text, @lineStart, @lastBreak));
+                        // Skip single space right after break
+                        let resume = if (@lastBreak < n && strByteAt(text, @lastBreak) == 32) {
+                            @lastBreak + 1
+                        } else {
+                            @lastBreak
+                        };
+                        lineStart <- resume;
+                        lastBreak <- -1;
+                        if (resume > @i) {
+                            i <- resume
+                        }
+                    } else {
+                        vecPush(out, strSlice(text, @lineStart, @i));
+                        lineStart <- @i;
+                        lastBreak <- -1
+                    }
+                } else {
+                    if (b == 32 || b == 45 || b == 47) {
+                        lastBreak <- nextI
+                    } else if (step >= 3) {
+                        lastBreak <- nextI
+                    };
+                    i <- nextI
+                }
+            }
+        };
+        if (@lineStart <= n) {
+            vecPush(out, strSlice(text, @lineStart, n))
+        };
+        out
+    }
+}
+
+/// Hit-test a local horizontal offset `x` in `text`, returning the nearest UTF-8 byte boundary.
+pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): Int = {
+    let n = strLen(text);
+    if (x <= 0.0 || n == 0) 0
+    else {
+        let i = cell 0;
+        let prevW = cell 0.0;
+        let best = cell n;
+        let done = cell false;
+        while (@i < n && !(@done)) {
+            let nextI = utf8Next(text, @i);
+            let w = measureText(m, font, strSlice(text, 0, nextI));
+            let mid = (@prevW + w) * 0.5;
+            if (x < mid) {
+                best <- @i;
+                done <- true
+            } else {
+                prevW <- w;
+                i <- nextI
+            }
+        };
+        @best
+    }
+}
+
+// ============================================================================
+// Pure Text Editing & IME Composition Model
+// ============================================================================
+
+/// Pure text editing state with selection anchor and live IME composition preedit.
+pub data TextEdit : Eq {
+    text: String,
+    cursor: Int,
+    anchor: Int,
+    preedit: String,
+}
+
+/// Construct an edit state with cursor at the end of `s`.
+pub def editNew(s: String): TextEdit = {
+    let n = strLen(s);
+    TextEdit { text: s, cursor: n, anchor: n, preedit: "" }
+}
+
+/// Clamp cursor & anchor to valid byte offsets.
+pub def editClamp(e: TextEdit): TextEdit = {
+    let n = strLen(e.text);
+    TextEdit {
+        text: e.text,
+        cursor: clampInt(0, n, e.cursor),
+        anchor: clampInt(0, n, e.anchor),
+        preedit: e.preedit,
+    }
+}
+
+/// Return ordered selection range `(lo, hi)`.
+pub verified def editSelRange(e: TextEdit): (Int, Int) =
+    if (e.cursor <= e.anchor) (e.cursor, e.anchor) else (e.anchor, e.cursor)
+
+/// Whether a non-empty selection exists.
+pub verified def editHasSelection(e: TextEdit): Bool = e.cursor != e.anchor
+
+/// Selected substring (empty if no selection).
+pub def editSelected(e: TextEdit): String = {
+    let ce = editClamp(e);
+    let (lo, hi) = editSelRange(ce);
+    if (lo == hi) "" else strSlice(ce.text, lo, hi)
+}
+
+/// Delete active selection if any, returning updated state.
+pub def editDeleteSelection(e: TextEdit): TextEdit = {
+    let ce = editClamp(e);
+    let (lo, hi) = editSelRange(ce);
+    if (lo == hi) ce
+    else {
+        let next = strSlice(ce.text, 0, lo) + strSlice(ce.text, hi, strLen(ce.text));
+        TextEdit { text: next, cursor: lo, anchor: lo, preedit: "" }
+    }
+}
+
+/// Insert `ins` at cursor (replacing any active selection) and clear preedit.
+pub def editInsert(e: TextEdit, ins: String): TextEdit = {
+    let base = editDeleteSelection(e);
+    let n = strLen(base.text);
+    let c = clampInt(0, n, base.cursor);
+    let next = strSlice(base.text, 0, c) + ins + strSlice(base.text, c, n);
+    let nc = c + strLen(ins);
+    TextEdit { text: next, cursor: nc, anchor: nc, preedit: "" }
+}
+
+/// Delete selection or one UTF-8 codepoint before cursor.
+pub def editBackspace(e: TextEdit): TextEdit = {
+    let ce = editClamp(e);
+    if (strLen(ce.preedit) > 0) {
+        TextEdit { text: ce.text, cursor: ce.cursor, anchor: ce.anchor, preedit: "" }
+    } else if (editHasSelection(ce)) {
+        editDeleteSelection(ce)
+    } else if (ce.cursor <= 0) {
+        ce
+    } else {
+        let prev = utf8Prev(ce.text, ce.cursor);
+        let next = strSlice(ce.text, 0, prev) + strSlice(ce.text, ce.cursor, strLen(ce.text));
+        TextEdit { text: next, cursor: prev, anchor: prev, preedit: "" }
+    }
+}
+
+/// Delete selection or one UTF-8 codepoint after cursor.
+pub def editDelete(e: TextEdit): TextEdit = {
+    let ce = editClamp(e);
+    if (editHasSelection(ce)) {
+        editDeleteSelection(ce)
+    } else if (ce.cursor >= strLen(ce.text)) {
+        ce
+    } else {
+        let nxt = utf8Next(ce.text, ce.cursor);
+        let next = strSlice(ce.text, 0, ce.cursor) + strSlice(ce.text, nxt, strLen(ce.text));
+        TextEdit { text: next, cursor: ce.cursor, anchor: ce.cursor, preedit: "" }
+    }
+}
+
+/// Move cursor left by one codepoint (preserving anchor when `extend == true`).
+pub def editMoveLeft(e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let nc = if (!extend && editHasSelection(ce)) {
+        let (lo, _) = editSelRange(ce);
+        lo
+    } else {
+        utf8Prev(ce.text, ce.cursor)
+    };
+    let na = if (extend) ce.anchor else nc;
+    TextEdit { text: ce.text, cursor: nc, anchor: na, preedit: "" }
+}
+
+/// Move cursor right by one codepoint (preserving anchor when `extend == true`).
+pub def editMoveRight(e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let nc = if (!extend && editHasSelection(ce)) {
+        let (_, hi) = editSelRange(ce);
+        hi
+    } else {
+        utf8Next(ce.text, ce.cursor)
+    };
+    let na = if (extend) ce.anchor else nc;
+    TextEdit { text: ce.text, cursor: nc, anchor: na, preedit: "" }
+}
+
+/// Move cursor to start of text.
+pub def editMoveHome(e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let na = if (extend) ce.anchor else 0;
+    TextEdit { text: ce.text, cursor: 0, anchor: na, preedit: "" }
+}
+
+/// Move cursor to end of text.
+pub def editMoveEnd(e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let n = strLen(ce.text);
+    let na = if (extend) ce.anchor else n;
+    TextEdit { text: ce.text, cursor: n, anchor: na, preedit: "" }
+}
+
+/// Select all text.
+pub def editSelectAll(e: TextEdit): TextEdit = {
+    let n = strLen(e.text);
+    TextEdit { text: e.text, cursor: n, anchor: 0, preedit: "" }
+}
+
+/// Update live IME preedit (composition string shown underlined at cursor).
+pub def editSetPreedit(e: TextEdit, pre: String): TextEdit =
+    TextEdit { text: e.text, cursor: e.cursor, anchor: e.anchor, preedit: pre }
+
+/// Commit IME text and clear preedit.
+pub def editCommitPreedit(e: TextEdit, committed: String): TextEdit =
+    if (strLen(committed) == 0) {
+        TextEdit { text: e.text, cursor: e.cursor, anchor: e.anchor, preedit: "" }
+    } else {
+        editInsert(e, committed)
+    }
+
+/// Display string combining committed text and inline IME preedit at the cursor.
+pub def editDisplayText(e: TextEdit): String = {
+    if (strLen(e.preedit) == 0) e.text
+    else {
+        let ce = editClamp(e);
+        let n = strLen(ce.text);
+        strSlice(ce.text, 0, ce.cursor) + ce.preedit + strSlice(ce.text, ce.cursor, n)
+    }
+}

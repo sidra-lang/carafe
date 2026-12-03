@@ -1,0 +1,335 @@
+// Carafe Layer 3 (`carafe.headless`):
+// Pure headless interaction router: hover, press/click, focus + Tab traversal,
+// wheel scrolling, keyboard shortcuts, and text input + CJK IME composition dispatch.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use carafe.geom.{
+    Rect, CursorKind, CursorDefault, CursorText,
+    rectContains, maxFloat, clampFloat
+}
+use carafe.text.{
+    TextEdit, hitTestTextX, editClamp, editInsert, editBackspace, editDelete,
+    editMoveLeft, editMoveRight, editMoveHome, editMoveEnd, editSelectAll,
+    editSetPreedit, editCommitPreedit, editDisplayText
+}
+use carafe.flex.{
+    UiTree, Node, treeGet, hitTest, findScrollAncestor,
+    markLayoutDirty, markPaintDirty
+}
+
+/// Side-effect request emitted by headless input handling for the platform host.
+pub data HostEffect : Eq {
+    EffNone,
+    EffSetCursor(CursorKind),
+    EffFocusIme { inputId: Int, text: String, x: Float, y: Float, w: Float, h: Float },
+    EffBlurIme,
+}
+
+def findInteractiveAncestor(tree: UiTree, startId: Int): Int = {
+    let cur = cell startId;
+    let found = cell (-1);
+    while (@cur >= 0 && @found < 0) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                let interactive = match @n.onClick { Some(_) -> true, None -> false }
+                    || @n.isTextInput
+                    || @n.focusable
+                    || match @n.onHoverChange { Some(_) -> true, None -> false };
+                if (interactive) { found <- @cur }
+                else { cur <- @n.parent }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+def collectFocusableRec(tree: UiTree, id: Int, out: Vec Int): Void = match treeGet(tree, id) {
+    Some(n) if (@n.alive && @n.visible) -> {
+        if (@n.focusable) { vecPush(out, id) };
+        let chs = @n.children;
+        let len = vecLen(chs);
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(chs, @i) {
+                Some(cid) -> collectFocusableRec(tree, cid, out),
+                None -> (),
+            };
+            i <- @i + 1
+        }
+    },
+    _ -> (),
+}
+
+/// Build an IME focus effect if `focusedId` is a text input, otherwise blur IME.
+pub def imeEffectForFocus(tree: UiTree): HostEffect = match treeGet(tree, @tree.focusedId) {
+    Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
+        let r = @n.layoutRect;
+        EffFocusIme {
+            inputId: n.id,
+            text: (@n.editState).text,
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        }
+    },
+    _ -> EffBlurIme,
+}
+
+/// Handle pointer move at `(x, y)`; updates hover state and returns cursor change if needed.
+pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
+    let rawHit = hitTest(tree, x, y);
+    let nextHover = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
+    let prevHover = @tree.hoveredId;
+    if (nextHover != prevHover) {
+        if (prevHover >= 0) {
+            match treeGet(tree, prevHover) {
+                Some(old) -> match @old.onHoverChange { Some(cb) -> cb(false), None -> () },
+                None -> (),
+            }
+        };
+        tree.hoveredId <- nextHover;
+        if (nextHover >= 0) {
+            match treeGet(tree, nextHover) {
+                Some(cur) -> match @cur.onHoverChange { Some(cb) -> cb(true), None -> () },
+                None -> (),
+            }
+        };
+        markPaintDirty(tree)
+    };
+    let nextCursor = match treeGet(tree, nextHover) {
+        Some(n) -> if (@n.isTextInput) CursorText else @n.cursor,
+        None -> CursorDefault,
+    };
+    if (nextCursor != @tree.cursorKind) {
+        tree.cursorKind <- nextCursor;
+        EffSetCursor(nextCursor)
+    } else {
+        EffNone
+    }
+}
+
+/// Handle pointer press at `(x, y)`; updates press/focus/caret placement and returns IME effect.
+pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect = {
+    let rawHit = hitTest(tree, x, y);
+    let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
+    tree.pressedId <- target;
+    let prevFocus = @tree.focusedId;
+    let nextFocus = match treeGet(tree, target) {
+        Some(n) if (@n.focusable || @n.isTextInput) -> target,
+        _ -> -1,
+    };
+    tree.focusedId <- nextFocus;
+    // Place caret accurately inside a clicked text input using real shaped widths
+    match treeGet(tree, nextFocus) {
+        Some(n) if (@n.isTextInput) -> {
+            let inner = @n.innerRect;
+            let e = editClamp(@n.editState);
+            let localX = x - inner.x;
+            let pos = hitTestTextX(tree.measurer, @n.font, e.text, localX);
+            n.editState <- TextEdit {
+                text: e.text,
+                cursor: pos,
+                anchor: pos,
+                preedit: "",
+            };
+            markPaintDirty(tree)
+        },
+        _ -> (),
+    };
+    markPaintDirty(tree);
+    if (nextFocus != prevFocus || nextFocus >= 0) imeEffectForFocus(tree) else EffNone
+}
+
+/// Handle pointer release at `(x, y)`; triggers `onClick` if released over pressed target.
+pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
+    let pressed = @tree.pressedId;
+    tree.pressedId <- -1;
+    if (pressed >= 0) {
+        let rawHit = hitTest(tree, x, y);
+        let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
+        if (target == pressed) {
+            match treeGet(tree, pressed) {
+                Some(n) -> match @n.onClick {
+                    Some(cb) -> cb(),
+                    None -> (),
+                },
+                None -> (),
+            }
+        };
+        markPaintDirty(tree)
+    };
+    EffNone
+}
+
+/// Handle scroll wheel delta `(dx, dy)` at `(x, y)`.
+pub def handleScrollWheel(tree: UiTree, x: Float, y: Float, _dx: Float, dy: Float): Bool = {
+    let rawHit = hitTest(tree, x, y);
+    let scId = if (rawHit >= 0) findScrollAncestor(tree, rawHit) else -1;
+    match treeGet(tree, scId) {
+        Some(n) if (@n.scrollable) -> {
+            let maxScroll = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+            let nextY = clampFloat(0.0, maxScroll, @n.scrollY + dy);
+            if (nextY != @n.scrollY) {
+                n.scrollY <- nextY;
+                markLayoutDirty(tree);
+                true
+            } else {
+                false
+            }
+        },
+        _ -> false,
+    }
+}
+
+def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
+    let prevText = (@n.editState).text;
+    n.editState <- nextEdit;
+    if (nextEdit.text != prevText) {
+        match @n.onEditChange {
+            Some(cb) -> cb(nextEdit.text),
+            None -> (),
+        }
+    };
+    markPaintDirty(tree)
+}
+
+/// Handle keyboard keydown `(key, shift, cmdOrCtrl)` with Tab traversal and text editing.
+pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEffect = {
+    // Tab / Shift+Tab focus cycling
+    if (key == "Tab") {
+        let focusables: Vec Int = vecNew();
+        collectFocusableRec(tree, tree.rootId, focusables);
+        let n = vecLen(focusables);
+        if (n > 0) {
+            let cur = @tree.focusedId;
+            let idx = cell (-1);
+            let i = cell 0;
+            while (@i < n && @idx < 0) {
+                match vecGet(focusables, @i) {
+                    Some(fid) if (fid == cur) -> idx <- @i,
+                    _ -> (),
+                };
+                i <- @i + 1
+            };
+            let nextIdx = if (@idx < 0) {
+                if (shift) n - 1 else 0
+            } else if (shift) {
+                (@idx + n - 1) % n
+            } else {
+                (@idx + 1) % n
+            };
+            match vecGet(focusables, nextIdx) {
+                Some(nid) -> {
+                    tree.focusedId <- nid;
+                    markPaintDirty(tree);
+                    imeEffectForFocus(tree)
+                },
+                None -> EffNone,
+            }
+        } else {
+            EffNone
+        }
+    } else {
+        match treeGet(tree, @tree.focusedId) {
+            Some(n) if (@n.alive && @n.visible) -> {
+                let customHandled = match @n.onKeyDown {
+                    Some(cb) -> cb(key, shift, cmd),
+                    None -> false,
+                };
+                if (customHandled) {
+                    EffNone
+                } else if (@n.isTextInput) {
+                    let e = @n.editState;
+                    if (key == "Backspace") {
+                        applyEditAndNotify(tree, n, editBackspace(e));
+                        imeEffectForFocus(tree)
+                    } else if (key == "Delete") {
+                        applyEditAndNotify(tree, n, editDelete(e));
+                        imeEffectForFocus(tree)
+                    } else if (key == "ArrowLeft") {
+                        applyEditAndNotify(tree, n, editMoveLeft(e, shift));
+                        EffNone
+                    } else if (key == "ArrowRight") {
+                        applyEditAndNotify(tree, n, editMoveRight(e, shift));
+                        EffNone
+                    } else if (key == "Home") {
+                        applyEditAndNotify(tree, n, editMoveHome(e, shift));
+                        EffNone
+                    } else if (key == "End") {
+                        applyEditAndNotify(tree, n, editMoveEnd(e, shift));
+                        EffNone
+                    } else if (cmd && (key == "a" || key == "A")) {
+                        applyEditAndNotify(tree, n, editSelectAll(e));
+                        EffNone
+                    } else if (key == "Enter") {
+                        match @n.onEditSubmit {
+                            Some(cb) -> cb(e.text),
+                            None -> (),
+                        };
+                        EffNone
+                    } else if (key == "Escape") {
+                        tree.focusedId <- -1;
+                        markPaintDirty(tree);
+                        EffBlurIme
+                    } else {
+                        EffNone
+                    }
+                } else if (key == "Enter" || key == " ") {
+                    match @n.onClick {
+                        Some(cb) -> cb(),
+                        None -> (),
+                    };
+                    EffNone
+                } else {
+                    EffNone
+                }
+            },
+            _ -> EffNone,
+        }
+    }
+}
+
+/// Handle committed printable text input into the currently focused `TextInput`.
+pub def handleTextInput(tree: UiTree, txt: String): HostEffect =
+    match treeGet(tree, @tree.focusedId) {
+        Some(n) if (@n.alive && @n.visible && @n.isTextInput && strLen(txt) > 0) -> {
+            applyEditAndNotify(tree, n, editInsert(@n.editState, txt));
+            imeEffectForFocus(tree)
+        },
+        _ -> EffNone,
+    }
+
+/// Handle live CJK IME preedit composition string update.
+pub def handleImePreedit(tree: UiTree, preedit: String): Void =
+    match treeGet(tree, @tree.focusedId) {
+        Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
+            n.editState <- editSetPreedit(@n.editState, preedit);
+            markPaintDirty(tree)
+        },
+        _ -> (),
+    }
+
+/// Handle CJK IME composition commit.
+pub def handleImeCommit(tree: UiTree, committed: String): HostEffect =
+    match treeGet(tree, @tree.focusedId) {
+        Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
+            applyEditAndNotify(tree, n, editCommitPreedit(@n.editState, committed));
+            imeEffectForFocus(tree)
+        },
+        _ -> EffNone,
+    }
+
+/// Clear active focus (e.g. window lost focus).
+pub def handleBlur(tree: UiTree): Void = {
+    if (@tree.focusedId >= 0) {
+        match treeGet(tree, @tree.focusedId) {
+            Some(n) if (@n.isTextInput) -> n.editState <- editSetPreedit(@n.editState, ""),
+            _ -> (),
+        };
+        tree.focusedId <- -1;
+        markPaintDirty(tree)
+    }
+}

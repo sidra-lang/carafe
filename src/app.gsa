@@ -1,0 +1,151 @@
+// Carafe Layer 3 (`carafe.app`):
+// Dirty-driven 0%-idle UI runtime connecting pure Geisha `UiTree` + `headless`
+// to any `HostBridge` (macOS Metal, Web WasmGC WebGL2, or zero-FFI `headlessHost`).
+
+use std.option.{Option, Some, None}
+use carafe.geom.{CursorKind, cursorName}
+use carafe.color.Color
+use carafe.signal.{setDirtyHook, peek, effect}
+use carafe.text.{MeasureFn, measurerNew, fallbackMeasure}
+use carafe.paint.{FrameBuffers, painterNew, painterFinish}
+use carafe.flex.{UiTree, treeNew, layoutTree, paintTree}
+use carafe.view.mountView
+use carafe.headless.{
+    HostEffect, EffNone, EffSetCursor, EffFocusIme, EffBlurIme,
+    handlePointerMove, handlePointerDown, handlePointerUp, handleScrollWheel,
+    handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleBlur
+}
+use carafe.theme.{themeSignal, theme}
+
+/// Pluggable host callbacks shared across Native, Web, and headless testing.
+pub data HostBridge {
+    measureText: MeasureFn,
+    present: FrameBuffers -> Void,
+    setCursor: String -> Void,
+    focusIme: (Int, String, Float, Float, Float, Float) -> Void,
+    blurIme: () -> Void,
+}
+
+/// Live application runtime instance.
+pub data Runtime {
+    tree: UiTree,
+    host: HostBridge,
+    dirty: Cell Bool,
+    lastFrame: Cell (Option FrameBuffers),
+}
+
+/// Zero-FFI deterministic host bridge for headless unit tests and CI.
+pub def headlessHost(): HostBridge = HostBridge {
+    measureText: fallbackMeasure,
+    present: _ -> (),
+    setCursor: _ -> (),
+    focusIme: (_, _, _, _, _, _) -> (),
+    blurIme: () -> (),
+}
+
+def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
+    EffNone -> (),
+    EffSetCursor(c) -> (rt.host.setCursor)(cursorName(c)),
+    EffFocusIme { inputId, text, x, y, w, h } -> (rt.host.focusIme)(inputId, text, x, y, w, h),
+    EffBlurIme -> (rt.host.blurIme)(),
+}
+
+/// Create and mount a Carafe `Runtime` with root builder `build`.
+pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): Runtime = {
+    let meas = measurerNew(host.measureText);
+    let initBg = (peek(themeSignal())).canvas;
+    let tree = treeNew(meas, w, h, initBg);
+    let dirty = cell true;
+    setDirtyHook(Some(() -> {
+        dirty <- true;
+        tree.paintDirty <- true
+    }));
+    // Sync tree background & scrollbar color with active theme reactively
+    let _ = mountView(tree, () -> {
+        effect(() -> {
+            let th = theme();
+            tree.bgColor <- th.canvas;
+            tree.scrollBarColor <- th.scrollThumb;
+            tree.paintDirty <- true
+        });
+        build()
+    });
+    Runtime {
+        tree: tree,
+        host: host,
+        dirty: dirty,
+        lastFrame: cell None,
+    }
+}
+
+/// Advance one frame: performs layout + GPU command emission ONLY when dirty or resized.
+/// Returns `true` if a new frame was presented (`0%` idle work when clean).
+pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
+    let t = rt.tree;
+    let resized = @t.viewportW != w || @t.viewportH != h;
+    if (!(@rt.dirty) && !(@t.layoutDirty) && !(@t.paintDirty) && !resized) {
+        false
+    } else {
+        layoutTree(t, w, h);
+        let p = painterNew(w, h, @t.bgColor);
+        paintTree(t, p);
+        let fb = painterFinish(p);
+        rt.lastFrame <- Some(fb);
+        rt.dirty <- false;
+        (rt.host.present)(fb);
+        true
+    }
+}
+
+/// Force a frame render even if clean (useful for initial screenshot capture).
+pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
+    rt.dirty <- true;
+    rt.tree.layoutDirty <- true;
+    rt.tree.paintDirty <- true;
+    let _ = runtimeStepFrame(rt, w, h);
+    match @rt.lastFrame {
+        Some(fb) -> fb,
+        None -> painterFinish(painterNew(w, h, @rt.tree.bgColor)),
+    }
+}
+
+pub def runtimePointerMove(rt: Runtime, x: Float, y: Float): Void = {
+    let eff = handlePointerMove(rt.tree, x, y);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
+    let eff = handlePointerDown(rt.tree, x, y);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = {
+    let eff = handlePointerUp(rt.tree, x, y);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = {
+    let _ = handleScrollWheel(rt.tree, x, y, dx, dy);
+    ()
+}
+
+pub def runtimeKeyDown(rt: Runtime, key: String, shift: Bool, cmd: Bool): Void = {
+    let eff = handleKeyDown(rt.tree, key, shift, cmd);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimeTextInput(rt: Runtime, txt: String): Void = {
+    let eff = handleTextInput(rt.tree, txt);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimeImePreedit(rt: Runtime, preedit: String): Void =
+    handleImePreedit(rt.tree, preedit)
+
+pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
+    let eff = handleImeCommit(rt.tree, committed);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimeBlur(rt: Runtime): Void =
+    handleBlur(rt.tree)

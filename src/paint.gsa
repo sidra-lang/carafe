@@ -1,0 +1,269 @@
+// Carafe Layer 2 (`carafe.paint`):
+// Unified 4-primitive GPU DisplayList packed into flat `MutArray Float32` / `MutArray Int32` / `MutArray String`
+// for 1-shot submission across Native (Metal/D3D11/GLES3) and Web (`wasm-gc` + WebGL2).
+//
+// Opcode stream (`ops: MutArray Int32`):
+//   1 = OP_QUAD : 22 Float32s in `f32s`
+//                 [x, y, w, h,  r, g, b, a,  br, bg, bb, ba,
+//                  bTop, bRight, bBottom, bLeft,  radius, flags,
+//                  clipX, clipY, clipW, clipH]
+//   2 = OP_TEXT : 12 Float32s in `f32s`, 3 Int32s in `i32s`
+//                 f32s: [x, y, maxW, sizePx,  r, g, b, a,  clipX, clipY, clipW, clipH]
+//                 i32s: [strIdx, fontFamilyId, weight]
+//   3 = OP_LINE : 13 Float32s in `f32s`
+//                 [x1, y1, x2, y2, thickness,  r, g, b, a,  clipX, clipY, clipW, clipH]
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecPop, vecClear}
+use std.map.{Interner, internerNew, intern, internerResolve, internerCount}
+use carafe.geom.{Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero}
+use carafe.color.{Color, colorA, colorR32, colorG32, colorB32, colorA32}
+use carafe.text.{FontSpec, fontFamilyId}
+
+pub def opQuad(): Int32 = 1i32
+pub def opText(): Int32 = 2i32
+pub def opLine(): Int32 = 3i32
+
+/// Recorded GPU frame command buffers ready for 1-shot host submission or `Tester` inspection.
+pub data FrameBuffers {
+    ops: MutArray Int32,
+    opCount: Int,
+    f32s: MutArray Float32,
+    f32Count: Int,
+    i32s: MutArray Int32,
+    i32Count: Int,
+    strs: MutArray String,
+    strCount: Int,
+    bgColor: Color,
+    quadCount: Int,
+    textCount: Int,
+    lineCount: Int,
+}
+
+/// Mutable painter recording a single frame's clipped draw commands.
+pub opaque data Painter {
+    ops: Vec Int32,
+    f32s: Vec Float32,
+    i32s: Vec Int32,
+    strings: Interner,
+    clipStack: Vec Rect,
+    viewport: Rect,
+    bgColor: Color,
+    quadCount: Cell Int,
+    textCount: Cell Int,
+    lineCount: Cell Int,
+}
+
+/// Create a new `Painter` covering `viewport` with background clear color `bg`.
+pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
+    let vp = rect(0.0, 0.0, w, h);
+    let clips = vecNew();
+    vecPush(clips, vp);
+    Painter {
+        ops: vecNew(),
+        f32s: vecNew(),
+        i32s: vecNew(),
+        strings: internerNew(),
+        clipStack: clips,
+        viewport: vp,
+        bgColor: bg,
+        quadCount: cell 0,
+        textCount: cell 0,
+        lineCount: cell 0,
+    }
+}
+
+/// Current active clip rectangle.
+pub def currentClip(p: Painter): Rect = {
+    let n = vecLen(p.clipStack);
+    if (n <= 0) p.viewport
+    else match vecGet(p.clipStack, n - 1) {
+        Some(r) -> r,
+        None -> p.viewport,
+    }
+}
+
+/// Push a clip rectangle intersected with the current clip.
+pub def pushClip(p: Painter, r: Rect): Void = {
+    let next = rectIntersect(currentClip(p), r);
+    vecPush(p.clipStack, next)
+}
+
+/// Pop the top clip rectangle (never pops the root viewport).
+pub def popClip(p: Painter): Void = {
+    if (vecLen(p.clipStack) > 1) {
+        let _ = vecPop(p.clipStack);
+        ()
+    }
+}
+
+def pushF(v: Vec Float32, x: Float): Void = vecPush(v, floatToF32(x))
+
+def pushClipFloats(v: Vec Float32, c: Rect): Void = {
+    pushF(v, c.x);
+    pushF(v, c.y);
+    pushF(v, c.w);
+    pushF(v, c.h)
+}
+
+/// Emit an SDF rounded quad with solid fill and independent 4-side crisp borders.
+pub def drawQuad(
+    p: Painter,
+    bounds: Rect,
+    fill: Color,
+    borderColor: Color,
+    borders: Edges,
+    radius: Float
+): Void = {
+    let clip = currentClip(p);
+    let vis = rectIntersect(bounds, clip);
+    let hasFill = colorA(fill) > 0;
+    let hasBorder = colorA(borderColor) > 0
+        && (borders.top > 0.0 || borders.right > 0.0 || borders.bottom > 0.0 || borders.left > 0.0);
+    if (!rectIsEmpty(vis) && (hasFill || hasBorder)) {
+        vecPush(p.ops, opQuad());
+        let f = p.f32s;
+        pushF(f, bounds.x);
+        pushF(f, bounds.y);
+        pushF(f, bounds.w);
+        pushF(f, bounds.h);
+        vecPush(f, colorR32(fill));
+        vecPush(f, colorG32(fill));
+        vecPush(f, colorB32(fill));
+        vecPush(f, colorA32(fill));
+        vecPush(f, colorR32(borderColor));
+        vecPush(f, colorG32(borderColor));
+        vecPush(f, colorB32(borderColor));
+        vecPush(f, colorA32(borderColor));
+        pushF(f, borders.top);
+        pushF(f, borders.right);
+        pushF(f, borders.bottom);
+        pushF(f, borders.left);
+        pushF(f, radius);
+        vecPush(f, 0.0f32);
+        pushClipFloats(f, clip);
+        p.quadCount <- @p.quadCount + 1
+    }
+}
+
+/// Emit a simple flat solid filled rectangle.
+pub def drawFillRect(p: Painter, bounds: Rect, fill: Color): Void =
+    drawQuad(p, bounds, fill, 0, edgesZero(), 0.0)
+
+/// Emit a positioned, clipped text run (host shapes & batches glyphs in GPU atlas).
+pub def drawTextRun(
+    p: Painter,
+    x: Float,
+    y: Float,
+    maxW: Float,
+    font: FontSpec,
+    color: Color,
+    text: String
+): Void = {
+    let clip = currentClip(p);
+    if (!rectIsEmpty(clip) && strLen(text) > 0 && colorA(color) > 0) {
+        let sid = intern(p.strings, text);
+        vecPush(p.ops, opText());
+        let f = p.f32s;
+        pushF(f, x);
+        pushF(f, y);
+        pushF(f, maxW);
+        pushF(f, font.size);
+        vecPush(f, colorR32(color));
+        vecPush(f, colorG32(color));
+        vecPush(f, colorB32(color));
+        vecPush(f, colorA32(color));
+        pushClipFloats(f, clip);
+        vecPush(p.i32s, intToI32(sid));
+        vecPush(p.i32s, intToI32(fontFamilyId(font.family)));
+        vecPush(p.i32s, intToI32(font.weight));
+        p.textCount <- @p.textCount + 1
+    }
+}
+
+/// Emit a crisp line segment (dividers, underlines, IME preedit underline, vector strokes).
+pub def drawLine(
+    p: Painter,
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    thickness: Float,
+    color: Color
+): Void = {
+    let clip = currentClip(p);
+    if (!rectIsEmpty(clip) && thickness > 0.0 && colorA(color) > 0) {
+        vecPush(p.ops, opLine());
+        let f = p.f32s;
+        pushF(f, x1);
+        pushF(f, y1);
+        pushF(f, x2);
+        pushF(f, y2);
+        pushF(f, thickness);
+        vecPush(f, colorR32(color));
+        vecPush(f, colorG32(color));
+        vecPush(f, colorB32(color));
+        vecPush(f, colorA32(color));
+        pushClipFloats(f, clip);
+        p.lineCount <- @p.lineCount + 1
+    }
+}
+
+/// Materialize flat `MutArray` command buffers for 1-shot GPU submission.
+pub def painterFinish(p: Painter): FrameBuffers = {
+    let nOps = vecLen(p.ops);
+    let opsArr = arrayNew(if (nOps > 0) nOps else 1, 0i32);
+    let i = cell 0;
+    while (@i < nOps) {
+        match vecGet(p.ops, @i) {
+            Some(v) -> arraySet(opsArr, @i, v),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+
+    let nF = vecLen(p.f32s);
+    let fArr = arrayNew(if (nF > 0) nF else 1, 0.0f32);
+    let fi = cell 0;
+    while (@fi < nF) {
+        match vecGet(p.f32s, @fi) {
+            Some(v) -> arraySet(fArr, @fi, v),
+            None -> (),
+        };
+        fi <- @fi + 1
+    };
+
+    let nI = vecLen(p.i32s);
+    let iArr = arrayNew(if (nI > 0) nI else 1, 0i32);
+    let ii = cell 0;
+    while (@ii < nI) {
+        match vecGet(p.i32s, @ii) {
+            Some(v) -> arraySet(iArr, @ii, v),
+            None -> (),
+        };
+        ii <- @ii + 1
+    };
+
+    let nS = internerCount(p.strings);
+    let sArr = arrayNew(if (nS > 0) nS else 1, "");
+    let si = cell 0;
+    while (@si < nS) {
+        arraySet(sArr, @si, internerResolve(p.strings, @si));
+        si <- @si + 1
+    };
+
+    FrameBuffers {
+        ops: opsArr,
+        opCount: nOps,
+        f32s: fArr,
+        f32Count: nF,
+        i32s: iArr,
+        i32Count: nI,
+        strs: sArr,
+        strCount: nS,
+        bgColor: p.bgColor,
+        quadCount: @p.quadCount,
+        textCount: @p.textCount,
+        lineCount: @p.lineCount,
+    }
+}

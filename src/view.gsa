@@ -1,0 +1,543 @@
+// Carafe Layer 2 (`carafe.view`):
+// Retained Scoped Builder DSL with Implicit Parent Stack, `|>` pipe modifiers polymorphic
+// over `Live s a | s -> a`, and keyed `when` / `switchView` / `each` reactive reconciliation.
+
+use std.option.{Option, Some, None}
+use std.control.{(|>)}
+use std.show.{Show, show}
+use std.hash.Hash
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapEntries}
+use carafe.geom.{
+    Rect, Edges, AxisSize, SizeFit, SizeFixed, SizeGrow, SizePercent,
+    Direction, DirCol, DirRow, DirStack,
+    Align, AlignStart, AlignMid, AlignEnd, AlignStretch,
+    Justify, JustifyStart, JustifyMid, JustifyEnd, JustifyBetween,
+    CursorKind, CursorDefault, CursorPointer, CursorText,
+    edgesAll, edgesXY, edgesTRBL
+}
+use carafe.color.Color
+use carafe.signal.{
+    Signal, signal, get, set, Live, bindLive,
+    Owner, ownerChild, withOwner
+}
+use carafe.text.{FontSpec, FontSans, FontMono}
+use carafe.flex.{
+    UiTree, Node, treeGet, treeAddChild, treeDisposeNode, treeClearChildren, treeSetChildren,
+    markLayoutDirty, markPaintDirty
+}
+
+/// Handle to a retained node inside a `UiTree`.
+pub data View {
+    tree: UiTree,
+    id: Int,
+}
+
+// Implicit render-thread build context (eliminates threading `parent` everywhere).
+def ctxTree: Cell (Option UiTree) = cell None
+def ctxParents: Cell (Vec Int) = cell vecNew()
+
+def activeTree(): UiTree = match @ctxTree {
+    Some(t) -> t,
+    None -> panic("carafe.view: builder called outside mountView/withBuildScope"),
+}
+
+def activeParent(): Int = {
+    let ps = @ctxParents;
+    let n = vecLen(ps);
+    if (n <= 0) 0
+    else match vecGet(ps, n - 1) {
+        Some(id) -> id,
+        None -> 0,
+    }
+}
+
+/// Run `build` with `tree` and `parentId` bound as the implicit build scope.
+pub def withBuildScope(tree: UiTree, parentId: Int, owner: Owner, build: () -> a): a = {
+    let prevTree = @ctxTree;
+    let ps = @ctxParents;
+    ctxTree <- Some(tree);
+    vecPush(ps, parentId);
+    let res = withOwner(owner, build);
+    let _ = vecPop(ps);
+    ctxTree <- prevTree;
+    res
+}
+
+/// Mount the root application UI inside `tree`'s root node `0`.
+pub def mountView(tree: UiTree, build: () -> Void): View = {
+    match treeGet(tree, tree.rootId) {
+        Some(root) -> {
+            treeClearChildren(tree, tree.rootId);
+            withBuildScope(tree, tree.rootId, root.owner, build)
+        },
+        None -> (),
+    };
+    View { tree: tree, id: tree.rootId }
+}
+
+/// Internal helper: allocate a new retained child under the current implicit parent.
+pub def allocNode(): View = {
+    let t = activeTree();
+    let pid = activeParent();
+    let own = ownerChild();
+    let nid = treeAddChild(t, pid, own);
+    View { tree: t, id: nid }
+}
+
+/// Mutate a node inside `v` and return `v` for `|>` chaining.
+pub def withNode(v: View, f: Node -> Void): View = {
+    match treeGet(v.tree, v.id) {
+        Some(n) -> f(n),
+        None -> (),
+    };
+    v
+}
+
+// ============================================================================
+// Scoped Containers & Leaf Builders
+// ============================================================================
+
+/// Pipeable modifier to populate children of a container (`emptyBox() |> pad(16.0) |> body(() -> ...)`).
+pub def body(build: () -> Void): View -> View = (v: View) -> {
+    match treeGet(v.tree, v.id) {
+        Some(n) -> withBuildScope(v.tree, v.id, n.owner, build),
+        None -> (),
+    };
+    v
+}
+
+/// Vertical flex column container (`DirCol`).
+pub def col(build: () -> Void): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> n.dir <- DirCol);
+    v |> body(build)
+}
+
+/// Horizontal flex row container (`DirRow`).
+pub def row(build: () -> Void): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> n.dir <- DirRow);
+    v |> body(build)
+}
+
+/// Overlapping stack container (`DirStack`).
+pub def stack(build: () -> Void): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> n.dir <- DirStack);
+    v |> body(build)
+}
+
+/// Empty leaf box (great for dividers, color swatches, or pre-styled containers with `|> body(...)`).
+pub def emptyBox(): View = allocNode()
+
+/// Flexible spacer absorbing remaining main-axis space (`SizeGrow(1.0)`).
+pub def spacer(): View =
+    withNode(allocNode(), n -> {
+        n.width <- SizeGrow(1.0);
+        n.height <- SizeGrow(1.0)
+    })
+
+/// Scrollable vertical container with bounded `SizeGrow(1.0)` & `minH = 0.0` (scroll-fault-safe by default).
+pub def scrollBox(build: () -> Void): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> {
+        n.dir <- DirCol;
+        n.scrollable <- true;
+        n.clip <- true;
+        n.width <- SizeGrow(1.0);
+        n.height <- SizeGrow(1.0);
+        n.minH <- 0.0;
+        n.align <- AlignStretch
+    });
+    v |> body(build)
+}
+
+/// Polymorphic text node: accepts static `String`/`Int`/`Float`/`Bool`, `Signal a`, `Memo a`, or `() -> a`!
+pub def (Live s a, Show a) => text(src: s): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> {
+        n.hasText <- true;
+        withOwner(n.owner, () -> bindLive(src, val -> {
+            let sVal = show(val);
+            if (@n.text != sVal) {
+                n.text <- sVal;
+                markLayoutDirty(v.tree)
+            }
+        }))
+    });
+    v
+}
+
+// ============================================================================
+// Reactive Control Flow (`when`, `switchView`, keyed `each`)
+// ============================================================================
+
+/// Conditionally mount/unmount a subtree when `cond` toggles (auto-disposes owned effects on unmount).
+pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
+    let slot = allocNode();
+    let prev: Cell (Option Bool) = cell None;
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            n.dir <- DirCol;
+            withOwner(n.owner, () -> bindLive(cond, flag -> {
+                let changed = match @prev {
+                    Some(p) -> p != flag,
+                    None -> true,
+                };
+                if (changed) {
+                    prev <- Some(flag);
+                    treeClearChildren(slot.tree, slot.id);
+                    n.visible <- flag;
+                    if (flag) {
+                        let subOwn = ownerChild();
+                        withBuildScope(slot.tree, slot.id, subOwn, render)
+                    };
+                    markLayoutDirty(slot.tree)
+                }
+            }))
+        },
+        None -> (),
+    };
+    slot
+}
+
+/// Switch a subtree reactively whenever `src` changes value (deduplicated by `Eq`).
+pub def (Live s a, Eq a) => switchView(src: s, render: a -> Void): View = {
+    let slot = allocNode();
+    let prev: Cell (Option a) = cell None;
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            n.dir <- DirCol;
+            n.align <- AlignStretch;
+            withOwner(n.owner, () -> bindLive(src, val -> {
+                let changed = match @prev {
+                    Some(p) -> p != val,
+                    None -> true,
+                };
+                if (changed) {
+                    prev <- Some(val);
+                    treeClearChildren(slot.tree, slot.id);
+                    let subOwn = ownerChild();
+                    withBuildScope(slot.tree, slot.id, subOwn, () -> render(val));
+                    markLayoutDirty(slot.tree)
+                }
+            }))
+        },
+        None -> (),
+    };
+    slot
+}
+
+/// Keyed reactive list (`Solid <For>` style): reuses retained nodes for surviving keys,
+/// updates each item's `Signal a` in place, and disposes removed keys deterministically.
+pub def (Live s (List a), Eq k, Hash k) => each(
+    items: s,
+    keyOf: a -> k,
+    renderItem: Signal a -> Void
+): View = {
+    let slot = allocNode();
+    let cache: Cell (Map k (Int, Signal a)) = cell mapNew();
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            n.dir <- DirCol;
+            n.align <- AlignStretch;
+            withOwner(n.owner, () -> bindLive(items, list -> {
+                let oldMap = @cache;
+                let nextMap: Map k (Int, Signal a) = mapNew();
+                let nextOrder: Vec Int = vecNew();
+                let cur = cell list;
+                while (match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons(item, rest) -> {
+                            cur <- rest;
+                            let k = keyOf(item);
+                            match mapGet(oldMap, k) {
+                                Some((nid, itemSig)) -> {
+                                    set(itemSig, item);
+                                    mapInsert(nextMap, k, (nid, itemSig));
+                                    vecPush(nextOrder, nid)
+                                },
+                                None -> {
+                                    let itemOwn = ownerChild();
+                                    let nid = treeAddChild(slot.tree, slot.id, itemOwn);
+                                    match treeGet(slot.tree, nid) {
+                                        Some(itemNode) -> {
+                                            itemNode.dir <- DirCol;
+                                            itemNode.align <- AlignStretch
+                                        },
+                                        None -> (),
+                                    };
+                                    let itemSig = signal(item);
+                                    withBuildScope(slot.tree, nid, itemOwn, () -> renderItem(itemSig));
+                                    mapInsert(nextMap, k, (nid, itemSig));
+                                    vecPush(nextOrder, nid)
+                                },
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                // Dispose removed keys
+                let oldEntries = mapEntries(oldMap);
+                let ne = vecLen(oldEntries);
+                let ei = cell 0;
+                while (@ei < ne) {
+                    match vecGet(oldEntries, @ei) {
+                        Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
+                            Some(_) -> (),
+                            None -> treeDisposeNode(slot.tree, oldId),
+                        },
+                        None -> (),
+                    };
+                    ei <- @ei + 1
+                };
+                cache <- nextMap;
+                treeSetChildren(slot.tree, slot.id, nextOrder)
+            }))
+        },
+        None -> (),
+    };
+    slot
+}
+
+// ============================================================================
+// Pipeable `|>` Modifiers (Zero-arg: `|> fill`, Parameterized: `|> pad(16.0)`)
+// ============================================================================
+
+/// Expand to fill parent on both axes (`SizeGrow(1.0)`).
+pub def fill(v: View): View = withNode(v, n -> {
+    n.width <- SizeGrow(1.0);
+    n.height <- SizeGrow(1.0);
+    markLayoutDirty(v.tree)
+})
+
+/// Fill parent width (`SizeGrow(1.0)`).
+pub def fillW(v: View): View = withNode(v, n -> {
+    n.width <- SizeGrow(1.0);
+    markLayoutDirty(v.tree)
+})
+
+/// Fill parent height (`SizeGrow(1.0)`).
+pub def fillH(v: View): View = withNode(v, n -> {
+    n.height <- SizeGrow(1.0);
+    markLayoutDirty(v.tree)
+})
+
+/// Grow along parent axis with weight `w`.
+pub def grow(w: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.width <- SizeGrow(w);
+    n.height <- SizeGrow(w);
+    markLayoutDirty(v.tree)
+})
+
+/// Fixed width (polymorphic over `Live s Float`).
+pub def (Live s Float) => width(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, w -> {
+        n.width <- SizeFixed(w);
+        markLayoutDirty(v.tree)
+    }))
+)
+
+/// Fixed height (polymorphic over `Live s Float`).
+pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, h -> {
+        n.height <- SizeFixed(h);
+        markLayoutDirty(v.tree)
+    }))
+)
+
+/// Minimum width.
+pub def minWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.minW <- w;
+    markLayoutDirty(v.tree)
+})
+
+/// Minimum height.
+pub def minHeight(h: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.minH <- h;
+    markLayoutDirty(v.tree)
+})
+
+/// Maximum width.
+pub def maxWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.maxW <- w;
+    markLayoutDirty(v.tree)
+})
+
+/// Maximum height.
+pub def maxHeight(h: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.maxH <- h;
+    markLayoutDirty(v.tree)
+})
+
+/// Uniform padding on all 4 sides.
+pub def pad(p: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.pad <- edgesAll(p);
+    markLayoutDirty(v.tree)
+})
+
+/// Symmetric horizontal/vertical padding.
+pub def padXY(px: Float, py: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.pad <- edgesXY(px, py);
+    markLayoutDirty(v.tree)
+})
+
+/// Explicit TRBL padding.
+pub def padTRBL(t: Float, r: Float, b: Float, l: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.pad <- edgesTRBL(t, r, b, l);
+    markLayoutDirty(v.tree)
+})
+
+/// Gap between flex children.
+pub def gap(g: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.gap <- g;
+    markLayoutDirty(v.tree)
+})
+
+/// Cross-axis alignment helpers.
+pub def alignStart(v: View): View = withNode(v, n -> { n.align <- AlignStart; markLayoutDirty(v.tree) })
+pub def alignMid(v: View): View = withNode(v, n -> { n.align <- AlignMid; markLayoutDirty(v.tree) })
+pub def alignEnd(v: View): View = withNode(v, n -> { n.align <- AlignEnd; markLayoutDirty(v.tree) })
+pub def alignStretch(v: View): View = withNode(v, n -> { n.align <- AlignStretch; markLayoutDirty(v.tree) })
+
+/// Main-axis justification helpers.
+pub def justifyStart(v: View): View = withNode(v, n -> { n.justify <- JustifyStart; markLayoutDirty(v.tree) })
+pub def justifyMid(v: View): View = withNode(v, n -> { n.justify <- JustifyMid; markLayoutDirty(v.tree) })
+pub def justifyEnd(v: View): View = withNode(v, n -> { n.justify <- JustifyEnd; markLayoutDirty(v.tree) })
+pub def justifyBetween(v: View): View = withNode(v, n -> { n.justify <- JustifyBetween; markLayoutDirty(v.tree) })
+
+/// Enable clipping to node bounds.
+pub def clip(v: View): View = withNode(v, n -> { n.clip <- true; markPaintDirty(v.tree) })
+
+/// Reactive visibility toggle (polymorphic over `Live s Bool`).
+pub def (Live s Bool) => visible(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, vis -> {
+        if (@n.visible != vis) {
+            n.visible <- vis;
+            markLayoutDirty(v.tree)
+        }
+    }))
+)
+
+/// Solid flat background fill (polymorphic over `Live s Color`).
+pub def (Live s Color) => bg(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.bg <- col;
+        markPaintDirty(v.tree)
+    }))
+)
+
+/// Hover background fill (polymorphic over `Live s Color`).
+pub def (Live s Color) => hoverBg(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.hoverBg <- col;
+        markPaintDirty(v.tree)
+    }))
+)
+
+/// Active/pressed background fill (polymorphic over `Live s Color`).
+pub def (Live s Color) => activeBg(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.activeBg <- col;
+        markPaintDirty(v.tree)
+    }))
+)
+
+/// Crisp uniform border with width & color (color polymorphic over `Live s Color`).
+pub def (Live s Color) => border(w: Float, src: s): View -> View = (v: View) -> withNode(v, n -> {
+    n.borders <- edgesAll(w);
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.borderColor <- col;
+        markPaintDirty(v.tree)
+    }))
+})
+
+/// Independent 4-side border widths (`top, right, bottom, left`) with color.
+pub def (Live s Color) => borderTRBL(t: Float, r: Float, b: Float, l: Float, src: s): View -> View = (v: View) -> withNode(v, n -> {
+    n.borders <- edgesTRBL(t, r, b, l);
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.borderColor <- col;
+        markPaintDirty(v.tree)
+    }))
+})
+
+/// Focused border color (polymorphic over `Live s Color`).
+pub def (Live s Color) => focusBorder(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.focusBorderColor <- col;
+        markPaintDirty(v.tree)
+    }))
+)
+
+/// Corner radius in logical pixels.
+pub def radius(r: Float): View -> View = (v: View) -> withNode(v, n -> {
+    n.radius <- r;
+    markPaintDirty(v.tree)
+})
+
+/// Text font size in logical pixels.
+pub def size(px: Float): View -> View = (v: View) -> withNode(v, n -> {
+    let f = @n.font;
+    n.font <- FontSpec { family: f.family, size: px, weight: f.weight };
+    markLayoutDirty(v.tree)
+})
+
+/// Text font weight (`400` normal, `500` medium, `600` semibold, `700` bold).
+pub def weight(w: Int): View -> View = (v: View) -> withNode(v, n -> {
+    let f = @n.font;
+    n.font <- FontSpec { family: f.family, size: f.size, weight: w };
+    markLayoutDirty(v.tree)
+})
+
+/// Bold text shorthand (`weight 600`).
+pub def bold(v: View): View = v |> weight(600)
+
+/// Switch text to monospace font.
+pub def mono(v: View): View = withNode(v, n -> {
+    let f = @n.font;
+    n.font <- FontSpec { family: FontMono, size: f.size, weight: f.weight };
+    markLayoutDirty(v.tree)
+})
+
+/// Enable word/CJK line wrapping for text nodes.
+pub def wrap(v: View): View = withNode(v, n -> {
+    n.wrap <- true;
+    markLayoutDirty(v.tree)
+})
+
+/// Text foreground color (polymorphic over `Live s Color`).
+pub def (Live s Color) => ink(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        n.textColor <- col;
+        markPaintDirty(v.tree)
+    }))
+)
+
+/// Attach click handler and pointer cursor.
+pub def onClick(cb: () -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
+    n.onClick <- Some(cb);
+    n.cursor <- CursorPointer;
+    n.focusable <- true
+})
+
+/// Attach hover enter/leave handler.
+pub def onHover(cb: Bool -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
+    n.onHoverChange <- Some(cb)
+})
+
+/// Attach keyboard handler `(key, shift, cmdOrCtrl) -> handled`.
+pub def onKey(cb: (String, Bool, Bool) -> Bool): View -> View = (v: View) -> withNode(v, (n: Node) -> {
+    n.onKeyDown <- Some(cb);
+    n.focusable <- true
+})
+
+/// Set cursor shape explicitly.
+pub def cursor(c: CursorKind): View -> View = (v: View) -> withNode(v, (n: Node) -> {
+    n.cursor <- c
+})
+
+/// Tag a node with a test/debug identifier for `Tester` queries.
+pub def testId(name: String): View -> View = (v: View) -> withNode(v, n -> {
+    n.tag <- name
+})

@@ -1,0 +1,416 @@
+// Carafe Layer 4 (`carafe.form`):
+// Zero-macro, compile-time `std.generic` auto-derived UI (`Choice` -> Tabs / Segmented,
+// `Form` -> complete two-way-bound typed Forms from plain `data` types!).
+
+use std.option.{Option, Some, None}
+use std.control.{(|>)}
+use std.list.{listAppend}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecToList}
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, withField, fieldName, withCtor, ctorName}
+use std.str.{intToStr, floatToStr}
+use carafe.color.transparent
+use carafe.signal.{Signal, signal, get, set, peek, effect, (:=)}
+use carafe.view.{
+    View, col, row, spacer, text, fillW, pad, padXY, gap, alignMid, alignStretch,
+    justifyMid, bg, hoverBg, border, borderTRBL, radius, size, weight, ink, onClick, testId
+}
+use carafe.theme.{theme}
+use carafe.kit.{toggle, textInput, stepperInt, stepperFloat, segmented, mutedText}
+
+// ============================================================================
+// 1. Generic `Choice` -> Zero-Boilerplate `tabs(sig)` & `choicePicker(sig)`
+// ============================================================================
+
+/// Compile-time Generic-derivable concept for closed sum-type enums (`data Tab : Eq, Choice { ... }`).
+pub concept Choice a {
+    def choiceTag(x: a): String,
+    def choiceFromTag(name: String): Option a,
+    def choiceCollect(out: Vec String): Option a,
+}
+
+instance Choice Unit {
+    def choiceTag(_: Unit): String = ""
+    def choiceFromTag(_: String): Option Unit = Some(Unit)
+    def choiceCollect(_: Vec String): Option Unit = None
+}
+
+instance (KnownLabel l, Choice a) => Choice (Ctor l a) {
+    def choiceTag(c: Ctor l a): String = ctorName(c)
+    def choiceFromTag(name: String): Option (Ctor l a) = withCtor((k, wrap) ->
+        if (k == name) {
+            match choiceFromTag(name) { Some(v) -> Some(wrap(v)), None -> None }
+        } else None
+    )
+    def choiceCollect(out: Vec String): Option (Ctor l a) = withCtor((k, wrap) -> {
+        vecPush(out, k);
+        match choiceCollect(out) { Some(v) -> Some(wrap(v)), None -> None }
+    })
+}
+
+instance (Choice a, Choice b) => Choice (Sum a b) {
+    def choiceTag(s: Sum a b): String = match s {
+        InL(a) -> choiceTag(a),
+        InR(b) -> choiceTag(b),
+    }
+    def choiceFromTag(name: String): Option (Sum a b) = match choiceFromTag(name) {
+        Some(a) -> Some(InL(a)),
+        None -> match choiceFromTag(name) {
+            Some(b) -> Some(InR(b)),
+            None -> None,
+        },
+    }
+    def choiceCollect(out: Vec String): Option (Sum a b) = match choiceCollect(out) {
+        Some(a) -> Some(InL(a)),
+        None -> match choiceCollect(out) {
+            Some(b) -> Some(InR(b)),
+            None -> None,
+        },
+    }
+}
+
+/// Collect all constructor names of a `Choice` enum into a `List String`.
+pub def (Choice a) => choiceNames(_sample: a): List String = {
+    let out: Vec String = vecNew();
+    let _: Option a = choiceCollect(out);
+    vecToList(out)
+}
+
+/// One-line auto-derived crisp flat TabBar from any `data MyTab : Eq, Choice { ... }`!
+pub def (Choice a, Eq a) => tabs(active: Signal a): View = {
+    let names = choiceNames(peek(active));
+    row(() -> {
+        let cur = cell names;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(name, rest) -> {
+                    cur <- rest;
+                    let optVal: Option a = choiceFromTag(name);
+                    match optVal {
+                        Some(tabVal) -> {
+                            let _ = row(() -> {
+                                let _ = text(name)
+                                    |> size(13.5)
+                                    |> weight(600)
+                                    |> ink(() -> if (get(active) == tabVal) theme().accent else theme().inkMuted);
+                                ()
+                            })
+                                |> padXY(14.0, 9.0)
+                                |> alignMid
+                                |> justifyMid
+                                |> bg(() -> if (get(active) == tabVal) theme().surface else transparent())
+                                |> hoverBg(() -> theme().surfaceHover)
+                                |> borderTRBL(0.0, 0.0, 2.0, 0.0, () ->
+                                    if (get(active) == tabVal) theme().accent else transparent()
+                                )
+                                |> onClick(() -> active := tabVal)
+                                |> testId("tab:" + name);
+                            ()
+                        },
+                        None -> (),
+                    }
+                },
+                Nil -> (),
+            }
+        }
+    })
+        |> fillW
+        |> gap(2.0)
+        |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border)
+}
+
+/// One-line auto-derived Segmented Picker from any `Choice` enum!
+pub def (Choice a, Eq a) => choicePicker(active: Signal a): View = {
+    let names = choiceNames(peek(active));
+    let opts: Cell (List (String, a)) = cell Nil;
+    let cur = cell names;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(name, rest) -> {
+                cur <- rest;
+                let optVal: Option a = choiceFromTag(name);
+                match optVal {
+                    Some(v) -> opts <- listAppend(@opts, [(name, v)]),
+                    None -> (),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    segmented(@opts, active)
+}
+
+// ============================================================================
+// 2. Generic `Form` -> Zero-Boilerplate Auto-Derived Two-Way Typed Forms!
+// ============================================================================
+
+/// Generic form value representation bridging any `Form` record/enum to live UI controls.
+pub data FormVal : Eq {
+    FvUnit,
+    FvBool(Bool),
+    FvInt(Int),
+    FvFloat(Float),
+    FvStr(String),
+    FvEnum { selected: String, choices: List String },
+    FvObj(List (String, FormVal)),
+}
+
+/// Compile-time Generic-derivable concept for automatic two-way UI form synthesis.
+pub concept Form a {
+    def toFormVal(x: a): FormVal,
+    def fromFormVal(v: FormVal): Option a,
+    def formCollectCtors(out: Vec String): Option a,
+}
+
+def lookupField(fields: List (String, FormVal), key: String): Option FormVal = {
+    let cur = cell fields;
+    let found: Cell (Option FormVal) = cell None;
+    while (match @cur { Nil -> false, _ -> match @found { Some(_) -> false, None -> true } }) {
+        match @cur {
+            Cons((k, v), rest) -> {
+                if (k == key) { found <- Some(v) };
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+def replaceField(fields: List (String, FormVal), key: String, nextVal: FormVal): List (String, FormVal) = {
+    let acc: Vec (String, FormVal) = vecNew();
+    let cur = cell fields;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((k, v), rest) -> {
+                if (k == key) { vecPush(acc, (k, nextVal)) }
+                else { vecPush(acc, (k, v)) };
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    vecToList(acc)
+}
+
+instance Form Unit {
+    def toFormVal(_: Unit): FormVal = FvUnit
+    def fromFormVal(_: FormVal): Option Unit = Some(Unit)
+    def formCollectCtors(_: Vec String): Option Unit = None
+}
+
+instance Form Bool {
+    def toFormVal(b: Bool): FormVal = FvBool(b)
+    def fromFormVal(v: FormVal): Option Bool = match v { FvBool(b) -> Some(b), _ -> None }
+    def formCollectCtors(_: Vec String): Option Bool = None
+}
+
+instance Form Int {
+    def toFormVal(n: Int): FormVal = FvInt(n)
+    def fromFormVal(v: FormVal): Option Int = match v { FvInt(n) -> Some(n), _ -> None }
+    def formCollectCtors(_: Vec String): Option Int = None
+}
+
+instance Form Float {
+    def toFormVal(f: Float): FormVal = FvFloat(f)
+    def fromFormVal(v: FormVal): Option Float = match v { FvFloat(f) -> Some(f), _ -> None }
+    def formCollectCtors(_: Vec String): Option Float = None
+}
+
+instance Form String {
+    def toFormVal(s: String): FormVal = FvStr(s)
+    def fromFormVal(v: FormVal): Option String = match v { FvStr(s) -> Some(s), _ -> None }
+    def formCollectCtors(_: Vec String): Option String = None
+}
+
+instance (KnownLabel l, Form a) => Form (Field l a) {
+    def toFormVal(f: Field l a): FormVal = match f {
+        Field(v) -> FvObj([(fieldName(f), toFormVal(v))]),
+    }
+    def fromFormVal(v: FormVal): Option (Field l a) = withField((key, wrap) -> match v {
+        FvObj(fs) -> match lookupField(fs, key) {
+            Some(fv) -> match fromFormVal(fv) { Some(x) -> Some(wrap(x)), None -> None },
+            None -> None,
+        },
+        _ -> None,
+    })
+    def formCollectCtors(_: Vec String): Option (Field l a) = withField((_, wrap) ->
+        match formCollectCtors(vecNew()) { Some(x) -> Some(wrap(x)), None -> None }
+    )
+}
+
+instance (Form a, Form b) => Form (Prod a b) {
+    def toFormVal(Prod(a, b): Prod a b): FormVal = match (toFormVal(a), toFormVal(b)) {
+        (FvObj(fa), FvObj(fb)) -> FvObj(listAppend(fa, fb)),
+        _ -> FvUnit,
+    }
+    def fromFormVal(v: FormVal): Option (Prod a b) = {
+        let a = fromFormVal(v)?;
+        let b = fromFormVal(v)?;
+        Some(Prod(a, b))
+    }
+    def formCollectCtors(_: Vec String): Option (Prod a b) = None
+}
+
+instance (KnownLabel l, Form a) => Form (Ctor l a) {
+    def toFormVal(c: Ctor l a): FormVal = FvEnum { selected: ctorName(c), choices: [ctorName(c)] }
+    def fromFormVal(v: FormVal): Option (Ctor l a) = withCtor((k, wrap) -> match v {
+        FvEnum { selected, choices: _ } if (selected == k) ->
+            match fromFormVal(FvUnit) { Some(x) -> Some(wrap(x)), None -> None },
+        _ -> None,
+    })
+    def formCollectCtors(out: Vec String): Option (Ctor l a) = withCtor((k, wrap) -> {
+        vecPush(out, k);
+        match formCollectCtors(out) { Some(x) -> Some(wrap(x)), None -> None }
+    })
+}
+
+instance (Form a, Form b) => Form (Sum a b) {
+    def toFormVal(s: Sum a b): FormVal = {
+        let all: Vec String = vecNew();
+        let _: Option (Sum a b) = formCollectCtors(all);
+        let tag = match s {
+            InL(a) -> match toFormVal(a) { FvEnum { selected, choices: _ } -> selected, _ -> "" },
+            InR(b) -> match toFormVal(b) { FvEnum { selected, choices: _ } -> selected, _ -> "" },
+        };
+        FvEnum { selected: tag, choices: vecToList(all) }
+    }
+    def fromFormVal(v: FormVal): Option (Sum a b) = match fromFormVal(v) {
+        Some(a) -> Some(InL(a)),
+        None -> match fromFormVal(v) {
+            Some(b) -> Some(InR(b)),
+            None -> None,
+        },
+    }
+    def formCollectCtors(out: Vec String): Option (Sum a b) = match formCollectCtors(out) {
+        Some(a) -> Some(InL(a)),
+        None -> match formCollectCtors(out) {
+            Some(b) -> Some(InR(b)),
+            None -> None,
+        },
+    }
+}
+
+def renderFieldRow(label: String, initial: FormVal, onCommit: FormVal -> Void): View = match initial {
+    FvBool(b) -> {
+        let s = signal(b);
+        effect(() -> onCommit(FvBool(get(s))));
+        toggle(label, s) |> testId("form:" + label)
+    },
+    FvInt(n) -> {
+        let s = signal(n);
+        effect(() -> onCommit(FvInt(get(s))));
+        row(() -> {
+            let _ = text(label) |> size(13.5) |> ink(() -> theme().ink);
+            let _ = spacer();
+            let _ = stepperInt(s, -9999, 9999, 1);
+            ()
+        }) |> fillW |> alignMid |> gap(10.0) |> testId("form:" + label)
+    },
+    FvFloat(f) -> {
+        let s = signal(f);
+        effect(() -> onCommit(FvFloat(get(s))));
+        row(() -> {
+            let _ = text(label) |> size(13.5) |> ink(() -> theme().ink);
+            let _ = spacer();
+            let _ = stepperFloat(s, 8.0, 48.0, 1.0);
+            ()
+        }) |> fillW |> alignMid |> gap(10.0) |> testId("form:" + label)
+    },
+    FvStr(strVal) -> {
+        let s = signal(strVal);
+        effect(() -> onCommit(FvStr(get(s))));
+        col(() -> {
+            let _ = mutedText(label);
+            let _ = textInput(s, label) |> testId("form:" + label);
+            ()
+        }) |> fillW |> gap(4.0) |> alignStretch
+    },
+    FvEnum { selected, choices } -> {
+        let s = signal(selected);
+        effect(() -> onCommit(FvEnum { selected: get(s), choices: choices }));
+        let pairs: Vec (String, String) = vecNew();
+        let cur = cell choices;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(ch, rest) -> {
+                    vecPush(pairs, (ch, ch));
+                    cur <- rest
+                },
+                Nil -> (),
+            }
+        };
+        row(() -> {
+            let _ = text(label) |> size(13.5) |> ink(() -> theme().ink);
+            let _ = spacer();
+            let _ = segmented(vecToList(pairs), s);
+            ()
+        }) |> fillW |> alignMid |> gap(10.0) |> testId("form:" + label)
+    },
+    FvObj(subFields) -> {
+        let curObj = cell subFields;
+        col(() -> {
+            let _ = mutedText(label);
+            let cur = cell subFields;
+            while (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons((k, fv), rest) -> {
+                        cur <- rest;
+                        let _ = renderFieldRow(k, fv, nextFv -> {
+                            let updated = replaceField(@curObj, k, nextFv);
+                            curObj <- updated;
+                            onCommit(FvObj(updated))
+                        });
+                        ()
+                    },
+                    Nil -> (),
+                }
+            }
+        })
+            |> fillW
+            |> pad(12.0)
+            |> gap(8.0)
+            |> alignStretch
+            |> bg(() -> theme().surfaceAlt)
+            |> border(1.0, () -> theme().border)
+            |> radius(5.0)
+    },
+    FvUnit -> mutedText(label),
+}
+
+/// One-line auto-derived two-way bound form from ANY `data T : Eq, Form { ... }`!
+pub def (Form a) => form(sig: Signal a): View = {
+    let initFv = toFormVal(peek(sig));
+    match initFv {
+        FvObj(fields) -> {
+            let curFields = cell fields;
+            col(() -> {
+                let cur = cell fields;
+                while (match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons((k, fv), rest) -> {
+                            cur <- rest;
+                            let _ = renderFieldRow(k, fv, nextFv -> {
+                                let nextList = replaceField(@curFields, k, nextFv);
+                                curFields <- nextList;
+                                let parsed: Option a = fromFormVal(FvObj(nextList));
+                                match parsed {
+                                    Some(typedVal) -> set(sig, typedVal),
+                                    None -> (),
+                                }
+                            });
+                            ()
+                        },
+                        Nil -> (),
+                    }
+                }
+            }) |> fillW |> gap(10.0) |> alignStretch
+        },
+        other -> renderFieldRow("Value", other, nextFv -> {
+            let parsed: Option a = fromFormVal(nextFv);
+            match parsed {
+                Some(typedVal) -> set(sig, typedVal),
+                None -> (),
+            }
+        }),
+    }
+}

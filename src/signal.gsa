@@ -1,0 +1,369 @@
+// Carafe Layer 0 (`carafe.signal`):
+// Fine-grained reactive Signals, Memos, Effects, Owner disposal scopes, batching,
+// ergonomic operators (`:=`, `+=`, `-=`, `~=`), and the `Live s a | s -> a` Concept.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
+
+// ============================================================================
+// Reactive Graph & Ownership Scopes
+// ============================================================================
+
+/// Internal reactive effect node.
+data EffectNode {
+    id: Int,
+    alive: Cell Bool,
+    queued: Cell Bool,
+    run: () -> Void,
+}
+
+/// Disposal scope owning effects, child scopes, and teardown callbacks.
+pub opaque data Owner {
+    disposed: Cell Bool,
+    effects: Vec EffectNode,
+    cleanups: Vec (() -> Void),
+    children: Vec Owner,
+}
+
+/// Mutable reactive cell whose reads track subscribers automatically.
+pub opaque data Signal a {
+    id: Int,
+    value: Cell a,
+    subs: Cell (Vec EffectNode),
+}
+
+/// Read-only derived reactive signal automatically kept in sync with its dependencies.
+pub opaque data Memo a {
+    inner: Signal a,
+}
+
+// Global render-thread reactive runtime state (single-threaded on UI thread / Wasm).
+def rtNextId: Cell Int = cell 1
+def rtObserver: Cell (Option EffectNode) = cell None
+def rtOwner: Cell (Option Owner) = cell None
+def rtBatchDepth: Cell Int = cell 0
+def rtPending: Cell (Vec EffectNode) = cell vecNew()
+def rtDirtyHook: Cell (Option (() -> Void)) = cell None
+
+def freshId(): Int = {
+    let id = @rtNextId;
+    rtNextId <- id + 1;
+    id
+}
+
+/// Register a callback invoked whenever any signal changes (used by the UI runtime to schedule a redraw).
+pub def setDirtyHook(hook: Option (() -> Void)): Void = rtDirtyHook <- hook
+
+/// Notify the dirty hook directly (e.g. for non-signal input/layout invalidations).
+pub def notifyDirty(): Void = match @rtDirtyHook {
+    Some(f) -> f(),
+    None -> (),
+}
+
+/// Create a new root disposal scope (`Owner`).
+pub def ownerNew(): Owner = Owner {
+    disposed: cell false,
+    effects: vecNew(),
+    cleanups: vecNew(),
+    children: vecNew(),
+}
+
+/// Create a child disposal scope attached to the current `Owner` (if any).
+pub def ownerChild(): Owner = {
+    let o = ownerNew();
+    match @rtOwner {
+        Some(parent) -> if (!(@parent.disposed)) { vecPush(parent.children, o) },
+        None -> (),
+    };
+    o
+}
+
+/// Run `body` with `owner` active so all created effects & child owners attach to it.
+pub def withOwner(owner: Owner, body: () -> a): a = {
+    let prev = @rtOwner;
+    rtOwner <- Some(owner);
+    let res = body();
+    rtOwner <- prev;
+    res
+}
+
+/// Register a teardown callback on the active `Owner`.
+pub def onCleanup(cb: () -> Void): Void = match @rtOwner {
+    Some(o) -> if (!(@o.disposed)) { vecPush(o.cleanups, cb) },
+    None -> (),
+}
+
+/// Dispose an `Owner`, stopping all owned effects and recursively disposing children.
+pub def disposeOwner(owner: Owner): Void = {
+    if (!(@owner.disposed)) {
+        owner.disposed <- true;
+        let nChildren = vecLen(owner.children);
+        let ci = cell 0;
+        while (@ci < nChildren) {
+            match vecGet(owner.children, @ci) {
+                Some(ch) -> disposeOwner(ch),
+                None -> (),
+            };
+            ci <- @ci + 1
+        };
+        let nEff = vecLen(owner.effects);
+        let ei = cell 0;
+        while (@ei < nEff) {
+            match vecGet(owner.effects, @ei) {
+                Some(e) -> e.alive <- false,
+                None -> (),
+            };
+            ei <- @ei + 1
+        };
+        let nClean = vecLen(owner.cleanups);
+        let ki = cell 0;
+        while (@ki < nClean) {
+            match vecGet(owner.cleanups, @ki) {
+                Some(fn) -> fn(),
+                None -> (),
+            };
+            ki <- @ki + 1
+        };
+        vecClear(owner.children);
+        vecClear(owner.effects);
+        vecClear(owner.cleanups)
+    }
+}
+
+def runEffectNode(e: EffectNode): Void = {
+    if (@e.alive) {
+        let prev = @rtObserver;
+        rtObserver <- Some(e);
+        (e.run)();
+        rtObserver <- prev
+    }
+}
+
+def flushPending(): Void = {
+    let running = cell true;
+    while (@running) {
+        let q = @rtPending;
+        let n = vecLen(q);
+        if (n == 0) {
+            running <- false
+        } else {
+            rtPending <- vecNew();
+            let i = cell 0;
+            while (@i < n) {
+                match vecGet(q, @i) {
+                    Some(e) -> {
+                        e.queued <- false;
+                        runEffectNode(e)
+                    },
+                    None -> (),
+                };
+                i <- @i + 1
+            }
+        }
+    }
+}
+
+/// Batch multiple signal updates so downstream effects run once at the end of `body`.
+pub def batch(body: () -> a): a = {
+    rtBatchDepth <- @rtBatchDepth + 1;
+    let res = body();
+    let next = @rtBatchDepth - 1;
+    rtBatchDepth <- if (next < 0) 0 else next;
+    if (@rtBatchDepth == 0) {
+        flushPending()
+    };
+    res
+}
+
+/// Evaluate `body` without subscribing the active observer to any signals read inside.
+pub def untracked(body: () -> a): a = {
+    let prev = @rtObserver;
+    rtObserver <- None;
+    let res = body();
+    rtObserver <- prev;
+    res
+}
+
+// ============================================================================
+// Signals, Memos & Effects
+// ============================================================================
+
+/// Create a reactive `Signal` initialized to `initial`.
+pub def signal(initial: a): Signal a = Signal {
+    id: freshId(),
+    value: cell initial,
+    subs: cell vecNew(),
+}
+
+def subsHas(subs: Vec EffectNode, eid: Int): Bool = {
+    let n = vecLen(subs);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        match vecGet(subs, @i) {
+            Some(e) -> if (e.id == eid && @e.alive) { found <- true },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Read a `Signal`, tracking dependency if inside an active `effect` or `memo`.
+pub def get(sig: Signal a): a = {
+    match @rtObserver {
+        Some(obs) -> if (@obs.alive) {
+            let subs = @sig.subs;
+            if (!subsHas(subs, obs.id)) {
+                vecPush(subs, obs)
+            }
+        },
+        None -> (),
+    };
+    @sig.value
+}
+
+/// Read a `Signal` without registering a reactive dependency.
+pub def peek(sig: Signal a): a = @sig.value
+
+/// Write a new value to `sig` and notify live subscribers.
+pub def set(sig: Signal a, nextVal: a): Void = {
+    sig.value <- nextVal;
+    let oldSubs = @sig.subs;
+    let n = vecLen(oldSubs);
+    let kept = vecNew();
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(oldSubs, @i) {
+            Some(e) -> if (@e.alive) {
+                vecPush(kept, e);
+                if (!(@e.queued)) {
+                    e.queued <- true;
+                    vecPush(@rtPending, e)
+                }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    sig.subs <- kept;
+    if (@rtBatchDepth == 0) {
+        flushPending()
+    };
+    notifyDirty()
+}
+
+/// Update `sig` by transforming its current value (without tracking a read).
+pub def update(sig: Signal a, f: a -> a): Void =
+    set(sig, f(peek(sig)))
+
+/// Create a reactive effect that runs immediately and re-runs whenever read signals change.
+/// Automatically bound to the active `Owner` for deterministic teardown.
+pub def effect(run: () -> Void): Void = {
+    let node = EffectNode {
+        id: freshId(),
+        alive: cell true,
+        queued: cell false,
+        run: run,
+    };
+    match @rtOwner {
+        Some(o) -> if (!(@o.disposed)) { vecPush(o.effects, node) },
+        None -> (),
+    };
+    runEffectNode(node)
+}
+
+/// Create a derived read-only `Memo` recomputed whenever its dependencies change.
+pub def memo(compute: () -> a): Memo a = {
+    let initVal = untracked(compute);
+    let s = signal(initVal);
+    let first = cell true;
+    effect(() -> {
+        let v = compute();
+        if (@first) {
+            first <- false;
+            s.value <- v
+        } else {
+            set(s, v)
+        }
+    });
+    Memo { inner: s }
+}
+
+/// Read a `Memo`, tracking dependency if inside an active observer.
+pub def getMemo(m: Memo a): a = get(m.inner)
+
+/// Read a `Memo` without tracking.
+pub def peekMemo(m: Memo a): a = peek(m.inner)
+
+// ============================================================================
+// Ergonomic Signal Operators (`:=`, `+=`, `-=`, `~=`)
+// ============================================================================
+
+/// Set signal value: `count := 0`.
+pub def (:=)(s: Signal a, v: a): Void = set(s, v)
+
+/// Increment an `Int` signal: `count += 1`.
+pub def (+=)(s: Signal Int, delta: Int): Void = update(s, x -> x + delta)
+
+/// Decrement an `Int` signal: `count -= 1`.
+pub def (-=)(s: Signal Int, delta: Int): Void = update(s, x -> x - delta)
+
+/// Transform a signal in place: `flag ~= (b -> !b)`.
+pub def (~=)(s: Signal a, f: a -> a): Void = update(s, f)
+
+// ============================================================================
+// Unified `Live s a | s -> a` Concept (Zero Is/By or *Dyn Split!)
+// ============================================================================
+
+/// Polymorphic reactive input source: accepts static values, `Signal a`, `Memo a`, or `() -> a`.
+/// After monomorphization, static values incur zero effect allocation.
+pub concept Live s a | s -> a {
+    def liveIsDyn(src: s): Bool,
+    def liveRead(src: s): a,
+}
+
+instance Live String String {
+    def liveIsDyn(_: String): Bool = false
+    def liveRead(s: String): String = s
+}
+
+instance Live Int Int {
+    def liveIsDyn(_: Int): Bool = false
+    def liveRead(n: Int): Int = n
+}
+
+instance Live Float Float {
+    def liveIsDyn(_: Float): Bool = false
+    def liveRead(f: Float): Float = f
+}
+
+instance Live Bool Bool {
+    def liveIsDyn(_: Bool): Bool = false
+    def liveRead(b: Bool): Bool = b
+}
+
+instance Live (Signal a) a {
+    def liveIsDyn(_: Signal a): Bool = true
+    def liveRead(s: Signal a): a = get(s)
+}
+
+instance Live (Memo a) a {
+    def liveIsDyn(_: Memo a): Bool = true
+    def liveRead(m: Memo a): a = getMemo(m)
+}
+
+instance Live (() -> a) a {
+    def liveIsDyn(_: () -> a): Bool = true
+    def liveRead(f: () -> a): a = f()
+}
+
+/// Bind a `Live` source to `apply`: static sources apply once with zero effect overhead;
+/// dynamic sources subscribe via an owned `effect`.
+pub def (Live s a) => bindLive(src: s, apply: a -> Void): Void = {
+    if (liveIsDyn(src)) {
+        effect(() -> apply(liveRead(src)))
+    } else {
+        apply(liveRead(src))
+    }
+}
