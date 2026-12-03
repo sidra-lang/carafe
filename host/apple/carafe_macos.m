@@ -902,11 +902,13 @@ int main(int argc, char **argv) {
     __sidra_carafe_boot();
 
     const char *shotPath = NULL;
+    int smokeMode = 0;
     double winW = 1040.0, winH = 720.0;
     double clickX = -1.0, clickY = -1.0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) shotPath = argv[++i];
+        else if (strcmp(argv[i], "--smoke") == 0) smokeMode = 1;
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) winW = atof(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) winH = atof(argv[++i]);
         else if (strcmp(argv[i], "--click") == 0 && i + 2 < argc) {
@@ -918,6 +920,30 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         carafe_init(winW, winH, NULL);
         carafe_step_frame(winW, winH, NULL);
+
+        if (smokeMode) {
+            if (g_op_count <= 0) {
+                fprintf(stderr, "carafe --smoke: expected ops > 0, got %d\n", g_op_count);
+                return 1;
+            }
+            // Verify idle dirty-driven skip returns 0
+            uint8_t idle = carafe_step_frame(winW, winH, NULL);
+            if (idle != 0) {
+                fprintf(stderr, "carafe --smoke: expected 0%%-idle frame skip\n");
+                return 1;
+            }
+            // Click AutoForm tab and verify frame updates cleanly
+            carafe_pointer_move(155.0, 82.0, NULL);
+            carafe_pointer_down(155.0, 82.0, NULL);
+            carafe_pointer_up(155.0, 82.0, NULL);
+            uint8_t updated = carafe_step_frame(winW, winH, NULL);
+            if (!updated || g_op_count <= 0) {
+                fprintf(stderr, "carafe --smoke: expected dirty redraw after click\n");
+                return 1;
+            }
+            fprintf(stderr, "carafe --smoke: PASS (CoreText + native ABI + 0%%-idle + click redraw, ops=%d)\n", g_op_count);
+            return 0;
+        }
 
         if (shotPath) {
             if (clickX >= 0.0 && clickY >= 0.0) {
