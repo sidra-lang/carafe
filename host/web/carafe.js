@@ -3,7 +3,7 @@
 // Zero-dependency ES Module executing Carafe's unified 4-primitive GPU DisplayList
 // (`OP_QUAD` SDF rounded rects + independent 4-side borders, `OP_TEXT` Canvas2D RGBA8
 // GPU Glyph Atlas, `OP_LINE` crisp strokes, hardware clip discard) directly on WebGL2,
-// driven by Geisha's native WebAssembly GC (`wasm-gc`) module with CJK IME proxy.
+// driven by Sidra's native WebAssembly GC (`wasm-gc`) module with CJK IME proxy.
 
 const FONT_FAMILIES = {
   0: 'system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif',
@@ -459,7 +459,7 @@ export async function mountCarafe(canvas, glueUrl) {
     },
   };
 
-  // Load WasmGC module via Geisha's generated companion `.mjs` glue
+  // Load WasmGC module via Sidra's generated companion `.mjs` glue
   await glue.instantiate(null, { env });
   api = glue;
 

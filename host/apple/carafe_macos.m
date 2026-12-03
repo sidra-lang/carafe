@@ -18,13 +18,13 @@
 #include <stdio.h>
 
 // ============================================================================
-// Geisha Runtime & Exported Carafe App Entry Points
+// Sidra Runtime & Exported Carafe App Entry Points
 // ============================================================================
 
 extern void gc_init_with_stack(int64_t heap_words, void *stack_anchor);
 extern void gc_enable_generational(void);
 extern void *gc_alloc_atomic(int64_t bytes);
-extern void __geisha_carafe_boot(void);
+extern void __sidra_carafe_boot(void);
 
 extern void    carafe_init(double w, double h, void *fv);
 extern uint8_t carafe_step_frame(double w, double h, void *fv);
@@ -38,7 +38,7 @@ extern void    carafe_ime_preedit(const char *pre, void *fv);
 extern void    carafe_ime_commit(const char *txt, void *fv);
 extern void    carafe_blur(void *fv);
 
-static const char *gs_dup_cstr(const char *src) {
+static const char *sdr_dup_cstr(const char *src) {
     if (!src) src = "";
     size_t len = strlen(src);
     char *dst = (char *)gc_alloc_atomic((int64_t)(len + 1));
@@ -90,7 +90,7 @@ float carafe_host_measure_text(const char *text, int32_t fontFamilyId, float siz
 }
 
 // ============================================================================
-// Captured Frame Command Buffers (1-Shot Snapshot from Geisha)
+// Captured Frame Command Buffers (1-Shot Snapshot from Sidra)
 // ============================================================================
 
 static int32_t *g_ops = NULL;
@@ -824,7 +824,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
         name = ev.charactersIgnoringModifiers.UTF8String;
     }
     if (name) {
-        carafe_key_down(gs_dup_cstr(name), shift, cmd, NULL);
+        carafe_key_down(sdr_dup_cstr(name), shift, cmd, NULL);
     }
 }
 
@@ -834,7 +834,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
     _markedText = @"";
     if (s.length > 0) {
-        carafe_ime_commit(gs_dup_cstr(s.UTF8String), NULL);
+        carafe_ime_commit(sdr_dup_cstr(s.UTF8String), NULL);
     }
     [self redrawIfDirty:NO];
 }
@@ -843,13 +843,13 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     (void)selectedRange; (void)replacementRange;
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
     _markedText = s ?: @"";
-    carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
+    carafe_ime_preedit(sdr_dup_cstr(_markedText.UTF8String), NULL);
     [self redrawIfDirty:NO];
 }
 
 - (void)unmarkText {
     _markedText = @"";
-    carafe_ime_preedit(gs_dup_cstr(""), NULL);
+    carafe_ime_preedit(sdr_dup_cstr(""), NULL);
     [self redrawIfDirty:NO];
 }
 
@@ -873,20 +873,20 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     NSEvent *ev = NSApp.currentEvent;
     uint8_t shift = (ev && (ev.modifierFlags & NSEventModifierFlagShift)) ? 1 : 0;
     uint8_t cmd   = (ev && ((ev.modifierFlags & NSEventModifierFlagCommand) || (ev.modifierFlags & NSEventModifierFlagControl))) ? 1 : 0;
-    if (sel == @selector(deleteBackward:)) carafe_key_down(gs_dup_cstr("Backspace"), shift, cmd, NULL);
-    else if (sel == @selector(deleteForward:)) carafe_key_down(gs_dup_cstr("Delete"), shift, cmd, NULL);
-    else if (sel == @selector(insertNewline:)) carafe_key_down(gs_dup_cstr("Enter"), shift, cmd, NULL);
-    else if (sel == @selector(insertTab:)) carafe_key_down(gs_dup_cstr("Tab"), 0, 0, NULL);
-    else if (sel == @selector(insertBacktab:)) carafe_key_down(gs_dup_cstr("Tab"), 1, 0, NULL);
-    else if (sel == @selector(cancelOperation:)) carafe_key_down(gs_dup_cstr("Escape"), 0, 0, NULL);
+    if (sel == @selector(deleteBackward:)) carafe_key_down(sdr_dup_cstr("Backspace"), shift, cmd, NULL);
+    else if (sel == @selector(deleteForward:)) carafe_key_down(sdr_dup_cstr("Delete"), shift, cmd, NULL);
+    else if (sel == @selector(insertNewline:)) carafe_key_down(sdr_dup_cstr("Enter"), shift, cmd, NULL);
+    else if (sel == @selector(insertTab:)) carafe_key_down(sdr_dup_cstr("Tab"), 0, 0, NULL);
+    else if (sel == @selector(insertBacktab:)) carafe_key_down(sdr_dup_cstr("Tab"), 1, 0, NULL);
+    else if (sel == @selector(cancelOperation:)) carafe_key_down(sdr_dup_cstr("Escape"), 0, 0, NULL);
     else if (sel == @selector(moveLeft:) || sel == @selector(moveLeftAndModifySelection:))
-        carafe_key_down(gs_dup_cstr("ArrowLeft"), sel == @selector(moveLeftAndModifySelection:) ? 1 : 0, 0, NULL);
+        carafe_key_down(sdr_dup_cstr("ArrowLeft"), sel == @selector(moveLeftAndModifySelection:) ? 1 : 0, 0, NULL);
     else if (sel == @selector(moveRight:) || sel == @selector(moveRightAndModifySelection:))
-        carafe_key_down(gs_dup_cstr("ArrowRight"), sel == @selector(moveRightAndModifySelection:) ? 1 : 0, 0, NULL);
+        carafe_key_down(sdr_dup_cstr("ArrowRight"), sel == @selector(moveRightAndModifySelection:) ? 1 : 0, 0, NULL);
     else if (sel == @selector(moveToBeginningOfLine:) || sel == @selector(moveToBeginningOfDocument:))
-        carafe_key_down(gs_dup_cstr("Home"), 0, 0, NULL);
+        carafe_key_down(sdr_dup_cstr("Home"), 0, 0, NULL);
     else if (sel == @selector(moveToEndOfLine:) || sel == @selector(moveToEndOfDocument:))
-        carafe_key_down(gs_dup_cstr("End"), 0, 0, NULL);
+        carafe_key_down(sdr_dup_cstr("End"), 0, 0, NULL);
 }
 
 @end
@@ -899,7 +899,7 @@ int main(int argc, char **argv) {
     int stack_anchor = 0;
     gc_init_with_stack(4 * 1024 * 1024, &stack_anchor);
     gc_enable_generational();
-    __geisha_carafe_boot();
+    __sidra_carafe_boot();
 
     const char *shotPath = NULL;
     double winW = 1040.0, winH = 720.0;
@@ -944,7 +944,7 @@ int main(int argc, char **argv) {
                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        [win setTitle:@"Carafe — Pure Geisha GPU UI"];
+        [win setTitle:@"Carafe — Pure Sidra GPU UI"];
         [win setAcceptsMouseMovedEvents:YES];
 
         CarafeMetalView *view = [[CarafeMetalView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)];

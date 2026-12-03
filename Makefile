@@ -4,20 +4,20 @@ export MACOSX_DEPLOYMENT_TARGET
 .PHONY: check verify test showcase-native showcase-web shot-native serve clean
 
 check:
-	geisha check
+	sidra check
 
 verify:
-	geisha verify
+	sidra verify
 
 test:
-	geisha test
+	sidra test
 
 showcase-native:
-	cd examples/showcase && geisha build --target native --release -o ../../build/carafe-showcase
+	cd examples/showcase && sidra build --target native --release -o ../../build/carafe-showcase
 
 showcase-web:
 	mkdir -p build/web
-	cd examples/showcase && geisha build --target wasm-gc -o ../../build/web/showcase.wasm
+	cd examples/showcase && sidra build --target wasm-gc -o ../../build/web/showcase.wasm
 	cp host/web/carafe.js build/web/carafe.js
 	cp examples/showcase/web/index.html build/web/index.html
 
