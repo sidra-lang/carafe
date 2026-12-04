@@ -19,6 +19,7 @@
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,12 @@ static const void *gs_dup_cstr(const char *src) {
     memcpy(dst, &slen, 8);
     memcpy(dst + 8, src, len + 1);
     return (const void *)dst;
+}
+
+static CGColorSpaceRef carafe_srgb_colorspace(void) {
+    static CGColorSpaceRef cs = NULL;
+    if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return cs;
 }
 
 // ============================================================================
@@ -355,6 +362,7 @@ void carafe_host_timer_start(int32_t timerId, int32_t delayMs, int32_t repeat) {
             carafe_on_timer(timerId, NULL);
             carafe_platform_schedule_redraw();
         }];
+        tm.tolerance = fmin(0.05, sec * 0.1);
         [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
         g_timer_map[@(timerId)] = tm;
     }
@@ -398,12 +406,12 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 pos [[position]];\n"
 "    float2 localPos;\n"
 "    float2 screenPos;\n"
-"    float4 bounds;\n"
-"    float4 fill;\n"
-"    float4 borderColor;\n"
-"    float4 borders;\n"
-"    float  radius;\n"
-"    float4 clip;\n"
+"    float4 bounds [[flat]];\n"
+"    float4 fill [[flat]];\n"
+"    float4 borderColor [[flat]];\n"
+"    float4 borders [[flat]];\n"
+"    float  radius [[flat]];\n"
+"    float4 clip [[flat]];\n"
 "};\n"
 "\n"
 "static float sdRoundedBox(float2 p, float2 halfSize, float r) {\n"
@@ -421,11 +429,26 @@ static NSString * const kCarafeMetalShaders = @""
 "    QuadInstance q = insts[iid];\n"
 "    float2 corner = float2((vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,\n"
 "                           (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0);\n"
-"    float2 pad = float2(1.0, 1.0);\n"
+"    bool isFlat = (q.extra.x <= 0.001 && q.borderColor.a <= 0.001);\n"
+"    float2 pad = isFlat ? float2(0.0, 0.0) : float2(1.0, 1.0);\n"
+"    QuadOut o;\n"
+"    if (q.clip.z <= 0.0 || q.clip.w <= 0.0 ||\n"
+"        q.bounds.x + q.bounds.z + pad.x < q.clip.x || q.bounds.x - pad.x > q.clip.x + q.clip.z ||\n"
+"        q.bounds.y + q.bounds.w + pad.y < q.clip.y || q.bounds.y - pad.y > q.clip.y + q.clip.w) {\n"
+"        o.pos = float4(-2.0, -2.0, 0.0, 1.0);\n"
+"        o.localPos = float2(0.0);\n"
+"        o.screenPos = float2(-1.0);\n"
+"        o.bounds = float4(0.0);\n"
+"        o.fill = float4(0.0);\n"
+"        o.borderColor = float4(0.0);\n"
+"        o.borders = float4(0.0);\n"
+"        o.radius = 0.0;\n"
+"        o.clip = float4(0.0);\n"
+"        return o;\n"
+"    }\n"
 "    float2 p = (q.bounds.xy - pad) + corner * (q.bounds.zw + pad * 2.0);\n"
 "    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,\n"
 "                        1.0 - (p.y / u.viewport.y) * 2.0);\n"
-"    QuadOut o;\n"
 "    o.pos = float4(ndc, 0.0, 1.0);\n"
 "    o.localPos = p - q.bounds.xy;\n"
 "    o.screenPos = p;\n"
@@ -442,6 +465,10 @@ static NSString * const kCarafeMetalShaders = @""
 "    if (in.screenPos.x < in.clip.x || in.screenPos.x > in.clip.x + in.clip.z ||\n"
 "        in.screenPos.y < in.clip.y || in.screenPos.y > in.clip.y + in.clip.w) {\n"
 "        discard_fragment();\n"
+"    }\n"
+"    if (in.radius <= 0.001 && in.borderColor.a <= 0.001) {\n"
+"        float a = in.fill.a;\n"
+"        return float4(in.fill.rgb * a, a);\n"
 "    }\n"
 "    float aa = 0.65 / max(1.0, u.dpr);\n"
 "    float2 halfSz = in.bounds.zw * 0.5;\n"
@@ -478,10 +505,10 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 pos [[position]];\n"
 "    float2 uv;\n"
 "    float2 localPos;\n"
-"    float2 size;\n"
-"    float  radius;\n"
+"    float2 size [[flat]];\n"
+"    float  radius [[flat]];\n"
 "    float2 screenPos;\n"
-"    float4 clip;\n"
+"    float4 clip [[flat]];\n"
 "};\n"
 "\n"
 "vertex GlyphOut glyph_vs(\n"
@@ -491,12 +518,24 @@ static NSString * const kCarafeMetalShaders = @""
 "    constant GlyphInstance *insts [[buffer(1)]]\n"
 ") {\n"
 "    GlyphInstance g = insts[iid];\n"
+"    GlyphOut o;\n"
+"    if (g.clip.z <= 0.0 || g.clip.w <= 0.0 ||\n"
+"        g.dst.x + g.dst.z < g.clip.x || g.dst.x > g.clip.x + g.clip.z ||\n"
+"        g.dst.y + g.dst.w < g.clip.y || g.dst.y > g.clip.y + g.clip.w) {\n"
+"        o.pos = float4(-2.0, -2.0, 0.0, 1.0);\n"
+"        o.uv = float2(0.0);\n"
+"        o.localPos = float2(0.0);\n"
+"        o.size = float2(0.0);\n"
+"        o.radius = 0.0;\n"
+"        o.screenPos = float2(-1.0);\n"
+"        o.clip = float4(0.0);\n"
+"        return o;\n"
+"    }\n"
 "    float2 corner = float2((vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,\n"
 "                           (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0);\n"
 "    float2 p = g.dst.xy + corner * g.dst.zw;\n"
 "    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,\n"
 "                        1.0 - (p.y / u.viewport.y) * 2.0);\n"
-"    GlyphOut o;\n"
 "    o.pos = float4(ndc, 0.0, 1.0);\n"
 "    o.uv = mix(g.uv.xy, g.uv.zw, corner);\n"
 "    o.localPos = p - g.dst.xy;\n"
@@ -584,6 +623,12 @@ typedef struct {
     NSMutableDictionary<NSString *, CarafeAtlasEntry *> *_textCache;
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
     float _cachedDpr;
+    QuadInstCPU *_qBatch;
+    int32_t _qCap;
+    GlyphInstCPU *_gBatch;
+    int32_t _gCap;
+    uint8_t *_glyphScratch;
+    size_t _glyphScratchCap;
 }
 @property (nonatomic, readonly) id<MTLDevice> device;
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
@@ -644,8 +689,20 @@ typedef struct {
                                                                                  mipmapped:NO];
     tDesc.usage = MTLTextureUsageShaderRead;
     _atlasTex = [device newTextureWithDescriptor:tDesc];
+    _qCap = 256;
+    _qBatch = (QuadInstCPU *)malloc(sizeof(QuadInstCPU) * (size_t)_qCap);
+    _gCap = 256;
+    _gBatch = (GlyphInstCPU *)malloc(sizeof(GlyphInstCPU) * (size_t)_gCap);
+    _glyphScratch = NULL;
+    _glyphScratchCap = 0;
     [self resetAtlasWithDpr:2.0f];
     return self;
+}
+
+- (void)dealloc {
+    free(_qBatch);
+    free(_gBatch);
+    free(_glyphScratch);
 }
 
 - (void)resetAtlasWithDpr:(float)dpr {
@@ -668,10 +725,8 @@ typedef struct {
     if (w == 0 || h == 0) { CGImageRelease(cgImg); return nil; }
     size_t bpr = w * 4;
     uint8_t *buf = (uint8_t *)calloc(h, bpr);
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef cg = CGBitmapContextCreate(buf, w, h, 8, bpr, cs,
+    CGContextRef cg = CGBitmapContextCreate(buf, w, h, 8, bpr, carafe_srgb_colorspace(),
                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
     if (cg) {
         CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
         CGContextRelease(cg);
@@ -719,25 +774,26 @@ typedef struct {
         return e;
     }
 
-    // Async HTTP/HTTPS fetch
+    // Async HTTP/HTTPS fetch: decode & upload Metal texture on background queue, publish on main queue
     NSURL *u = [NSURL URLWithString:urlStr];
     if (u) {
         __weak typeof(self) weakSelf = self;
         [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *d, NSURLResponse *r, NSError *err) {
             (void)r;
-            if (!err && d) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    CarafeMetalRenderer *strongSelf = weakSelf;
-                    if (!strongSelf) return;
-                    float w = 0, h = 0;
-                    id<MTLTexture> tex = [strongSelf decodeImageData:d outW:&w outH:&h];
-                    e.tex = tex; e.width = w; e.height = h; e.loading = NO;
-                    if (tex) {
-                        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), w, h, NULL);
-                        carafe_platform_schedule_redraw();
-                    }
-                });
-            }
+            CarafeMetalRenderer *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            float w = 0, h = 0;
+            id<MTLTexture> tex = (!err && d) ? [strongSelf decodeImageData:d outW:&w outH:&h] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                e.tex = tex;
+                e.width = w;
+                e.height = h;
+                e.loading = NO;
+                if (tex) {
+                    carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), w, h, NULL);
+                    carafe_platform_schedule_redraw();
+                }
+            });
         }] resume];
     }
     return e;
@@ -760,10 +816,9 @@ typedef struct {
     if (existing) return existing;
 
     CTFontRef font = carafe_ctfont(fid, sz, wt);
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorSpaceRef srgb = carafe_srgb_colorspace();
     CGFloat comps[4] = { r, g, b, a };
     CGColorRef fgCol = CGColorCreate(srgb, comps);
-    CGColorSpaceRelease(srgb);
 
     NSDictionary *attrs = @{
         (id)kCTFontAttributeName: (__bridge id)font,
@@ -793,11 +848,29 @@ typedef struct {
     if (_shelfY + pxH + 2 >= ATLAS_SIZE) [self resetAtlasWithDpr:dpr];
 
     size_t bytesPerRow = (size_t)pxW * 4;
-    uint8_t *buf = (uint8_t *)calloc((size_t)pxH, bytesPerRow);
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bytesPerRow, cs,
+    size_t needBytes = (size_t)pxH * bytesPerRow;
+    uint8_t *buf = NULL;
+    BOOL usedTemp = NO;
+    if (needBytes <= 4u * 1024u * 1024u) {
+        if (needBytes > _glyphScratchCap) {
+            size_t nextCap = needBytes < 65536u ? 65536u : needBytes;
+            uint8_t *nb = (uint8_t *)realloc(_glyphScratch, nextCap);
+            if (nb) {
+                _glyphScratch = nb;
+                _glyphScratchCap = nextCap;
+            }
+        }
+        if (_glyphScratch && _glyphScratchCap >= needBytes) {
+            buf = _glyphScratch;
+            memset(buf, 0, needBytes);
+        }
+    }
+    if (!buf) {
+        buf = (uint8_t *)calloc((size_t)pxH, bytesPerRow);
+        usedTemp = YES;
+    }
+    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bytesPerRow, srgb,
                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
     if (cg) {
         CGContextSetAllowsAntialiasing(cg, true);
         CGContextSetShouldAntialias(cg, true);
@@ -812,7 +885,7 @@ typedef struct {
         MTLRegion reg = MTLRegionMake2D((NSUInteger)_shelfX, (NSUInteger)_shelfY, (NSUInteger)pxW, (NSUInteger)pxH);
         [_atlasTex replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
     }
-    free(buf);
+    if (usedTemp) free(buf);
     CFRelease(line);
 
     CarafeAtlasEntry *entry = [[CarafeAtlasEntry alloc] init];
@@ -845,19 +918,23 @@ typedef struct {
         id<MTLCommandBuffer> cmd = [_queue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         UniformsCPU uni = { { w, h }, dpr, 0.0f };
+        [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
+        [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
+        [enc setFragmentSamplerState:_sampler atIndex:0];
 
         int32_t fi = 0, ii = 0;
-        __block QuadInstCPU  *qBatch = (QuadInstCPU  *)malloc(sizeof(QuadInstCPU)  * 256);
-        __block int32_t       qLen = 0, qCap = 256;
-        __block GlyphInstCPU *gBatch = (GlyphInstCPU *)malloc(sizeof(GlyphInstCPU) * 256);
-        __block int32_t       gLen = 0, gCap = 256;
+        __block int32_t qLen = 0;
+        __block int32_t gLen = 0;
+        __block id<MTLRenderPipelineState> boundPipe = nil;
+        __block id<MTLTexture> boundTex = nil;
 
         void (^flushQuads)(void) = ^{
             if (qLen <= 0) return;
-            [enc setRenderPipelineState:_quadPipe];
-            [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
-            [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
-            id<MTLBuffer> buf = [_device newBufferWithBytes:qBatch length:(NSUInteger)qLen * sizeof(QuadInstCPU) options:MTLResourceStorageModeShared];
+            if (boundPipe != _quadPipe) {
+                [enc setRenderPipelineState:_quadPipe];
+                boundPipe = _quadPipe;
+            }
+            id<MTLBuffer> buf = [_device newBufferWithBytes:_qBatch length:(NSUInteger)qLen * sizeof(QuadInstCPU) options:MTLResourceStorageModeShared];
             [enc setVertexBuffer:buf offset:0 atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)qLen];
             qLen = 0;
@@ -865,13 +942,16 @@ typedef struct {
 
         void (^flushGlyphs)(void) = ^{
             if (gLen <= 0) return;
-            [enc setRenderPipelineState:_glyphPipe];
-            [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
-            [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
-            id<MTLBuffer> buf = [_device newBufferWithBytes:gBatch length:(NSUInteger)gLen * sizeof(GlyphInstCPU) options:MTLResourceStorageModeShared];
+            if (boundPipe != _glyphPipe) {
+                [enc setRenderPipelineState:_glyphPipe];
+                boundPipe = _glyphPipe;
+            }
+            if (boundTex != _atlasTex) {
+                [enc setFragmentTexture:_atlasTex atIndex:0];
+                boundTex = _atlasTex;
+            }
+            id<MTLBuffer> buf = [_device newBufferWithBytes:_gBatch length:(NSUInteger)gLen * sizeof(GlyphInstCPU) options:MTLResourceStorageModeShared];
             [enc setVertexBuffer:buf offset:0 atIndex:1];
-            [enc setFragmentTexture:_atlasTex atIndex:0];
-            [enc setFragmentSamplerState:_sampler atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)gLen];
             gLen = 0;
         };
@@ -880,9 +960,9 @@ typedef struct {
             int32_t op = g_ops[oi];
             if (op == 1 && fi + 22 <= g_f32_count) {
                 flushGlyphs();
-                if (qLen >= qCap) {
-                    qCap *= 2;
-                    qBatch = (QuadInstCPU *)realloc(qBatch, (size_t)qCap * sizeof(QuadInstCPU));
+                if (qLen >= _qCap) {
+                    _qCap *= 2;
+                    _qBatch = (QuadInstCPU *)realloc(_qBatch, (size_t)_qCap * sizeof(QuadInstCPU));
                 }
                 QuadInstCPU q;
                 memset(&q, 0, sizeof(q));
@@ -893,7 +973,7 @@ typedef struct {
                 q.extra[0] = g_f32s[fi + 16];
                 q.extra[1] = g_f32s[fi + 17];
                 memcpy(q.clip,        &g_f32s[fi + 18], 16);
-                qBatch[qLen++] = q;
+                _qBatch[qLen++] = q;
                 fi += 22;
             } else if (op == 2 && fi + 12 <= g_f32_count && ii + 3 <= g_i32_count) {
                 flushQuads();
@@ -908,16 +988,16 @@ typedef struct {
                                                          familyId:fid sizePx:sz weight:wt
                                                                 r:r g:g b:b a:a dpr:dpr];
                     if (e) {
-                        if (gLen >= gCap) {
-                            gCap *= 2;
-                            gBatch = (GlyphInstCPU *)realloc(gBatch, (size_t)gCap * sizeof(GlyphInstCPU));
+                        if (gLen >= _gCap) {
+                            _gCap *= 2;
+                            _gBatch = (GlyphInstCPU *)realloc(_gBatch, (size_t)_gCap * sizeof(GlyphInstCPU));
                         }
                         GlyphInstCPU gi;
                         gi.dst[0] = tx; gi.dst[1] = ty; gi.dst[2] = e.logicalW; gi.dst[3] = e.logicalH;
                         gi.uv[0]  = e.u0; gi.uv[1] = e.v0; gi.uv[2] = e.u1; gi.uv[3] = e.v1;
                         gi.extra[0] = 0.0f; gi.extra[1] = 0.0f; gi.extra[2] = 0.0f; gi.extra[3] = 0.0f;
                         gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
-                        gBatch[gLen++] = gi;
+                        _gBatch[gLen++] = gi;
                     }
                 }
             } else if (op == 3 && fi + 13 <= g_f32_count) {
@@ -925,9 +1005,9 @@ typedef struct {
                 float x1 = g_f32s[fi + 0], y1 = g_f32s[fi + 1];
                 float x2 = g_f32s[fi + 2], y2 = g_f32s[fi + 3];
                 float thick = g_f32s[fi + 4];
-                if (qLen >= qCap) {
-                    qCap *= 2;
-                    qBatch = (QuadInstCPU *)realloc(qBatch, (size_t)qCap * sizeof(QuadInstCPU));
+                if (qLen >= _qCap) {
+                    _qCap *= 2;
+                    _qBatch = (QuadInstCPU *)realloc(_qBatch, (size_t)_qCap * sizeof(QuadInstCPU));
                 }
                 QuadInstCPU q;
                 memset(&q, 0, sizeof(q));
@@ -937,11 +1017,9 @@ typedef struct {
                 q.bounds[3] = fmaxf(fabsf(y2 - y1), thick);
                 memcpy(q.fill, &g_f32s[fi + 5], 16);
                 memcpy(q.clip, &g_f32s[fi + 9], 16);
-                qBatch[qLen++] = q;
+                _qBatch[qLen++] = q;
                 fi += 13;
             } else if (op == 4 && fi + 9 <= g_f32_count && ii + 2 <= g_i32_count) {
-                flushQuads();
-                flushGlyphs();
                 float ix = g_f32s[fi + 0], iy = g_f32s[fi + 1], iw = g_f32s[fi + 2], ih = g_f32s[fi + 3];
                 float rad = g_f32s[fi + 4];
                 float cx = g_f32s[fi + 5], cy = g_f32s[fi + 6], cw = g_f32s[fi + 7], ch = g_f32s[fi + 8];
@@ -951,6 +1029,8 @@ typedef struct {
                 if (uid >= 0 && uid < (int32_t)g_strs.count) {
                     CarafeImgEntry *ie = [self imageEntryForUrl:g_strs[(NSUInteger)uid]];
                     if (ie && ie.tex && ie.width > 0.0f && ie.height > 0.0f) {
+                        flushQuads();
+                        flushGlyphs();
                         float dx = ix, dy = iy, dw = iw, dh = ih;
                         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
                         float srcAsp = ie.width / ie.height;
@@ -977,12 +1057,15 @@ typedef struct {
                         imgInst.uv[0]  = u0; imgInst.uv[1]  = v0; imgInst.uv[2]  = u1; imgInst.uv[3]  = v1;
                         imgInst.extra[0] = rad; imgInst.extra[1] = 0.0f; imgInst.extra[2] = 0.0f; imgInst.extra[3] = 0.0f;
                         imgInst.clip[0] = cx; imgInst.clip[1] = cy; imgInst.clip[2] = cw; imgInst.clip[3] = ch;
-                        [enc setRenderPipelineState:_glyphPipe];
-                        [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
-                        [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
+                        if (boundPipe != _glyphPipe) {
+                            [enc setRenderPipelineState:_glyphPipe];
+                            boundPipe = _glyphPipe;
+                        }
+                        if (boundTex != ie.tex) {
+                            [enc setFragmentTexture:ie.tex atIndex:0];
+                            boundTex = ie.tex;
+                        }
                         [enc setVertexBytes:&imgInst length:sizeof(imgInst) atIndex:1];
-                        [enc setFragmentTexture:ie.tex atIndex:0];
-                        [enc setFragmentSamplerState:_sampler atIndex:0];
                         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:1];
                     }
                 }
@@ -991,8 +1074,6 @@ typedef struct {
         flushQuads();
         flushGlyphs();
 
-        free(qBatch);
-        free(gBatch);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];

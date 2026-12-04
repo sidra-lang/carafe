@@ -9,16 +9,21 @@
 @interface CarafeIOSView : UIView <UIKeyInput> {
     CarafeMetalRenderer *_renderer;
     BOOL _inited;
+    CGFloat _lastDpr;
 }
 - (void)redrawIfDirty:(BOOL)force;
 @end
 
 static CarafeIOSView *g_ios_view = nil;
+static atomic_bool    g_ios_redraw_pending = ATOMIC_VAR_INIT(false);
 
 static void carafe_platform_schedule_redraw(void) {
     if (!g_ios_view) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_ios_redraw_pending, &expected, true)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [g_ios_view redrawIfDirty:NO];
+        atomic_store(&g_ios_redraw_pending, false);
+        if (g_ios_view) [g_ios_view redrawIfDirty:NO];
     });
 }
 
@@ -84,13 +89,20 @@ void carafe_host_open_url(const char *url) {
         carafe_init((double)sz.width, (double)sz.height, NULL);
     }
 
-    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
-    ml.contentsScale = dpr;
-    ml.drawableSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-
+    BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
     uint8_t changed = carafe_step_frame((double)sz.width, (double)sz.height, NULL);
-    if (!changed && !force) return;
+    if (!changed && !force && !dprChanged) return;
     if (!_renderer) return;
+
+    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
+    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
+    if (fabs(ml.contentsScale - dpr) > 0.01) {
+        ml.contentsScale = dpr;
+    }
+    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) {
+        ml.drawableSize = wantSize;
+    }
+    _lastDpr = dpr;
 
     id<CAMetalDrawable> drawable = [ml nextDrawable];
     if (!drawable) return;

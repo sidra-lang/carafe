@@ -20,7 +20,7 @@ use carafe.geom.{
 use carafe.color.Color
 use carafe.signal.{
     Signal, signal, get, set, peek, effect, Live, bindLive,
-    Owner, ownerChild, withOwner, onCleanup
+    Owner, ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
 }
 use carafe.text.{FontSpec, FontSans, FontMono, TextSpan}
 use carafe.paint.{ImageFit, imageFitCode}
@@ -275,56 +275,82 @@ pub def (Live s String) => image(src: s): View = {
 // Reactive Control Flow (`when`, `switchView`, keyed `each`, `virtualList`, `overlay`)
 // ============================================================================
 
-/// Conditionally mount/unmount a subtree when `cond` toggles (auto-disposes owned effects on unmount).
+/// Conditionally mount/unmount a subtree when `cond` toggles (auto-disposes branch & child owners on unmount).
 pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
     let slot = allocNode();
     let prev: Cell (Option Bool) = cell None;
+    let branchOwn: Cell (Option Owner) = cell None;
+    let disposeBranch = () -> match @branchOwn {
+        Some(bo) -> {
+            branchOwn <- None;
+            disposeOwner(bo)
+        },
+        None -> (),
+    };
     match treeGet(slot.tree, slot.id) {
         Some(n) -> {
             n.dir <- DirCol;
-            withOwner(n.owner, () -> bindLive(cond, flag -> {
-                let changed = match @prev {
-                    Some(p) -> p != flag,
-                    None -> true,
-                };
-                if (changed) {
-                    prev <- Some(flag);
-                    treeClearChildren(slot.tree, slot.id);
-                    n.visible <- flag;
-                    if (flag) {
-                        let subOwn = ownerChild();
-                        withBuildScope(slot.tree, slot.id, subOwn, render)
+            withOwner(n.owner, () -> {
+                onCleanup(disposeBranch);
+                bindLive(cond, flag -> {
+                    let changed = match @prev {
+                        Some(p) -> p != flag,
+                        None -> true,
                     };
-                    markLayoutDirty(slot.tree)
-                }
-            }))
+                    if (changed) {
+                        prev <- Some(flag);
+                        treeClearChildren(slot.tree, slot.id);
+                        disposeBranch();
+                        n.visible <- flag;
+                        if (flag) {
+                            let subOwn = ownerNew();
+                            branchOwn <- Some(subOwn);
+                            withBuildScope(slot.tree, slot.id, subOwn, render)
+                        };
+                        markLayoutDirty(slot.tree)
+                    }
+                })
+            })
         },
         None -> (),
     };
     slot
 }
 
-/// Switch a subtree reactively whenever `src` changes value (deduplicated by `Eq`).
+/// Switch a subtree reactively whenever `src` changes value (deduplicated by `Eq`, disposes previous branch owner).
 pub def (Live s a, Eq a) => switchView(src: s, render: a -> Void): View = {
     let slot = allocNode();
     let prev: Cell (Option a) = cell None;
+    let branchOwn: Cell (Option Owner) = cell None;
+    let disposeBranch = () -> match @branchOwn {
+        Some(bo) -> {
+            branchOwn <- None;
+            disposeOwner(bo)
+        },
+        None -> (),
+    };
     match treeGet(slot.tree, slot.id) {
         Some(n) -> {
             n.dir <- DirCol;
             n.align <- AlignStretch;
-            withOwner(n.owner, () -> bindLive(src, val -> {
-                let changed = match @prev {
-                    Some(p) -> p != val,
-                    None -> true,
-                };
-                if (changed) {
-                    prev <- Some(val);
-                    treeClearChildren(slot.tree, slot.id);
-                    let subOwn = ownerChild();
-                    withBuildScope(slot.tree, slot.id, subOwn, () -> render(val));
-                    markLayoutDirty(slot.tree)
-                }
-            }))
+            withOwner(n.owner, () -> {
+                onCleanup(disposeBranch);
+                bindLive(src, val -> {
+                    let changed = match @prev {
+                        Some(p) -> p != val,
+                        None -> true,
+                    };
+                    if (changed) {
+                        prev <- Some(val);
+                        treeClearChildren(slot.tree, slot.id);
+                        disposeBranch();
+                        let subOwn = ownerNew();
+                        branchOwn <- Some(subOwn);
+                        withBuildScope(slot.tree, slot.id, subOwn, () -> render(val));
+                        markLayoutDirty(slot.tree)
+                    }
+                })
+            })
         },
         None -> (),
     };
@@ -346,8 +372,11 @@ pub def (Live s (List a), Eq k, Hash k) => each(
             n.align <- AlignStretch;
             withOwner(n.owner, () -> bindLive(items, list -> {
                 let oldMap = @cache;
+                let prevChildren = @n.children;
+                let prevLen = vecLen(prevChildren);
                 let nextMap: Map k (Int, Signal a) = mapNew();
                 let nextOrder: Vec Int = vecNew();
+                let structureChanged = cell false;
                 let cur = cell list;
                 while (match @cur { Nil -> false, _ -> true }) {
                     match @cur {
@@ -358,9 +387,19 @@ pub def (Live s (List a), Eq k, Hash k) => each(
                                 Some((nid, itemSig)) -> {
                                     set(itemSig, item);
                                     mapInsert(nextMap, k, (nid, itemSig));
+                                    let idx = vecLen(nextOrder);
+                                    if (!(@structureChanged)) {
+                                        if (idx >= prevLen) {
+                                            structureChanged <- true
+                                        } else match vecGet(prevChildren, idx) {
+                                            Some(pid) if (pid == nid) -> (),
+                                            _ -> structureChanged <- true,
+                                        }
+                                    };
                                     vecPush(nextOrder, nid)
                                 },
                                 None -> {
+                                    structureChanged <- true;
                                     let itemOwn = ownerChild();
                                     let nid = treeAddChild(slot.tree, slot.id, itemOwn);
                                     match treeGet(slot.tree, nid) {
@@ -387,14 +426,22 @@ pub def (Live s (List a), Eq k, Hash k) => each(
                     match vecGet(oldEntries, @ei) {
                         Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
                             Some(_) -> (),
-                            None -> treeDisposeNode(slot.tree, oldId),
+                            None -> {
+                                structureChanged <- true;
+                                treeDisposeNode(slot.tree, oldId)
+                            },
                         },
                         None -> (),
                     };
                     ei <- @ei + 1
                 };
+                if (vecLen(nextOrder) != prevLen) {
+                    structureChanged <- true
+                };
                 cache <- nextMap;
-                treeSetChildren(slot.tree, slot.id, nextOrder)
+                if (@structureChanged) {
+                    treeSetChildren(slot.tree, slot.id, nextOrder)
+                }
             }))
         },
         None -> (),
@@ -584,16 +631,22 @@ pub def grow(w: Float): View -> View = (v: View) -> withNode(v, n -> {
 /// Fixed width (polymorphic over `Live s Float`).
 pub def (Live s Float) => width(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, w -> {
-        n.width <- SizeFixed(w);
-        markLayoutDirty(v.tree)
+        let next = SizeFixed(w);
+        if (@n.width != next) {
+            n.width <- next;
+            markLayoutDirty(v.tree)
+        }
     }))
 )
 
 /// Fixed height (polymorphic over `Live s Float`).
 pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, h -> {
-        n.height <- SizeFixed(h);
-        markLayoutDirty(v.tree)
+        let next = SizeFixed(h);
+        if (@n.height != next) {
+            n.height <- next;
+            markLayoutDirty(v.tree)
+        }
     }))
 )
 
@@ -712,50 +765,70 @@ pub def (Live s Bool) => visible(src: s): View -> View = (v: View) -> withNode(v
 /// Solid flat background fill (polymorphic over `Live s Color`).
 pub def (Live s Color) => bg(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        n.bg <- col;
-        markPaintDirty(v.tree)
+        if (@n.bg != col) {
+            n.bg <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 )
 
 /// Hover background fill (polymorphic over `Live s Color`).
 pub def (Live s Color) => hoverBg(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        n.hoverBg <- col;
-        markPaintDirty(v.tree)
+        if (@n.hoverBg != col) {
+            n.hoverBg <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 )
 
 /// Active/pressed background fill (polymorphic over `Live s Color`).
 pub def (Live s Color) => activeBg(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        n.activeBg <- col;
-        markPaintDirty(v.tree)
+        if (@n.activeBg != col) {
+            n.activeBg <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 )
 
 /// Crisp uniform border with width & color (color polymorphic over `Live s Color`).
 pub def (Live s Color) => border(w: Float, src: s): View -> View = (v: View) -> withNode(v, n -> {
-    n.borders <- edgesAll(w);
-    withOwner(n.owner, () -> bindLive(src, col -> {
-        n.borderColor <- col;
+    let nextB = edgesAll(w);
+    if (@n.borders != nextB) {
+        n.borders <- nextB;
         markPaintDirty(v.tree)
+    };
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        if (@n.borderColor != col) {
+            n.borderColor <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 })
 
 /// Independent 4-side border widths (`top, right, bottom, left`) with color.
 pub def (Live s Color) => borderTRBL(t: Float, r: Float, b: Float, l: Float, src: s): View -> View = (v: View) -> withNode(v, n -> {
-    n.borders <- edgesTRBL(t, r, b, l);
-    withOwner(n.owner, () -> bindLive(src, col -> {
-        n.borderColor <- col;
+    let nextB = edgesTRBL(t, r, b, l);
+    if (@n.borders != nextB) {
+        n.borders <- nextB;
         markPaintDirty(v.tree)
+    };
+    withOwner(n.owner, () -> bindLive(src, col -> {
+        if (@n.borderColor != col) {
+            n.borderColor <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 })
 
 /// Focused border color (polymorphic over `Live s Color`).
 pub def (Live s Color) => focusBorder(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        n.focusBorderColor <- col;
-        markPaintDirty(v.tree)
+        if (@n.focusBorderColor != col) {
+            n.focusBorderColor <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 )
 
@@ -798,8 +871,10 @@ pub def wrap(v: View): View = withNode(v, n -> {
 /// Text foreground color (polymorphic over `Live s Color`).
 pub def (Live s Color) => ink(src: s): View -> View = (v: View) -> withNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        n.textColor <- col;
-        markPaintDirty(v.tree)
+        if (@n.textColor != col) {
+            n.textColor <- col;
+            markPaintDirty(v.tree)
+        }
     }))
 )
 
