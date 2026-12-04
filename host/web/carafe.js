@@ -20,6 +20,8 @@ const UBER_VS = `#version 300 es
 precision highp float;
 
 uniform vec2 u_viewport;
+uniform vec4 u_scrollClip;
+uniform vec2 u_scrollShift;
 
 layout(location = 0) in vec4 a_bounds;
 layout(location = 1) in vec4 a_fill;
@@ -45,21 +47,45 @@ void main() {
     (vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,
     (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0
   );
+  vec4 b = a_bounds;
+  vec4 c = a_clip;
   float mode = a_extra.y;
+  if (u_scrollClip.z > 0.0) {
+    float scR = u_scrollClip.x + u_scrollClip.z;
+    float scB = u_scrollClip.y + u_scrollClip.w;
+    bool inScroll = (c.x >= u_scrollClip.x - 0.5)
+                 && (c.y >= u_scrollClip.y - 0.5)
+                 && (c.x + c.z <= scR + 0.5)
+                 && (c.y + c.w <= scB + 0.5);
+    if (inScroll) {
+      bool isThumb = (mode < 0.5) && (b.z <= 5.0) && (b.x >= scR - 9.0) && (b.w >= 20.0);
+      if (isThumb) {
+        b.y = u_scrollShift.y;
+      } else {
+        b.y += u_scrollShift.x;
+        if (c.y > u_scrollClip.y + 0.5 || (c.y + c.w) < scB - 0.5) {
+          float ny0 = max(u_scrollClip.y, c.y + u_scrollShift.x);
+          float ny1 = min(scB, c.y + c.w + u_scrollShift.x);
+          c.y = ny0;
+          c.w = max(0.0, ny1 - ny0);
+        }
+      }
+    }
+  }
   float pad = (mode < 0.5 && (a_extra.x > 0.001 || a_borderColor.a > 0.001)) ? 1.0 : 0.0;
-  vec2 p = (a_bounds.xy - pad) + corner * (a_bounds.zw + pad * 2.0);
+  vec2 p = (b.xy - pad) + corner * (b.zw + pad * 2.0);
   vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
-  v_localPos = p - a_bounds.xy;
+  v_localPos = p - b.xy;
   v_screenPos = p;
-  v_size = a_bounds.zw;
+  v_size = b.zw;
   v_fill = a_fill;
   v_borderColor = a_borderColor;
   v_borders = a_borders;
   v_radius = a_extra.x;
   v_mode = mode;
   v_uv = mix(a_fill.xy, a_fill.zw, corner);
-  v_clip = a_clip;
+  v_clip = c;
 }
 `;
 
@@ -188,6 +214,8 @@ class CarafeWebGLRenderer {
 
     this.uberProg = compileProgram(gl, UBER_VS, UBER_FS);
     this.uViewport = gl.getUniformLocation(this.uberProg, "u_viewport");
+    this.uScrollClip = gl.getUniformLocation(this.uberProg, "u_scrollClip");
+    this.uScrollShift = gl.getUniformLocation(this.uberProg, "u_scrollShift");
     this.uDpr = gl.getUniformLocation(this.uberProg, "u_dpr");
     this.uAtlas0 = gl.getUniformLocation(this.uberProg, "u_atlas0");
     this.uAtlas1 = gl.getUniformLocation(this.uberProg, "u_atlas1");
@@ -197,9 +225,7 @@ class CarafeWebGLRenderer {
     this.vbo = gl.createBuffer();
     this.vboCapFloats = 22 * 2048;
     this.buf = new Float32Array(this.vboCapFloats);
-    this.compBase = new Float32Array(this.vboCapFloats);
-    this.compLen = 0;
-    this.lastLen = 0;
+    this.lastCount = 0;
     this.lastBgColor = 0;
     this.lastW = 0;
     this.lastH = 0;
@@ -419,6 +445,8 @@ class CarafeWebGLRenderer {
 
     gl.useProgram(this.uberProg);
     gl.uniform2f(this.uViewport, w, h);
+    gl.uniform4f(this.uScrollClip, 0.0, 0.0, 0.0, 0.0);
+    gl.uniform2f(this.uScrollShift, 0.0, 0.0);
     gl.uniform1f(this.uDpr, dpr);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
@@ -529,7 +557,7 @@ class CarafeWebGLRenderer {
       }
     }
     this.lastHadImages = hadFlush || boundImgTex !== this.dummyTex;
-    this.lastLen = this.lastHadImages ? 0 : len;
+    this.lastCount = this.lastHadImages ? 0 : (len / 22);
     this.lastBgColor = bgColor;
     this.lastW = w;
     this.lastH = h;
@@ -537,25 +565,17 @@ class CarafeWebGLRenderer {
     flush();
   }
 
-  captureCompBase() {
-    if (this.lastHadImages || this.lastLen <= 0) return false;
-    if (this.compBase.length < this.lastLen) {
-      this.compBase = new Float32Array(this.buf.length);
-    }
-    this.compBase.set(this.buf.subarray(0, this.lastLen));
-    this.compLen = this.lastLen;
-    return true;
+  canCompScroll() {
+    return !this.lastHadImages && this.lastCount > 0;
   }
 
-  // Zero-Wasm GPU compositor scroll frame: shifts overscanned instances & scrollbar thumb in place.
+  // Zero-Wasm, Zero-Copy, Zero-BufferUpload GPU vertex-shader uniform scroll frame!
   presentCompScroll(clipX, clipY, clipW, clipH, deltaY, curScrollY, maxScrollY, innerY, innerH, contentH) {
-    const len = this.compLen;
-    if (len <= 0) return false;
+    const count = this.lastCount;
+    if (count <= 0) return false;
     const gl = this.gl;
     const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
-    const pxW = Math.max(1, Math.round(w * dpr));
-    const pxH = Math.max(1, Math.round(h * dpr));
-    gl.viewport(0, 0, pxW, pxH);
+    gl.viewport(0, 0, Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr)));
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
@@ -563,40 +583,15 @@ class CarafeWebGLRenderer {
     gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    this.ensureCapacity(len);
-    const dst = this.buf;
-    dst.set(this.compBase.subarray(0, len));
-
-    const clipR = clipX + clipW;
-    const clipB = clipY + clipH;
     const ratio = Math.max(0.08, Math.min(1.0, innerH / Math.max(1.0, contentH)));
     const thumbH = Math.max(24.0, innerH * ratio);
     const frac = maxScrollY > 0 ? Math.max(0.0, Math.min(1.0, curScrollY / maxScrollY)) : 0.0;
     const thumbY = innerY + frac * (innerH - thumbH);
 
-    for (let off = 0; off < len; off += 22) {
-      const cx = dst[off + 18];
-      const cy = dst[off + 19];
-      const cw = dst[off + 20];
-      const ch = dst[off + 21];
-      if (cx >= clipX - 0.5 && cy >= clipY - 0.5 && (cx + cw) <= clipR + 0.5 && (cy + ch) <= clipB + 0.5) {
-        const isThumb = dst[off + 17] < 0.5 && dst[off + 2] <= 5.0 && dst[off + 0] >= clipR - 9.0 && dst[off + 3] >= 20.0;
-        if (isThumb) {
-          dst[off + 1] = thumbY;
-        } else {
-          dst[off + 1] += deltaY;
-          if (cy > clipY + 0.5 || (cy + ch) < clipB - 0.5) {
-            const ny0 = Math.max(clipY, cy + deltaY);
-            const ny1 = Math.min(clipB, cy + ch + deltaY);
-            dst[off + 19] = ny0;
-            dst[off + 21] = Math.max(0.0, ny1 - ny0);
-          }
-        }
-      }
-    }
-
     gl.useProgram(this.uberProg);
     gl.uniform2f(this.uViewport, w, h);
+    gl.uniform4f(this.uScrollClip, clipX, clipY, clipW, clipH);
+    gl.uniform2f(this.uScrollShift, deltaY, thumbY);
     gl.uniform1f(this.uDpr, dpr);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
@@ -605,13 +600,7 @@ class CarafeWebGLRenderer {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
     gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    if (len > this.vboCapFloats) {
-      this.vboCapFloats = dst.length;
-      gl.bufferData(gl.ARRAY_BUFFER, dst.byteLength, gl.DYNAMIC_DRAW);
-    }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, dst.subarray(0, len));
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, len / 22);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
     return true;
   }
 }
@@ -744,41 +733,77 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let pendingTouch = null;
   let isTouchFocused = false;
   let resettingSentinel = false;
-  let comp = null; // Active zero-Wasm GPU compositor scroll session
+  let comp = null; // Active zero-upload GPU vertex-shader compositor scroll session
+  let carriedVbo = null; // Preserved VBO scrollY across consecutive swipe catches without synchronous repaint
+  let dragRaf = 0; // Continuous vsync-locked drag loop eliminating Safari touchmove/rAF beat stutter
 
-  const flushCompScroll = (doRepaint) => {
+  const rubberBand = (over, dim) => {
+    const d = Math.max(120, dim || 600);
+    return (over * 0.55 * d) / (d + 0.55 * Math.abs(over));
+  };
+
+  const stopDragLoop = () => {
+    if (dragRaf) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
+  };
+
+  const flushCompScroll = (doRepaint, preserveVbo) => {
+    stopDragLoop();
     if (!comp || !api) return;
     const c = comp;
     comp = null;
-    const delta = c.curScrollY - c.syncedScrollY;
+    const clamped = Math.max(0, Math.min(c.maxScrollY, c.curScrollY));
+    const delta = clamped - c.wasmScrollY;
     if (Math.abs(delta) > 0.01) {
       api.carafe_scroll_wheel(c.anchorX, c.anchorY, 0, delta);
     }
     if (doRepaint) {
+      carriedVbo = null;
       api.carafe_step_frame(curW, curH);
+    } else if (preserveVbo) {
+      carriedVbo = {
+        vboScrollY: c.vboScrollY,
+        curScrollY: c.curScrollY,
+        clipX: c.clipX,
+        clipY: c.clipY,
+        clipW: c.clipW,
+        clipH: c.clipH,
+      };
+    } else {
+      carriedVbo = null;
     }
   };
 
-  const applyCompScrollY = (nextScrollY) => {
+  // Render `visualScrollY` (may include rubber-band overscroll outside `[0, maxScrollY]`) via GPU uniform.
+  const applyCompScrollY = (visualScrollY) => {
     if (!comp || !api) return false;
-    const clamped = Math.max(0, Math.min(comp.maxScrollY, nextScrollY));
-    if (Math.abs(clamped - comp.curScrollY) < 0.05) return false;
-    comp.curScrollY = clamped;
-    const deltaFromSync = -(comp.curScrollY - comp.syncedScrollY);
-    const refillAt = Math.max(120, comp.overscanY * 0.78);
-    if (Math.abs(deltaFromSync) < refillAt) {
+    if (Math.abs(visualScrollY - comp.renderedY) < 0.04) return false;
+    comp.curScrollY = visualScrollY;
+    comp.renderedY = visualScrollY;
+    const clampedY = Math.max(0, Math.min(comp.maxScrollY, visualScrollY));
+    const deltaFromVbo = -(visualScrollY - comp.vboScrollY);
+    const refillAt = Math.max(160, comp.overscanY * 0.80);
+    if (Math.abs(clampedY - comp.vboScrollY) < refillAt || visualScrollY < 0 || visualScrollY > comp.maxScrollY) {
       return renderer.presentCompScroll(
         comp.clipX, comp.clipY, comp.clipW, comp.clipH,
-        deltaFromSync, comp.curScrollY, comp.maxScrollY,
+        deltaFromVbo, clampedY, comp.maxScrollY,
         comp.innerY, comp.innerH, comp.contentH
       );
     }
-    // Crossed overscan window (~320px): single Wasm sync to refill fresh ±420px overscan buffer
-    const syncDelta = comp.curScrollY - comp.syncedScrollY;
-    api.carafe_scroll_wheel(comp.anchorX, comp.anchorY, 0, syncDelta);
-    api.carafe_step_frame(curW, curH);
-    comp.syncedScrollY = comp.curScrollY;
-    if (!renderer.captureCompBase()) {
+    // Crossed overscan window (~840px on iPhone): single Wasm sync to refill fresh ±1050px GPU VBO
+    const syncDelta = clampedY - comp.wasmScrollY;
+    if (Math.abs(syncDelta) > 0.01) {
+      api.carafe_scroll_wheel(comp.anchorX, comp.anchorY, 0, syncDelta);
+      comp.wasmScrollY = clampedY;
+    }
+    const painted = !!api.carafe_step_frame(curW, curH);
+    if (painted) {
+      comp.vboScrollY = clampedY;
+      carriedVbo = null;
+    }
+    if (!renderer.canCompScroll()) {
       comp = null;
     }
     return true;
@@ -819,18 +844,24 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       api.carafe_touch_move(pt.x, pt.y);
     }
     if (comp) {
-      // Async update (SSE/timer/resize) arrived during compositor scroll: sync scroll offset first
-      const syncDelta = comp.curScrollY - comp.syncedScrollY;
+      // Async update (SSE/timer/resize) arrived during compositor scroll: sync clamped scroll offset first
+      const clampedY = Math.max(0, Math.min(comp.maxScrollY, comp.curScrollY));
+      const syncDelta = clampedY - comp.wasmScrollY;
       if (Math.abs(syncDelta) > 0.01) {
         api.carafe_scroll_wheel(comp.anchorX, comp.anchorY, 0, syncDelta);
-        comp.syncedScrollY = comp.curScrollY;
+        comp.wasmScrollY = clampedY;
       }
       const painted = !!api.carafe_step_frame(curW, curH);
-      if (painted && !renderer.captureCompBase()) {
-        comp = null;
+      if (painted) {
+        comp.vboScrollY = clampedY;
+        carriedVbo = null;
+        if (!renderer.canCompScroll()) {
+          comp = null;
+        }
       }
       return painted;
     }
+    carriedVbo = null;
     return !!api.carafe_step_frame(curW, curH);
   };
 
@@ -1050,8 +1081,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     scheduleRedraw();
   });
 
-  // Mobile touch: zero-reflow rAF-coalesced pan, dt-normalized iOS inertia, 380ms long-press, double-tap
+  // Mobile touch: GPU uniform scroll, locked rAF touch prediction, iOS rubber-band & spring momentum
   let touchStartX = 0, touchStartY = 0;
+  let lastTouchY = 0, lastTouchTs = 0, lastUsedTouchTs = 0, dragVy = 0, predOffset = 0, predMisses = 0;
   let touchPanned = false;
   let longPressTimer = null;
   let longPressFired = false;
@@ -1059,12 +1091,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let lastTapTs = 0, lastTapX = 0, lastTapY = 0;
   const touchSamples = []; // { x, y, t } recent 90ms samples for accurate px/ms velocity
 
-  const stopMomentum = () => {
+  const stopMomentum = (forTouchStart) => {
+    stopDragLoop();
     if (momentumRaf) {
       cancelAnimationFrame(momentumRaf);
       momentumRaf = 0;
     }
-    flushCompScroll(false);
+    if (comp) {
+      // Carry VBO across consecutive swipe catches without a synchronous draw outside rAF
+      flushCompScroll(!forTouchStart, !!forTouchStart);
+    }
   };
   const cancelLongPress = () => {
     if (longPressTimer) {
@@ -1073,33 +1109,96 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   };
 
+  const startLockedDragLoop = () => {
+    if (dragRaf || !comp) return;
+    let prevTs = 0;
+    const stepDrag = (ts) => {
+      if (!comp || !touchPanned || longPressFired) {
+        dragRaf = 0;
+        return;
+      }
+      const dt = prevTs === 0 ? 16.67 : Math.min(28, Math.max(4, ts - prevTs));
+      prevTs = ts;
+      let effectiveY = lastTouchY;
+      if (lastTouchTs !== lastUsedTouchTs) {
+        // Fresh real touchmove arrived before vsync: 100% exact 1:1 tracking with zero overshoot
+        lastUsedTouchTs = lastTouchTs;
+        predOffset = 0;
+        predMisses = 0;
+      } else {
+        // No new touchmove this vsync: bridge a single missed Safari beat smoothly, never snap backward
+        const age = Math.max(0, ts - lastTouchTs);
+        if (predMisses === 0 && age < 26 && Math.abs(dragVy) > 0.14) {
+          predOffset = dragVy * Math.min(10.0, dt * 0.65);
+          predMisses = 1;
+        } else {
+          predMisses++;
+          predOffset *= 0.65;
+          if (Math.abs(predOffset) < 0.15) predOffset = 0;
+        }
+        effectiveY = lastTouchY + predOffset;
+      }
+      const rawScrollY = comp.startScrollY - (effectiveY - comp.startY);
+      let visualY = rawScrollY;
+      if (rawScrollY < 0) {
+        visualY = rubberBand(rawScrollY, comp.clipH);
+      } else if (rawScrollY > comp.maxScrollY) {
+        visualY = comp.maxScrollY + rubberBand(rawScrollY - comp.maxScrollY, comp.clipH);
+      }
+      applyCompScrollY(visualY);
+      dragRaf = requestAnimationFrame(stepDrag);
+    };
+    dragRaf = requestAnimationFrame(stepDrag);
+  };
+
   canvas.addEventListener("touchstart", (ev) => {
-    stopMomentum();
+    stopMomentum(true);
     cancelLongPress();
     pendingTouch = null;
     if (ev.touches.length !== 1) return;
     isTouchFocused = true;
     const t = ev.touches[0];
     const [x, y] = localXY(t.clientX, t.clientY);
+    const now = performance.now();
     touchStartX = x;
     touchStartY = y;
+    lastTouchY = y;
+    lastTouchTs = now;
+    lastUsedTouchTs = 0;
+    dragVy = 0;
+    predOffset = 0;
+    predMisses = 0;
     touchSamples.length = 0;
-    touchSamples.push({ x, y, t: performance.now() });
+    touchSamples.push({ x, y, t: now });
     touchPanned = false;
     longPressFired = false;
     api.carafe_touch_start(x, y);
 
-    // Arm zero-Wasm GPU compositor scroll fast-path when touching a vertical scroll container
-    if (typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5 && renderer.captureCompBase()) {
+    // Arm zero-upload GPU vertex-shader scroll fast-path when touching a vertical scroll container
+    if (typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5 && renderer.canCompScroll()) {
+      const clipX = api.carafe_scroll_info(1);
+      const clipY = api.carafe_scroll_info(2);
+      const clipW = api.carafe_scroll_info(3);
+      const clipH = api.carafe_scroll_info(4);
       const sy = api.carafe_scroll_info(5);
+      const sameVbo = carriedVbo
+        && Math.abs(carriedVbo.clipX - clipX) < 0.5
+        && Math.abs(carriedVbo.clipY - clipY) < 0.5
+        && Math.abs(carriedVbo.clipW - clipW) < 0.5
+        && Math.abs(carriedVbo.clipH - clipH) < 0.5;
+      const vboSy = sameVbo ? carriedVbo.vboScrollY : sy;
+      const curSy = sameVbo ? carriedVbo.curScrollY : sy;
+      carriedVbo = null;
       comp = {
-        clipX: api.carafe_scroll_info(1),
-        clipY: api.carafe_scroll_info(2),
-        clipW: api.carafe_scroll_info(3),
-        clipH: api.carafe_scroll_info(4),
-        startScrollY: sy,
-        syncedScrollY: sy,
-        curScrollY: sy,
+        clipX,
+        clipY,
+        clipW,
+        clipH,
+        startScrollY: curSy,
+        wasmScrollY: sy,
+        vboScrollY: vboSy,
+        curScrollY: curSy,
+        renderedY: curSy,
         maxScrollY: api.carafe_scroll_info(6),
         innerY: api.carafe_scroll_info(7),
         innerH: api.carafe_scroll_info(8),
@@ -1111,12 +1210,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         moved: false,
       };
     } else if (typeof api.carafe_touch_is_scrolling === "function" && !api.carafe_touch_is_scrolling()) {
+      carriedVbo = null;
       scheduleRedraw();
+    } else {
+      carriedVbo = null;
     }
 
     longPressTimer = setTimeout(() => {
       longPressTimer = null;
       if (!touchPanned) {
+        stopDragLoop();
         comp = null;
         longPressFired = true;
         if (typeof api.carafe_touch_long_press === "function") {
@@ -1136,36 +1239,49 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     ev.preventDefault();
     const t = ev.touches[0];
     const [x, y] = localXY(t.clientX, t.clientY);
-    if (!touchPanned && (Math.abs(x - touchStartX) > 5 || Math.abs(y - touchStartY) > 5)) {
+    const now = performance.now();
+    if (!touchPanned && (Math.abs(x - touchStartX) > 4 || Math.abs(y - touchStartY) > 4)) {
       touchPanned = true;
       cancelLongPress();
+      if (comp && !comp.moved) {
+        comp.moved = true;
+        comp.startY = touchStartY + Math.max(-4, Math.min(4, y - touchStartY));
+      }
     }
-    const now = performance.now();
     if (!longPressFired) {
+      const dt = now - lastTouchTs;
+      if (dt > 0.5 && dt < 60) {
+        const instVy = (y - lastTouchY) / dt;
+        dragVy = dragVy * 0.45 + instVy * 0.55;
+      }
+      lastTouchY = y;
+      lastTouchTs = now;
       touchSamples.push({ x, y, t: now });
-      while (touchSamples.length > 8 || (touchSamples.length > 2 && now - touchSamples[0].t > 90)) {
+      while (touchSamples.length > 10 || (touchSamples.length > 2 && now - touchSamples[0].t > 90)) {
         touchSamples.shift();
       }
     }
-    // Coalesce raw 120Hz touchmove events into at most 1 Wasm+GPU frame per rAF
-    pendingTouch = { x, y };
-    scheduleRedraw();
+    if (comp && touchPanned && !longPressFired) {
+      // Continuous vsync-locked GPU drag loop (never drops a frame to touchmove/rAF beat!)
+      startLockedDragLoop();
+    } else {
+      pendingTouch = { x, y };
+      scheduleRedraw();
+    }
   }, { passive: false });
 
   canvas.addEventListener("touchend", (ev) => {
     cancelLongPress();
+    stopDragLoop();
     const t = ev.changedTouches[0];
     if (!t) return;
     const [x, y] = localXY(t.clientX, t.clientY);
-    if (pendingTouch) {
+    if (pendingTouch && !comp) {
       const pt = pendingTouch;
       pendingTouch = null;
-      if (comp && !longPressFired && touchPanned) {
-        if (!comp.moved) { comp.moved = true; comp.startY = pt.y; }
-        applyCompScrollY(comp.startScrollY - (pt.y - comp.startY));
-      } else if (!comp) {
-        api.carafe_touch_move(pt.x, pt.y);
-      }
+      api.carafe_touch_move(pt.x, pt.y);
+    } else {
+      pendingTouch = null;
     }
     const wasScroll = comp !== null || (typeof api.carafe_touch_is_scrolling === "function"
       ? !!api.carafe_touch_is_scrolling()
@@ -1208,75 +1324,121 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       api.carafe_touch_end(x, y);
     }
 
-    // True dt-normalized iOS UIScrollView physics inertia (0.998^dt, zero-Wasm GPU compositor!)
-    let startedInertia = false;
+    // Compute release velocity from recent trajectory
+    let vx = 0, vy = 0;
     if (wasScroll && touchPanned && touchSamples.length >= 2) {
       const last = touchSamples[touchSamples.length - 1];
-      if (now - last.t < 75) {
+      if (now - last.t < 80) {
         let first = touchSamples[0];
         for (let i = touchSamples.length - 2; i >= 0; i--) {
           first = touchSamples[i];
-          if (last.t - first.t >= 24) break;
+          if (last.t - first.t >= 22) break;
         }
         const span = Math.max(8, last.t - first.t);
-        let vx = (last.x - first.x) / span; // px/ms
-        let vy = (last.y - first.y) / span; // px/ms
+        vx = (last.x - first.x) / span; // px/ms
+        vy = (last.y - first.y) / span; // px/ms
         const speed = Math.hypot(vx, vy);
-        if (speed > 0.12) {
-          const maxSpeed = 4.5;
-          if (speed > maxSpeed) {
-            const s = maxSpeed / speed;
-            vx *= s;
-            vy *= s;
-          }
-          startedInertia = true;
-          const anchorX = touchStartX;
-          const anchorY = touchStartY;
-          let prevTs = 0;
-          const stepInertia = (ts) => {
-            const dt = prevTs === 0 ? 16.67 : Math.min(32, Math.max(4, ts - prevTs));
-            prevTs = ts;
-            const decay = Math.pow(0.998, dt);
-            vx *= decay;
-            vy *= decay;
-            if (Math.hypot(vx, vy) < 0.03) {
-              momentumRaf = 0;
-              flushCompScroll(true);
-              return;
-            }
-            let moved = false;
-            if (comp) {
-              moved = applyCompScrollY(comp.curScrollY - vy * dt);
-            } else {
-              api.carafe_scroll_wheel(anchorX, anchorY, -vx * dt, -vy * dt);
-              moved = redraw();
-            }
-            if (!moved) {
-              momentumRaf = 0;
-              flushCompScroll(true);
-              return;
-            }
-            momentumRaf = requestAnimationFrame(stepInertia);
-          };
-          momentumRaf = requestAnimationFrame(stepInertia);
+        const maxSpeed = 5.0;
+        if (speed > maxSpeed) {
+          const s = maxSpeed / speed;
+          vx *= s;
+          vy *= s;
         }
       }
     }
-    if (!startedInertia) {
-      if (comp) flushCompScroll(true);
-      else scheduleRedraw();
+
+    const isOverscrolled = comp !== null && (comp.curScrollY < -0.2 || comp.curScrollY > comp.maxScrollY + 0.2);
+    if (wasScroll && (isOverscrolled || Math.hypot(vx, vy) > 0.10)) {
+      const anchorX = touchStartX;
+      const anchorY = touchStartY;
+      // Scroll velocity in scrollY direction (positive = scrolling down toward maxScrollY)
+      let velY = -vy; // px/ms
+      let prevTs = 0;
+      const stepInertia = (ts) => {
+        const dt = prevTs === 0 ? 16.67 : Math.min(32, Math.max(4, ts - prevTs));
+        prevTs = ts;
+
+        if (comp) {
+          const yCur = comp.curScrollY;
+          const overTop = yCur < 0;
+          const overBot = yCur > comp.maxScrollY;
+          if (overTop || overBot) {
+            // Critically-damped iOS spring return to nearest boundary (0 or maxScrollY)
+            const target = overTop ? 0 : comp.maxScrollY;
+            const dtSec = dt * 0.001;
+            const disp = yCur - target;
+            const velPxSec = velY * 1000.0;
+            const acc = -240.0 * disp - 31.0 * velPxSec;
+            const nextVelSec = velPxSec + acc * dtSec;
+            const nextY = yCur + nextVelSec * dtSec;
+            velY = nextVelSec * 0.001;
+            if ((overTop && nextY >= 0) || (overBot && nextY <= comp.maxScrollY)
+              || (Math.abs(nextY - target) < 0.35 && Math.abs(velY) < 0.02)) {
+              comp.curScrollY = target;
+              momentumRaf = 0;
+              flushCompScroll(true);
+              return;
+            }
+            applyCompScrollY(nextY);
+            momentumRaf = requestAnimationFrame(stepInertia);
+            return;
+          }
+
+          // Standard iOS UIScrollView exponential deceleration (`0.998^dt`)
+          const decay = Math.pow(0.998, dt);
+          velY *= decay;
+          if (Math.abs(velY) < 0.025) {
+            momentumRaf = 0;
+            flushCompScroll(true);
+            return;
+          }
+          let nextY = yCur + velY * dt;
+          // Carry mild residual momentum into soft rubber-band bounce at boundary
+          if (nextY < 0) {
+            nextY = rubberBand(nextY, comp.clipH);
+            velY *= 0.35;
+          } else if (nextY > comp.maxScrollY) {
+            nextY = comp.maxScrollY + rubberBand(nextY - comp.maxScrollY, comp.clipH);
+            velY *= 0.35;
+          }
+          applyCompScrollY(nextY);
+          momentumRaf = requestAnimationFrame(stepInertia);
+        } else {
+          const decay = Math.pow(0.998, dt);
+          vx *= decay;
+          vy *= decay;
+          if (Math.hypot(vx, vy) < 0.025) {
+            momentumRaf = 0;
+            return;
+          }
+          api.carafe_scroll_wheel(anchorX, anchorY, -vx * dt, -vy * dt);
+          const moved = redraw();
+          if (!moved) {
+            momentumRaf = 0;
+            return;
+          }
+          momentumRaf = requestAnimationFrame(stepInertia);
+        }
+      };
+      momentumRaf = requestAnimationFrame(stepInertia);
+    } else if (comp) {
+      // Sync final drag position on next rAF (never draw WebGL outside rAF)
+      requestAnimationFrame(() => flushCompScroll(true));
+    } else {
+      scheduleRedraw();
     }
   });
 
   canvas.addEventListener("touchcancel", () => {
     cancelLongPress();
-    stopMomentum();
+    stopMomentum(false);
     pendingTouch = null;
     longPressFired = false;
   });
 
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
+    if (comp) stopMomentum(false);
     const [x, y] = localXY(ev.clientX, ev.clientY);
     api.carafe_scroll_wheel(x, y, ev.deltaX, ev.deltaY);
     scheduleRedraw();
