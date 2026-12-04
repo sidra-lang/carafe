@@ -1,6 +1,6 @@
 // Carafe Layer 3 (`carafe.app`):
-// Dirty-driven 0%-idle UI runtime connecting pure Sidra `UiTree` + `headless`
-// to any `HostBridge` (macOS Metal, Web WasmGC WebGL2, or zero-FFI `headlessHost`).
+// Dirty-driven 0%-idle UI runtime connecting pure Sidra `UiTree` + `headless` + `async`
+// to any `HostBridge` (macOS/iOS Metal, Web WasmGC WebGL2, or zero-FFI `headlessHost`).
 
 use std.option.{Option, Some, None}
 use carafe.geom.{CursorKind, cursorName}
@@ -8,22 +8,28 @@ use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect}
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure}
 use carafe.paint.{FrameBuffers, painterNew, painterFinish}
-use carafe.flex.{UiTree, treeNew, layoutTree, paintTree}
+use carafe.flex.{UiTree, treeNew, layoutTree, paintTree, markPaintDirty}
 use carafe.view.mountView
+use carafe.async.{
+    AsyncHost, noopAsyncHost, installAsyncHost,
+    dispatchHttpResponse, dispatchSseEvent, dispatchSseError, dispatchTimer, dispatchClipboard
+}
 use carafe.headless.{
     HostEffect, EffNone, EffSetCursor, EffFocusIme, EffBlurIme,
-    handlePointerMove, handlePointerDown, handlePointerUp, handleScrollWheel,
+    handlePointerMove, handlePointerDrag, handlePointerDown, handlePointerUp,
+    handleTouchStart, handleTouchMove, handleTouchEnd, handleScrollWheel,
     handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleBlur
 }
 use carafe.theme.{themeSignal, theme}
 
-/// Pluggable host callbacks shared across Native, Web, and headless testing.
+/// Pluggable host callbacks shared across Native (macOS/iOS), Web, and headless testing.
 pub data HostBridge {
     measureText: MeasureFn,
     present: FrameBuffers -> Void,
     setCursor: String -> Void,
     focusIme: (Int, String, Float, Float, Float, Float) -> Void,
     blurIme: () -> Void,
+    asyncHost: AsyncHost,
 }
 
 /// Live application runtime instance.
@@ -41,6 +47,7 @@ pub def headlessHost(): HostBridge = HostBridge {
     setCursor: _ -> (),
     focusIme: (_, _, _, _, _, _) -> (),
     blurIme: () -> (),
+    asyncHost: noopAsyncHost(),
 }
 
 def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
@@ -56,11 +63,12 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     let initBg = (peek(themeSignal())).canvas;
     let tree = treeNew(meas, w, h, initBg);
     let dirty = cell true;
+    installAsyncHost(host.asyncHost);
     setDirtyHook(Some(() -> {
         dirty <- true;
-        tree.paintDirty <- true
+        tree.paintDirty <- true;
+        (host.asyncHost.requestRedraw)()
     }));
-    // Sync tree background & scrollbar color with active theme reactively
     let _ = mountView(tree, () -> {
         effect(() -> {
             let th = theme();
@@ -97,7 +105,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
     }
 }
 
-/// Force a frame render even if clean (useful for initial screenshot capture).
+/// Force a frame render even if clean.
 pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
     rt.dirty <- true;
     rt.tree.layoutDirty <- true;
@@ -114,6 +122,9 @@ pub def runtimePointerMove(rt: Runtime, x: Float, y: Float): Void = {
     applyHostEffect(rt, eff)
 }
 
+pub def runtimePointerDrag(rt: Runtime, x: Float, y: Float): Void =
+    handlePointerDrag(rt.tree, x, y)
+
 pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
     let eff = handlePointerDown(rt.tree, x, y);
     applyHostEffect(rt, eff)
@@ -121,6 +132,19 @@ pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
 
 pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = {
     let eff = handlePointerUp(rt.tree, x, y);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
+    let eff = handleTouchStart(rt.tree, x, y);
+    applyHostEffect(rt, eff)
+}
+
+pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void =
+    handleTouchMove(rt.tree, x, y)
+
+pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
+    let eff = handleTouchEnd(rt.tree, x, y);
     applyHostEffect(rt, eff)
 }
 
@@ -149,3 +173,34 @@ pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
 
 pub def runtimeBlur(rt: Runtime): Void =
     handleBlur(rt.tree)
+
+// Async & resource completion entry points
+pub def runtimeOnHttpResponse(rt: Runtime, reqId: Int, status: Int, body: String): Void = {
+    dispatchHttpResponse(reqId, status, body);
+    rt.dirty <- true
+}
+
+pub def runtimeOnSseEvent(rt: Runtime, subId: Int, eventType: String, payload: String): Void = {
+    dispatchSseEvent(subId, eventType, payload);
+    rt.dirty <- true
+}
+
+pub def runtimeOnSseError(rt: Runtime, subId: Int, err: String): Void = {
+    dispatchSseError(subId, err);
+    rt.dirty <- true
+}
+
+pub def runtimeOnTimer(rt: Runtime, timerId: Int): Void = {
+    dispatchTimer(timerId);
+    rt.dirty <- true
+}
+
+pub def runtimeOnClipboard(rt: Runtime, text: String): Void = {
+    dispatchClipboard(text);
+    rt.dirty <- true
+}
+
+pub def runtimeOnImageLoaded(rt: Runtime, _url: String, _w: Float, _h: Float): Void = {
+    markPaintDirty(rt.tree);
+    rt.dirty <- true
+}

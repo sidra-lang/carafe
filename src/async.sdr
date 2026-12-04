@@ -1,0 +1,219 @@
+// Carafe Layer 3 (`carafe.async`):
+// Platform-agnostic Async Network (HTTP + SSE), Timers (`setTimeout`/`setInterval`),
+// Clipboard (`copyText`/`pasteText`), `openUrl`, and Active Redraw Wake-up.
+// Zero host FFI in this module: all platform calls route through pluggable `AsyncHost`,
+// enabling 100% deterministic simulation in `carafe.tester` alongside Native Apple & Web hosts.
+
+use std.option.{Option, Some, None}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapClear}
+use carafe.signal.{onCleanup, notifyDirty}
+
+/// Pluggable async & system bridge provided by `carafe.app.HostBridge`.
+pub data AsyncHost {
+    httpSend: (Int, String, String, String, String) -> Void,
+    sseOpen: (Int, String) -> Void,
+    sseClose: Int -> Void,
+    timerStart: (Int, Int, Bool) -> Void,
+    timerStop: Int -> Void,
+    clipboardWrite: String -> Void,
+    clipboardRead: () -> Void,
+    openUrl: String -> Void,
+    requestRedraw: () -> Void,
+}
+
+data TimerEntry {
+    repeat: Bool,
+    cb: () -> Void,
+}
+
+data SseEntry {
+    onEvent: (String, String) -> Void,
+    onError: String -> Void,
+}
+
+// Render-thread callback registries
+def asyncNextId: Cell Int = cell 1
+def asyncHostCell: Cell AsyncHost = cell noopAsyncHost()
+def httpCallbacks: Map Int ((Int, String) -> Void) = mapNew()
+def sseCallbacks: Map Int SseEntry = mapNew()
+def timerCallbacks: Map Int TimerEntry = mapNew()
+def pasteCallbacks: Cell (List (String -> Void)) = cell Nil
+
+def nextAsyncId(): Int = {
+    let id = @asyncNextId;
+    asyncNextId <- id + 1;
+    id
+}
+
+/// No-op async host used as safe default before runtime initialization.
+pub def noopAsyncHost(): AsyncHost = AsyncHost {
+    httpSend: (_, _, _, _, _) -> (),
+    sseOpen: (_, _) -> (),
+    sseClose: _ -> (),
+    timerStart: (_, _, _) -> (),
+    timerStop: _ -> (),
+    clipboardWrite: _ -> (),
+    clipboardRead: () -> (),
+    openUrl: _ -> (),
+    requestRedraw: () -> (),
+}
+
+/// Install active `AsyncHost` and clear stale callback tables (called by `runtimeCreate`).
+pub def installAsyncHost(h: AsyncHost): Void = {
+    asyncHostCell <- h;
+    mapClear(httpCallbacks);
+    mapClear(sseCallbacks);
+    mapClear(timerCallbacks);
+    pasteCallbacks <- Nil
+}
+
+/// Request an asynchronous redraw frame from the host (wakes idle runloop / `requestAnimationFrame`).
+pub def requestRedraw(): Void = {
+    notifyDirty();
+    (@asyncHostCell).requestRedraw()
+}
+
+/// Write `text` to the system/browser clipboard.
+pub def copyText(text: String): Void =
+    (@asyncHostCell).clipboardWrite(text)
+
+/// Request clipboard text asynchronously (invokes `cb` when clipboard delivers text).
+pub def pasteText(cb: String -> Void): Void = {
+    pasteCallbacks <- Cons(cb, @pasteCallbacks);
+    (@asyncHostCell).clipboardRead()
+}
+
+/// Open an external URL in the system browser / new browser tab.
+pub def openUrl(url: String): Void =
+    (@asyncHostCell).openUrl(url)
+
+/// Issue an asynchronous HTTP request (`method`, `url`, `headersJson`, `body`), calling `onDone(status, body)`.
+pub def httpRequest(
+    method: String,
+    url: String,
+    headersJson: String,
+    body: String,
+    onDone: (Int, String) -> Void
+): Int = {
+    let id = nextAsyncId();
+    mapInsert(httpCallbacks, id, onDone);
+    (@asyncHostCell).httpSend(id, method, url, headersJson, body);
+    id
+}
+
+/// Convenience asynchronous HTTP GET request.
+pub def httpGet(url: String, onDone: (Int, String) -> Void): Int =
+    httpRequest("GET", url, "{}", "", onDone)
+
+/// Convenience asynchronous HTTP POST with JSON body.
+pub def httpPostJson(url: String, jsonBody: String, onDone: (Int, String) -> Void): Int =
+    httpRequest("POST", url, "{\"Content-Type\":\"application/json\"}", jsonBody, onDone)
+
+/// Subscribe to a Server-Sent Events (SSE) stream. Automatically closes when enclosing `Owner` disposes.
+pub def sseSubscribe(
+    url: String,
+    onEvent: (String, String) -> Void,
+    onError: String -> Void
+): Int = {
+    let id = nextAsyncId();
+    mapInsert(sseCallbacks, id, SseEntry { onEvent: onEvent, onError: onError });
+    (@asyncHostCell).sseOpen(id, url);
+    onCleanup(() -> sseClose(id));
+    id
+}
+
+/// Close an active SSE subscription.
+pub def sseClose(id: Int): Void = {
+    let _ = mapRemove(sseCallbacks, id);
+    (@asyncHostCell).sseClose(id)
+}
+
+/// Schedule a one-shot timer after `delayMs`. Auto-cancels when enclosing `Owner` disposes.
+pub def setTimeout(delayMs: Int, cb: () -> Void): Int = {
+    let id = nextAsyncId();
+    mapInsert(timerCallbacks, id, TimerEntry { repeat: false, cb: cb });
+    (@asyncHostCell).timerStart(id, delayMs, false);
+    onCleanup(() -> clearTimer(id));
+    id
+}
+
+/// Schedule a repeating interval timer every `intervalMs`. Auto-cancels when enclosing `Owner` disposes.
+pub def setInterval(intervalMs: Int, cb: () -> Void): Int = {
+    let id = nextAsyncId();
+    mapInsert(timerCallbacks, id, TimerEntry { repeat: true, cb: cb });
+    (@asyncHostCell).timerStart(id, intervalMs, true);
+    onCleanup(() -> clearTimer(id));
+    id
+}
+
+/// Cancel an active timer (`setTimeout` or `setInterval`).
+pub def clearTimer(id: Int): Void = {
+    let _ = mapRemove(timerCallbacks, id);
+    (@asyncHostCell).timerStop(id)
+}
+
+// ============================================================================
+// Host → Sidra Completion Dispatchers
+// ============================================================================
+
+/// Deliver an HTTP response from the platform host back to the registered callback.
+pub def dispatchHttpResponse(reqId: Int, status: Int, body: String): Void =
+    match mapGet(httpCallbacks, reqId) {
+        Some(cb) -> {
+            let _ = mapRemove(httpCallbacks, reqId);
+            cb(status, body);
+            requestRedraw()
+        },
+        None -> (),
+    }
+
+/// Deliver an SSE event `(eventType, payload)` from the platform host.
+pub def dispatchSseEvent(subId: Int, eventType: String, payload: String): Void =
+    match mapGet(sseCallbacks, subId) {
+        Some(entry) -> {
+            (entry.onEvent)(eventType, payload);
+            requestRedraw()
+        },
+        None -> (),
+    }
+
+/// Deliver an SSE error from the platform host.
+pub def dispatchSseError(subId: Int, err: String): Void =
+    match mapGet(sseCallbacks, subId) {
+        Some(entry) -> {
+            (entry.onError)(err);
+            requestRedraw()
+        },
+        None -> (),
+    }
+
+/// Deliver a timer tick from the platform host.
+pub def dispatchTimer(timerId: Int): Void =
+    match mapGet(timerCallbacks, timerId) {
+        Some(entry) -> {
+            if (!entry.repeat) {
+                let _ = mapRemove(timerCallbacks, timerId);
+                ()
+            };
+            (entry.cb)();
+            requestRedraw()
+        },
+        None -> (),
+    }
+
+/// Deliver clipboard paste contents from the platform host.
+pub def dispatchClipboard(text: String): Void = {
+    let cbs = @pasteCallbacks;
+    pasteCallbacks <- Nil;
+    let cur = cell cbs;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(cb, rest) -> {
+                cb(text);
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    requestRedraw()
+}
