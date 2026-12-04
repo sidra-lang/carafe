@@ -13,13 +13,13 @@ use carafe.geom.{
     Justify, JustifyStart, JustifyMid, JustifyEnd, JustifyBetween,
     CursorKind, CursorDefault, CursorPointer, CursorText,
     rect, rectZero, rectContains, rectInsetEdges, rectIntersect, rectIsEmpty,
-    edgesZero, edgesAll, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat
+    edgesZero, edgesAll, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat, clampInt
 }
 use carafe.color.{Color, colorA, transparent}
 use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, FontSans, FontMono, fontSans, fontMono, TextMeasurer, measureText, lineHeightOf,
-    VisualLine, layoutVisualLines, caretVisualPos,
+    VisualLine, layoutVisualLines, caretVisualPos, hitTestTextX,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText, editSnippetAround,
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanCode, SpanMuted, SpanAccent, SpanLink
 }
@@ -32,6 +32,9 @@ pub data RichRun {
     dx: Float,
     dy: Float,
     w: Float,
+    lineIdx: Int,
+    startByte: Int,
+    endByte: Int,
 }
 
 /// Stable index into `UiTree`'s retained node arena.
@@ -443,10 +446,30 @@ def layoutRichSpans(
     let vlines: Vec VisualLine = vecNew();
     let curX = cell 0.0;
     let curY = cell 0.0;
+    let curLineIdx = cell 0;
+    let curByte = cell 0;
     let maxLineW = cell 0.0;
     let lineText = cell "";
     let lineStartByte = cell 0;
     let fullText = cell "";
+
+    let pushRun = (txt: String, st: SpanStyle, w: Float) -> {
+        let sb = @curByte;
+        let eb = sb + strLen(txt);
+        vecPush(runs, RichRun {
+            text: txt,
+            style: st,
+            dx: @curX,
+            dy: @curY,
+            w: w,
+            lineIdx: @curLineIdx,
+            startByte: sb,
+            endByte: eb,
+        });
+        curByte <- eb;
+        curX <- @curX + w;
+        lineText <- @lineText + txt
+    };
 
     let finishLine = () -> {
         let lt = @lineText;
@@ -458,6 +481,7 @@ def layoutRichSpans(
         maxLineW <- maxFloat(@maxLineW, @curX);
         curX <- 0.0;
         curY <- @curY + lh;
+        curLineIdx <- @curLineIdx + 1;
         lineText <- ""
     };
 
@@ -473,14 +497,10 @@ def layoutRichSpans(
                     if (maxW > 0.0 && @curX > 0.0 && @curX + w > maxW) {
                         finishLine()
                     };
-                    vecPush(runs, RichRun { text: sp.text, style: sp.style, dx: @curX, dy: @curY, w: w });
-                    curX <- @curX + w;
-                    lineText <- @lineText + sp.text
+                    pushRun(sp.text, sp.style, w)
                 } else if (maxW <= 0.0) {
                     let w = measureText(m, f, sp.text);
-                    vecPush(runs, RichRun { text: sp.text, style: sp.style, dx: @curX, dy: @curY, w: w });
-                    curX <- @curX + w;
-                    lineText <- @lineText + sp.text
+                    pushRun(sp.text, sp.style, w)
                 } else {
                     let remText = cell sp.text;
                     while (strLen(@remText) > 0) {
@@ -488,9 +508,7 @@ def layoutRichSpans(
                         let avail = maxW - @curX;
                         let fullW = measureText(m, f, s);
                         if (fullW <= avail) {
-                            vecPush(runs, RichRun { text: s, style: sp.style, dx: @curX, dy: @curY, w: fullW });
-                            curX <- @curX + fullW;
-                            lineText <- @lineText + s;
+                            pushRun(s, sp.style, fullW);
                             remText <- ""
                         } else if (@curX > 0.0 && avail < base.size * 1.1) {
                             finishLine()
@@ -505,9 +523,7 @@ def layoutRichSpans(
                                     } else {
                                         let tw = measureText(m, f, take);
                                         if (strLen(take) > 0) {
-                                            vecPush(runs, RichRun { text: take, style: sp.style, dx: @curX, dy: @curY, w: tw });
-                                            curX <- @curX + tw;
-                                            lineText <- @lineText + take
+                                            pushRun(take, sp.style, tw)
                                         };
                                         let consumed = first.endByte;
                                         let totalLen = strLen(s);
@@ -1386,20 +1402,154 @@ def paintSelectionRects(
     }
 }
 
+/// Compute exact `(lineIdx, localX)` of `bytePos` across styled `RichRun`s (accounting for `SpanCode` pill padding & `SpanBold` width).
+pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int, Float) = {
+    let base = @n.font;
+    let runs = @n.richRuns;
+    let nr = vecLen(runs);
+    if (nr <= 0) (0, 0.0)
+    else {
+        let found = cell false;
+        let outLine = cell 0;
+        let outX = cell 0.0;
+        let i = cell 0;
+        while (@i < nr && !(@found)) {
+            match vecGet(runs, @i) {
+                Some(run) -> {
+                    let hit = if (preferEnd) {
+                        bytePos > run.startByte && bytePos <= run.endByte
+                    } else {
+                        bytePos >= run.startByte && bytePos < run.endByte
+                    };
+                    if (hit) {
+                        let f = fontForSpan(base, run.style);
+                        let padL = match run.style { SpanCode -> 4.0, _ -> 0.0 };
+                        let rel = bytePos - run.startByte;
+                        let x = if (rel <= 0) run.dx
+                                else if (rel >= strLen(run.text)) run.dx + run.w
+                                else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, rel));
+                        outLine <- run.lineIdx;
+                        outX <- x;
+                        found <- true
+                    }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@found) (@outLine, @outX)
+        else if (bytePos <= 0) (0, 0.0)
+        else match vecGet(runs, nr - 1) {
+            Some(last) -> (last.lineIdx, last.dx + last.w),
+            None -> (0, 0.0),
+        }
+    }
+}
+
+/// Hit-test `(localX, localY)` directly against laid-out `RichRun`s (pixel-accurate with `SpanCode` pills & `SpanBold`).
+pub def richHitTestPoint(tree: UiTree, n: Node, localX: Float, localY: Float): Int = {
+    let base = @n.font;
+    let lh = lineHeightOf(base);
+    let runs = @n.richRuns;
+    let nr = vecLen(runs);
+    if (nr <= 0) 0
+    else {
+        let nl = vecLen(@n.visualLines);
+        let maxRow = if (nl > 0) nl - 1 else 0;
+        let rawRow = if (lh > 0.0) floatToInt(localY / lh) else 0;
+        let rowIdx = clampInt(0, maxRow, rawRow);
+        let found = cell false;
+        let result = cell 0;
+        let seenRow = cell false;
+        let lastRowEnd = cell 0;
+        let i = cell 0;
+        while (@i < nr && !(@found)) {
+            match vecGet(runs, @i) {
+                Some(run) if (run.lineIdx == rowIdx) -> {
+                    if (!(@seenRow) && localX <= run.dx) {
+                        result <- run.startByte;
+                        found <- true
+                    } else if (localX <= run.dx + run.w) {
+                        let f = fontForSpan(base, run.style);
+                        let padL = match run.style { SpanCode -> 4.0, _ -> 0.0 };
+                        let rel = hitTestTextX(tree.measurer, f, run.text, maxFloat(0.0, localX - run.dx - padL));
+                        result <- run.startByte + rel;
+                        found <- true
+                    };
+                    seenRow <- true;
+                    lastRowEnd <- run.endByte
+                },
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        if (@found) @result
+        else if (@seenRow) @lastRowEnd
+        else match vecGet(runs, nr - 1) {
+            Some(last) -> last.endByte,
+            None -> 0,
+        }
+    }
+}
+
+def paintRichSelectionRects(
+    tree: UiTree,
+    p: Painter,
+    n: Node,
+    inner: Rect,
+    lo: Int,
+    hi: Int,
+    selCol: Color
+): Void = {
+    let base = @n.font;
+    let lh = lineHeightOf(base);
+    let runs = @n.richRuns;
+    let nr = vecLen(runs);
+    let nl = vecLen(@n.visualLines);
+    let row = cell 0;
+    while (@row < nl) {
+        let hasSeg = cell false;
+        let minX = cell 0.0;
+        let maxX = cell 0.0;
+        let i = cell 0;
+        while (@i < nr) {
+            match vecGet(runs, @i) {
+                Some(run) if (run.lineIdx == @row && hi > run.startByte && lo < run.endByte) -> {
+                    let f = fontForSpan(base, run.style);
+                    let padL = match run.style { SpanCode -> 4.0, _ -> 0.0 };
+                    let s0 = if (lo > run.startByte) lo - run.startByte else 0;
+                    let s1 = if (hi < run.endByte) hi - run.startByte else strLen(run.text);
+                    let rx0 = if (s0 <= 0) run.dx
+                              else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, s0));
+                    let rx1 = if (s1 >= strLen(run.text)) run.dx + run.w
+                              else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, s1));
+                    if (!(@hasSeg)) {
+                        hasSeg <- true;
+                        minX <- rx0;
+                        maxX <- rx1
+                    } else {
+                        minX <- minFloat(@minX, rx0);
+                        maxX <- maxFloat(@maxX, rx1)
+                    }
+                },
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        if (@hasSeg) {
+            drawFillRect(p, rect(inner.x + @minX, inner.y + intToFloat(@row) * lh, maxFloat(3.0, @maxX - @minX), lh), selCol)
+        };
+        row <- @row + 1
+    }
+}
+
 def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
     let _ = ensureRichLayout(tree, n, inner.w);
     let base = @n.font;
     let lh = lineHeightOf(base);
-    if (@n.selectable) {
-        let e = editClamp(@n.editState);
-        if (editHasSelection(e)) {
-            let (lo, hi) = editSelRange(e);
-            paintSelectionRects(tree, p, base, @n.visualLines, inner.x, inner.y, lo, hi, @n.selectionColor)
-        }
-    };
     let runs = @n.richRuns;
     let nr = vecLen(runs);
-    // Pass 1: inline code pill background quads (keeps GPU quad/glyph batches contiguous)
+    // Pass 1: inline code pill background quads first (so translucent selection highlights tint code pills continuously)
     let qi = cell 0;
     while (@qi < nr) {
         match vecGet(runs, @qi) {
@@ -1411,7 +1561,15 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
         };
         qi <- @qi + 1
     };
-    // Pass 2: text runs + link underlines
+    // Pass 2: exact per-run selection highlight (accounts for SpanCode pill padding & SpanBold width)
+    if (@n.selectable) {
+        let e = editClamp(@n.editState);
+        if (editHasSelection(e)) {
+            let (lo, hi) = editSelRange(e);
+            paintRichSelectionRects(tree, p, n, inner, lo, hi, @n.selectionColor)
+        }
+    };
+    // Pass 3: text runs + link underlines
     let hits: Vec (Rect, String) = vecNew();
     let i = cell 0;
     while (@i < nr) {
@@ -1597,7 +1755,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
 }
 
 /// Compute viewport-space `(x, topY, lineHeight)` for byte offset `bytePos` inside a text/rich/input node.
-pub def textByteScreenPos(tree: UiTree, n: Node, bytePos: Int): (Float, Float, Float) = {
+pub def textByteScreenPosAt(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Float, Float, Float) = {
     let f = @n.font;
     let lh = lineHeightOf(f);
     let inner = @n.innerRect;
@@ -1613,7 +1771,7 @@ pub def textByteScreenPos(tree: UiTree, n: Node, bytePos: Int): (Float, Float, F
             (inner.x + cx, ty, lh)
         }
     } else if (@n.hasRichText) {
-        let (rowIdx, cx) = caretVisualPos(tree.measurer, f, @n.visualLines, bytePos);
+        let (rowIdx, cx) = richBytePos(tree, n, bytePos, preferEnd);
         (inner.x + cx, inner.y + intToFloat(rowIdx) * lh, lh)
     } else {
         let lines = @n.visualLines;
@@ -1624,6 +1782,10 @@ pub def textByteScreenPos(tree: UiTree, n: Node, bytePos: Int): (Float, Float, F
         (inner.x + cx, startY + intToFloat(rowIdx) * lh, lh)
     }
 }
+
+/// Compute viewport-space `(x, topY, lineHeight)` for byte offset `bytePos` (start-biased default).
+pub def textByteScreenPos(tree: UiTree, n: Node, bytePos: Int): (Float, Float, Float) =
+    textByteScreenPosAt(tree, n, bytePos, false)
 
 /// Paint a crisp flat floating cursor loupe pill above the active dragged caret/selection boundary.
 def paintCursorLoupe(tree: UiTree, p: Painter, n: Node, ax: Float, ay: Float, bytePos: Int): Void = {
@@ -1645,7 +1807,7 @@ def paintCursorLoupe(tree: UiTree, p: Painter, n: Node, ax: Float, ay: Float, by
         drawTextRun(p, textX, textY, bw + 4.0, lf, 0xF7F7F4FF, beforeTxt)
     };
     let caretX = textX + bw + 1.0;
-    drawFillRect(p, rect(caretX, py + 6.0, 2.0, pillH - 12.0), @n.caretColor);
+    drawFillRect(p, rect(caretX, py + 6.0, 2.0, pillH - 12.0), 0x60A5FAFF);
     if (strLen(afterTxt) > 0) {
         drawTextRun(p, caretX + 3.0, textY, aw + 4.0, lf, 0xD4D4CEFF, afterTxt)
     }
@@ -1671,34 +1833,30 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
             let handleCol = @n.caretColor;
             let barFont = FontSpec { family: FontSans, size: 12.0, weight: 600 };
 
-            if (editHasSelection(e)) {
+            if (editHasSelection(e) && (@tree.touchInputMode || dm == 5 || dm == 6)) {
                 let (lo, hi) = editSelRange(e);
-                let (sx, sy, lh) = textByteScreenPos(tree, n, lo);
-                let (ex, ey, _) = textByteScreenPos(tree, n, hi);
-                let r = @n.layoutRect;
+                let (sx, sy, lh) = textByteScreenPosAt(tree, n, lo, false);
+                let (ex, ey, _) = textByteScreenPosAt(tree, n, hi, true);
                 let inView = sy + lh >= 0.0 && sy <= vpH || ey + lh >= 0.0 && ey <= vpH;
                 if (inView) {
                     tree.selectionCopyNodeId <- n.id;
 
-                    // Draw crisp flat start/end selection handles (always on touch, or whenever dragging a handle)
-                    if (@tree.touchInputMode || dm == 5 || dm == 6) {
-                        // Start handle: vertical stem + top circular knob
-                        let knob = 11.0;
-                        drawFillRect(p, rect(sx - 1.0, sy, 2.0, lh), handleCol);
-                        drawQuad(p, rect(sx - knob * 0.5, sy - knob + 1.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
-                        tree.selStartHandleRect <- rect(sx - 22.0, sy - 24.0, 44.0, lh + 28.0);
+                    // Start handle: vertical stem + top circular knob (touch mode only)
+                    let knob = 11.0;
+                    drawFillRect(p, rect(sx - 1.0, sy, 2.0, lh), handleCol);
+                    drawQuad(p, rect(sx - knob * 0.5, sy - knob + 1.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
+                    tree.selStartHandleRect <- rect(sx - 22.0, sy - 24.0, 44.0, lh + 28.0);
 
-                        // End handle: vertical stem + bottom circular knob
-                        drawFillRect(p, rect(ex - 1.0, ey, 2.0, lh), handleCol);
-                        drawQuad(p, rect(ex - knob * 0.5, ey + lh - 1.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
-                        tree.selEndHandleRect <- rect(ex - 22.0, ey - 4.0, 44.0, lh + 28.0)
-                    };
+                    // End handle: vertical stem + bottom circular knob (touch mode only)
+                    drawFillRect(p, rect(ex - 1.0, ey, 2.0, lh), handleCol);
+                    drawQuad(p, rect(ex - knob * 0.5, ey + lh - 1.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
+                    tree.selEndHandleRect <- rect(ex - 22.0, ey - 4.0, 44.0, lh + 28.0);
 
                     if (dm == 5 || dm == 6) {
-                        let (lx, ly, _) = textByteScreenPos(tree, n, e.cursor);
+                        let (lx, ly, _) = textByteScreenPosAt(tree, n, e.cursor, dm == 6);
                         paintCursorLoupe(tree, p, n, lx, ly, e.cursor)
                     } else if (@n.isTextInput) {
-                        // Editable selection toolbar: [ Cut | Copy | Paste | All ]
+                        // Touch editable selection toolbar: [ Cut | Copy | Paste | All ]
                         let btnW = 54.0;
                         let barW = btnW * 4.0;
                         let barH = 28.0;
@@ -1719,16 +1877,13 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         tree.selectionPasteRect <- rect(bx + btnW * 2.0, by - 4.0, btnW, barH + 8.0);
                         tree.selectionAllRect <- rect(bx + btnW * 3.0, by - 4.0, btnW, barH + 8.0)
                     } else {
-                        // Read-only selection toolbar: [ Copy | All ]
+                        // Touch read-only selection toolbar: [ Copy | All ]
                         let copyW = 60.0;
                         let allW = 50.0;
                         let barW = copyW + allW;
                         let barH = 28.0;
-                        let anchorX = if (@tree.touchInputMode) (sx + ex) * 0.5 - barW * 0.5
-                                      else r.x + r.w - barW;
-                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), anchorX);
-                        let topAnchorY = if (@tree.touchInputMode) sy else r.y;
-                        let by = if (topAnchorY >= barH + 18.0) topAnchorY - barH - 14.0
+                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), (sx + ex) * 0.5 - barW * 0.5);
+                        let by = if (sy >= barH + 18.0) sy - barH - 14.0
                                  else clampFloat(8.0, maxFloat(8.0, vpH - barH - 8.0), ey + lh + 16.0);
                         drawQuad(p, rect(bx, by, barW, barH), 0x181816FF, 0x3F3F3BFF, edgesAll(1.0), 6.0);
                         drawLine(p, bx + copyW, by + 5.0, bx + copyW, by + barH - 5.0, 1.0, 0x3F3F3BFF);
@@ -1738,7 +1893,7 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         tree.selectionAllRect <- rect(bx + copyW, by - 4.0, allW, barH + 8.0)
                     }
                 }
-            } else if (@n.isTextInput && (@tree.touchInputMode || dm == 7)) {
+            } else if (@n.isTextInput && !editHasSelection(e) && (@tree.touchInputMode || dm == 7)) {
                 let caretByte = e.cursor + strLen(e.preedit);
                 let (cx, cy, lh) = textByteScreenPos(tree, n, caretByte);
                 let inView = cy + lh >= 0.0 && cy <= vpH;
