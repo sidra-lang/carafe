@@ -1198,6 +1198,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (vh > 0 && Math.abs(canvas.clientHeight - vh) > 1) {
         canvas.style.height = `${vh}px`;
       }
+      // iOS Safari pans the layout viewport up when the virtual keyboard opens
+      // (visualViewport.offsetTop > 0). Pin the canvas to the visible area so the
+      // app does not slide under the status bar and leave a blank band above the keyboard.
+      const vt = Math.max(0, Math.round(vv.offsetTop));
+      const want = `${vt}px`;
+      if (canvas.style.top !== want) {
+        canvas.style.top = want;
+      }
     }
     const r = canvas.getBoundingClientRect();
     rectLeft = r.left;
@@ -2021,6 +2029,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   window.addEventListener("resize", onViewportResize);
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", onViewportResize);
+    window.visualViewport.addEventListener("scroll", onViewportResize);
   }
   window.addEventListener("blur", () => { api.carafe_blur(); scheduleRedraw(); });
 
