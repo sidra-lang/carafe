@@ -174,7 +174,7 @@ pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float = {
         match mapGet(m.cache, key) {
             Some(w) -> w,
             None -> {
-                if (mapLen(m.cache) >= 4096) {
+                if (mapLen(m.cache) >= 16384) {
                     mapClear(m.cache)
                 };
                 let w = (m.measureFn)(text, fid, font.size, font.weight);
@@ -188,75 +188,120 @@ pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float = {
 /// Standard line height for `font`.
 pub verified def lineHeightOf(font: FontSpec): Float = font.size * 1.42
 
+def strHasNewline(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        if (strByteAt(s, @i) == 10) { found <- true } else { i <- @i + 1 }
+    };
+    @found
+}
+
 /// Wrap `text` into `VisualLine`s with exact source byte ranges `[startByte, endByte]`.
 /// `maxWidth <= 0.0` splits only on explicit `\n`.
+/// Uses O(1) fast path for single-line fits and O(log L) binary search per wrapped line.
 pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec VisualLine = {
     let out: Vec VisualLine = vecNew();
     let n = strLen(text);
     if (n == 0) {
         vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0 });
         out
+    } else if (!strHasNewline(text) && (maxWidth <= 0.0 || measureText(m, font, text) <= maxWidth)) {
+        vecPush(out, VisualLine { text: text, startByte: 0, endByte: n });
+        out
     } else {
-        let lineStart = cell 0;
-        let i = cell 0;
-        let lastBreak = cell (-1);
-        while (@i < n) {
-            let b = strByteAt(text, @i);
-            if (b == 10) {
+        let pos = cell 0;
+        while (@pos < n) {
+            // Find next explicit newline
+            let nl = cell @pos;
+            while (@nl < n && strByteAt(text, @nl) != 10) {
+                nl <- @nl + 1
+            };
+            let paraEnd = @nl;
+            if (paraEnd == @pos) {
+                vecPush(out, VisualLine { text: "", startByte: @pos, endByte: @pos });
+                pos <- paraEnd + 1
+            } else if (maxWidth <= 0.0 || measureText(m, font, strSlice(text, @pos, paraEnd)) <= maxWidth) {
                 vecPush(out, VisualLine {
-                    text: strSlice(text, @lineStart, @i),
-                    startByte: @lineStart,
-                    endByte: @i,
+                    text: strSlice(text, @pos, paraEnd),
+                    startByte: @pos,
+                    endByte: paraEnd,
                 });
-                i <- @i + 1;
-                lineStart <- @i;
-                lastBreak <- -1
+                pos <- if (paraEnd < n) paraEnd + 1 else n
             } else {
-                let nextI = utf8Next(text, @i);
-                let step = nextI - @i;
-                let cand = strSlice(text, @lineStart, nextI);
-                if (maxWidth > 0.0 && @i > @lineStart && measureText(m, font, cand) > maxWidth) {
-                    if (@lastBreak > @lineStart) {
+                // Collect UTF-8 codepoint boundaries within this paragraph for O(log L) line fitting
+                let bounds: Vec Int = vecNew();
+                let bi = cell @pos;
+                while (@bi < paraEnd) {
+                    vecPush(bounds, @bi);
+                    bi <- utf8Next(text, @bi)
+                };
+                vecPush(bounds, paraEnd);
+                let totalCps = vecLen(bounds) - 1;
+                let cpStart = cell 0;
+                while (@cpStart < totalCps) {
+                    let sByte = match vecGet(bounds, @cpStart) { Some(v) -> v, None -> paraEnd };
+                    if (measureText(m, font, strSlice(text, sByte, paraEnd)) <= maxWidth) {
                         vecPush(out, VisualLine {
-                            text: strSlice(text, @lineStart, @lastBreak),
-                            startByte: @lineStart,
-                            endByte: @lastBreak,
+                            text: strSlice(text, sByte, paraEnd),
+                            startByte: sByte,
+                            endByte: paraEnd,
                         });
-                        let resume = if (@lastBreak < n && strByteAt(text, @lastBreak) == 32) {
-                            @lastBreak + 1
-                        } else {
-                            @lastBreak
-                        };
-                        lineStart <- resume;
-                        lastBreak <- -1;
-                        if (resume > @i) {
-                            i <- resume
-                        }
+                        cpStart <- totalCps
                     } else {
+                        // Binary search largest cpEnd in [cpStart + 1, totalCps] that fits maxWidth
+                        let lo = cell (@cpStart + 1);
+                        let hi = cell totalCps;
+                        let best = cell (@cpStart + 1);
+                        while (@lo <= @hi) {
+                            let mid = (@lo + @hi) / 2;
+                            let eByte = match vecGet(bounds, mid) { Some(v) -> v, None -> paraEnd };
+                            if (measureText(m, font, strSlice(text, sByte, eByte)) <= maxWidth) {
+                                best <- mid;
+                                lo <- mid + 1
+                            } else {
+                                hi <- mid - 1
+                            }
+                        };
+                        // Prefer clean break at space, '-', '/', or CJK boundary if available in the fit range
+                        let fitEnd = @best;
+                        let chosen = cell fitEnd;
+                        if (fitEnd < totalCps) {
+                            let scan = cell fitEnd;
+                            let foundBrk = cell false;
+                            while (@scan > @cpStart && !(@foundBrk)) {
+                                let prevB = match vecGet(bounds, @scan - 1) { Some(v) -> v, None -> sByte };
+                                let curB = match vecGet(bounds, @scan) { Some(v) -> v, None -> paraEnd };
+                                let ch = strByteAt(text, prevB);
+                                if (ch == 32 || ch == 45 || ch == 47 || (curB - prevB) >= 3) {
+                                    chosen <- @scan;
+                                    foundBrk <- true
+                                } else {
+                                    scan <- @scan - 1
+                                }
+                            }
+                        };
+                        let endByte = match vecGet(bounds, @chosen) { Some(v) -> v, None -> paraEnd };
                         vecPush(out, VisualLine {
-                            text: strSlice(text, @lineStart, @i),
-                            startByte: @lineStart,
-                            endByte: @i,
+                            text: strSlice(text, sByte, endByte),
+                            startByte: sByte,
+                            endByte: endByte,
                         });
-                        lineStart <- @i;
-                        lastBreak <- -1
+                        // Skip single trailing space on wrapped line
+                        if (@chosen < totalCps && endByte < paraEnd && strByteAt(text, endByte) == 32) {
+                            cpStart <- @chosen + 1
+                        } else {
+                            cpStart <- @chosen
+                        }
                     }
-                } else {
-                    if (b == 32 || b == 45 || b == 47) {
-                        lastBreak <- nextI
-                    } else if (step >= 3) {
-                        lastBreak <- nextI
-                    };
-                    i <- nextI
-                }
+                };
+                pos <- if (paraEnd < n) paraEnd + 1 else n
             }
         };
-        if (@lineStart <= n) {
-            vecPush(out, VisualLine {
-                text: strSlice(text, @lineStart, n),
-                startByte: @lineStart,
-                endByte: n,
-            })
+        // Preserve trailing empty line when text ends with '\n'
+        if (n > 0 && strByteAt(text, n - 1) == 10) {
+            vecPush(out, VisualLine { text: "", startByte: n, endByte: n })
         };
         out
     }
