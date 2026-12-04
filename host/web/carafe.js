@@ -570,7 +570,7 @@ class CarafeWebGLRenderer {
   }
 
   // Zero-Wasm, Zero-Copy, Zero-BufferUpload GPU vertex-shader uniform scroll frame!
-  presentCompScroll(clipX, clipY, clipW, clipH, deltaY, curScrollY, maxScrollY, innerY, innerH, contentH) {
+  presentCompScroll(clipX, clipY, clipW, clipH, deltaY, curScrollY, maxScrollY, innerY, innerH, contentH, hideThumb = false) {
     const count = this.lastCount;
     if (count <= 0) return false;
     const gl = this.gl;
@@ -583,10 +583,13 @@ class CarafeWebGLRenderer {
     gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    const ratio = Math.max(0.08, Math.min(1.0, innerH / Math.max(1.0, contentH)));
-    const thumbH = Math.max(24.0, innerH * ratio);
-    const frac = maxScrollY > 0 ? Math.max(0.0, Math.min(1.0, curScrollY / maxScrollY)) : 0.0;
-    const thumbY = innerY + frac * (innerH - thumbH);
+    let thumbY = -9999.0;
+    if (!hideThumb) {
+      const ratio = Math.max(0.08, Math.min(1.0, innerH / Math.max(1.0, contentH)));
+      const thumbH = Math.max(24.0, innerH * ratio);
+      const frac = maxScrollY > 0 ? Math.max(0.0, Math.min(1.0, curScrollY / maxScrollY)) : 0.0;
+      thumbY = innerY + frac * (innerH - thumbH);
+    }
 
     gl.useProgram(this.uberProg);
     gl.uniform2f(this.uViewport, w, h);
@@ -735,22 +738,397 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let resettingSentinel = false;
   let comp = null; // Active zero-upload GPU vertex-shader compositor scroll session
   let carriedVbo = null; // Preserved VBO scrollY across consecutive swipe catches without synchronous repaint
-  let dragRaf = 0; // Continuous vsync-locked drag loop eliminating Safari touchmove/rAF beat stutter
+  let scrollRaf = 0; // Unified vsync-locked drag + inertia loop (zero frame drops at touchend!)
+
+  // ============================================================================
+  // Native 120Hz Mobile UIScrollView Tile Compositor (coarse touch / iOS Safari)
+  // Blits crisp HiDPI WebGL2 tiles into a native `overflow-y: auto` layer so iOS
+  // ProMotion CoreAnimation handles 120Hz scrolling, rubber-band & deceleration
+  // with zero JS/WebGL work during scroll frames.
+  // ============================================================================
+  const isCoarseTouch = (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches)
+    || (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0 && /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent || ""));
+
+  let nsDiv = null;
+  let nsSizer = null;
+  const nsTiles = []; // Pool of 3 HiDPI <canvas> tiles
+  const ns = {
+    active: false,
+    nodeId: -1,
+    clipX: 0, clipY: 0, clipW: 0, clipH: 0,
+    innerY: 0, innerH: 0, contentH: 0, maxScrollY: 0, overscanY: 0,
+    tileH: 600, totalH: 0,
+    wasmScrollY: 0,
+    vboScrollY: 0,
+    paintedMinY: 0,
+    paintedMaxY: 0,
+    touchActive: false,
+    programmaticScroll: false,
+    inRefill: false,
+    idleSyncTimer: null,
+  };
+
+  const cssRgbaFromU32 = (c) => {
+    const u = c >>> 0;
+    return `rgba(${(u >>> 24) & 255},${(u >>> 16) & 255},${(u >>> 8) & 255},${((u & 255) / 255).toFixed(3)})`;
+  };
+
+  const ensureNativeScrollDom = () => {
+    if (nsDiv) return;
+    nsDiv = document.createElement("div");
+    nsDiv.className = "carafe-native-scroll";
+    Object.assign(nsDiv.style, {
+      position: "fixed",
+      left: "0px",
+      top: "0px",
+      width: "0px",
+      height: "0px",
+      overflowY: "auto",
+      overflowX: "hidden",
+      webkitOverflowScrolling: "touch",
+      overscrollBehaviorY: "contain",
+      zIndex: "2",
+      visibility: "hidden",
+      pointerEvents: "none",
+      userSelect: "none",
+      webkitUserSelect: "none",
+      webkitTouchCallout: "none",
+      touchAction: "pan-y",
+    });
+    nsSizer = document.createElement("div");
+    Object.assign(nsSizer.style, {
+      position: "relative",
+      width: "100%",
+      height: "0px",
+      pointerEvents: "none",
+    });
+    for (let i = 0; i < 3; i++) {
+      const tc = document.createElement("canvas");
+      Object.assign(tc.style, {
+        position: "absolute",
+        left: "0px",
+        top: "0px",
+        display: "none",
+        pointerEvents: "none",
+        willChange: "transform",
+      });
+      nsSizer.appendChild(tc);
+      nsTiles.push({ el: tc, ctx: tc.getContext("2d", { alpha: false }) });
+    }
+    nsDiv.appendChild(nsSizer);
+    document.body.appendChild(nsDiv);
+
+    // Native 120Hz UIScrollView listeners: zero JS/WebGL during scroll; clean tap/long-press handoff
+    let ntStartX = 0, ntStartY = 0, ntStartScroll = 0, ntMoved = false, ntLongPressed = false, ntWasCoasting = false;
+    let ntLastScrollTs = 0;
+    let ntLongTimer = null;
+    const cancelNtLong = () => {
+      if (ntLongTimer) {
+        clearTimeout(ntLongTimer);
+        ntLongTimer = null;
+      }
+    };
+    const nsLocalXY = (cx, cy) => [cx - rectLeft, cy - rectTop];
+
+    nsDiv.addEventListener("scroll", () => {
+      if (ns.programmaticScroll || !ns.active) return;
+      ntLastScrollTs = performance.now();
+      ntMoved = true;
+      cancelNtLong();
+      const st = Math.max(0, Math.min(ns.maxScrollY, nsDiv.scrollTop));
+      const nearTopEdge = ns.paintedMinY > 0.5 && st < ns.paintedMinY + ns.tileH * 0.45;
+      const nearBotEdge = ns.paintedMaxY < ns.totalH - 0.5 && st + ns.clipH > ns.paintedMaxY - ns.tileH * 0.45;
+      if (nearTopEdge || nearBotEdge) {
+        refillNativeAt(st);
+      }
+      if (ns.idleSyncTimer) clearTimeout(ns.idleSyncTimer);
+      ns.idleSyncTimer = setTimeout(() => {
+        ns.idleSyncTimer = null;
+        syncNativeScrollToWasm();
+      }, 160);
+    }, { passive: true });
+
+    nsDiv.addEventListener("touchstart", (ev) => {
+      cancelNtLong();
+      if (ev.touches.length !== 1) return;
+      ns.touchActive = true;
+      isTouchFocused = true;
+      const t = ev.touches[0];
+      const [x, y] = nsLocalXY(t.clientX, t.clientY);
+      ntStartX = x;
+      ntStartY = y;
+      ntStartScroll = nsDiv.scrollTop;
+      ntWasCoasting = (performance.now() - ntLastScrollTs) < 80;
+      ntMoved = ntWasCoasting;
+      ntLongPressed = false;
+      ntLongTimer = setTimeout(() => {
+        ntLongTimer = null;
+        if (!ntMoved && Math.abs(nsDiv.scrollTop - ntStartScroll) < 2) {
+          ntLongPressed = true;
+          syncNativeScrollToWasm();
+          if (typeof api.carafe_touch_long_press === "function") {
+            api.carafe_touch_long_press(ntStartX, ntStartY);
+          } else {
+            api.carafe_pointer_down(ntStartX, ntStartY);
+            api.carafe_key_down("a", false, true);
+            api.carafe_pointer_up(ntStartX, ntStartY);
+          }
+          redraw();
+        }
+      }, 380);
+    }, { passive: true });
+
+    nsDiv.addEventListener("touchmove", (ev) => {
+      if (ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const [x, y] = nsLocalXY(t.clientX, t.clientY);
+      if (ntLongPressed) {
+        pendingTouch = { x, y };
+        scheduleRedraw();
+        return;
+      }
+      if (!ntMoved && (Math.hypot(x - ntStartX, y - ntStartY) > 8 || Math.abs(nsDiv.scrollTop - ntStartScroll) > 2)) {
+        ntMoved = true;
+        cancelNtLong();
+      }
+    }, { passive: true });
+
+    nsDiv.addEventListener("touchend", (ev) => {
+      cancelNtLong();
+      ns.touchActive = false;
+      const t = ev.changedTouches[0];
+      if (!t) return;
+      const [x, y] = nsLocalXY(t.clientX, t.clientY);
+      if (ntLongPressed) {
+        ntLongPressed = false;
+        api.carafe_touch_end(x, y);
+        scheduleRedraw();
+        return;
+      }
+      if (!ntMoved && Math.abs(nsDiv.scrollTop - ntStartScroll) < 2) {
+        syncNativeScrollToWasm();
+        const now = performance.now();
+        if (now - lastTapTs < 300 && Math.hypot(x - lastTapX, y - lastTapY) < 26) {
+          lastTapTs = 0;
+          api.carafe_touch_start(x, y);
+          api.carafe_touch_end(x, y);
+          if (typeof api.carafe_touch_double_tap === "function") {
+            api.carafe_touch_double_tap(x, y);
+          }
+          redraw();
+        } else {
+          lastTapTs = now;
+          lastTapX = x;
+          lastTapY = y;
+          api.carafe_touch_start(x, y);
+          api.carafe_touch_end(x, y);
+          redraw();
+        }
+      }
+    });
+
+    nsDiv.addEventListener("touchcancel", () => {
+      cancelNtLong();
+      ns.touchActive = false;
+      ntLongPressed = false;
+    });
+  };
+
+  const hideNativeScroller = () => {
+    if (!nsDiv) return;
+    if (ns.idleSyncTimer) {
+      clearTimeout(ns.idleSyncTimer);
+      ns.idleSyncTimer = null;
+    }
+    ns.active = false;
+    ns.touchActive = false;
+    nsDiv.style.visibility = "hidden";
+    nsDiv.style.pointerEvents = "none";
+  };
+
+  const syncNativeScrollToWasm = () => {
+    if (!ns.active || !nsDiv || !api) return;
+    const st = Math.max(0, Math.min(ns.maxScrollY, nsDiv.scrollTop));
+    const delta = st - ns.wasmScrollY;
+    if (Math.abs(delta) > 0.25) {
+      const ax = ns.clipX + ns.clipW * 0.5;
+      const ay = ns.clipY + ns.clipH * 0.5;
+      api.carafe_scroll_wheel(ax, ay, 0, delta);
+      ns.wasmScrollY = st;
+    }
+  };
+
+  const paintNativeTiles = (vboScrollY, centerScrollY) => {
+    if (!nsDiv || !renderer.canCompScroll()) return false;
+    const dpr = renderer.lastDpr || curDpr;
+    const tileH = Math.max(200, Math.min(640, Math.floor(ns.clipH)));
+    const totalH = ns.clipH + ns.maxScrollY;
+    ns.tileH = tileH;
+    ns.totalH = totalH;
+    ns.vboScrollY = vboScrollY;
+
+    const maxIdx = Math.max(0, Math.ceil(totalH / tileH) - 1);
+    const centerIdx = Math.max(0, Math.min(maxIdx, Math.floor(centerScrollY / tileH)));
+    const want = [];
+    const lo = Math.max(0, Math.min(maxIdx - 2, centerIdx - 1));
+    const hi = Math.min(maxIdx, lo + 2);
+    for (let idx = lo; idx <= hi; idx++) want.push(idx);
+
+    const vboMinY = vboScrollY - ns.overscanY + 4;
+    const vboMaxY = vboScrollY + ns.clipH + ns.overscanY - 4;
+    const srcX = Math.max(0, Math.round(ns.clipX * dpr));
+    const srcY = Math.max(0, Math.round(ns.clipY * dpr));
+    const srcW = Math.max(1, Math.min(canvas.width - srcX, Math.round(ns.clipW * dpr)));
+
+    let pMin = Infinity;
+    let pMax = -Infinity;
+    let used = 0;
+
+    for (let i = 0; i < want.length && used < nsTiles.length; i++) {
+      const idx = want[i];
+      const tileY = idx * tileH;
+      const sliceH = Math.min(tileH, Math.max(0, totalH - tileY));
+      if (sliceH <= 0.5) continue;
+      // Only blit tiles 100% covered by the current overscanned GPU VBO
+      if (tileY < vboMinY || tileY + sliceH > vboMaxY) continue;
+
+      const deltaY = -(tileY - vboScrollY);
+      renderer.presentCompScroll(
+        ns.clipX, ns.clipY, ns.clipW, ns.clipH,
+        deltaY, Math.min(ns.maxScrollY, tileY), ns.maxScrollY,
+        ns.innerY, ns.innerH, ns.contentH, true
+      );
+      const srcH = Math.max(1, Math.min(canvas.height - srcY, Math.round(sliceH * dpr)));
+      const slot = nsTiles[used++];
+      if (slot.el.width !== srcW || slot.el.height !== srcH) {
+        slot.el.width = srcW;
+        slot.el.height = srcH;
+      }
+      slot.el.style.width = `${ns.clipW}px`;
+      slot.el.style.height = `${sliceH}px`;
+      slot.el.style.transform = `translate3d(0, ${tileY}px, 0)`;
+      slot.el.style.display = "block";
+      slot.ctx.drawImage(canvas, srcX, srcY, srcW, srcH, 0, 0, srcW, srcH);
+
+      if (tileY < pMin) pMin = tileY;
+      if (tileY + sliceH > pMax) pMax = tileY + sliceH;
+    }
+
+    for (let j = used; j < nsTiles.length; j++) {
+      nsTiles[j].el.style.display = "none";
+    }
+
+    // Restore main WebGL canvas cleanly
+    renderer.presentCompScroll(
+      ns.clipX, ns.clipY, ns.clipW, ns.clipH,
+      0, vboScrollY, ns.maxScrollY,
+      ns.innerY, ns.innerH, ns.contentH, false
+    );
+
+    if (used === 0) return false;
+    ns.paintedMinY = pMin;
+    ns.paintedMaxY = pMax;
+    return true;
+  };
+
+  const syncNativeScroller = () => {
+    if (!isCoarseTouch || !api || typeof api.carafe_scroll_info !== "function") return;
+    if (comp) {
+      hideNativeScroller();
+      return;
+    }
+    const valid = api.carafe_scroll_info(100) > 0.5 && renderer.canCompScroll();
+    if (!valid) {
+      hideNativeScroller();
+      return;
+    }
+    ensureNativeScrollDom();
+    const clipX = api.carafe_scroll_info(101);
+    const clipY = api.carafe_scroll_info(102);
+    const clipW = api.carafe_scroll_info(103);
+    const clipH = api.carafe_scroll_info(104);
+    const scrollY = api.carafe_scroll_info(105);
+    const maxScrollY = api.carafe_scroll_info(106);
+    const innerY = api.carafe_scroll_info(107);
+    const innerH = api.carafe_scroll_info(108);
+    const contentH = api.carafe_scroll_info(109);
+    const overscanY = api.carafe_scroll_info(110);
+    const nodeId = Math.round(api.carafe_scroll_info(111));
+    if (maxScrollY <= 1 || clipW < 80 || clipH < 80) {
+      hideNativeScroller();
+      return;
+    }
+
+    const switchedNode = nodeId !== ns.nodeId;
+    const wasmJumped = Math.abs(scrollY - ns.wasmScrollY) > 1.5;
+    ns.nodeId = nodeId;
+    ns.clipX = clipX;
+    ns.clipY = clipY;
+    ns.clipW = clipW;
+    ns.clipH = clipH;
+    ns.innerY = innerY;
+    ns.innerH = innerH;
+    ns.contentH = contentH;
+    ns.maxScrollY = maxScrollY;
+    ns.overscanY = overscanY;
+    ns.wasmScrollY = scrollY;
+
+    nsDiv.style.left = `${rectLeft + clipX}px`;
+    nsDiv.style.top = `${rectTop + clipY}px`;
+    nsDiv.style.width = `${clipW}px`;
+    nsDiv.style.height = `${clipH}px`;
+    nsDiv.style.backgroundColor = cssRgbaFromU32(renderer.lastBgColor);
+    nsSizer.style.height = `${clipH + maxScrollY}px`;
+
+    const targetCenter = (ns.active && !switchedNode && !wasmJumped && ns.touchActive)
+      ? Math.max(0, Math.min(maxScrollY, nsDiv.scrollTop))
+      : scrollY;
+    const ok = paintNativeTiles(scrollY, targetCenter);
+    if (!ok) {
+      hideNativeScroller();
+      return;
+    }
+    if (!ns.active || switchedNode || (wasmJumped && !ns.touchActive && !ns.inRefill)) {
+      ns.programmaticScroll = true;
+      nsDiv.scrollTop = scrollY;
+      ns.programmaticScroll = false;
+    }
+    ns.active = true;
+    nsDiv.style.visibility = "visible";
+    nsDiv.style.pointerEvents = "auto";
+  };
+
+  const refillNativeAt = (st) => {
+    if (!ns.active || !api || ns.inRefill) return;
+    ns.inRefill = true;
+    try {
+      const clamped = Math.max(0, Math.min(ns.maxScrollY, st));
+      const delta = clamped - ns.wasmScrollY;
+      if (Math.abs(delta) > 0.25) {
+        api.carafe_scroll_wheel(ns.clipX + ns.clipW * 0.5, ns.clipY + ns.clipH * 0.5, 0, delta);
+        ns.wasmScrollY = clamped;
+      }
+      api.carafe_step_frame(curW, curH);
+      paintNativeTiles(clamped, clamped);
+    } finally {
+      ns.inRefill = false;
+    }
+  };
 
   const rubberBand = (over, dim) => {
     const d = Math.max(120, dim || 600);
     return (over * 0.55 * d) / (d + 0.55 * Math.abs(over));
   };
 
-  const stopDragLoop = () => {
-    if (dragRaf) {
-      cancelAnimationFrame(dragRaf);
-      dragRaf = 0;
+  const stopScrollLoop = () => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
     }
   };
 
   const flushCompScroll = (doRepaint, preserveVbo) => {
-    stopDragLoop();
+    stopScrollLoop();
     if (!comp || !api) return;
     const c = comp;
     comp = null;
@@ -762,6 +1140,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (doRepaint) {
       carriedVbo = null;
       api.carafe_step_frame(curW, curH);
+      syncNativeScroller();
     } else if (preserveVbo) {
       carriedVbo = {
         vboScrollY: c.vboScrollY,
@@ -862,7 +1241,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       return painted;
     }
     carriedVbo = null;
-    return !!api.carafe_step_frame(curW, curH);
+    const painted = !!api.carafe_step_frame(curW, curH);
+    if (painted) syncNativeScroller();
+    return painted;
   };
 
   const scheduleRedraw = () => {
@@ -1120,6 +1501,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.pointerType === "touch") return;
+    syncNativeScrollToWasm();
     refreshMetrics();
     isTouchFocused = false;
     pointerDown = true;
@@ -1157,7 +1539,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   const touchSamples = []; // { x, y, t } recent 90ms samples for accurate px/ms velocity
 
   const stopMomentum = (forTouchStart) => {
-    stopDragLoop();
+    stopScrollLoop();
     if (momentumRaf) {
       cancelAnimationFrame(momentumRaf);
       momentumRaf = 0;
@@ -1174,49 +1556,106 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   };
 
-  const startLockedDragLoop = () => {
-    if (dragRaf || !comp) return;
+  // Unified vsync-locked drag + inertia loop: transitioning drag -> inertia on touchend
+  // never cancels/re-schedules rAF, eliminating the 1-frame release freeze!
+  const ensureScrollLoop = () => {
+    if (scrollRaf || !comp) return;
     let prevTs = 0;
-    const stepDrag = (ts) => {
-      if (!comp || !touchPanned || longPressFired) {
-        dragRaf = 0;
+    const stepScroll = (ts) => {
+      if (!comp || longPressFired) {
+        scrollRaf = 0;
         return;
       }
-      const dt = prevTs === 0 ? 16.67 : Math.min(28, Math.max(4, ts - prevTs));
+      const dt = prevTs === 0 ? 16.67 : Math.min(30, Math.max(4, ts - prevTs));
       prevTs = ts;
-      let effectiveY = lastTouchY;
-      if (lastTouchTs !== lastUsedTouchTs) {
-        // Fresh real touchmove arrived before vsync: 100% exact 1:1 tracking with zero overshoot
-        lastUsedTouchTs = lastTouchTs;
-        predOffset = 0;
-        predMisses = 0;
-      } else {
-        // No new touchmove this vsync: bridge a single missed Safari beat smoothly, never snap backward
-        const age = Math.max(0, ts - lastTouchTs);
-        if (predMisses === 0 && age < 26 && Math.abs(dragVy) > 0.14) {
-          predOffset = dragVy * Math.min(10.0, dt * 0.65);
-          predMisses = 1;
-        } else {
-          predMisses++;
-          predOffset *= 0.65;
-          if (Math.abs(predOffset) < 0.15) predOffset = 0;
+
+      if (comp.phase === "drag") {
+        if (!touchPanned) {
+          scrollRaf = 0;
+          return;
         }
-        effectiveY = lastTouchY + predOffset;
+        let effectiveY = lastTouchY;
+        if (lastTouchTs !== lastUsedTouchTs) {
+          lastUsedTouchTs = lastTouchTs;
+          predOffset = 0;
+          predMisses = 0;
+        } else {
+          const age = Math.max(0, ts - lastTouchTs);
+          if (predMisses === 0 && age < 26 && Math.abs(dragVy) > 0.14) {
+            predOffset = dragVy * Math.min(10.0, dt * 0.65);
+            predMisses = 1;
+          } else {
+            predMisses++;
+            predOffset *= 0.65;
+            if (Math.abs(predOffset) < 0.15) predOffset = 0;
+          }
+          effectiveY = lastTouchY + predOffset;
+        }
+        const rawScrollY = comp.startScrollY - (effectiveY - comp.startY);
+        let visualY = rawScrollY;
+        if (rawScrollY < 0) {
+          visualY = rubberBand(rawScrollY, comp.clipH);
+        } else if (rawScrollY > comp.maxScrollY) {
+          visualY = comp.maxScrollY + rubberBand(rawScrollY - comp.maxScrollY, comp.clipH);
+        }
+        applyCompScrollY(visualY);
+        scrollRaf = requestAnimationFrame(stepScroll);
+        return;
       }
-      const rawScrollY = comp.startScrollY - (effectiveY - comp.startY);
-      let visualY = rawScrollY;
-      if (rawScrollY < 0) {
-        visualY = rubberBand(rawScrollY, comp.clipH);
-      } else if (rawScrollY > comp.maxScrollY) {
-        visualY = comp.maxScrollY + rubberBand(rawScrollY - comp.maxScrollY, comp.clipH);
+
+      if (comp.phase === "inertia") {
+        const yCur = comp.curScrollY;
+        const overTop = yCur < 0;
+        const overBot = yCur > comp.maxScrollY;
+        if (overTop || overBot) {
+          // Snappy critically-damped iOS spring return (~180ms settle, zero post-bounce drift)
+          const target = overTop ? 0 : comp.maxScrollY;
+          const dtSec = dt * 0.001;
+          const disp = yCur - target;
+          const velPxSec = comp.velY * 1000.0;
+          const acc = -320.0 * disp - 36.0 * velPxSec;
+          const nextVelSec = velPxSec + acc * dtSec;
+          const nextY = yCur + nextVelSec * dtSec;
+          comp.velY = nextVelSec * 0.001;
+          if ((overTop && nextY >= 0) || (overBot && nextY <= comp.maxScrollY)
+            || (Math.abs(nextY - target) < 0.5 && Math.abs(comp.velY) < 0.03)) {
+            comp.curScrollY = target;
+            scrollRaf = 0;
+            flushCompScroll(true);
+            return;
+          }
+          applyCompScrollY(nextY);
+          scrollRaf = requestAnimationFrame(stepScroll);
+          return;
+        }
+
+        // Standard iOS UIScrollView exponential deceleration (`0.998^dt`)
+        comp.velY *= Math.pow(0.998, dt);
+        if (Math.abs(comp.velY) < 0.03) {
+          scrollRaf = 0;
+          flushCompScroll(true);
+          return;
+        }
+        let nextY = yCur + comp.velY * dt;
+        if (nextY < 0) {
+          nextY = rubberBand(nextY, comp.clipH);
+          comp.velY *= 0.30;
+        } else if (nextY > comp.maxScrollY) {
+          nextY = comp.maxScrollY + rubberBand(nextY - comp.maxScrollY, comp.clipH);
+          comp.velY *= 0.30;
+        }
+        applyCompScrollY(nextY);
+        scrollRaf = requestAnimationFrame(stepScroll);
+        return;
       }
-      applyCompScrollY(visualY);
-      dragRaf = requestAnimationFrame(stepDrag);
+
+      scrollRaf = 0;
     };
-    dragRaf = requestAnimationFrame(stepDrag);
+    scrollRaf = requestAnimationFrame(stepScroll);
   };
 
   canvas.addEventListener("touchstart", (ev) => {
+    syncNativeScrollToWasm();
     stopMomentum(true);
     cancelLongPress();
     pendingTouch = null;
@@ -1273,6 +1712,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         anchorY: y,
         startY: y,
         moved: false,
+        phase: "drag",
+        velY: 0,
       };
     } else if (typeof api.carafe_touch_is_scrolling === "function" && !api.carafe_touch_is_scrolling()) {
       carriedVbo = null;
@@ -1284,7 +1725,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     longPressTimer = setTimeout(() => {
       longPressTimer = null;
       if (!touchPanned) {
-        stopDragLoop();
+        stopScrollLoop();
         comp = null;
         longPressFired = true;
         if (typeof api.carafe_touch_long_press === "function") {
@@ -1310,14 +1751,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       cancelLongPress();
       if (comp && !comp.moved) {
         comp.moved = true;
-        comp.startY = touchStartY + Math.max(-4, Math.min(4, y - touchStartY));
+        // Anchor smoothly near first delivered touchmove so Safari's initial touch slop never teleports +25px
+        const dy0 = y - touchStartY;
+        comp.startY = y - Math.sign(dy0) * Math.min(4, Math.abs(dy0));
       }
     }
     if (!longPressFired) {
       const dt = now - lastTouchTs;
-      if (dt > 0.5 && dt < 60) {
+      if (dt > 0.5 && dt < 90) {
         const instVy = (y - lastTouchY) / dt;
-        dragVy = dragVy * 0.45 + instVy * 0.55;
+        dragVy = Math.abs(dragVy) < 0.001 ? instVy : (dragVy * 0.4 + instVy * 0.6);
       }
       lastTouchY = y;
       lastTouchTs = now;
@@ -1327,8 +1770,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
     }
     if (comp && touchPanned && !longPressFired) {
-      // Continuous vsync-locked GPU drag loop (never drops a frame to touchmove/rAF beat!)
-      startLockedDragLoop();
+      comp.phase = "drag";
+      ensureScrollLoop();
     } else {
       pendingTouch = { x, y };
       scheduleRedraw();
@@ -1337,7 +1780,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   canvas.addEventListener("touchend", (ev) => {
     cancelLongPress();
-    stopDragLoop();
     const t = ev.changedTouches[0];
     if (!t) return;
     const [x, y] = localXY(t.clientX, t.clientY);
@@ -1354,6 +1796,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
     const now = performance.now();
     if (longPressFired) {
+      stopScrollLoop();
       comp = null;
       longPressFired = false;
       api.carafe_touch_end(x, y);
@@ -1363,6 +1806,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
     // Detect clean double-tap for word selection in selectable text & text inputs
     if (!touchPanned && now - lastTapTs < 300 && Math.hypot(x - lastTapX, y - lastTapY) < 26) {
+      stopScrollLoop();
       comp = null;
       lastTapTs = 0;
       api.carafe_touch_end(x, y);
@@ -1373,6 +1817,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       return;
     }
     if (!touchPanned) {
+      stopScrollLoop();
       comp = null;
       lastTapTs = now;
       lastTapX = x;
@@ -1389,7 +1834,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       api.carafe_touch_end(x, y);
     }
 
-    // Compute release velocity from recent trajectory
+    // Compute release velocity from recent trajectory (blended with instantaneous dragVy for continuity)
     let vx = 0, vy = 0;
     if (wasScroll && touchPanned && touchSamples.length >= 2) {
       const last = touchSamples[touchSamples.length - 1];
@@ -1397,11 +1842,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         let first = touchSamples[0];
         for (let i = touchSamples.length - 2; i >= 0; i--) {
           first = touchSamples[i];
-          if (last.t - first.t >= 22) break;
+          if (last.t - first.t >= 20) break;
         }
         const span = Math.max(8, last.t - first.t);
         vx = (last.x - first.x) / span; // px/ms
-        vy = (last.y - first.y) / span; // px/ms
+        const trajVy = (last.y - first.y) / span; // px/ms
+        vy = (dragVy * trajVy > 0) ? (trajVy * 0.65 + dragVy * 0.35) : trajVy;
         const speed = Math.hypot(vx, vy);
         const maxSpeed = 5.0;
         if (speed > maxSpeed) {
@@ -1413,81 +1859,36 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
 
     const isOverscrolled = comp !== null && (comp.curScrollY < -0.2 || comp.curScrollY > comp.maxScrollY + 0.2);
-    if (wasScroll && (isOverscrolled || Math.hypot(vx, vy) > 0.10)) {
+    if (wasScroll && comp && (isOverscrolled || Math.abs(vy) > 0.10)) {
+      // Seamless zero-drop handoff inside the ALREADY-RUNNING scrollRaf loop!
+      comp.phase = "inertia";
+      comp.velY = -vy;
+      ensureScrollLoop();
+    } else if (wasScroll && !comp && Math.hypot(vx, vy) > 0.10) {
       const anchorX = touchStartX;
       const anchorY = touchStartY;
-      // Scroll velocity in scrollY direction (positive = scrolling down toward maxScrollY)
-      let velY = -vy; // px/ms
       let prevTs = 0;
       const stepInertia = (ts) => {
         const dt = prevTs === 0 ? 16.67 : Math.min(32, Math.max(4, ts - prevTs));
         prevTs = ts;
-
-        if (comp) {
-          const yCur = comp.curScrollY;
-          const overTop = yCur < 0;
-          const overBot = yCur > comp.maxScrollY;
-          if (overTop || overBot) {
-            // Critically-damped iOS spring return to nearest boundary (0 or maxScrollY)
-            const target = overTop ? 0 : comp.maxScrollY;
-            const dtSec = dt * 0.001;
-            const disp = yCur - target;
-            const velPxSec = velY * 1000.0;
-            const acc = -240.0 * disp - 31.0 * velPxSec;
-            const nextVelSec = velPxSec + acc * dtSec;
-            const nextY = yCur + nextVelSec * dtSec;
-            velY = nextVelSec * 0.001;
-            if ((overTop && nextY >= 0) || (overBot && nextY <= comp.maxScrollY)
-              || (Math.abs(nextY - target) < 0.35 && Math.abs(velY) < 0.02)) {
-              comp.curScrollY = target;
-              momentumRaf = 0;
-              flushCompScroll(true);
-              return;
-            }
-            applyCompScrollY(nextY);
-            momentumRaf = requestAnimationFrame(stepInertia);
-            return;
-          }
-
-          // Standard iOS UIScrollView exponential deceleration (`0.998^dt`)
-          const decay = Math.pow(0.998, dt);
-          velY *= decay;
-          if (Math.abs(velY) < 0.025) {
-            momentumRaf = 0;
-            flushCompScroll(true);
-            return;
-          }
-          let nextY = yCur + velY * dt;
-          // Carry mild residual momentum into soft rubber-band bounce at boundary
-          if (nextY < 0) {
-            nextY = rubberBand(nextY, comp.clipH);
-            velY *= 0.35;
-          } else if (nextY > comp.maxScrollY) {
-            nextY = comp.maxScrollY + rubberBand(nextY - comp.maxScrollY, comp.clipH);
-            velY *= 0.35;
-          }
-          applyCompScrollY(nextY);
-          momentumRaf = requestAnimationFrame(stepInertia);
-        } else {
-          const decay = Math.pow(0.998, dt);
-          vx *= decay;
-          vy *= decay;
-          if (Math.hypot(vx, vy) < 0.025) {
-            momentumRaf = 0;
-            return;
-          }
-          api.carafe_scroll_wheel(anchorX, anchorY, -vx * dt, -vy * dt);
-          const moved = redraw();
-          if (!moved) {
-            momentumRaf = 0;
-            return;
-          }
-          momentumRaf = requestAnimationFrame(stepInertia);
+        const decay = Math.pow(0.998, dt);
+        vx *= decay;
+        vy *= decay;
+        if (Math.hypot(vx, vy) < 0.025) {
+          momentumRaf = 0;
+          return;
         }
+        api.carafe_scroll_wheel(anchorX, anchorY, -vx * dt, -vy * dt);
+        const moved = redraw();
+        if (!moved) {
+          momentumRaf = 0;
+          return;
+        }
+        momentumRaf = requestAnimationFrame(stepInertia);
       };
       momentumRaf = requestAnimationFrame(stepInertia);
     } else if (comp) {
-      // Sync final drag position on next rAF (never draw WebGL outside rAF)
+      stopScrollLoop();
       requestAnimationFrame(() => flushCompScroll(true));
     } else {
       scheduleRedraw();
@@ -1605,6 +2006,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   const onViewportResize = () => {
     refreshMetrics();
+    if (ns.active && nsDiv) {
+      nsDiv.style.left = `${rectLeft + ns.clipX}px`;
+      nsDiv.style.top = `${rectTop + ns.clipY}px`;
+    }
     scheduleRedraw();
   };
   if (typeof ResizeObserver === "function") {

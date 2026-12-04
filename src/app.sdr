@@ -16,7 +16,7 @@ use carafe.hmr.{
 }
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection}
 use carafe.paint.{FrameBuffers, painterNew, painterFinish}
-use carafe.flex.{UiTree, treeNew, treeGet, treeClearChildren, layoutTree, paintTree, markPaintDirty}
+use carafe.flex.{UiTree, treeNew, treeGet, treeClearChildren, layoutTree, paintTree, markPaintDirty, hitTest, findScrollAncestor}
 use carafe.view.mountView
 use carafe.async.{
     AsyncHost, noopAsyncHost, installAsyncHost, disposeAsyncHost,
@@ -340,39 +340,96 @@ pub def runtimeTouchDoubleTap(rt: Runtime, x: Float, y: Float): Void = {
 /// Whether the active touch gesture is panning a scroll container (rather than dragging a handle/toolbar).
 pub def runtimeTouchIsScroll(rt: Runtime): Bool = @rt.tree.dragMode == 4
 
-/// Query active vertical scroll container geometry for zero-Wasm GPU compositor scrolling.
-/// Fields: 0=valid(1/0), 1=clipX, 2=clipY, 3=clipW, 4=clipH, 5=scrollY, 6=maxScrollY, 7=innerY, 8=innerH, 9=contentH, 10=overscanY.
+/// Query vertical scroll container geometry for GPU uniform scroll (fields 0..10)
+/// or primary unobstructed vertical scroll container for native mobile UIScrollView (fields 100..111).
+/// Fields (mod 100): 0=valid(1/0), 1=clipX, 2=clipY, 3=clipW, 4=clipH, 5=scrollY, 6=maxScrollY,
+///                   7=innerY, 8=innerH, 9=contentH, 10=overscanY, 11=nodeId.
 pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
     let t = rt.tree;
-    if (@t.dragMode != 4) 0.0
-    else {
-        let hasActiveOverlaySel = match treeGet(t, @t.focusedId) {
-            Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
-                editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.touchInputMode),
-            _ -> false,
+    let hasActiveOverlaySel = match treeGet(t, @t.focusedId) {
+        Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
+            editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.touchInputMode),
+        _ -> false,
+    };
+    if (hasActiveOverlaySel) 0.0
+    else if (field >= 100) {
+        let f = field - 100;
+        let hasOverlay = match treeGet(t, t.overlayRootId) {
+            Some(ov) -> vecLen(@ov.children) > 0,
+            None -> false,
         };
-        if (hasActiveOverlaySel) 0.0
-        else match treeGet(t, @t.dragNodeId) {
-            Some(n) if (@n.alive && @n.visible && @n.scrollable && !(@n.scrollXEnabled)) -> {
-                let r = @n.layoutRect;
-                let inner = @n.innerRect;
-                let maxY = maxFloat(0.0, @n.contentH - inner.h);
-                if (maxY <= 0.0) 0.0
-                else if (field == 0) 1.0
-                else if (field == 1) r.x
-                else if (field == 2) r.y
-                else if (field == 3) r.w
-                else if (field == 4) r.h
-                else if (field == 5) @n.scrollY
-                else if (field == 6) maxY
-                else if (field == 7) inner.y
-                else if (field == 8) inner.h
-                else if (field == 9) @n.contentH
-                else if (field == 10) minFloat(1200.0, r.h * 1.5)
-                else 0.0
-            },
-            _ -> 0.0,
+        if (hasOverlay) 0.0
+        else {
+            let bestId = cell (-1);
+            let bestArea = cell 0.0;
+            let nCount = vecLen(t.nodes);
+            let i = cell 0;
+            while (@i < nCount) {
+                match vecGet(t.nodes, @i) {
+                    Some(n) if (@n.alive && @n.visible && @n.scrollable && !(@n.scrollXEnabled)) -> {
+                        let r = @n.layoutRect;
+                        let inner = @n.innerRect;
+                        let maxY = maxFloat(0.0, @n.contentH - inner.h);
+                        let area = r.w * r.h;
+                        if (maxY > 1.0 && r.w > 100.0 && r.h > 100.0 && area > @bestArea) {
+                            let cx = r.x + r.w * 0.5;
+                            let hit1 = hitTest(t, cx, r.y + r.h * 0.35);
+                            let hit2 = hitTest(t, cx, r.y + r.h * 0.65);
+                            if (findScrollAncestor(t, hit1) == n.id && findScrollAncestor(t, hit2) == n.id) {
+                                bestId <- n.id;
+                                bestArea <- area
+                            }
+                        }
+                    },
+                    _ -> (),
+                };
+                i <- @i + 1
+            };
+            if (@bestId < 0) 0.0
+            else match treeGet(t, @bestId) {
+                Some(n) -> {
+                    let r = @n.layoutRect;
+                    let inner = @n.innerRect;
+                    let maxY = maxFloat(0.0, @n.contentH - inner.h);
+                    if (f == 0) 1.0
+                    else if (f == 1) r.x
+                    else if (f == 2) r.y
+                    else if (f == 3) r.w
+                    else if (f == 4) r.h
+                    else if (f == 5) @n.scrollY
+                    else if (f == 6) maxY
+                    else if (f == 7) inner.y
+                    else if (f == 8) inner.h
+                    else if (f == 9) @n.contentH
+                    else if (f == 10) minFloat(1400.0, r.h * 2.0)
+                    else if (f == 11) intToFloat(n.id)
+                    else 0.0
+                },
+                None -> 0.0,
+            }
         }
+    } else if (@t.dragMode != 4) 0.0
+    else match treeGet(t, @t.dragNodeId) {
+        Some(n) if (@n.alive && @n.visible && @n.scrollable && !(@n.scrollXEnabled)) -> {
+            let r = @n.layoutRect;
+            let inner = @n.innerRect;
+            let maxY = maxFloat(0.0, @n.contentH - inner.h);
+            if (maxY <= 0.0) 0.0
+            else if (field == 0) 1.0
+            else if (field == 1) r.x
+            else if (field == 2) r.y
+            else if (field == 3) r.w
+            else if (field == 4) r.h
+            else if (field == 5) @n.scrollY
+            else if (field == 6) maxY
+            else if (field == 7) inner.y
+            else if (field == 8) inner.h
+            else if (field == 9) @n.contentH
+            else if (field == 10) minFloat(1400.0, r.h * 2.0)
+            else if (field == 11) intToFloat(n.id)
+            else 0.0
+        },
+        _ -> 0.0,
     }
 }
 
