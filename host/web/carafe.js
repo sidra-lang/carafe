@@ -523,6 +523,110 @@ class CarafeWebGLRenderer {
   }
 }
 
+export function openSseStream(url, handlers, fetchImpl) {
+  const doFetch = fetchImpl || globalThis.fetch;
+  const ctrl = new AbortController();
+  let closed = false;
+
+  const emitEvent = (evType, payload) => {
+    if (!closed && handlers && typeof handlers.onEvent === "function") {
+      handlers.onEvent(evType || "message", payload);
+    }
+  };
+  const emitError = (msg) => {
+    if (!closed && handlers && typeof handlers.onError === "function") {
+      handlers.onError(msg);
+    }
+  };
+
+  (async () => {
+    try {
+      const res = await doFetch(url, {
+        method: "GET",
+        headers: { Accept: "text/event-stream" },
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      if (closed) return;
+      if (!res.ok) {
+        emitError(`HTTP ${res.status}`);
+        return;
+      }
+      if (!res.body || typeof res.body.getReader !== "function") {
+        emitError("sse stream unavailable");
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let curEvent = "message";
+      let curData = [];
+
+      const flushEvent = () => {
+        if (curData.length > 0) {
+          const ev = curEvent || "message";
+          const payload = curData.join("\n");
+          curEvent = "message";
+          curData = [];
+          emitEvent(ev, payload);
+        } else {
+          curEvent = "message";
+        }
+      };
+
+      const processLine = (rawLine) => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.length === 0) {
+          flushEvent();
+          return;
+        }
+        if (line.startsWith(":")) return;
+        const colon = line.indexOf(":");
+        const field = colon === -1 ? line : line.slice(0, colon);
+        let value = colon === -1 ? "" : line.slice(colon + 1);
+        if (value.startsWith(" ")) value = value.slice(1);
+        if (field === "event") {
+          curEvent = value.trim() || "message";
+        } else if (field === "data") {
+          curData.push(value);
+        }
+      };
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          processLine(line);
+          if (closed) break;
+        }
+      }
+      if (!closed) {
+        buf += decoder.decode();
+        if (buf.length > 0) processLine(buf);
+        flushEvent();
+        emitError("sse closed");
+      }
+    } catch (err) {
+      if (!closed && (!err || err.name !== "AbortError")) {
+        emitError(String(err || "sse error"));
+      }
+    }
+  })();
+
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      try { ctrl.abort(); } catch (_) {}
+    },
+  };
+}
+
 export async function mountCarafe(canvas, glueUrl) {
   let api = null;
   let rafScheduled = false;
@@ -593,7 +697,7 @@ export async function mountCarafe(canvas, glueUrl) {
     carafe_host_http_send: (reqId, method, url, headersJson, body) => {
       let headers = {};
       try { if (headersJson) headers = JSON.parse(headersJson); } catch (_) {}
-      const init = { method: method || "GET", headers };
+      const init = { method: method || "GET", headers, cache: "no-store" };
       if (body && method !== "GET" && method !== "HEAD") init.body = body;
       fetch(url, init)
         .then(async (res) => {
@@ -607,21 +711,24 @@ export async function mountCarafe(canvas, glueUrl) {
         });
     },
     carafe_host_sse_open: (subId, url) => {
-      if (typeof EventSource === "undefined") return;
-      const es = new EventSource(url);
-      es.onmessage = (ev) => {
-        api.carafe_on_sse_event(subId, ev.type || "message", ev.data || "");
-        scheduleRedraw();
-      };
-      es.onerror = () => {
-        api.carafe_on_sse_error(subId, "sse error");
-        scheduleRedraw();
-      };
-      sseMap.set(subId, es);
+      const prev = sseMap.get(subId);
+      if (prev) prev.close();
+      const stream = openSseStream(url, {
+        onEvent: (evType, payload) => {
+          api.carafe_on_sse_event(subId, evType, payload);
+          scheduleRedraw();
+        },
+        onError: (errMsg) => {
+          sseMap.delete(subId);
+          api.carafe_on_sse_error(subId, errMsg);
+          scheduleRedraw();
+        },
+      });
+      sseMap.set(subId, stream);
     },
     carafe_host_sse_close: (subId) => {
-      const es = sseMap.get(subId);
-      if (es) { es.close(); sseMap.delete(subId); }
+      const stream = sseMap.get(subId);
+      if (stream) { stream.close(); sseMap.delete(subId); }
     },
     carafe_host_timer_start: (timerId, delayMs, repeat) => {
       const ms = Math.max(1, delayMs | 0);

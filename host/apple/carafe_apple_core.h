@@ -201,6 +201,7 @@ void carafe_host_request_redraw(void) {
     NSMutableString *_buf;
     NSString *_curEvent;
     NSMutableString *_curData;
+    BOOL _closed;
 }
 - (instancetype)initWithSubId:(int32_t)subId url:(NSString *)urlStr;
 - (void)close;
@@ -227,6 +228,7 @@ void carafe_host_request_redraw(void) {
 }
 
 - (void)close {
+    _closed = YES;
     [_task cancel];
     [_session invalidateAndCancel];
     _task = nil;
@@ -266,10 +268,11 @@ void carafe_host_request_redraw(void) {
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     (void)session; (void)task;
-    if (error && error.code != NSURLErrorCancelled) {
-        carafe_on_sse_error(_subId, gs_dup_cstr(error.localizedDescription.UTF8String), NULL);
-        carafe_platform_schedule_redraw();
-    }
+    if (_closed) return;
+    if (error && error.code == NSURLErrorCancelled) return;
+    NSString *msg = error ? error.localizedDescription : @"sse closed";
+    carafe_on_sse_error(_subId, gs_dup_cstr(msg.UTF8String), NULL);
+    carafe_platform_schedule_redraw();
 }
 @end
 
