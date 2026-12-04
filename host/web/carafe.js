@@ -13,6 +13,12 @@ const FONT_FAMILIES = {
   1: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
 };
 
+const SPECIAL_KEYS = new Set([
+  "Tab", "Backspace", "Delete", "Enter", "Escape",
+  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End",
+]);
+const CMD_KEYS = new Set(["a", "A", "c", "C", "x", "X", "v", "V", "z", "Z"]);
+
 // Unified Uber Shader: renders quads, lines, dual-page glyph atlas runs, and OP_IMAGE
 // in exact painter's order without switching WebGL2 programs or reallocating VBOs.
 // a_extra.x = radius, a_extra.y = mode (0 = quad/SDF, 1 = atlas0, 2 = atlas1, 3 = image)
@@ -32,14 +38,14 @@ layout(location = 5) in vec4 a_clip;
 
 out vec2 v_localPos;
 out vec2 v_screenPos;
-out vec2 v_size;
-out vec4 v_fill;
-out vec4 v_borderColor;
-out vec4 v_borders;
-out float v_radius;
-out float v_mode;
+flat out vec2 v_size;
+flat out vec4 v_fill;
+flat out vec4 v_borderColor;
+flat out vec4 v_borders;
+flat out float v_radius;
+flat out float v_mode;
 out vec2 v_uv;
-out vec4 v_clip;
+flat out vec4 v_clip;
 
 void main() {
   int vid = gl_VertexID;
@@ -73,6 +79,23 @@ void main() {
     }
   }
   float pad = (mode < 0.5 && (a_extra.x > 0.001 || a_borderColor.a > 0.001)) ? 1.0 : 0.0;
+  // Cull 100%-clipped offscreen instances in the vertex stage (zero fragment work for overscan quads)
+  if (c.z <= 0.0 || c.w <= 0.0
+      || b.x + b.z + pad < c.x || b.x - pad > c.x + c.z
+      || b.y + b.w + pad < c.y || b.y - pad > c.y + c.w) {
+    gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+    v_localPos = vec2(0.0);
+    v_screenPos = vec2(-1.0);
+    v_size = vec2(0.0);
+    v_fill = vec4(0.0);
+    v_borderColor = vec4(0.0);
+    v_borders = vec4(0.0);
+    v_radius = 0.0;
+    v_mode = 0.0;
+    v_uv = vec2(0.0);
+    v_clip = vec4(0.0);
+    return;
+  }
   vec2 p = (b.xy - pad) + corner * (b.zw + pad * 2.0);
   vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
@@ -99,14 +122,14 @@ uniform float u_dpr;
 
 in vec2 v_localPos;
 in vec2 v_screenPos;
-in vec2 v_size;
-in vec4 v_fill;
-in vec4 v_borderColor;
-in vec4 v_borders;
-in float v_radius;
-in float v_mode;
+flat in vec2 v_size;
+flat in vec4 v_fill;
+flat in vec4 v_borderColor;
+flat in vec4 v_borders;
+flat in float v_radius;
+flat in float v_mode;
 in vec2 v_uv;
-in vec4 v_clip;
+flat in vec4 v_clip;
 
 out vec4 fragColor;
 
@@ -207,7 +230,7 @@ class CarafeWebGLRenderer {
       depth: false,
       stencil: false,
       preserveDrawingBuffer: preserve,
-      powerPreference: "high-performance",
+      powerPreference: (opts && opts.powerPreference) || "low-power",
     });
     if (!gl) throw new Error("carafe: WebGL2 not available");
     this.gl = gl;
@@ -256,10 +279,10 @@ class CarafeWebGLRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
 
-    // Dual-page 4096x4096 RGBA8 Glyph Atlas (4x capacity prevents 3x DPR iPhone page thrashing)
+    // Dual-page 4096x4096 RGBA8 Glyph Atlas: allocate page 0 upfront and page 1 lazily on overflow (saves 64 MiB VRAM at startup)
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
     this.atlasSize = Math.min(4096, maxTex);
-    this.pages = [this.makeAtlasPage(), this.makeAtlasPage()];
+    this.pages = [this.makeAtlasPage(), null];
     this.activePage = 0;
 
     this.scratchCanvas = document.createElement("canvas");
@@ -305,7 +328,7 @@ class CarafeWebGLRenderer {
 
   resetAllPages(dpr) {
     for (const p of this.pages) {
-      p.shelfX = 2; p.shelfY = 2; p.shelfH = 0;
+      if (p) { p.shelfX = 2; p.shelfY = 2; p.shelfH = 0; }
     }
     this.activePage = 0;
     this.cachedDpr = dpr;
@@ -314,6 +337,10 @@ class CarafeWebGLRenderer {
 
   rotatePage() {
     const nextIdx = (this.activePage + 1) % this.pages.length;
+    if (!this.pages[nextIdx]) {
+      this.gl.activeTexture(this.gl.TEXTURE0 + nextIdx);
+      this.pages[nextIdx] = this.makeAtlasPage();
+    }
     const p = this.pages[nextIdx];
     p.shelfX = 2; p.shelfY = 2; p.shelfH = 0;
     for (const [k, v] of this.textCache.entries()) {
@@ -431,10 +458,8 @@ class CarafeWebGLRenderer {
     const gl = this.gl;
     const pxW = Math.max(1, Math.round(w * dpr));
     const pxH = Math.max(1, Math.round(h * dpr));
-    if (this.canvas.width !== pxW || this.canvas.height !== pxH) {
-      this.canvas.width = pxW;
-      this.canvas.height = pxH;
-    }
+    if (this.canvas.width !== pxW) this.canvas.width = pxW;
+    if (this.canvas.height !== pxH) this.canvas.height = pxH;
     gl.viewport(0, 0, pxW, pxH);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -451,7 +476,7 @@ class CarafeWebGLRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[1].tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.pages[1] ? this.pages[1].tex : this.dummyTex);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
     gl.bindVertexArray(this.vao);
@@ -599,7 +624,7 @@ class CarafeWebGLRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[1].tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.pages[1] ? this.pages[1].tex : this.dummyTex);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
     gl.bindVertexArray(this.vao);
@@ -1001,10 +1026,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       renderer.gl.flush();
       const srcH = Math.max(1, Math.min(canvas.height - srcY, Math.round(sliceH * dpr)));
       const slot = nsTiles[used++];
-      if (slot.el.width !== srcW || slot.el.height !== srcH) {
-        slot.el.width = srcW;
-        slot.el.height = srcH;
-      }
+      if (slot.el.width !== srcW) slot.el.width = srcW;
+      if (slot.el.height !== srcH) slot.el.height = srcH;
       slot.el.style.width = `${srcW / dpr}px`;
       slot.el.style.height = `${srcH / dpr}px`;
       slot.el.style.transform = `translate3d(0, ${tileY}px, 0)`;
@@ -1040,7 +1063,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       hideNativeScroller();
       return;
     }
-    const valid = api.carafe_scroll_info(100) > 0.5 && renderer.canCompScroll();
+    const valid = renderer.canCompScroll() && api.carafe_scroll_info(100) > 0.5;
     if (!valid) {
       hideNativeScroller();
       return;
@@ -1494,13 +1517,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   const localXY = (clientX, clientY) => [clientX - rectLeft, clientY - rectTop];
 
-  // Desktop pointer handlers (coalesced via rAF)
+  // Desktop pointer handlers (dirty-driven: clean hover moves wake zero rAFs)
   canvas.addEventListener("pointermove", (ev) => {
     if (ev.pointerType === "touch") return;
     const [x, y] = localXY(ev.clientX, ev.clientY);
-    if (pointerDown) api.carafe_pointer_drag(x, y);
-    else api.carafe_pointer_move(x, y);
-    scheduleRedraw();
+    if (pointerDown) {
+      api.carafe_pointer_drag(x, y);
+      scheduleRedraw();
+    } else {
+      api.carafe_pointer_move(x, y);
+    }
   });
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.pointerType === "touch") return;
@@ -1601,7 +1627,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         } else if (rawScrollY > comp.maxScrollY) {
           visualY = comp.maxScrollY + rubberBand(rawScrollY - comp.maxScrollY, comp.clipH);
         }
-        applyCompScrollY(visualY);
+        const drew = applyCompScrollY(visualY);
+        if (!drew && predOffset === 0 && lastTouchTs === lastUsedTouchTs) {
+          // Finger held stationary: stop rAF until next touchmove or touchend inertia
+          scrollRaf = 0;
+          return;
+        }
         scrollRaf = requestAnimationFrame(stepScroll);
         return;
       }
@@ -1682,7 +1713,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     api.carafe_touch_start(x, y);
 
     // Arm zero-upload GPU vertex-shader scroll fast-path when touching a vertical scroll container
-    if (typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5 && renderer.canCompScroll()) {
+    if (renderer.canCompScroll() && typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5) {
       const clipX = api.carafe_scroll_info(1);
       const clipY = api.carafe_scroll_info(2);
       const clipW = api.carafe_scroll_info(3);
@@ -1994,10 +2025,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   window.addEventListener("keydown", (ev) => {
     if (composing) return;
-    const special = ["Tab", "Backspace", "Delete", "Enter", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
     const cmd = ev.metaKey || ev.ctrlKey;
-    const cmdKey = cmd && ["a", "A", "c", "C", "x", "X", "v", "V", "z", "Z"].includes(ev.key);
-    if (special.includes(ev.key) || cmdKey) {
+    const cmdKey = cmd && CMD_KEYS.has(ev.key);
+    if (SPECIAL_KEYS.has(ev.key) || cmdKey) {
       if (!(cmd && (ev.key === "v" || ev.key === "V"))) ev.preventDefault();
       api.carafe_key_down(ev.key, ev.shiftKey, cmd);
       scheduleRedraw();

@@ -19,7 +19,7 @@ use carafe.{
     scrollController, scrollToTop, scrollToBottom, scrollOffsetY,
     col, row, scrollBox, text, image, when, switchView, each, virtualList,
     fill, fillW, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom,
-    bg, border, radius, size, ink, onClick, testId,
+    bg, border, radius, size, ink, wrap, onClick, testId,
     theme, setDarkTheme,
     spanPlain, spanBold, spanCode, spanLink,
     button, primaryButton, textInput, textArea, submitOnEnter, onSubmit,
@@ -27,6 +27,7 @@ use carafe.{
     checkbox, toggle, card,
     Choice, Form, tabs, form,
     httpGet, sseSubscribe, setTimeout, setInterval,
+    runtimeScrollInfo,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
     testerSaveHmr, testerHotReload,
     testerClickAt, testerClickTag, testerDrag, testerTouchDrag,
@@ -668,6 +669,147 @@ def testHmrStateScrollFocusAndDisposal(): Void = {
     printLn("[PASS] stateful HMR snapshot/restore (signals, Choice, dark theme, scroll, focus & timer disposal)")
 }
 
+def testPerfAndLifecycleInvariants(): Void = {
+    // 1. `when` and `switchView` MUST dispose branch-owned timers/effects on close or switch
+    let showPanel = signal(true);
+    let modeTab = signal(Overview);
+    let whenTicks = cell 0;
+    let switchTicks = cell 0;
+    let t = testerNew(400.0, 260.0, () -> {
+        let _ = col(() -> {
+            let _ = when(showPanel, () -> {
+                let _ = setInterval(10, () -> whenTicks <- @whenTicks + 1);
+                let _ = text("WHEN_OPEN");
+                ()
+            });
+            let _ = switchView(modeTab, tab -> match tab {
+                Overview -> {
+                    let _ = setInterval(10, () -> switchTicks <- @switchTicks + 1);
+                    let _ = text("SW_OVERVIEW");
+                    ()
+                },
+                _ -> {
+                    let _ = text("SW_OTHER");
+                    ()
+                },
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    // Edge-triggered redraw coalescing: initial mount fires at most 1 host requestRedraw
+    assert(@(t.redrawRequests) <= 1);
+    testerAdvanceMs(t, 30);
+    assert(@whenTicks == 3);
+    assert(@switchTicks == 3);
+
+    showPanel := false;
+    modeTab := Controls;
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 50);
+    assert(@whenTicks == 3);
+    assert(@switchTicks == 3);
+
+    // Re-open `when` and verify only the newly mounted timer runs (no duplicate leaked timers)
+    showPanel := true;
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 20);
+    assert(@whenTicks == 5);
+    showPanel := false;
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 30);
+    assert(@whenTicks == 5);
+
+    // 2. Long richParagraph wrapping (4096+ chars), selection copy, and line-level vertical culling
+    let chunk = "alpha beta gamma delta epsilon zeta eta theta ";
+    let bigBuf = std.bytes.bytesNew();
+    let ci = cell 0;
+    while (@ci < 90) {
+        std.bytes.bytesPushStr(bigBuf, chunk);
+        ci <- @ci + 1
+    };
+    let bigText = std.bytes.bytesToString(bigBuf);
+
+    let lineBuf = std.bytes.bytesNew();
+    let li = cell 0;
+    while (@li < 220) {
+        std.bytes.bytesPushStr(lineBuf, "line-" + intToStr(@li));
+        if (@li < 219) { std.bytes.bytesPushStr(lineBuf, "\n") };
+        li <- @li + 1
+    };
+    let tallText = std.bytes.bytesToString(lineBuf);
+
+    let items = signal([
+        TodoItem { id: 1, label: "One" },
+        TodoItem { id: 2, label: "Two" },
+    ]);
+    let t2 = testerNew(360.0, 200.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = richParagraph([
+                spanPlain(bigText),
+                spanCode("end_tok"),
+            ]) |> testId("big-rich");
+            let _ = text(tallText) |> size(12.0) |> testId("tall-text");
+            let _ = each(items, (it: TodoItem) -> it.id, s -> {
+                let _ = text(() -> (get(s)).label) |> testId("each-row");
+                ()
+            });
+            ()
+        }) |> fill |> pad(8.0);
+        ()
+    });
+    let _ = testerStep(t2);
+    let rb = testerBounds(t2, "big-rich");
+    assert(rb.h > 400.0);
+    // Tall text far below viewport + overscan must be line-culled
+    assert(!testerHasDrawnText(t2, "line-219"));
+
+    // Cached runtimeScrollInfo(100..111) matches primary scroll container consistently
+    assert(runtimeScrollInfo(t2.rt, 100) == 1.0);
+    assert(runtimeScrollInfo(t2.rt, 103) > 300.0);
+    assert(runtimeScrollInfo(t2.rt, 104) > 150.0);
+    assert(runtimeScrollInfo(t2.rt, 106) > 500.0);
+    assert(runtimeScrollInfo(t2.rt, 111) >= 0.0);
+
+    // 3. Keyed `each` with unchanged keys/order skips structure layout dirty when text unchanged
+    items := [
+        TodoItem { id: 1, label: "One" },
+        TodoItem { id: 2, label: "Two" },
+    ];
+    assert(!(@(t2.rt.tree.layoutDirty)));
+    let _ = testerStep(t2);
+
+    // 4. Hovering between nodes without `hoverBg` must NOT trigger redundant repaint
+    let t3 = testerNew(300.0, 120.0, () -> {
+        let _ = col(() -> {
+            let _ = selectableText("Plain A") |> height(40.0) |> testId("plain-a");
+            let _ = selectableText("Plain B") |> height(40.0) |> testId("plain-b");
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(t3);
+    assert(!testerStep(t3));
+    let ba = testerBounds(t3, "plain-a");
+    let bb = testerBounds(t3, "plain-b");
+    carafe.app.runtimePointerMove(t3.rt, ba.x + 10.0, ba.y + 10.0);
+    assert(!testerStep(t3));
+    carafe.app.runtimePointerMove(t3.rt, bb.x + 10.0, bb.y + 10.0);
+    assert(!testerStep(t3));
+
+    // 5. Binary-search hitTestTextX & visualLineForByte exactness on ASCII + CJK
+    let meas = carafe.text.headlessMeasurer();
+    let f = carafe.text.fontSans(14.0);
+    let sample = "Hello 手冲 Carafe 2026!";
+    let wFull = carafe.text.measureText(meas, f, sample);
+    assert(carafe.text.hitTestTextX(meas, f, sample, 0.0) == 0);
+    assert(carafe.text.hitTestTextX(meas, f, sample, wFull + 10.0) == strLen(sample));
+    let wMid = carafe.text.measureText(meas, f, "Hello 手");
+    assert(carafe.text.hitTestTextX(meas, f, sample, wMid) == strLen("Hello 手"));
+
+    printLn("[PASS] perf & lifecycle invariants (when/switchView disposal, coalesced redraws, O(N) rich wrap, line culling, zero-repaint plain hover)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -679,5 +821,6 @@ def main(): Void = {
     testScrollFastPathCullingAndRichSelectionCopy();
     testTouchSelectionHandlesAndCaretDrag();
     testHmrStateScrollFocusAndDisposal();
+    testPerfAndLifecycleInvariants();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

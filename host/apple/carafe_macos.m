@@ -12,6 +12,7 @@
     CarafeMetalRenderer *_renderer;
     NSString *_markedText;
     BOOL _handlingKey;
+    CGFloat _lastDpr;
 }
 - (void)redrawIfDirty:(BOOL)force;
 @end
@@ -19,11 +20,15 @@
 static CarafeMetalView *g_active_view = nil;
 static NSRect           g_ime_rect = { {0, 0}, {0, 0} };
 static BOOL             g_ime_active = NO;
+static atomic_bool      g_redraw_pending = ATOMIC_VAR_INIT(false);
 
 static void carafe_platform_schedule_redraw(void) {
     if (!g_active_view) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_redraw_pending, &expected, true)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [g_active_view redrawIfDirty:NO];
+        atomic_store(&g_redraw_pending, false);
+        if (g_active_view) [g_active_view redrawIfDirty:NO];
     });
 }
 
@@ -158,11 +163,19 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     if (sz.width <= 0 || sz.height <= 0) return;
     CGFloat dpr = self.window ? self.window.backingScaleFactor : 2.0;
     if (dpr < 1.0) dpr = 1.0;
-    _metalLayer.contentsScale = dpr;
-    _metalLayer.drawableSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
+    BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
 
     uint8_t changed = carafe_step_frame(sz.width, sz.height, NULL);
-    if (!changed && !force) return;
+    if (!changed && !force && !dprChanged) return;
+
+    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
+    if (fabs(_metalLayer.contentsScale - dpr) > 0.01) {
+        _metalLayer.contentsScale = dpr;
+    }
+    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantSize)) {
+        _metalLayer.drawableSize = wantSize;
+    }
+    _lastDpr = dpr;
 
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
     if (!drawable) return;
