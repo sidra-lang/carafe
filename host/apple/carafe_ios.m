@@ -106,8 +106,7 @@ void carafe_host_open_url(const char *url) {
 
     id<CAMetalDrawable> drawable = [ml nextDrawable];
     if (!drawable) return;
-    [_renderer renderIntoTexture:drawable.texture logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
-    [drawable present];
+    [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -125,7 +124,7 @@ void carafe_host_open_url(const char *url) {
     if (!t) return;
     CGPoint p = [t locationInView:self];
     carafe_touch_move((double)p.x, (double)p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {

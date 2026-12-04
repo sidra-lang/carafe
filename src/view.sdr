@@ -15,18 +15,18 @@ use carafe.geom.{
     Align, AlignStart, AlignMid, AlignEnd, AlignStretch,
     Justify, JustifyStart, JustifyMid, JustifyEnd, JustifyBetween,
     CursorKind, CursorDefault, CursorPointer, CursorText,
-    edgesAll, edgesXY, edgesTRBL, maxFloat, clampFloat, clampInt
+    edgesAll, edgesXY, edgesTRBL, maxFloat, clampFloat, absFloat, clampInt
 }
 use carafe.color.Color
 use carafe.signal.{
-    Signal, signal, get, set, peek, effect, Live, bindLive,
+    Signal, signal, get, set, peek, effect, untracked, Live, bindLive,
     Owner, ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
 }
 use carafe.text.{FontSpec, FontSans, FontMono, TextSpan}
 use carafe.paint.{ImageFit, imageFitCode}
 use carafe.flex.{
-    UiTree, Node, treeGet, treeAddChild, treeDisposeNode, treeClearChildren, treeSetChildren,
-    markLayoutDirty, markPaintDirty
+    UiTree, Node, treeGet, treeGetGen, treeAddChild, treeDisposeNode, treeClearChildren, treeSetChildren,
+    markLayoutDirty, markNodeLayoutDirty, markPaintDirty
 }
 
 /// Handle to a retained node inside a `UiTree`.
@@ -39,17 +39,19 @@ pub data View {
 pub opaque data ScrollController {
     tree: Cell (Option UiTree),
     nodeId: Cell Int,
+    nodeGen: Cell Int,
 }
 
 /// Create an unbound `ScrollController`.
 pub def scrollController(): ScrollController = ScrollController {
     tree: cell None,
     nodeId: cell (-1),
+    nodeGen: cell 0,
 }
 
 /// Scroll to explicit vertical offset `y`.
 pub def scrollToY(sc: ScrollController, y: Float): Void = match @sc.tree {
-    Some(t) -> match treeGet(t, @sc.nodeId) {
+    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
         Some(n) -> {
             let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
             let cy = clampFloat(0.0, maxY, y);
@@ -58,7 +60,7 @@ pub def scrollToY(sc: ScrollController, y: Float): Void = match @sc.tree {
                 n.pinnedBottom <- (maxY - cy) <= 12.0
             };
             match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, cy), None -> () };
-            markLayoutDirty(t)
+            markNodeLayoutDirty(t, n.id)
         },
         None -> (),
     },
@@ -70,13 +72,13 @@ pub def scrollToTop(sc: ScrollController): Void = scrollToY(sc, 0.0)
 
 /// Scroll cleanly to the bottom of the bound `scrollBox` (and re-pin `stickToBottom`).
 pub def scrollToBottom(sc: ScrollController): Void = match @sc.tree {
-    Some(t) -> match treeGet(t, @sc.nodeId) {
+    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
         Some(n) -> {
             n.pinnedBottom <- true;
             let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
             n.scrollY <- maxY;
             match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, maxY), None -> () };
-            markLayoutDirty(t)
+            markNodeLayoutDirty(t, n.id)
         },
         None -> (),
     },
@@ -85,7 +87,7 @@ pub def scrollToBottom(sc: ScrollController): Void = match @sc.tree {
 
 /// Current vertical scroll offset of `sc`.
 pub def scrollOffsetY(sc: ScrollController): Float = match @sc.tree {
-    Some(t) -> match treeGet(t, @sc.nodeId) {
+    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
         Some(n) -> @n.scrollY,
         None -> 0.0,
     },
@@ -236,7 +238,8 @@ pub def (Live s a, Show a) => text(src: s): View = {
             if (@n.text != sVal) {
                 n.text <- sVal;
                 n.wrapCacheValid <- false;
-                markLayoutDirty(v.tree)
+                n.intrinsicValid <- false;
+                markNodeLayoutDirty(v.tree, v.id)
             }
         }))
     });
@@ -251,7 +254,7 @@ pub def (Live s (List TextSpan)) => richText(src: s): View = {
         withOwner(n.owner, () -> bindLive(src, spans -> {
             n.richSpans <- spans;
             n.richCacheValid <- false;
-            markLayoutDirty(v.tree)
+            markNodeLayoutDirty(v.tree, v.id)
         }))
     });
     v
@@ -305,9 +308,9 @@ pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
                         if (flag) {
                             let subOwn = ownerNew();
                             branchOwn <- Some(subOwn);
-                            withBuildScope(slot.tree, slot.id, subOwn, render)
+                            untracked(() -> withBuildScope(slot.tree, slot.id, subOwn, render))
                         };
-                        markLayoutDirty(slot.tree)
+                        markNodeLayoutDirty(slot.tree, slot.id)
                     }
                 })
             })
@@ -346,8 +349,8 @@ pub def (Live s a, Eq a) => switchView(src: s, render: a -> Void): View = {
                         disposeBranch();
                         let subOwn = ownerNew();
                         branchOwn <- Some(subOwn);
-                        withBuildScope(slot.tree, slot.id, subOwn, () -> render(val));
-                        markLayoutDirty(slot.tree)
+                        untracked(() -> withBuildScope(slot.tree, slot.id, subOwn, () -> render(val)));
+                        markNodeLayoutDirty(slot.tree, slot.id)
                     }
                 })
             })
@@ -400,7 +403,7 @@ pub def (Live s (List a), Eq k, Hash k) => each(
                                 },
                                 None -> {
                                     structureChanged <- true;
-                                    let itemOwn = ownerChild();
+                                    let itemOwn = ownerNew();
                                     let nid = treeAddChild(slot.tree, slot.id, itemOwn);
                                     match treeGet(slot.tree, nid) {
                                         Some(itemNode) -> {
@@ -410,7 +413,7 @@ pub def (Live s (List a), Eq k, Hash k) => each(
                                         None -> (),
                                     };
                                     let itemSig = signal(item);
-                                    withBuildScope(slot.tree, nid, itemOwn, () -> renderItem(itemSig));
+                                    untracked(() -> withBuildScope(slot.tree, nid, itemOwn, () -> renderItem(itemSig)));
                                     mapInsert(nextMap, k, (nid, itemSig));
                                     vecPush(nextOrder, nid)
                                 },
@@ -450,7 +453,8 @@ pub def (Live s (List a), Eq k, Hash k) => each(
 }
 
 /// O(visible) virtualized scrollable list for thousands of rows (`itemHeight` fixed per row).
-/// Only mounts `[firstVisible - overscan .. lastVisible + overscan]` retained nodes!
+/// Reuses overlapping mounted rows across scroll steps, remounts cleanly on data replacement,
+/// and adapts automatically to initial layout height and viewport resizes.
 pub def (Live s (Vec a)) => virtualList(
     items: s,
     itemHeight: Float,
@@ -458,30 +462,31 @@ pub def (Live s (Vec a)) => virtualList(
 ): View = {
     let rowH = maxFloat(8.0, itemHeight);
     let scrollYSig = signal(0.0);
+    let vpHSig = signal(400.0);
     let itemsSig: Signal (Vec a) = signal(vecNew());
+    let dataGen: Cell Int = cell 0;
     let scView = scrollBox(() -> {
-        let topPad = emptyBox() |> fillW;
+        let topPad: View = emptyBox() |> fillW;
         let windowSlot = allocNode();
-        let botPad = emptyBox() |> fillW;
-        let prevRange: Cell (Int, Int, Int) = cell (-1, -1, -1);
+        let botPad: View = emptyBox() |> fillW;
+        let prevRange: Cell (Int, Int, Int, Int) = cell (-1, -1, -1, -1);
+        let mountedRows: Cell (Map Int Int) = cell mapNew();
 
         match treeGet(windowSlot.tree, windowSlot.id) {
             Some(wn) -> {
                 wn.dir <- DirCol;
                 wn.align <- AlignStretch;
                 withOwner(wn.owner, () -> {
-                    bindLive(items, vec -> set(itemsSig, vec));
+                    bindLive(items, vec -> {
+                        dataGen <- @dataGen + 1;
+                        set(itemsSig, vec)
+                    });
                     effect(() -> {
                         let dataVec = get(itemsSig);
                         let sy = get(scrollYSig);
+                        let vpH = maxFloat(240.0, get(vpHSig));
+                        let curDataGen = @dataGen;
                         let total = vecLen(dataVec);
-                        let vpH = match treeGet(windowSlot.tree, windowSlot.id) {
-                            Some(wNode) -> match treeGet(windowSlot.tree, @wNode.parent) {
-                                Some(scNode) -> maxFloat(240.0, (@scNode.innerRect).h),
-                                None -> 400.0,
-                            },
-                            None -> 400.0,
-                        };
                         let overscan = 3;
                         let first = clampInt(0, if (total > 0) total - 1 else 0, floatToInt(sy / rowH) - overscan);
                         let visCount = floatToInt(vpH / rowH) + overscan * 2 + 2;
@@ -489,35 +494,80 @@ pub def (Live s (Vec a)) => virtualList(
 
                         let topH = intToFloat(first) * rowH;
                         let botH = intToFloat(if (total > lastExcl) total - lastExcl else 0) * rowH;
-                        let _ = withNode(topPad, (n: Node) -> n.height <- SizeFixed(topH));
-                        let _ = withNode(botPad, (n: Node) -> n.height <- SizeFixed(botH));
+                        let _ = withNode(topPad, (n: Node) -> {
+                            let nextH = SizeFixed(topH);
+                            if (@n.height != nextH) {
+                                n.height <- nextH;
+                                markNodeLayoutDirty(topPad.tree, topPad.id)
+                            }
+                        });
+                        let _ = withNode(botPad, (n: Node) -> {
+                            let nextH = SizeFixed(botH);
+                            if (@n.height != nextH) {
+                                n.height <- nextH;
+                                markNodeLayoutDirty(botPad.tree, botPad.id)
+                            }
+                        });
 
-                        let (pf, pl, pt) = @prevRange;
-                        if (pf != first || pl != lastExcl || pt != total) {
-                            prevRange <- (first, lastExcl, total);
-                            treeClearChildren(windowSlot.tree, windowSlot.id);
+                        let (pf, pl, pt, pdg) = @prevRange;
+                        if (pf != first || pl != lastExcl || pt != total || pdg != curDataGen) {
+                            prevRange <- (first, lastExcl, total, curDataGen);
+                            let oldRows = @mountedRows;
+                            let nextRows: Map Int Int = mapNew();
+                            let nextOrder: Vec Int = vecNew();
+                            let sameData = pdg == curDataGen;
+
+                            if (!sameData) {
+                                treeClearChildren(windowSlot.tree, windowSlot.id)
+                            } else {
+                                let oldEntries = mapEntries(oldRows);
+                                let ne = vecLen(oldEntries);
+                                let ei = cell 0;
+                                while (@ei < ne) {
+                                    match vecGet(oldEntries, @ei) {
+                                        Some((rowIdx, oldNodeId)) -> {
+                                            if (rowIdx < first || rowIdx >= lastExcl) {
+                                                treeDisposeNode(windowSlot.tree, oldNodeId)
+                                            }
+                                        },
+                                        None -> (),
+                                    };
+                                    ei <- @ei + 1
+                                }
+                            };
+
                             let idx = cell first;
                             while (@idx < lastExcl) {
-                                match vecGet(dataVec, @idx) {
-                                    Some(val) -> {
-                                        let rOwn = ownerChild();
-                                        let rId = treeAddChild(windowSlot.tree, windowSlot.id, rOwn);
-                                        match treeGet(windowSlot.tree, rId) {
-                                            Some(rn) -> {
-                                                rn.dir <- DirCol;
-                                                rn.align <- AlignStretch;
-                                                rn.height <- SizeFixed(rowH)
-                                            },
-                                            None -> (),
-                                        };
-                                        let curIdx = @idx;
-                                        withBuildScope(windowSlot.tree, rId, rOwn, () -> renderRow(curIdx, val))
+                                let curIdx = @idx;
+                                let reused = if (sameData) mapGet(oldRows, curIdx) else None;
+                                match reused {
+                                    Some(existingId) -> {
+                                        mapInsert(nextRows, curIdx, existingId);
+                                        vecPush(nextOrder, existingId)
                                     },
-                                    None -> (),
+                                    None -> match vecGet(dataVec, curIdx) {
+                                        Some(val) -> {
+                                            let rOwn = ownerNew();
+                                            let rId = treeAddChild(windowSlot.tree, windowSlot.id, rOwn);
+                                            match treeGet(windowSlot.tree, rId) {
+                                                Some(rn) -> {
+                                                    rn.dir <- DirCol;
+                                                    rn.align <- AlignStretch;
+                                                    rn.height <- SizeFixed(rowH)
+                                                },
+                                                None -> (),
+                                            };
+                                            untracked(() -> withBuildScope(windowSlot.tree, rId, rOwn, () -> renderRow(curIdx, val)));
+                                            mapInsert(nextRows, curIdx, rId);
+                                            vecPush(nextOrder, rId)
+                                        },
+                                        None -> (),
+                                    },
                                 };
-                                idx <- @idx + 1
+                                idx <- curIdx + 1
                             };
-                            markLayoutDirty(windowSlot.tree)
+                            mountedRows <- nextRows;
+                            treeSetChildren(windowSlot.tree, windowSlot.id, nextOrder)
                         }
                     })
                 })
@@ -527,7 +577,13 @@ pub def (Live s (Vec a)) => virtualList(
         ()
     });
     withNode(scView, (n: Node) -> {
-        n.onScrollChange <- Some((_, sy) -> set(scrollYSig, sy))
+        n.isVirtualScroll <- true;
+        n.onScrollChange <- Some((_, sy) -> set(scrollYSig, sy));
+        n.onInnerHeightChange <- Some(h -> {
+            if (h > 1.0 && absFloat(peek(vpHSig) - h) > 0.5) {
+                set(vpHSig, h)
+            }
+        })
     })
 }
 
@@ -561,7 +617,7 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
                 None -> (),
             };
             mountedId <- -1;
-            markLayoutDirty(t)
+            markNodeLayoutDirty(t, t.overlayRootId)
         }
     };
     match treeGet(t, anchor.id) {
@@ -571,7 +627,7 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
                 onCleanup(unmount);
                 bindLive(open, isOpen -> {
                     if (isOpen && @mountedId < 0) {
-                        let ovOwn = ownerChild();
+                        let ovOwn = ownerNew();
                         let nid = treeAddChild(t, t.overlayRootId, ovOwn);
                         match treeGet(t, nid) {
                             Some(onode) -> {
@@ -585,8 +641,8 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
                         };
                         mountedId <- nid;
                         t.onOverlayDismiss <- Some(onDismiss);
-                        withBuildScope(t, nid, ovOwn, render);
-                        markLayoutDirty(t)
+                        untracked(() -> withBuildScope(t, nid, ovOwn, render));
+                        markNodeLayoutDirty(t, t.overlayRootId)
                     } else if (!isOpen && @mountedId >= 0) {
                         unmount()
                     }
@@ -606,26 +662,26 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
 pub def fill(v: View): View = withNode(v, n -> {
     n.width <- SizeGrow(1.0);
     n.height <- SizeGrow(1.0);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Fill parent width (`SizeGrow(1.0)`).
 pub def fillW(v: View): View = withNode(v, n -> {
     n.width <- SizeGrow(1.0);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Fill parent height (`SizeGrow(1.0)`).
 pub def fillH(v: View): View = withNode(v, n -> {
     n.height <- SizeGrow(1.0);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Grow along parent axis with weight `w`.
 pub def grow(w: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.width <- SizeGrow(w);
     n.height <- SizeGrow(w);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Fixed width (polymorphic over `Live s Float`).
@@ -634,7 +690,7 @@ pub def (Live s Float) => width(src: s): View -> View = (v: View) -> withNode(v,
         let next = SizeFixed(w);
         if (@n.width != next) {
             n.width <- next;
-            markLayoutDirty(v.tree)
+            markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
@@ -645,7 +701,7 @@ pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withNode(v
         let next = SizeFixed(h);
         if (@n.height != next) {
             n.height <- next;
-            markLayoutDirty(v.tree)
+            markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
@@ -653,62 +709,62 @@ pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withNode(v
 /// Minimum width.
 pub def minWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.minW <- w;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Minimum height.
 pub def minHeight(h: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.minH <- h;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Maximum width.
 pub def maxWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.maxW <- w;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Maximum height.
 pub def maxHeight(h: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.maxH <- h;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Uniform padding on all 4 sides.
 pub def pad(p: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.pad <- edgesAll(p);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Symmetric horizontal/vertical padding.
 pub def padXY(px: Float, py: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.pad <- edgesXY(px, py);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Explicit TRBL padding.
 pub def padTRBL(t: Float, r: Float, b: Float, l: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.pad <- edgesTRBL(t, r, b, l);
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Gap between flex children.
 pub def gap(g: Float): View -> View = (v: View) -> withNode(v, n -> {
     n.gap <- g;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Cross-axis alignment helpers.
-pub def alignStart(v: View): View = withNode(v, n -> { n.align <- AlignStart; markLayoutDirty(v.tree) })
-pub def alignMid(v: View): View = withNode(v, n -> { n.align <- AlignMid; markLayoutDirty(v.tree) })
-pub def alignEnd(v: View): View = withNode(v, n -> { n.align <- AlignEnd; markLayoutDirty(v.tree) })
-pub def alignStretch(v: View): View = withNode(v, n -> { n.align <- AlignStretch; markLayoutDirty(v.tree) })
+pub def alignStart(v: View): View = withNode(v, n -> { n.align <- AlignStart; markNodeLayoutDirty(v.tree, v.id) })
+pub def alignMid(v: View): View = withNode(v, n -> { n.align <- AlignMid; markNodeLayoutDirty(v.tree, v.id) })
+pub def alignEnd(v: View): View = withNode(v, n -> { n.align <- AlignEnd; markNodeLayoutDirty(v.tree, v.id) })
+pub def alignStretch(v: View): View = withNode(v, n -> { n.align <- AlignStretch; markNodeLayoutDirty(v.tree, v.id) })
 
 /// Main-axis justification helpers.
-pub def justifyStart(v: View): View = withNode(v, n -> { n.justify <- JustifyStart; markLayoutDirty(v.tree) })
-pub def justifyMid(v: View): View = withNode(v, n -> { n.justify <- JustifyMid; markLayoutDirty(v.tree) })
-pub def justifyEnd(v: View): View = withNode(v, n -> { n.justify <- JustifyEnd; markLayoutDirty(v.tree) })
-pub def justifyBetween(v: View): View = withNode(v, n -> { n.justify <- JustifyBetween; markLayoutDirty(v.tree) })
+pub def justifyStart(v: View): View = withNode(v, n -> { n.justify <- JustifyStart; markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyMid(v: View): View = withNode(v, n -> { n.justify <- JustifyMid; markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyEnd(v: View): View = withNode(v, n -> { n.justify <- JustifyEnd; markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyBetween(v: View): View = withNode(v, n -> { n.justify <- JustifyBetween; markNodeLayoutDirty(v.tree, v.id) })
 
 /// Enable clipping to node bounds.
 pub def clip(v: View): View = withNode(v, n -> { n.clip <- true; markPaintDirty(v.tree) })
@@ -717,6 +773,10 @@ pub def clip(v: View): View = withNode(v, n -> { n.clip <- true; markPaintDirty(
 pub def bindScroll(sc: ScrollController): View -> View = (v: View) -> {
     sc.tree <- Some(v.tree);
     sc.nodeId <- v.id;
+    sc.nodeGen <- match treeGet(v.tree, v.id) {
+        Some(n) -> @n.gen,
+        None -> 0,
+    };
     v
 }
 
@@ -724,14 +784,14 @@ pub def bindScroll(sc: ScrollController): View -> View = (v: View) -> {
 pub def stickToBottom(v: View): View = withNode(v, n -> {
     n.stickToBottom <- true;
     n.pinnedBottom <- true;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Enable horizontal scrolling on a container.
 pub def scrollX(v: View): View = withNode(v, n -> {
     n.scrollXEnabled <- true;
     n.clip <- true;
-    markLayoutDirty(v.tree)
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Observe scroll offset `(scrollX, scrollY)`.
@@ -757,7 +817,7 @@ pub def (Live s Bool) => visible(src: s): View -> View = (v: View) -> withNode(v
     withOwner(n.owner, () -> bindLive(src, vis -> {
         if (@n.visible != vis) {
             n.visible <- vis;
-            markLayoutDirty(v.tree)
+            markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
@@ -842,14 +902,20 @@ pub def radius(r: Float): View -> View = (v: View) -> withNode(v, n -> {
 pub def size(px: Float): View -> View = (v: View) -> withNode(v, n -> {
     let f = @n.font;
     n.font <- FontSpec { family: f.family, size: px, weight: f.weight };
-    markLayoutDirty(v.tree)
+    n.wrapCacheValid <- false;
+    n.richCacheValid <- false;
+    n.intrinsicValid <- false;
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Text font weight (`400` normal, `500` medium, `600` semibold, `700` bold).
 pub def weight(w: Int): View -> View = (v: View) -> withNode(v, n -> {
     let f = @n.font;
     n.font <- FontSpec { family: f.family, size: f.size, weight: w };
-    markLayoutDirty(v.tree)
+    n.wrapCacheValid <- false;
+    n.richCacheValid <- false;
+    n.intrinsicValid <- false;
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Bold text shorthand (`weight 600`).
@@ -859,13 +925,17 @@ pub def bold(v: View): View = v |> weight(600)
 pub def mono(v: View): View = withNode(v, n -> {
     let f = @n.font;
     n.font <- FontSpec { family: FontMono, size: f.size, weight: f.weight };
-    markLayoutDirty(v.tree)
+    n.wrapCacheValid <- false;
+    n.richCacheValid <- false;
+    n.intrinsicValid <- false;
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Enable word/CJK line wrapping for text nodes.
 pub def wrap(v: View): View = withNode(v, n -> {
     n.wrap <- true;
-    markLayoutDirty(v.tree)
+    n.wrapCacheValid <- false;
+    markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Text foreground color (polymorphic over `Live s Color`).

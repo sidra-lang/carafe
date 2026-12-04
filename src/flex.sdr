@@ -5,7 +5,7 @@
 
 use std.option.{Option, Some, None}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecSet, vecClear}
 use std.str.intToStr
 use carafe.geom.{
     Rect, Edges, AxisSize, SizeFit, SizeFixed, SizeGrow, SizePercent,
@@ -49,6 +49,7 @@ pub data NodeId : Eq {
 /// Retained UI node storing layout, styling, text/rich/image, interaction, and computed geometry.
 pub data Node {
     id: Int,
+    gen: Cell Int,
     alive: Cell Bool,
     parent: Cell Int,
     children: Cell (Vec Int),
@@ -69,6 +70,7 @@ pub data Node {
     justify: Cell Justify,
     clip: Cell Bool,
     scrollable: Cell Bool,
+    isVirtualScroll: Cell Bool,
     scrollXEnabled: Cell Bool,
     scrollY: Cell Float,
     scrollX: Cell Float,
@@ -77,6 +79,7 @@ pub data Node {
     stickToBottom: Cell Bool,
     pinnedBottom: Cell Bool,
     onScrollChange: Cell (Option ((Float, Float) -> Void)),
+    onInnerHeightChange: Cell (Option (Float -> Void)),
     scrollbarTrackRect: Cell Rect,
 
     // Visual properties (flat fills + crisp borders, zero gradients/shadows)
@@ -130,6 +133,9 @@ pub data Node {
     tag: Cell String,
 
     // Computed layout cache
+    subtreeLayoutDirty: Cell Bool,
+    fitCached: Cell Bool,
+    layoutValid: Cell Bool,
     fitW: Cell Float,
     fitH: Cell Float,
     layoutRect: Cell Rect,
@@ -157,6 +163,7 @@ pub data Node {
 /// Complete retained UI tree, overlay root, interaction/drag state, and dirty flags.
 pub data UiTree {
     nodes: Vec Node,
+    freeIds: Vec Int,
     rootId: Int,
     overlayRootId: Int,
     measurer: TextMeasurer,
@@ -165,6 +172,7 @@ pub data UiTree {
     viewportH: Cell Float,
     dpr: Cell Float,
     layoutDirty: Cell Bool,
+    layoutFullDirty: Cell Bool,
     layoutGen: Cell Int,
     paintDirty: Cell Bool,
     hoveredId: Cell Int,
@@ -197,8 +205,9 @@ pub data UiTree {
     selectionCopyNodeId: Cell Int,
 }
 
-def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
+def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     id: id,
+    gen: cell initGen,
     alive: cell true,
     parent: cell parentId,
     children: cell vecNew(),
@@ -218,6 +227,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
     justify: cell JustifyStart,
     clip: cell false,
     scrollable: cell false,
+    isVirtualScroll: cell false,
     scrollXEnabled: cell false,
     scrollY: cell 0.0,
     scrollX: cell 0.0,
@@ -226,6 +236,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
     stickToBottom: cell false,
     pinnedBottom: cell true,
     onScrollChange: cell None,
+    onInnerHeightChange: cell None,
     scrollbarTrackRect: cell rectZero(),
 
     bg: cell transparent(),
@@ -274,6 +285,9 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
     onDrag: cell None,
     tag: cell "",
 
+    subtreeLayoutDirty: cell true,
+    fitCached: cell false,
+    layoutValid: cell false,
     fitW: cell 0.0,
     fitH: cell 0.0,
     layoutRect: cell rectZero(),
@@ -301,12 +315,12 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
 /// Create a fresh retained `UiTree` with root node `0` and floating overlay root `1`.
 pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree = {
     let nodes: Vec Node = vecNew();
-    let root = makeNode(0, -1, ownerNew());
+    let root = makeNode(0, -1, ownerNew(), 1);
     root.width <- SizeFixed(w);
     root.height <- SizeFixed(h);
     vecPush(nodes, root);
 
-    let overlay = makeNode(1, -1, ownerNew());
+    let overlay = makeNode(1, -1, ownerNew(), 1);
     overlay.dir <- DirStack;
     overlay.width <- SizeFixed(w);
     overlay.height <- SizeFixed(h);
@@ -314,6 +328,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
 
     UiTree {
         nodes: nodes,
+        freeIds: vecNew(),
         rootId: 0,
         overlayRootId: 1,
         measurer: measurer,
@@ -322,6 +337,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         viewportH: cell h,
         dpr: cell 1.0,
         layoutDirty: cell true,
+        layoutFullDirty: cell true,
         layoutGen: cell 0,
         paintDirty: cell true,
         hoveredId: cell (-1),
@@ -355,8 +371,35 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
 pub def treeGet(tree: UiTree, id: Int): Option Node =
     if (id < 0 || id >= vecLen(tree.nodes)) None else vecGet(tree.nodes, id)
 
-/// Mark tree layout + paint dirty.
+/// Fetch live node only if its slot generation matches `expectedGen` (guards against recycled IDs).
+pub def treeGetGen(tree: UiTree, id: Int, expectedGen: Int): Option Node =
+    match treeGet(tree, id) {
+        Some(n) if (@n.alive && @n.gen == expectedGen) -> Some(n),
+        _ -> None,
+    }
+
+/// Mark full tree layout + paint dirty (forces full-tree re-measure & re-layout).
 pub def markLayoutDirty(tree: UiTree): Void = {
+    tree.layoutDirty <- true;
+    tree.layoutFullDirty <- true;
+    tree.paintDirty <- true;
+    notifyDirty()
+}
+
+/// Mark a single node and its ancestor chain layout-dirty so clean sibling subtrees are skipped in O(1).
+pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
+    let cur = cell id;
+    while (@cur >= 0) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                n.subtreeLayoutDirty <- true;
+                n.fitCached <- false;
+                n.fitHGen <- 0;
+                cur <- @n.parent
+            },
+            None -> cur <- -1,
+        }
+    };
     tree.layoutDirty <- true;
     tree.paintDirty <- true;
     notifyDirty()
@@ -368,23 +411,40 @@ pub def markPaintDirty(tree: UiTree): Void = {
     notifyDirty()
 }
 
-/// Allocate a new retained child node under `parentId` with its own `Owner`.
+/// Allocate a new retained child node under `parentId` with its own `Owner`, recycling disposed slots via generational freelist.
 pub def treeAddChild(tree: UiTree, parentId: Int, owner: Owner): Int = {
-    let id = vecLen(tree.nodes);
-    let node = makeNode(id, parentId, owner);
-    vecPush(tree.nodes, node);
+    let id = match vecPop(tree.freeIds) {
+        Some(recycledId) -> {
+            let nextGen = match treeGet(tree, recycledId) {
+                Some(oldNode) -> @oldNode.gen + 1,
+                None -> 1,
+            };
+            let node = makeNode(recycledId, parentId, owner, nextGen);
+            vecSet(tree.nodes, recycledId, node);
+            recycledId
+        },
+        None -> {
+            let newId = vecLen(tree.nodes);
+            let node = makeNode(newId, parentId, owner, 1);
+            vecPush(tree.nodes, node);
+            newId
+        },
+    };
     match treeGet(tree, parentId) {
         Some(p) -> vecPush(@p.children, id),
         None -> (),
     };
-    markLayoutDirty(tree);
+    markNodeLayoutDirty(tree, parentId);
     id
 }
 
-/// Recursively dispose a node subtree's reactive `Owner`s and mark nodes dead.
+/// Recursively dispose a node subtree's reactive `Owner`s, bump generation, and recycle slots into `tree.freeIds`.
 pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
     Some(n) -> if (@n.alive) {
         n.alive <- false;
+        n.gen <- @n.gen + 1;
+        n.layoutValid <- false;
+        n.fitCached <- false;
         if (@tree.hoveredId == id) { tree.hoveredId <- -1 };
         if (@tree.pressedId == id) { tree.pressedId <- -1 };
         if (@tree.focusedId == id) { tree.focusedId <- -1 };
@@ -422,8 +482,12 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.onDragStart <- None;
         n.onDrag <- None;
         n.onScrollChange <- None;
+        n.onInnerHeightChange <- None;
         n.onEditChange <- None;
-        n.onEditSubmit <- None
+        n.onEditSubmit <- None;
+        if (id != tree.rootId && id != tree.overlayRootId) {
+            vecPush(tree.freeIds, id)
+        }
     },
     None -> (),
 }
@@ -442,16 +506,16 @@ pub def treeClearChildren(tree: UiTree, parentId: Int): Void = match treeGet(tre
             i <- @i + 1
         };
         p.children <- vecNew();
-        markLayoutDirty(tree)
+        markNodeLayoutDirty(tree, parentId)
     },
     None -> (),
 }
 
-/// Replace `parentId`'s child order list directly (used by keyed `each` reconciliation).
+/// Replace `parentId`'s child order list directly (used by keyed `each` / `virtualList` reconciliation).
 pub def treeSetChildren(tree: UiTree, parentId: Int, nextChildren: Vec Int): Void = match treeGet(tree, parentId) {
     Some(p) -> {
         p.children <- nextChildren;
-        markLayoutDirty(tree)
+        markNodeLayoutDirty(tree, parentId)
     },
     None -> (),
 }
@@ -667,12 +731,15 @@ pub verified def clampDim(v: Float, minV: Float, maxV: Float): Float = {
     clampFloat(lo, hi, v)
 }
 
-def intrinsicMeasure(tree: UiTree, id: Int): (Float, Float) = match treeGet(tree, id) {
+def intrinsicMeasure(tree: UiTree, id: Int, full: Bool): (Float, Float) = match treeGet(tree, id) {
     None -> (0.0, 0.0),
     Some(n) -> if (!(@n.alive) || !(@n.visible)) {
         n.fitW <- 0.0;
         n.fitH <- 0.0;
+        n.fitCached <- true;
         (0.0, 0.0)
+    } else if (!full && !(@n.subtreeLayoutDirty) && @n.fitCached) {
+        (@n.fitW, @n.fitH)
     } else {
         let p = @n.pad;
         let padW = edgesHoriz(p);
@@ -733,7 +800,7 @@ def intrinsicMeasure(tree: UiTree, id: Int): (Float, Float) = match treeGet(tree
                 match vecGet(chs, @i) {
                     Some(cid) -> match treeGet(tree, cid) {
                         Some(cn) if (@cn.alive && @cn.visible) -> {
-                            let (cw, ch) = intrinsicMeasure(tree, cid);
+                            let (cw, ch) = intrinsicMeasure(tree, cid, full);
                             visCount <- @visCount + 1;
                             match d {
                                 DirRow -> {
@@ -778,18 +845,21 @@ def intrinsicMeasure(tree: UiTree, id: Int): (Float, Float) = match treeGet(tree
         let finalH = clampDim(rawH, @n.minH, @n.maxH);
         n.fitW <- finalW;
         n.fitH <- finalH;
+        n.fitCached <- true;
         (finalW, finalH)
     },
 }
 
 /// Compute exact height of a `SizeFit` node given a resolved outer width `availW`.
-/// Memoized within the current `layoutGen` pass so nested fit containers stay O(N) instead of O(N*D).
-def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float): Float = match treeGet(tree, id) {
+/// Memoized within the current `layoutGen` pass and across frames for clean subtrees so nested fit containers stay O(1) when unchanged.
+def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float, full: Bool): Float = match treeGet(tree, id) {
     None -> 0.0,
     Some(n) -> if (!(@n.alive) || !(@n.visible)) 0.0
     else {
         let curGen = @tree.layoutGen;
-        if (@n.fitHGen == curGen && absFloat(@n.fitHCacheW - availW) < 0.01) {
+        let cacheHit = absFloat(@n.fitHCacheW - availW) < 0.01
+            && (@n.fitHGen == curGen || (!full && !(@n.subtreeLayoutDirty) && @n.fitHGen > 0));
+        if (cacheHit) {
             @n.fitHCacheVal
         } else {
             let res = match @n.height {
@@ -828,7 +898,7 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float): Float = matc
                                                         _ -> minFloat(@cn.fitW, innerW),
                                                     },
                                                 };
-                                                let ch = resolveFitHeightForWidth(tree, cid, cw);
+                                                let ch = resolveFitHeightForWidth(tree, cid, cw, full);
                                                 sumH <- @sumH + ch;
                                                 visCount <- @visCount + 1
                                             },
@@ -883,7 +953,7 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float): Float = matc
                                                     SizeFixed(fw) -> clampDim(fw, @cn.minW, @cn.maxW),
                                                     SizeFit -> minFloat(@cn.fitW, innerW),
                                                 };
-                                                let ch = resolveFitHeightForWidth(tree, cid, cw);
+                                                let ch = resolveFitHeightForWidth(tree, cid, cw, full);
                                                 if (ch > @maxH) { maxH <- ch }
                                             },
                                             _ -> (),
@@ -909,15 +979,34 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float): Float = matc
     },
 }
 
-def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tree, id) {
+def layoutSubtree(tree: UiTree, id: Int, bounds: Rect, full: Bool): Void = match treeGet(tree, id) {
     None -> (),
     Some(n) -> if (!(@n.alive) || !(@n.visible)) {
         n.layoutRect <- rectZero();
-        n.innerRect <- rectZero()
+        n.innerRect <- rectZero();
+        n.layoutValid <- false;
+        n.subtreeLayoutDirty <- false
+    } else if (!full && !(@n.subtreeLayoutDirty) && @n.layoutValid) {
+        let prevR = @n.layoutRect;
+        if (prevR == bounds) {
+            ()
+        } else if (prevR.w == bounds.w && prevR.h == bounds.h) {
+            shiftSubtreeRec(tree, id, bounds.x - prevR.x, bounds.y - prevR.y)
+        } else {
+            layoutSubtreeWork(tree, n, bounds, full)
+        }
     } else {
+        layoutSubtreeWork(tree, n, bounds, full)
+    },
+}
+
+def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
+        let prevInnerH = (@n.innerRect).h;
         n.layoutRect <- bounds;
         let inner = rectInsetEdges(bounds, @n.pad);
         n.innerRect <- inner;
+        n.subtreeLayoutDirty <- false;
+        n.layoutValid <- true;
 
         if (@n.isTextInput) {
             let f = @n.font;
@@ -985,7 +1074,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                             SizeFixed(fh) -> clampDim(fh, @cn.minH, @cn.maxH),
                                             SizePercent(pct) -> clampDim(inner.h * pct, @cn.minH, @cn.maxH),
                                             SizeGrow(_) -> clampDim(inner.h, @cn.minH, @cn.maxH),
-                                            SizeFit -> resolveFitHeightForWidth(tree, cid, cw),
+                                            SizeFit -> resolveFitHeightForWidth(tree, cid, cw, full),
                                         };
                                         let cx = match @n.align {
                                             AlignMid -> inner.x + (inner.w - cw) * 0.5,
@@ -997,7 +1086,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                             JustifyEnd -> inner.y + (inner.h - ch),
                                             _ -> inner.y,
                                         };
-                                        layoutSubtree(tree, cid, rect(cx, cy, cw, ch))
+                                        layoutSubtree(tree, cid, rect(cx, cy, cw, ch), full)
                                     },
                                     None -> (),
                                 },
@@ -1084,7 +1173,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                             SizeGrow(_) -> clampDim(inner.h, @cn.minH, @cn.maxH),
                                             SizeFit -> match @n.align {
                                                 AlignStretch -> clampDim(inner.h, @cn.minH, @cn.maxH),
-                                                _ -> resolveFitHeightForWidth(tree, cid, cw),
+                                                _ -> resolveFitHeightForWidth(tree, cid, cw, full),
                                             },
                                         };
                                         let cy = match @n.align {
@@ -1093,7 +1182,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                             AlignEnd -> inner.y + (inner.h - ch),
                                             AlignStretch -> inner.y,
                                         };
-                                        layoutSubtree(tree, cid, rect(@curX, cy, cw, ch));
+                                        layoutSubtree(tree, cid, rect(@curX, cy, cw, ch), full);
                                         curX <- @curX + cw + stepGap
                                     },
                                     None -> (),
@@ -1138,7 +1227,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                         arraySet(widths, @ci, cw);
                                         match @cn.height {
                                             SizeGrow(gw) -> if (isScroll) {
-                                                let h = resolveFitHeightForWidth(tree, cid, cw);
+                                                let h = resolveFitHeightForWidth(tree, cid, cw, full);
                                                 arraySet(heights, @ci, h);
                                                 fixedSum <- @fixedSum + h
                                             } else {
@@ -1155,7 +1244,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                                 fixedSum <- @fixedSum + h
                                             },
                                             SizeFit -> {
-                                                let h = resolveFitHeightForWidth(tree, cid, cw);
+                                                let h = resolveFitHeightForWidth(tree, cid, cw, full);
                                                 arraySet(heights, @ci, h);
                                                 fixedSum <- @fixedSum + h
                                             },
@@ -1237,7 +1326,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                             AlignEnd -> inner.x + (availW - cw) - sx,
                                             AlignStretch -> inner.x - sx,
                                         };
-                                        layoutSubtree(tree, cid, rect(cx, @curY, cw, ch));
+                                        layoutSubtree(tree, cid, rect(cx, @curY, cw, ch), full);
                                         curY <- @curY + ch + stepGap
                                     },
                                     None -> (),
@@ -1249,8 +1338,13 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                     },
                 }
             }
+        };
+        if (absFloat(inner.h - prevInnerH) > 0.5) {
+            match @n.onInnerHeightChange {
+                Some(cb) -> cb(inner.h),
+                None -> (),
+            }
         }
-    },
 }
 
 def shiftRect(r: Rect, dx: Float, dy: Float): Rect =
@@ -1310,15 +1404,21 @@ pub def shiftScrollChildren(tree: UiTree, scrollNode: Node, dx: Float, dy: Float
     }
 }
 
-/// Run full two-pass layout on both main root and floating overlay root when dirty.
+/// Run two-pass layout on main root and floating overlay root when dirty (incremental for clean subtrees).
 pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
     if (@tree.viewportW != w || @tree.viewportH != h) {
         tree.viewportW <- w;
         tree.viewportH <- h;
         tree.layoutDirty <- true;
+        tree.layoutFullDirty <- true;
         tree.paintDirty <- true
     };
-    if (@tree.layoutDirty) {
+    let pass = cell 0;
+    while (@tree.layoutDirty && @pass < 2) {
+        pass <- @pass + 1;
+        let full = @tree.layoutFullDirty;
+        tree.layoutDirty <- false;
+        tree.layoutFullDirty <- false;
         tree.layoutGen <- @tree.layoutGen + 1;
         match treeGet(tree, tree.rootId) {
             Some(root) -> {
@@ -1334,11 +1434,10 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
             },
             None -> (),
         };
-        let _ = intrinsicMeasure(tree, tree.rootId);
-        layoutSubtree(tree, tree.rootId, rect(0.0, 0.0, w, h));
-        let _ = intrinsicMeasure(tree, tree.overlayRootId);
-        layoutSubtree(tree, tree.overlayRootId, rect(0.0, 0.0, w, h));
-        tree.layoutDirty <- false
+        let _ = intrinsicMeasure(tree, tree.rootId, full);
+        layoutSubtree(tree, tree.rootId, rect(0.0, 0.0, w, h), full);
+        let _ = intrinsicMeasure(tree, tree.overlayRootId, full);
+        layoutSubtree(tree, tree.overlayRootId, rect(0.0, 0.0, w, h), full)
     }
 }
 
