@@ -16,7 +16,7 @@ use carafe.geom.{
     rect, rectZero, rectContains, rectInsetEdges, rectIntersect, rectIsEmpty,
     edgesZero, edgesAll, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat, clampInt
 }
-use carafe.color.{Color, colorR, colorG, colorB, colorA, transparent}
+use carafe.color.{Color, colorR, colorG, colorB, colorA, colorFromRaw, transparent}
 use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, FontSans, FontMono, fontSans, fontMono, TextMeasurer, measureText, lineHeightOf,
@@ -26,7 +26,9 @@ use carafe.text.{
 }
 use carafe.paint.{
     Painter, drawQuad, drawFillRect, drawTextRun, drawLine, drawImage,
-    pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY
+    pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
+    currentOpacity, pushOpacity, popOpacity,
+    currentTransform, pushTransform, popTransform, transformRect
 }
 
 /// Cached laid-out inline rich text run relative to a node's `innerRect` origin.
@@ -90,6 +92,13 @@ pub data Node {
     focusBorderColor: Cell Color,
     borders: Cell Edges,
     radius: Cell Float,
+
+    // Paint-only compositing properties (zero layout reflow on change)
+    opacity: Cell Float,
+    offsetX: Cell Float,
+    offsetY: Cell Float,
+    scale: Cell Float,
+    pointerEvents: Cell Bool,
 
     // Image properties (`OP_IMAGE`)
     imageUrl: Cell String,
@@ -247,21 +256,27 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     borders: cell edgesZero(),
     radius: cell 0.0,
 
+    opacity: cell 1.0,
+    offsetX: cell 0.0,
+    offsetY: cell 0.0,
+    scale: cell 1.0,
+    pointerEvents: cell true,
+
     imageUrl: cell "",
     imageFit: cell 0,
 
     hasText: cell false,
     text: cell "",
     font: cell fontSans(14.0),
-    textColor: cell 0x18181BFF,
+    textColor: cell colorFromRaw(0x18181BFF),
     wrap: cell false,
     selectable: cell false,
     hasRichText: cell false,
     richSpans: cell Nil,
-    richCodeBg: cell 0xEFEFEBFF,
-    richLinkColor: cell 0x1D4ED8FF,
-    richMutedColor: cell 0x52525BFF,
-    richAccentColor: cell 0x1D4ED8FF,
+    richCodeBg: cell colorFromRaw(0xEFEFEBFF),
+    richLinkColor: cell colorFromRaw(0x1D4ED8FF),
+    richMutedColor: cell colorFromRaw(0x52525BFF),
+    richAccentColor: cell colorFromRaw(0x1D4ED8FF),
     richLinkHits: cell vecNew(),
 
     isTextInput: cell false,
@@ -269,9 +284,9 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     submitOnEnter: cell false,
     inputScrollY: cell 0.0,
     placeholder: cell "",
-    placeholderColor: cell 0x9CA3AFFF,
-    selectionColor: cell 0x2563EB44,
-    caretColor: cell 0x2563EBFF,
+    placeholderColor: cell colorFromRaw(0x9CA3AFFF),
+    selectionColor: cell colorFromRaw(0x2563EB44),
+    caretColor: cell colorFromRaw(0x2563EBFF),
     editState: cell editNew(""),
     onEditChange: cell None,
     onEditSubmit: cell None,
@@ -345,7 +360,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         focusedId: cell (-1),
         cursorKind: cell CursorDefault,
         caretBlinkOn: cell true,
-        scrollBarColor: cell 0x94A3B888,
+        scrollBarColor: cell colorFromRaw(0x94A3B888),
         onOverlayDismiss: cell None,
         dragMode: cell 0,
         dragNodeId: cell (-1),
@@ -1445,12 +1460,31 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
 // Hit-Testing & Layout/Scroll Invariant Audits
 // ============================================================================
 
-def hitTestRec(tree: UiTree, id: Int, px: Float, py: Float, clipRect: Rect): Int = match treeGet(tree, id) {
+def hitTestRec(
+    tree: UiTree,
+    id: Int,
+    px: Float,
+    py: Float,
+    clipRect: Rect,
+    tx: Float,
+    ty: Float,
+    sc: Float
+): Int = match treeGet(tree, id) {
     None -> -1,
-    Some(n) -> if (!(@n.alive) || !(@n.visible)) -1
+    Some(n) -> if (!(@n.alive) || !(@n.visible) || !(@n.pointerEvents) || @n.opacity <= 0.001) -1
     else {
         let r = @n.layoutRect;
-        let vis = rectIntersect(r, clipRect);
+        let ox = @n.offsetX;
+        let oy = @n.offsetY;
+        let ls = maxFloat(0.001, @n.scale);
+        let ntx = if (ox == 0.0 && oy == 0.0 && ls == 1.0) tx
+                  else tx + sc * ((r.x + r.w * 0.5) * (1.0 - ls) + ox);
+        let nty = if (ox == 0.0 && oy == 0.0 && ls == 1.0) ty
+                  else ty + sc * ((r.y + r.h * 0.5) * (1.0 - ls) + oy);
+        let nsc = sc * ls;
+        let sr = if (nsc == 1.0 && ntx == 0.0 && nty == 0.0) r
+                 else rect(r.x * nsc + ntx, r.y * nsc + nty, r.w * nsc, r.h * nsc);
+        let vis = rectIntersect(sr, clipRect);
         if (!rectContains(vis, px, py)) -1
         else {
             let nextClip = if (@n.clip || @n.scrollable || @n.scrollXEnabled) vis else clipRect;
@@ -1460,7 +1494,7 @@ def hitTestRec(tree: UiTree, id: Int, px: Float, py: Float, clipRect: Rect): Int
             while (@i >= 0 && @hit < 0) {
                 match vecGet(chs, @i) {
                     Some(cid) -> {
-                        let chHit = hitTestRec(tree, cid, px, py, nextClip);
+                        let chHit = hitTestRec(tree, cid, px, py, nextClip, ntx, nty, nsc);
                         if (chHit >= 0) { hit <- chHit }
                     },
                     None -> (),
@@ -1483,7 +1517,7 @@ pub def hitTest(tree: UiTree, px: Float, py: Float): Int = {
             while (@i >= 0 && @h < 0) {
                 match vecGet(chs, @i) {
                     Some(cid) -> {
-                        let ch = hitTestRec(tree, cid, px, py, vp);
+                        let ch = hitTestRec(tree, cid, px, py, vp, 0.0, 0.0, 1.0);
                         if (ch >= 0) { h <- ch }
                     },
                     None -> (),
@@ -1495,7 +1529,7 @@ pub def hitTest(tree: UiTree, px: Float, py: Float): Int = {
         _ -> -1,
     };
     if (ovHit >= 0) ovHit
-    else hitTestRec(tree, tree.rootId, px, py, vp)
+    else hitTestRec(tree, tree.rootId, px, py, vp, 0.0, 0.0, 1.0)
 }
 
 /// Walk ancestors from `id` upward looking for the nearest scrollable node (vertical or horizontal).
@@ -1734,7 +1768,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                 SpanCode -> {
                     let ry = inner.y + run.dy;
                     if (ry + lh >= visTop && ry <= visBot) {
-                        drawQuad(p, rect(inner.x + run.dx, ry + 1.0, run.w, lh - 2.0), @n.richCodeBg, 0, edgesZero(), 3.0)
+                        drawQuad(p, rect(inner.x + run.dx, ry + 1.0, run.w, lh - 2.0), @n.richCodeBg, transparent(), edgesZero(), 3.0)
                     }
                 },
                 _ -> (),
@@ -1792,13 +1826,25 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
 def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id) {
     None -> (),
     Some(n) -> if (@n.alive && @n.visible) {
-        let r = @n.layoutRect;
-        let curC = currentClip(p);
-        let cMargin = currentCullMarginY(p);
-        let cullRect = if (cMargin > 0.0) rect(curC.x, curC.y - cMargin, curC.w, curC.h + cMargin * 2.0) else curC;
-        let culled = id != tree.rootId && id != tree.overlayRootId && rectIsEmpty(rectIntersect(r, cullRect));
-        if (!culled) {
-            let inner = @n.innerRect;
+        let nodeOp = @n.opacity;
+        if (nodeOp > 0.001 && currentOpacity(p) * nodeOp > 0.001) {
+            let pushedOp = nodeOp < 0.9999;
+            if (pushedOp) { pushOpacity(p, nodeOp) };
+            let r = @n.layoutRect;
+            let ox = @n.offsetX;
+            let oy = @n.offsetY;
+            let sc = @n.scale;
+            let pushedXf = ox != 0.0 || oy != 0.0 || sc != 1.0;
+            if (pushedXf) {
+                pushTransform(p, ox, oy, sc, r.x + r.w * 0.5, r.y + r.h * 0.5)
+            };
+            let screenR = transformRect(p, r);
+            let curC = currentClip(p);
+            let cMargin = currentCullMarginY(p);
+            let cullRect = if (cMargin > 0.0) rect(curC.x, curC.y - cMargin, curC.w, curC.h + cMargin * 2.0) else curC;
+            let culled = id != tree.rootId && id != tree.overlayRootId && rectIsEmpty(rectIntersect(screenR, cullRect));
+            if (!culled) {
+                let inner = @n.innerRect;
         let isHover = @tree.hoveredId == id;
         let isPress = @tree.pressedId == id;
         let isFocus = @tree.focusedId == id;
@@ -1920,8 +1966,12 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                     paintSelectionRects(tree, p, f, lines, inner.x, startY, lo, hi, @n.selectionColor)
                 }
             };
-            let visTop = cullRect.y - lh;
-            let visBot = cullRect.y + cullRect.h + lh;
+            let xf = currentTransform(p);
+            let invScale = if (xf.scale > 0.001) 1.0 / xf.scale else 1.0;
+            let localCullTop = (cullRect.y - xf.ty) * invScale;
+            let localCullBot = (cullRect.y + cullRect.h - xf.ty) * invScale;
+            let visTop = localCullTop - lh;
+            let visBot = localCullBot + lh;
             let firstLi = if (lh > 0.0) clampInt(0, nl, floatToInt((visTop - startY) / lh)) else 0;
             let lastLi = if (lh > 0.0) clampInt(firstLi, nl, floatToInt((visBot - startY) / lh) + 1) else nl;
             let li = cell firstLi;
@@ -1952,7 +2002,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 let frac = clampFloat(0.0, 1.0, @n.scrollY / maxScroll);
                 let thumbY = inner.y + frac * (trackH - thumbH);
                 let thumbX = r.x + r.w - 7.0;
-                drawQuad(p, rect(thumbX, thumbY, 4.0, thumbH), @tree.scrollBarColor, 0, edgesZero(), 2.0)
+                drawQuad(p, rect(thumbX, thumbY, 4.0, thumbH), @tree.scrollBarColor, transparent(), edgesZero(), 2.0)
             };
             // Horizontal scrollbar thumb
             if (@n.scrollXEnabled && @n.contentW > inner.w && inner.w > 8.0) {
@@ -1963,7 +2013,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 let frac = clampFloat(0.0, 1.0, @n.scrollX / maxScrollX);
                 let thumbX = inner.x + frac * (trackW - thumbW);
                 let thumbY = r.y + r.h - 6.0;
-                drawQuad(p, rect(thumbX, thumbY, thumbW, 4.0), @tree.scrollBarColor, 0, edgesZero(), 2.0)
+                drawQuad(p, rect(thumbX, thumbY, thumbW, 4.0), @tree.scrollBarColor, transparent(), edgesZero(), 2.0)
             }
         };
 
@@ -1971,6 +2021,9 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
             setCullMarginY(p, prevMargin);
             popClip(p)
         }
+            };
+            if (pushedXf) { popTransform(p) };
+            if (pushedOp) { popOpacity(p) }
         }
     },
 }
@@ -2068,11 +2121,11 @@ def paintCursorLoupe(tree: UiTree, p: Painter, n: Node, ax: Float, ay: Float, by
     let px = clampFloat(8.0, maxFloat(8.0, vpW - pillW - 8.0), ax - pillW * 0.5);
     let py = maxFloat(8.0, ay - pillH - 16.0);
     let dark = treeIsDark(tree);
-    let barBg = if (dark) 0x232320FF else 0xFFFFFFFF;
-    let barBorder = if (dark) 0x3F3F3BFF else 0xD4D4CEFF;
-    let inkMain = if (dark) 0xF4F4F0FF else 0x18181BFF;
-    let inkSub = if (dark) 0xA1A19AFF else 0x71717AFF;
-    let caretCol = if (dark) 0x60A5FAFF else 0x2563EBFF;
+    let barBg = colorFromRaw(if (dark) 0x232320FF else 0xFFFFFFFF);
+    let barBorder = colorFromRaw(if (dark) 0x3F3F3BFF else 0xD4D4CEFF);
+    let inkMain = colorFromRaw(if (dark) 0xF4F4F0FF else 0x18181BFF);
+    let inkSub = colorFromRaw(if (dark) 0xA1A19AFF else 0x71717AFF);
+    let caretCol = colorFromRaw(if (dark) 0x60A5FAFF else 0x2563EBFF);
     drawQuad(p, rect(px, py, pillW, pillH), barBg, barBorder, edgesAll(1.0), 7.0);
     let textX = px + padX;
     let textY = py + maxFloat(0.0, (pillH - lh) * 0.5);
@@ -2107,11 +2160,11 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
             let dm = @tree.dragMode;
             let dark = treeIsDark(tree);
             let handleCol = @n.caretColor;
-            let handleRing = if (dark) 0x181816FF else 0xFFFFFFFF;
-            let barBg = if (dark) 0x232320FF else 0xFFFFFFFF;
-            let barBorder = if (dark) 0x3F3F3BFF else 0xD4D4CEFF;
-            let barDiv = if (dark) 0x383834FF else 0xE8E8E3FF;
-            let barInk = if (dark) 0xF4F4F0FF else 0x18181BFF;
+            let handleRing = colorFromRaw(if (dark) 0x181816FF else 0xFFFFFFFF);
+            let barBg = colorFromRaw(if (dark) 0x232320FF else 0xFFFFFFFF);
+            let barBorder = colorFromRaw(if (dark) 0x3F3F3BFF else 0xD4D4CEFF);
+            let barDiv = colorFromRaw(if (dark) 0x383834FF else 0xE8E8E3FF);
+            let barInk = colorFromRaw(if (dark) 0xF4F4F0FF else 0x18181BFF);
             let barFont = FontSpec { family: FontSans, size: 12.5, weight: 500 };
 
             if (editHasSelection(e) && (@tree.touchInputMode || dm == 5 || dm == 6)) {

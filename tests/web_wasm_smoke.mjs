@@ -39,6 +39,7 @@ const env = {
   carafe_host_clipboard_read: () => {},
   carafe_host_open_url: () => {},
   carafe_host_request_redraw: () => {},
+  carafe_host_reduced_motion: () => 0,
 };
 
 await glue.instantiate(null, { env });
@@ -256,12 +257,12 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
       const f32s = [
         // Quad 0 (outside scroll, e.g. composer/header): changes with outerX
         outerX, 10, 100, 20, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 50,
-        // Image A (inside scroll at contentY = 100)
-        10, 100 - scrollY, 48, 48, 4, 0, 60, 400, 400,
+        // Image A (inside scroll at contentY = 100) — 10 floats incl. alpha=1.0
+        10, 100 - scrollY, 48, 48, 4, 1, 0, 60, 400, 400,
         // Quad 1 (inside scroll at contentY = 160)
         10, 160 - scrollY, 200, 30, 0.9, 0.9, 0.9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60, 400, 400,
-        // Image B (inside scroll at contentY = 220)
-        10, 220 - scrollY, 48, 48, 4, 0, 60, 400, 400,
+        // Image B (inside scroll at contentY = 220) — 10 floats incl. alpha=1.0
+        10, 220 - scrollY, 48, 48, 4, 1, 0, 60, 400, 400,
       ];
       return f32s;
     };
@@ -269,7 +270,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     const strs = ["imgA", "imgB"];
 
     drawCalls = 0; totalInstances = 0; boundOffsets.length = 0; boundImgTexs.length = 0;
-    r.present(ops, ops.length, mkFrame(0, 10), 62, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
+    r.present(ops, ops.length, mkFrame(0, 10), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
     assert.equal(r.canCompScroll(), true, "OP_IMAGE frames must still support compositor scroll");
     assert.equal(r.batches.length, 2, "2 distinct OP_IMAGE textures should emit 2 contiguous batches");
     assert.equal(drawCalls, 2);
@@ -284,12 +285,12 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
 
     // Hash invariance: typing outside scroll (outerX changes 10 -> 55) must keep tile hash identical!
     const h0 = r.computeTileHash(0, 60, 400, 400, 0, 0, 400, 0xFFFFFFFF, 2);
-    r.present(ops, ops.length, mkFrame(0, 55), 62, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
+    r.present(ops, ops.length, mkFrame(0, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
     const hAfterOuterMut = r.computeTileHash(0, 60, 400, 400, 0, 0, 400, 0xFFFFFFFF, 2);
     assert.equal(hAfterOuterMut, h0, "mutation outside scroll clip must not invalidate scroll tile hash");
 
     // Hash invariance across scroll refill (scrollY shifts 0 -> 120, content-space positions unchanged)
-    r.present(ops, ops.length, mkFrame(120, 55), 62, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
+    r.present(ops, ops.length, mkFrame(120, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
     const hAfterRefill = r.computeTileHash(0, 60, 400, 400, 120, 0, 400, 0xFFFFFFFF, 2);
     assert.equal(hAfterRefill, h0, "overlapping tile hash must remain identical across scroll refill");
   } finally {

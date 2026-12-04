@@ -8,10 +8,14 @@
 
 @interface CarafeIOSView : UIView <UIKeyInput> {
     CarafeMetalRenderer *_renderer;
+    CADisplayLink *_displayLink;
+    BOOL _needsFrame;
     BOOL _inited;
     CGFloat _lastDpr;
 }
 - (void)redrawIfDirty:(BOOL)force;
+- (void)wakeDisplayLink;
+- (void)onDisplayLink:(CADisplayLink *)link;
 @end
 
 static CarafeIOSView *g_ios_view = nil;
@@ -19,12 +23,20 @@ static atomic_bool    g_ios_redraw_pending = ATOMIC_VAR_INIT(false);
 
 static void carafe_platform_schedule_redraw(void) {
     if (!g_ios_view) return;
+    if ([NSThread isMainThread]) {
+        [g_ios_view wakeDisplayLink];
+        return;
+    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&g_ios_redraw_pending, &expected, true)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         atomic_store(&g_ios_redraw_pending, false);
-        if (g_ios_view) [g_ios_view redrawIfDirty:NO];
+        if (g_ios_view) [g_ios_view wakeDisplayLink];
     });
+}
+
+int32_t carafe_host_reduced_motion(void) {
+    return UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
 }
 
 void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
@@ -69,6 +81,53 @@ void carafe_host_open_url(const char *url) {
     if (dev) _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _inited = NO;
     return self;
+}
+
+- (void)dealloc {
+    if (_displayLink) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+}
+
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    if (!newWindow && _displayLink) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+    [super willMoveToWindow:newWindow];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window && !_displayLink) {
+        _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+        _displayLink.paused = !_needsFrame;
+        [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)wakeDisplayLink {
+    _needsFrame = YES;
+    if (_displayLink) {
+        if (_displayLink.paused) _displayLink.paused = NO;
+    } else {
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&g_ios_redraw_pending, &expected, true)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                atomic_store(&g_ios_redraw_pending, false);
+                [self redrawIfDirty:NO];
+            });
+        }
+    }
+}
+
+- (void)onDisplayLink:(CADisplayLink *)link {
+    _needsFrame = NO;
+    [self redrawIfDirty:NO];
+    if (!_needsFrame) {
+        link.paused = YES;
+    }
 }
 
 - (BOOL)canBecomeFirstResponder { return YES; }

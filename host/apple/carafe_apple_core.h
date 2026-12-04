@@ -56,8 +56,9 @@ extern void    carafe_on_timer(int32_t timerId, void *fv);
 extern void    carafe_on_clipboard(const void *txt, void *fv);
 extern void    carafe_on_image_loaded(const void *url, double w, double h, void *fv);
 
-// Platform-specific redraw hook implemented by carafe_macos.m / carafe_ios.m
+// Platform-specific hooks implemented by carafe_macos.m / carafe_ios.m
 static void carafe_platform_schedule_redraw(void);
+int32_t carafe_host_reduced_motion(void);
 
 // Allocate a Sidra GC String (`{ int64_t byte_len; char utf8[len + 1]; }`) from a C string.
 static const void *gs_dup_cstr(const char *src) {
@@ -511,6 +512,8 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 c = (in.mode == 1)\n"
 "        ? atlas0.sample(smp, in.uv)\n"
 "        : ((in.mode == 2) ? atlas1.sample(smp, in.uv) : imgTex.sample(smp, in.uv));\n"
+"    c *= in.borderColor.a;\n"
+"    if (c.a <= 0.001) discard_fragment();\n"
 "    if (in.radius > 0.001) {\n"
 "        float aa = 0.65 / max(1.0, u.dpr);\n"
 "        float2 halfSz = in.bounds.zw * 0.5;\n"
@@ -985,21 +988,26 @@ static inline void carafe_push_uber(
                 carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &q, -1);
                 fi += 22;
             } else if (op == 2 && fi + 12 <= g_f32_count && ii + 3 <= g_i32_count) {
-                float tx = g_f32s[fi + 0], ty = g_f32s[fi + 1], sz = g_f32s[fi + 3];
+                float tx = g_f32s[fi + 0], ty = g_f32s[fi + 1];
+                float tScale = (g_f32s[fi + 2] > 0.001f) ? g_f32s[fi + 2] : 1.0f;
+                float sz = g_f32s[fi + 3];
                 float r  = g_f32s[fi + 4], g = g_f32s[fi + 5], b = g_f32s[fi + 6], a = g_f32s[fi + 7];
                 float cx = g_f32s[fi + 8], cy = g_f32s[fi + 9], cw = g_f32s[fi + 10], ch = g_f32s[fi + 11];
                 int32_t sid = g_i32s[ii + 0], fid = g_i32s[ii + 1], wt = g_i32s[ii + 2];
                 fi += 12;
                 ii += 3;
-                if (sid >= 0 && sid < (int32_t)g_strs.count) {
+                if (sid >= 0 && sid < (int32_t)g_strs.count && a > 0.001f) {
+                    // Rasterize opaque glyphs once in atlas and modulate alpha on GPU (zero atlas churn during fades).
                     CarafeAtlasEntry *e = [self atlasEntryForText:g_strs[(NSUInteger)sid]
                                                          familyId:fid sizePx:sz weight:wt
-                                                                r:r g:g b:b a:a dpr:dpr];
+                                                                r:r g:g b:b a:1.0f dpr:dpr];
                     if (e) {
                         UberInstCPU gi;
                         memset(&gi, 0, sizeof(gi));
-                        gi.bounds[0] = tx; gi.bounds[1] = ty; gi.bounds[2] = e.logicalW; gi.bounds[3] = e.logicalH;
+                        gi.bounds[0] = tx; gi.bounds[1] = ty;
+                        gi.bounds[2] = e.logicalW * tScale; gi.bounds[3] = e.logicalH * tScale;
                         gi.fill[0]   = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
+                        gi.borderColor[3] = a;
                         gi.extra[0]  = 0.0f;
                         gi.extra[1]  = (float)(1 + e.page);
                         gi.clip[0]   = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
@@ -1021,14 +1029,14 @@ static inline void carafe_push_uber(
                 memcpy(q.clip, &g_f32s[fi + 9], 16);
                 carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &q, -1);
                 fi += 13;
-            } else if (op == 4 && fi + 9 <= g_f32_count && ii + 2 <= g_i32_count) {
+            } else if (op == 4 && fi + 10 <= g_f32_count && ii + 2 <= g_i32_count) {
                 float ix = g_f32s[fi + 0], iy = g_f32s[fi + 1], iw = g_f32s[fi + 2], ih = g_f32s[fi + 3];
-                float rad = g_f32s[fi + 4];
-                float cx = g_f32s[fi + 5], cy = g_f32s[fi + 6], cw = g_f32s[fi + 7], ch = g_f32s[fi + 8];
+                float rad = g_f32s[fi + 4], alpha = g_f32s[fi + 5];
+                float cx = g_f32s[fi + 6], cy = g_f32s[fi + 7], cw = g_f32s[fi + 8], ch = g_f32s[fi + 9];
                 int32_t uid = g_i32s[ii + 0], fit = g_i32s[ii + 1];
-                fi += 9;
+                fi += 10;
                 ii += 2;
-                if (uid >= 0 && uid < (int32_t)g_strs.count) {
+                if (uid >= 0 && uid < (int32_t)g_strs.count && alpha > 0.001f) {
                     CarafeImgEntry *ie = [self imageEntryForUrl:g_strs[(NSUInteger)uid]];
                     if (ie && ie.tex && ie.width > 0.0f && ie.height > 0.0f) {
                         float dx = ix, dy = iy, dw = iw, dh = ih;
@@ -1065,6 +1073,7 @@ static inline void carafe_push_uber(
                         memset(&imgInst, 0, sizeof(imgInst));
                         imgInst.bounds[0] = dx; imgInst.bounds[1] = dy; imgInst.bounds[2] = dw; imgInst.bounds[3] = dh;
                         imgInst.fill[0]   = u0; imgInst.fill[1] = v0; imgInst.fill[2] = u1; imgInst.fill[3] = v1;
+                        imgInst.borderColor[3] = alpha;
                         imgInst.extra[0]  = rad;
                         imgInst.extra[1]  = 3.0f;
                         imgInst.clip[0]   = cx; imgInst.clip[1] = cy; imgInst.clip[2] = cw; imgInst.clip[3] = ch;
