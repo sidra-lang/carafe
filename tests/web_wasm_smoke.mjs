@@ -88,4 +88,56 @@ const drewVirt = glue.carafe_step_frame(1040, 720);
 assert.equal(drewVirt, true);
 assert(lastStrs.includes("O(visible) 虚拟列表（2,000 行）"), "expected VirtualList heading");
 
-console.log(`[PASS] WasmGC M2 showcase smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
+// Verify fetch-based Web SSE parser handles named events (`event: state`), multi-line data,
+// heartbeat comments (`: ping`), CRLF, chunk boundaries, and EOF / clean abort parity with Apple.
+const { openSseStream } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
+const sseEvents = [];
+const sseErrors = [];
+const enc = new TextEncoder();
+const mockFetch = async (_url, init) => {
+  assert.equal(init.headers.Accept, "text/event-stream");
+  const chunks = [
+    enc.encode(": ping\n\nevent: state\ndata: {\"ver"),
+    enc.encode("sion\":42}\r\n\r\ndata: line1\ndata: line2\n\n"),
+  ];
+  let idx = 0;
+  return {
+    ok: true,
+    status: 200,
+    body: new ReadableStream({
+      pull(controller) {
+        if (idx < chunks.length) controller.enqueue(chunks[idx++]);
+        else controller.close();
+      },
+    }),
+  };
+};
+await new Promise((resolve) => {
+  openSseStream("/api/events", {
+    onEvent: (evType, payload) => sseEvents.push({ evType, payload }),
+    onError: (err) => { sseErrors.push(err); resolve(); },
+  }, mockFetch);
+});
+assert.deepEqual(sseEvents, [
+  { evType: "state", payload: "{\"version\":42}" },
+  { evType: "message", payload: "line1\nline2" },
+]);
+assert.deepEqual(sseErrors, ["sse closed"]);
+
+// Verify close() aborts without firing onError
+let abortErrors = 0;
+const abortStream = openSseStream("/api/events", {
+  onEvent: () => {},
+  onError: () => { abortErrors += 1; },
+}, (_url, init) => new Promise((_res, rej) => {
+  init.signal.addEventListener("abort", () => {
+    const e = new Error("Aborted");
+    e.name = "AbortError";
+    rej(e);
+  });
+}));
+abortStream.close();
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(abortErrors, 0, "explicit close() must not emit onError");
+
+console.log(`[PASS] WasmGC M2 showcase + Web SSE fetch-stream smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
