@@ -3,15 +3,23 @@
 // to any `HostBridge` (macOS/iOS Metal, Web WasmGC WebGL2, or zero-FFI `headlessHost`).
 
 use std.option.{Option, Some, None}
-use carafe.geom.{CursorKind, cursorName, minFloat, maxFloat}
+use std.result.{Ok, Err}
+use std.vec.{vecLen, vecGet}
+use std.map.{mapInsert, mapEntries}
+use std.str.{intToStr, floatToStr, parseInt, parseFloat}
+use carafe.geom.{CursorKind, cursorName, minFloat, maxFloat, clampFloat}
 use carafe.color.Color
-use carafe.signal.{setDirtyHook, peek, effect}
-use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, editClamp, editHasSelection}
+use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
+use carafe.hmr.{
+    hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
+    hmrCollectMap, hmrEncodeJsonMap
+}
+use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection}
 use carafe.paint.{FrameBuffers, painterNew, painterFinish}
-use carafe.flex.{UiTree, treeNew, treeGet, layoutTree, paintTree, markPaintDirty}
+use carafe.flex.{UiTree, treeNew, treeGet, treeClearChildren, layoutTree, paintTree, markPaintDirty}
 use carafe.view.mountView
 use carafe.async.{
-    AsyncHost, noopAsyncHost, installAsyncHost,
+    AsyncHost, noopAsyncHost, installAsyncHost, disposeAsyncHost,
     dispatchHttpResponse, dispatchSseEvent, dispatchSseError, dispatchTimer, dispatchClipboard
 }
 use carafe.headless.{
@@ -21,7 +29,7 @@ use carafe.headless.{
     handleTouchLongPress, handleTouchDoubleTap, handleScrollWheel,
     handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleBlur
 }
-use carafe.theme.{themeSignal, theme}
+use carafe.theme.{themeSignal, theme, setDarkTheme}
 
 /// Pluggable host callbacks shared across Native (macOS/iOS), Web, and headless testing.
 pub data HostBridge {
@@ -58,12 +66,112 @@ def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
     EffBlurIme -> (rt.host.blurIme)(),
 }
 
+def findCommaFrom(s: String, start: Int): Int = {
+    let n = strLen(s);
+    let i = cell start;
+    let found = cell (-1);
+    while (@i < n && @found < 0) {
+        if ((strByteAt(s, @i) & 255) == 44) { found <- @i };
+        i <- @i + 1
+    };
+    @found
+}
+
+def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
+    layoutTree(tree, w, h);
+    let nCount = vecLen(tree.nodes);
+    let scrollIdx = cell 0;
+    let focusTagOpt = hmrPendingGet("__carafe.focus.tag");
+    let focusSelOpt = hmrPendingGet("__carafe.focus.sel");
+    let i = cell 0;
+    while (@i < nCount) {
+        match vecGet(tree.nodes, @i) {
+            Some(n) if (@n.alive) -> {
+                if (@n.scrollable || @n.scrollXEnabled) {
+                    let tag = @n.tag;
+                    let key = if (strLen(tag) > 0) {
+                        "__carafe.scroll.tag." + tag
+                    } else {
+                        let idx = @scrollIdx;
+                        scrollIdx <- idx + 1;
+                        "__carafe.scroll.idx." + intToStr(idx)
+                    };
+                    match hmrPendingGet(key) {
+                        Some(raw) -> {
+                            let c1 = findCommaFrom(raw, 0);
+                            if (c1 >= 0) {
+                                let sxStr = strSlice(raw, 0, c1);
+                                let c2 = findCommaFrom(raw, c1 + 1);
+                                let syStr = if (c2 >= 0) strSlice(raw, c1 + 1, c2) else strSlice(raw, c1 + 1, strLen(raw));
+                                let pinStr = if (c2 >= 0) strSlice(raw, c2 + 1, strLen(raw)) else "0";
+                                match parseFloat(sxStr) {
+                                    Ok(sx) -> {
+                                        let maxX = maxFloat(0.0, @n.contentW - (@n.innerRect).w);
+                                        n.scrollX <- clampFloat(0.0, maxX, sx)
+                                    },
+                                    Err(_) -> (),
+                                };
+                                match parseFloat(syStr) {
+                                    Ok(sy) -> {
+                                        let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+                                        n.scrollY <- clampFloat(0.0, maxY, sy);
+                                        if (@n.stickToBottom) {
+                                            n.pinnedBottom <- (pinStr == "1") || ((maxY - @n.scrollY) <= 12.0)
+                                        }
+                                    },
+                                    Err(_) -> (),
+                                }
+                            }
+                        },
+                        None -> (),
+                    }
+                };
+                match focusTagOpt {
+                    Some(ftag) if (strLen(ftag) > 0 && @n.tag == ftag && @n.isTextInput) -> {
+                        tree.focusedId <- n.id;
+                        match focusSelOpt {
+                            Some(selRaw) -> {
+                                let comma = findCommaFrom(selRaw, 0);
+                                if (comma >= 0) {
+                                    let aRes = parseInt(strSlice(selRaw, 0, comma));
+                                    let cRes = parseInt(strSlice(selRaw, comma + 1, strLen(selRaw)));
+                                    match (aRes, cRes) {
+                                        (Ok(anc), Ok(cur)) -> {
+                                            let es = @n.editState;
+                                            n.editState <- editClamp(TextEdit {
+                                                text: es.text,
+                                                cursor: cur,
+                                                anchor: anc,
+                                                preedit: "",
+                                                undoStack: es.undoStack,
+                                                redoStack: es.redoStack,
+                                            })
+                                        },
+                                        _ -> (),
+                                    }
+                                }
+                            },
+                            None -> (),
+                        }
+                    },
+                    _ -> (),
+                }
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    tree.layoutDirty <- true;
+    tree.paintDirty <- true
+}
+
 /// Create and mount a Carafe `Runtime` with root builder `build`.
 pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): Runtime = {
     let meas = measurerNew(host.measureText);
     let initBg = (peek(themeSignal())).canvas;
     let tree = treeNew(meas, w, h, initBg);
     let dirty = cell true;
+    hmrClearEntries();
     installAsyncHost(host.asyncHost);
     setDirtyHook(Some(() -> {
         dirty <- true;
@@ -79,12 +187,82 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         });
         build()
     });
+    if (hmrHasPending()) {
+        restoreTreeHmrState(tree, w, h)
+    };
     Runtime {
         tree: tree,
         host: host,
         dirty: dirty,
         lastFrame: cell None,
     }
+}
+
+/// Snapshot all registered `hmr*` signals plus automatic framework state (theme, scroll offsets, focus)
+/// into a compact UTF-8 JSON string for stateful Hot Module Replacement.
+pub def runtimeSaveHmr(rt: Runtime): String = {
+    let m = hmrCollectMap();
+    mapInsert(m, "__carafe.dark", if ((peek(themeSignal())).isDark) "1" else "0");
+    let t = rt.tree;
+    let nCount = vecLen(t.nodes);
+    let scrollIdx = cell 0;
+    let i = cell 0;
+    while (@i < nCount) {
+        match vecGet(t.nodes, @i) {
+            Some(n) if (@n.alive && (@n.scrollable || @n.scrollXEnabled)) -> {
+                let tag = @n.tag;
+                let key = if (strLen(tag) > 0) {
+                    "__carafe.scroll.tag." + tag
+                } else {
+                    let idx = @scrollIdx;
+                    scrollIdx <- idx + 1;
+                    "__carafe.scroll.idx." + intToStr(idx)
+                };
+                let val = floatToStr(@n.scrollX) + "," + floatToStr(@n.scrollY) + "," + (if (@n.pinnedBottom) "1" else "0");
+                mapInsert(m, key, val)
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    if (@t.focusedId >= 0) {
+        match treeGet(t, @t.focusedId) {
+            Some(fn) if (@fn.alive && @fn.isTextInput && strLen(@fn.tag) > 0) -> {
+                mapInsert(m, "__carafe.focus.tag", @fn.tag);
+                let es = editClamp(@fn.editState);
+                mapInsert(m, "__carafe.focus.sel", intToStr(es.anchor) + "," + intToStr(es.cursor))
+            },
+            _ -> (),
+        }
+    };
+    hmrEncodeJsonMap(mapEntries(m))
+}
+
+/// Load a previously saved HMR snapshot before calling `runtimeCreate`.
+/// Restores theme immediately and primes all `hmr*` signals, scroll positions, and focus.
+pub def runtimeRestoreHmr(snapshot: String): Bool = {
+    let ok = hmrLoadSnapshot(snapshot);
+    if (ok) {
+        match hmrPendingGet("__carafe.dark") {
+            Some(v) -> setDarkTheme(v == "1" || v == "true"),
+            None -> (),
+        }
+    };
+    ok
+}
+
+/// Cleanly tear down a live `Runtime` (disposing all effects, timers, SSE streams, and dirty hooks)
+/// prior to swapping in a new hot-reloaded module instance.
+pub def runtimeDispose(rt: Runtime): Void = {
+    setDirtyHook(None);
+    disposeAsyncHost();
+    treeClearChildren(rt.tree, rt.tree.rootId);
+    treeClearChildren(rt.tree, rt.tree.overlayRootId);
+    match treeGet(rt.tree, rt.tree.rootId) {
+        Some(root) -> disposeOwner(root.owner),
+        None -> (),
+    };
+    hmrClearEntries()
 }
 
 /// Advance one frame: performs layout + GPU command emission ONLY when dirty or resized.

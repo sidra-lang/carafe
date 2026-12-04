@@ -88,6 +88,34 @@ const drewVirt = glue.carafe_step_frame(1040, 720);
 assert.equal(drewVirt, true);
 assert(lastStrs.includes("O(visible) 虚拟列表（2,000 行）"), "expected VirtualList heading");
 
+// Stateful WasmGC HMR round-trip: save snapshot -> dispose -> instantiate fresh Wasm -> restore -> verify state survived
+assert.equal(typeof glue.carafe_hmr_save, "function", "expected carafe_hmr_save export");
+assert.equal(typeof glue.carafe_hmr_restore, "function", "expected carafe_hmr_restore export");
+assert.equal(typeof glue.carafe_hmr_dispose, "function", "expected carafe_hmr_dispose export");
+const hmrSnap = glue.carafe_hmr_save();
+const parsedSnap = JSON.parse(hmrSnap);
+assert.equal(parsedSnap["showcase.tab"], "Virtual", "HMR snapshot must capture active tab");
+assert.equal(parsedSnap["showcase.ticks"], "1", "HMR snapshot must capture timer ticks");
+let stoppedTimers = 0;
+env.carafe_host_timer_stop = () => { stoppedTimers += 1; };
+glue.carafe_hmr_dispose();
+assert(stoppedTimers >= 1, "carafe_hmr_dispose must stop active timers");
+
+await glue.instantiate(null, { env });
+const restored = glue.carafe_hmr_restore(hmrSnap);
+assert.equal(restored, true, "carafe_hmr_restore must return true on valid snapshot");
+glue.carafe_init(1040, 720);
+const drewAfterHmr = glue.carafe_step_frame(1040, 720);
+assert.equal(drewAfterHmr, true, "post-HMR frame must render");
+assert(lastStrs.includes("O(visible) 虚拟列表（2,000 行）"), "post-HMR instance must remain on Virtual tab");
+assert.equal(JSON.parse(glue.carafe_hmr_save())["showcase.ticks"], "1", "post-HMR instance must preserve timer tick count");
+// Switch back to Workspace tab to confirm restored timer tick renders visibly
+glue.carafe_pointer_move(155, 80);
+glue.carafe_pointer_down(155, 80);
+glue.carafe_pointer_up(155, 80);
+assert.equal(glue.carafe_step_frame(1040, 720), true);
+assert(lastStrs.includes("tick 1s"), "post-HMR Workspace tab must render restored 'tick 1s'");
+
 // Verify fetch-based Web SSE parser handles named events (`event: state`), multi-line data,
 // heartbeat comments (`: ping`), CRLF, chunk boundaries, and EOF / clean abort parity with Apple.
 const { openSseStream } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
