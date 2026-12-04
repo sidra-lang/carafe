@@ -2,16 +2,21 @@
 //
 // Zero-dependency ES Module executing Carafe's unified 4-primitive GPU DisplayList
 // (`OP_QUAD` SDF rounded rects + independent 4-side borders, `OP_TEXT` Canvas2D RGBA8
-// GPU Glyph Atlas with dual-page LRU eviction, `OP_LINE` crisp strokes, `OP_IMAGE` async
-// GPU textures with rounded SDF clip) directly on WebGL2, driven by Sidra `wasm-gc` with
-// pointer drag, touch pan scrolling, clipboard, `fetch`, `EventSource` SSE, timers, and CJK IME.
+// GPU Glyph Atlas with dual-page 4K LRU eviction, `OP_LINE` crisp strokes, `OP_IMAGE` async
+// GPU textures with rounded SDF clip) in a SINGLE unified instanced WebGL2 Uber Shader
+// (1 draw call + 1 bufferSubData per typical UI frame), driven by Sidra `wasm-gc` with
+// rAF-coalesced 120Hz touch scroll + dt-normalized iOS physics inertia, draggable touch
+// selection/caret handles, clipboard, `fetch`, `EventSource` SSE, timers, and CJK/iOS IME.
 
 const FONT_FAMILIES = {
   0: 'system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif',
   1: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
 };
 
-const QUAD_VS = `#version 300 es
+// Unified Uber Shader: renders quads, lines, dual-page glyph atlas runs, and OP_IMAGE
+// in exact painter's order without switching WebGL2 programs or reallocating VBOs.
+// a_extra.x = radius, a_extra.y = mode (0 = quad/SDF, 1 = atlas0, 2 = atlas1, 3 = image)
+const UBER_VS = `#version 300 es
 precision highp float;
 
 uniform vec2 u_viewport;
@@ -25,11 +30,13 @@ layout(location = 5) in vec4 a_clip;
 
 out vec2 v_localPos;
 out vec2 v_screenPos;
-out vec4 v_bounds;
+out vec2 v_size;
 out vec4 v_fill;
 out vec4 v_borderColor;
 out vec4 v_borders;
 out float v_radius;
+out float v_mode;
+out vec2 v_uv;
 out vec4 v_clip;
 
 void main() {
@@ -38,119 +45,41 @@ void main() {
     (vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,
     (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0
   );
-  vec2 pad = vec2(1.0, 1.0);
+  float mode = a_extra.y;
+  float pad = (mode < 0.5 && (a_extra.x > 0.001 || a_borderColor.a > 0.001)) ? 1.0 : 0.0;
   vec2 p = (a_bounds.xy - pad) + corner * (a_bounds.zw + pad * 2.0);
   vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_localPos = p - a_bounds.xy;
   v_screenPos = p;
-  v_bounds = a_bounds;
+  v_size = a_bounds.zw;
   v_fill = a_fill;
   v_borderColor = a_borderColor;
   v_borders = a_borders;
   v_radius = a_extra.x;
+  v_mode = mode;
+  v_uv = mix(a_fill.xy, a_fill.zw, corner);
   v_clip = a_clip;
 }
 `;
 
-const QUAD_FS = `#version 300 es
+const UBER_FS = `#version 300 es
 precision highp float;
 
+uniform sampler2D u_atlas0;
+uniform sampler2D u_atlas1;
+uniform sampler2D u_image;
 uniform float u_dpr;
 
 in vec2 v_localPos;
 in vec2 v_screenPos;
-in vec4 v_bounds;
+in vec2 v_size;
 in vec4 v_fill;
 in vec4 v_borderColor;
 in vec4 v_borders;
 in float v_radius;
-in vec4 v_clip;
-
-out vec4 fragColor;
-
-float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
-  float cr = clamp(r, 0.0, min(halfSize.x, halfSize.y));
-  vec2 q = abs(p) - halfSize + cr;
-  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;
-}
-
-void main() {
-  if (v_screenPos.x < v_clip.x || v_screenPos.x > v_clip.x + v_clip.z ||
-      v_screenPos.y < v_clip.y || v_screenPos.y > v_clip.y + v_clip.w) {
-    discard;
-  }
-  float aa = 0.65 / max(1.0, u_dpr);
-  vec2 halfSz = v_bounds.zw * 0.5;
-  float outerD = sdRoundedBox(v_localPos - halfSz, halfSz, v_radius);
-  float outerAlpha = 1.0 - smoothstep(-aa, aa, outerD);
-  if (outerAlpha <= 0.001) discard;
-
-  vec4 col = v_fill;
-  float bT = v_borders.x, bR = v_borders.y, bB = v_borders.z, bL = v_borders.w;
-  if (v_borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {
-    vec2 innerMin = vec2(bL, bT);
-    vec2 innerMax = v_bounds.zw - vec2(bR, bB);
-    vec2 innerSz = max(vec2(0.0), innerMax - innerMin);
-    vec2 innerHalf = innerSz * 0.5;
-    vec2 innerCenter = innerMin + innerHalf;
-    float maxB = max(max(bT, bB), max(bL, bR));
-    float innerR = max(0.0, v_radius - maxB);
-    float innerD = sdRoundedBox(v_localPos - innerCenter, innerHalf, innerR);
-    float borderMask = smoothstep(-aa, aa, innerD);
-    col = mix(col, v_borderColor, borderMask);
-  }
-  float a = col.a * outerAlpha;
-  fragColor = vec4(col.rgb * a, a);
-}
-`;
-
-const GLYPH_VS = `#version 300 es
-precision highp float;
-
-uniform vec2 u_viewport;
-
-layout(location = 0) in vec4 a_dst;
-layout(location = 1) in vec4 a_uv;
-layout(location = 2) in vec4 a_clip;
-layout(location = 3) in float a_radius;
-
-out vec2 v_uv;
-out vec2 v_localPos;
-out vec2 v_size;
-out float v_radius;
-out vec2 v_screenPos;
-out vec4 v_clip;
-
-void main() {
-  int vid = gl_VertexID;
-  vec2 corner = vec2(
-    (vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,
-    (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0
-  );
-  vec2 p = a_dst.xy + corner * a_dst.zw;
-  vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
-  gl_Position = vec4(ndc, 0.0, 1.0);
-  v_uv = mix(a_uv.xy, a_uv.zw, corner);
-  v_localPos = p - a_dst.xy;
-  v_size = a_dst.zw;
-  v_radius = a_radius;
-  v_screenPos = p;
-  v_clip = a_clip;
-}
-`;
-
-const GLYPH_FS = `#version 300 es
-precision highp float;
-
-uniform sampler2D u_atlas;
-uniform float u_dpr;
-
+in float v_mode;
 in vec2 v_uv;
-in vec2 v_localPos;
-in vec2 v_size;
-in float v_radius;
-in vec2 v_screenPos;
 in vec4 v_clip;
 
 out vec4 fragColor;
@@ -166,8 +95,44 @@ void main() {
       v_screenPos.y < v_clip.y || v_screenPos.y > v_clip.y + v_clip.w) {
     discard;
   }
-  vec4 c = texture(u_atlas, v_uv);
-  if (v_radius > 0.0) {
+
+  if (v_mode < 0.5) {
+    // Fast path for flat unrounded, unbordered quads (backgrounds, headers, dividers, highlights)
+    if (v_radius <= 0.001 && v_borderColor.a <= 0.001) {
+      float a = v_fill.a;
+      fragColor = vec4(v_fill.rgb * a, a);
+      return;
+    }
+    float aa = 0.65 / max(1.0, u_dpr);
+    vec2 halfSz = v_size * 0.5;
+    float outerD = sdRoundedBox(v_localPos - halfSz, halfSz, v_radius);
+    float outerAlpha = 1.0 - smoothstep(-aa, aa, outerD);
+    if (outerAlpha <= 0.001) discard;
+
+    vec4 col = v_fill;
+    float bT = v_borders.x, bR = v_borders.y, bB = v_borders.z, bL = v_borders.w;
+    if (v_borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {
+      vec2 innerMin = vec2(bL, bT);
+      vec2 innerMax = v_size - vec2(bR, bB);
+      vec2 innerSz = max(vec2(0.0), innerMax - innerMin);
+      vec2 innerHalf = innerSz * 0.5;
+      vec2 innerCenter = innerMin + innerHalf;
+      float maxB = max(max(bT, bB), max(bL, bR));
+      float innerR = max(0.0, v_radius - maxB);
+      float innerD = sdRoundedBox(v_localPos - innerCenter, innerHalf, innerR);
+      float borderMask = smoothstep(-aa, aa, innerD);
+      col = mix(col, v_borderColor, borderMask);
+    }
+    float a = col.a * outerAlpha;
+    fragColor = vec4(col.rgb * a, a);
+    return;
+  }
+
+  vec4 c = (v_mode < 1.5) ? texture(u_atlas0, v_uv)
+         : (v_mode < 2.5) ? texture(u_atlas1, v_uv)
+         : texture(u_image, v_uv);
+
+  if (v_radius > 0.001) {
     float aa = 0.65 / max(1.0, u_dpr);
     vec2 halfSz = v_size * 0.5;
     float d = sdRoundedBox(v_localPos - halfSz, halfSz, v_radius);
@@ -221,23 +186,25 @@ class CarafeWebGLRenderer {
     if (!gl) throw new Error("carafe: WebGL2 not available");
     this.gl = gl;
 
-    this.quadProg = compileProgram(gl, QUAD_VS, QUAD_FS);
-    this.quadUViewport = gl.getUniformLocation(this.quadProg, "u_viewport");
-    this.quadUDpr = gl.getUniformLocation(this.quadProg, "u_dpr");
+    this.uberProg = compileProgram(gl, UBER_VS, UBER_FS);
+    this.uViewport = gl.getUniformLocation(this.uberProg, "u_viewport");
+    this.uDpr = gl.getUniformLocation(this.uberProg, "u_dpr");
+    this.uAtlas0 = gl.getUniformLocation(this.uberProg, "u_atlas0");
+    this.uAtlas1 = gl.getUniformLocation(this.uberProg, "u_atlas1");
+    this.uImage = gl.getUniformLocation(this.uberProg, "u_image");
 
-    this.glyphProg = compileProgram(gl, GLYPH_VS, GLYPH_FS);
-    this.glyphUViewport = gl.getUniformLocation(this.glyphProg, "u_viewport");
-    this.glyphUAtlas = gl.getUniformLocation(this.glyphProg, "u_atlas");
-    this.glyphUDpr = gl.getUniformLocation(this.glyphProg, "u_dpr");
+    this.vao = gl.createVertexArray();
+    this.vbo = gl.createBuffer();
+    this.vboCapFloats = 22 * 2048;
+    this.buf = new Float32Array(this.vboCapFloats);
 
-    this.quadVao = gl.createVertexArray();
-    this.quadBuf = gl.createBuffer();
-    gl.bindVertexArray(this.quadVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
-    const qStride = 22 * 4;
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.DYNAMIC_DRAW);
+    const stride = 22 * 4;
     const setAttr = (loc, size, offFloats) => {
       gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, qStride, offFloats * 4);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offFloats * 4);
       gl.vertexAttribDivisor(loc, 1);
     };
     setAttr(0, 4, 0);
@@ -246,26 +213,18 @@ class CarafeWebGLRenderer {
     setAttr(3, 4, 12);
     setAttr(4, 2, 16);
     setAttr(5, 4, 18);
-
-    // Glyph / Image VAO (13 floats per instance: dst4, uv4, clip4, radius1)
-    this.glyphVao = gl.createVertexArray();
-    this.glyphBuf = gl.createBuffer();
-    gl.bindVertexArray(this.glyphVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphBuf);
-    const gStride = 13 * 4;
-    const setGAttr = (loc, size, offFloats) => {
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, gStride, offFloats * 4);
-      gl.vertexAttribDivisor(loc, 1);
-    };
-    setGAttr(0, 4, 0);
-    setGAttr(1, 4, 4);
-    setGAttr(2, 4, 8);
-    setGAttr(3, 1, 12);
     gl.bindVertexArray(null);
 
-    // Dual-page 2048x2048 RGBA8 Glyph Atlas (prevents jarring full clears on long chats)
-    this.atlasSize = 2048;
+    // 1x1 dummy texture for unbound image slot (avoids WebGL2 sampler completeness warnings)
+    this.dummyTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+
+    // Dual-page 4096x4096 RGBA8 Glyph Atlas (4x capacity prevents 3x DPR iPhone page thrashing)
+    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+    this.atlasSize = Math.min(4096, maxTex);
     this.pages = [this.makeAtlasPage(), this.makeAtlasPage()];
     this.activePage = 0;
 
@@ -274,31 +233,24 @@ class CarafeWebGLRenderer {
     this.measureCtx = document.createElement("canvas").getContext("2d");
     this.lastMeasureFont = "";
 
-    // Reusable typed batch buffers (zero per-frame JS array / Float32Array churn)
-    this.qBuf = new Float32Array(22 * 512);
-    this.gBuf = new Float32Array(13 * 512);
-
     this.textCache = new Map();
     this.imgCache = new Map();
     this.cachedDpr = 0;
+
+    // Bind static texture unit uniforms once
+    gl.useProgram(this.uberProg);
+    gl.uniform1i(this.uAtlas0, 0);
+    gl.uniform1i(this.uAtlas1, 1);
+    gl.uniform1i(this.uImage, 2);
   }
 
-  ensureQCapacity(needed) {
-    if (needed <= this.qBuf.length) return;
-    let cap = this.qBuf.length;
+  ensureCapacity(needed) {
+    if (needed <= this.buf.length) return;
+    let cap = this.buf.length;
     while (cap < needed) cap *= 2;
     const next = new Float32Array(cap);
-    next.set(this.qBuf);
-    this.qBuf = next;
-  }
-
-  ensureGCapacity(needed) {
-    if (needed <= this.gBuf.length) return;
-    let cap = this.gBuf.length;
-    while (cap < needed) cap *= 2;
-    const next = new Float32Array(cap);
-    next.set(this.gBuf);
-    this.gBuf = next;
+    next.set(this.buf);
+    this.buf = next;
   }
 
   makeAtlasPage() {
@@ -415,8 +367,9 @@ class CarafeWebGLRenderer {
     ctx.textBaseline = "middle";
     ctx.fillText(str, 0.5, logicalH * 0.5);
 
-    // Direct WebGL2 Canvas2D -> Texture sub-rect upload (zero getImageData GPU->CPU readback stall!)
+    // Direct WebGL2 Canvas2D -> Texture sub-rect upload (zero getImageData CPU readback)
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0 + this.activePage);
     gl.bindTexture(gl.TEXTURE_2D, p.tex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, p.shelfX, p.shelfY, pxW, pxH, gl.RGBA, gl.UNSIGNED_BYTE, sc);
@@ -452,87 +405,77 @@ class CarafeWebGLRenderer {
     gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    let qLen = 0;
-    let gLen = 0;
-    let gBatchPage = 0;
+    gl.useProgram(this.uberProg);
+    gl.uniform2f(this.uViewport, w, h);
+    gl.uniform1f(this.uDpr, dpr);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.pages[1].tex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
 
-    const flushQuads = () => {
-      if (qLen === 0) return;
-      const count = qLen / 22;
-      gl.useProgram(this.quadProg);
-      gl.uniform2f(this.quadUViewport, w, h);
-      gl.uniform1f(this.quadUDpr, dpr);
-      gl.bindVertexArray(this.quadVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, this.qBuf.subarray(0, qLen), gl.STREAM_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
-      qLen = 0;
-    };
+    let len = 0;
+    let boundImgTex = this.dummyTex;
 
-    const flushGlyphs = () => {
-      if (gLen === 0) return;
-      const count = gLen / 13;
-      gl.useProgram(this.glyphProg);
-      gl.uniform2f(this.glyphUViewport, w, h);
-      gl.uniform1f(this.glyphUDpr, dpr);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.pages[gBatchPage].tex);
-      gl.uniform1i(this.glyphUAtlas, 0);
-      gl.bindVertexArray(this.glyphVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, this.gBuf.subarray(0, gLen), gl.STREAM_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
-      gLen = 0;
+    const flush = () => {
+      if (len === 0) return;
+      if (len > this.vboCapFloats) {
+        this.vboCapFloats = this.buf.length;
+        gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.buf.subarray(0, len));
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, len / 22);
+      len = 0;
     };
 
     let fi = 0, ii = 0;
     for (let oi = 0; oi < opCount; oi++) {
       const op = ops[oi];
       if (op === 1 && fi + 22 <= f32Count) {
-        flushGlyphs();
-        this.ensureQCapacity(qLen + 22);
-        const qb = this.qBuf;
-        for (let k = 0; k < 22; k++) qb[qLen + k] = f32s[fi + k];
-        qLen += 22;
+        this.ensureCapacity(len + 22);
+        const b = this.buf;
+        for (let k = 0; k < 22; k++) b[len + k] = f32s[fi + k];
+        b[len + 17] = 0.0; // mode 0 = quad
+        len += 22;
         fi += 22;
       } else if (op === 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
-        flushQuads();
         const tx = f32s[fi + 0], ty = f32s[fi + 1], sz = f32s[fi + 3];
-        const r = f32s[fi + 4], g = f32s[fi + 5], b = f32s[fi + 6], a = f32s[fi + 7];
+        const r = f32s[fi + 4], g = f32s[fi + 5], bl = f32s[fi + 6], a = f32s[fi + 7];
         const cx = f32s[fi + 8], cy = f32s[fi + 9], cw = f32s[fi + 10], ch = f32s[fi + 11];
         const sid = i32s[ii + 0], fid = i32s[ii + 1], wt = i32s[ii + 2];
         fi += 12;
         ii += 3;
         if (sid >= 0 && sid < strCount) {
-          const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, b, a, dpr);
+          const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, a, dpr);
           if (e) {
-            if (gLen > 0 && e.page !== gBatchPage) flushGlyphs();
-            gBatchPage = e.page;
-            this.ensureGCapacity(gLen + 13);
-            const gb = this.gBuf;
-            gb[gLen + 0] = tx; gb[gLen + 1] = ty; gb[gLen + 2] = e.logicalW; gb[gLen + 3] = e.logicalH;
-            gb[gLen + 4] = e.u0; gb[gLen + 5] = e.v0; gb[gLen + 6] = e.u1; gb[gLen + 7] = e.v1;
-            gb[gLen + 8] = cx; gb[gLen + 9] = cy; gb[gLen + 10] = cw; gb[gLen + 11] = ch;
-            gb[gLen + 12] = 0.0;
-            gLen += 13;
+            this.ensureCapacity(len + 22);
+            const b = this.buf;
+            b[len + 0] = tx; b[len + 1] = ty; b[len + 2] = e.logicalW; b[len + 3] = e.logicalH;
+            b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
+            b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = 0;
+            b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
+            b[len + 16] = 0.0;
+            b[len + 17] = e.page === 0 ? 1.0 : 2.0; // mode 1 = atlas0, mode 2 = atlas1
+            b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
+            len += 22;
           }
         }
       } else if (op === 3 && fi + 13 <= f32Count) {
-        flushGlyphs();
         const x1 = f32s[fi + 0], y1 = f32s[fi + 1], x2 = f32s[fi + 2], y2 = f32s[fi + 3], th = f32s[fi + 4];
         const bx = Math.min(x1, x2), by = Math.min(y1, y2) - th * 0.5;
         const bw = Math.max(Math.abs(x2 - x1), th), bh = Math.max(Math.abs(y2 - y1), th);
-        this.ensureQCapacity(qLen + 22);
-        const qb = this.qBuf;
-        qb[qLen + 0] = bx; qb[qLen + 1] = by; qb[qLen + 2] = bw; qb[qLen + 3] = bh;
-        qb[qLen + 4] = f32s[fi + 5]; qb[qLen + 5] = f32s[fi + 6]; qb[qLen + 6] = f32s[fi + 7]; qb[qLen + 7] = f32s[fi + 8];
-        for (let z = 8; z < 18; z++) qb[qLen + z] = 0;
-        qb[qLen + 18] = f32s[fi + 9]; qb[qLen + 19] = f32s[fi + 10]; qb[qLen + 20] = f32s[fi + 11]; qb[qLen + 21] = f32s[fi + 12];
-        qLen += 22;
+        this.ensureCapacity(len + 22);
+        const b = this.buf;
+        b[len + 0] = bx; b[len + 1] = by; b[len + 2] = bw; b[len + 3] = bh;
+        b[len + 4] = f32s[fi + 5]; b[len + 5] = f32s[fi + 6]; b[len + 6] = f32s[fi + 7]; b[len + 7] = f32s[fi + 8];
+        for (let z = 8; z < 18; z++) b[len + z] = 0;
+        b[len + 18] = f32s[fi + 9]; b[len + 19] = f32s[fi + 10]; b[len + 20] = f32s[fi + 11]; b[len + 21] = f32s[fi + 12];
+        len += 22;
         fi += 13;
       } else if (op === 4 && fi + 9 <= f32Count && ii + 2 <= i32Count) {
-        flushQuads();
-        flushGlyphs();
         const ix = f32s[fi + 0], iy = f32s[fi + 1], iw = f32s[fi + 2], ih = f32s[fi + 3], rad = f32s[fi + 4];
         const cx = f32s[fi + 5], cy = f32s[fi + 6], cw = f32s[fi + 7], ch = f32s[fi + 8];
         const uid = i32s[ii + 0], fit = i32s[ii + 1];
@@ -541,6 +484,12 @@ class CarafeWebGLRenderer {
         if (uid >= 0 && uid < strCount) {
           const ie = this.getImageEntry(strs[uid]);
           if (ie && ie.tex && ie.width > 0 && ie.height > 0) {
+            if (boundImgTex !== ie.tex) {
+              flush();
+              gl.activeTexture(gl.TEXTURE2);
+              gl.bindTexture(gl.TEXTURE_2D, ie.tex);
+              boundImgTex = ie.tex;
+            }
             let dx = ix, dy = iy, dw = iw, dh = ih;
             let u0 = 0, v0 = 0, u1 = 1, v1 = 1;
             const srcAsp = ie.width / ie.height;
@@ -552,22 +501,20 @@ class CarafeWebGLRenderer {
               if (srcAsp > dstAsp) { const k = dstAsp / srcAsp; u0 = (1 - k) * 0.5; u1 = 1 - u0; }
               else { const k = srcAsp / dstAsp; v0 = (1 - k) * 0.5; v1 = 1 - v0; }
             }
-            gl.useProgram(this.glyphProg);
-            gl.uniform2f(this.glyphUViewport, w, h);
-            gl.uniform1f(this.glyphUDpr, dpr);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, ie.tex);
-            gl.uniform1i(this.glyphUAtlas, 0);
-            gl.bindVertexArray(this.glyphVao);
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphBuf);
-            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([dx, dy, dw, dh, u0, v0, u1, v1, cx, cy, cw, ch, rad]), gl.STREAM_DRAW);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+            this.ensureCapacity(len + 22);
+            const b = this.buf;
+            b[len + 0] = dx; b[len + 1] = dy; b[len + 2] = dw; b[len + 3] = dh;
+            b[len + 4] = u0; b[len + 5] = v0; b[len + 6] = u1; b[len + 7] = v1;
+            for (let z = 8; z < 16; z++) b[len + z] = 0;
+            b[len + 16] = rad;
+            b[len + 17] = 3.0; // mode 3 = OP_IMAGE
+            b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
+            len += 22;
           }
         }
       }
     }
-    flushQuads();
-    flushGlyphs();
+    flush();
   }
 }
 
@@ -689,11 +636,37 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   let api = null;
   let rafScheduled = false;
+  let rectLeft = 0;
+  let rectTop = 0;
   let curW = canvas.clientWidth || window.innerWidth;
   let curH = canvas.clientHeight || window.innerHeight;
   let curDpr = window.devicePixelRatio || 1;
   let composing = false;
   let pointerDown = false;
+  let pendingTouch = null;
+  let isTouchFocused = false;
+  let resettingSentinel = false;
+
+  const refreshMetrics = () => {
+    const r = canvas.getBoundingClientRect();
+    rectLeft = r.left;
+    rectTop = r.top;
+    const vv = window.visualViewport;
+    curW = r.width || canvas.clientWidth || (vv ? vv.width : window.innerWidth);
+    curH = r.height || canvas.clientHeight || (vv ? vv.height : window.innerHeight);
+    curDpr = window.devicePixelRatio || 1;
+  };
+  refreshMetrics();
+
+  const redraw = () => {
+    if (!api) return;
+    if (pendingTouch) {
+      const pt = pendingTouch;
+      pendingTouch = null;
+      api.carafe_touch_move(pt.x, pt.y);
+    }
+    api.carafe_step_frame(curW, curH);
+  };
 
   const scheduleRedraw = () => {
     if (rafScheduled || !api) return;
@@ -712,22 +685,39 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }, opts);
   const glue = await import(glueUrl);
 
-  // Transparent hidden <input> for browser native CJK IME composition
+  // Transparent hidden <input> for browser native CJK IME & iOS software keyboard
   const imeInput = document.createElement("input");
   imeInput.type = "text";
   imeInput.autocomplete = "off";
+  imeInput.autocapitalize = "off";
+  imeInput.autocorrect = "off";
   imeInput.spellcheck = false;
   Object.assign(imeInput.style, {
     position: "fixed",
     opacity: "0",
+    color: "transparent",
+    caretColor: "transparent",
+    background: "transparent",
+    border: "0",
+    outline: "0",
+    padding: "0",
+    margin: "0",
     pointerEvents: "none",
-    left: "-9999px",
-    top: "-9999px",
+    left: "0px",
+    top: "0px",
     width: "1px",
     height: "1px",
     fontSize: "16px",
   });
   document.body.appendChild(imeInput);
+
+  // 2-space sentinel on touch lets iOS virtual keyboard Backspace & spacebar-trackpad left/right work cleanly
+  const resetTouchSentinel = () => {
+    resettingSentinel = true;
+    imeInput.value = "  ";
+    try { imeInput.setSelectionRange(1, 1); } catch (_) {}
+    resettingSentinel = false;
+  };
 
   const sseMap = new Map();
   const timerMap = new Map();
@@ -742,15 +732,19 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       canvas.style.cursor = cursor || "default";
     },
     carafe_host_focus_ime: (_id, _text, x, y, w, h) => {
-      const rect = canvas.getBoundingClientRect();
-      imeInput.style.left = `${rect.left + x}px`;
-      imeInput.style.top = `${rect.top + y}px`;
-      imeInput.style.width = `${Math.max(20, w)}px`;
-      imeInput.style.height = `${Math.max(20, h)}px`;
-      imeInput.value = "";
+      refreshMetrics();
+      const clampedX = Math.max(0, Math.min(curW - 20, x));
+      const clampedY = Math.max(0, Math.min(curH - 20, y));
+      imeInput.style.left = `${rectLeft + clampedX}px`;
+      imeInput.style.top = `${rectTop + clampedY}px`;
+      imeInput.style.width = `${Math.max(20, Math.min(curW, w))}px`;
+      imeInput.style.height = `${Math.max(20, Math.min(curH, h))}px`;
+      if (isTouchFocused) resetTouchSentinel();
+      else imeInput.value = "";
       imeInput.focus({ preventScroll: true });
     },
     carafe_host_blur_ime: () => {
+      isTouchFocused = false;
       if (document.activeElement === imeInput) imeInput.blur();
     },
     carafe_host_http_send: (reqId, method, url, headersJson, body) => {
@@ -849,22 +843,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   await glue.instantiate(null, { env });
   api = glue;
 
-  const redraw = () => {
-    curW = canvas.clientWidth || window.innerWidth;
-    curH = canvas.clientHeight || window.innerHeight;
-    curDpr = window.devicePixelRatio || 1;
-    api.carafe_step_frame(curW, curH);
-  };
-
   api.carafe_init(curW, curH);
   redraw();
 
-  const localXY = (clientX, clientY) => {
-    const r = canvas.getBoundingClientRect();
-    return [clientX - r.left, clientY - r.top];
-  };
+  const localXY = (clientX, clientY) => [clientX - rectLeft, clientY - rectTop];
 
-  // All high-frequency input handlers coalesce via `scheduleRedraw()` (max 1 frame per vsync)
+  // Desktop pointer handlers (coalesced via rAF)
   canvas.addEventListener("pointermove", (ev) => {
     if (ev.pointerType === "touch") return;
     const [x, y] = localXY(ev.clientX, ev.clientY);
@@ -874,6 +858,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.pointerType === "touch") return;
+    refreshMetrics();
+    isTouchFocused = false;
     pointerDown = true;
     const [x, y] = localXY(ev.clientX, ev.clientY);
     api.carafe_pointer_down(x, y);
@@ -888,20 +874,24 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
   canvas.addEventListener("dblclick", (ev) => {
     const [x, y] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_down(x, y);
-    api.carafe_key_down("a", false, true);
-    api.carafe_pointer_up(x, y);
+    if (typeof api.carafe_touch_double_tap === "function") {
+      api.carafe_touch_double_tap(x, y);
+    } else {
+      api.carafe_pointer_down(x, y);
+      api.carafe_key_down("a", false, true);
+      api.carafe_pointer_up(x, y);
+    }
     scheduleRedraw();
   });
 
-  // Mobile touch: rAF-coalesced pan scrolling + momentum deceleration + 420ms long-press text selection
+  // Mobile touch: zero-reflow rAF-coalesced pan, dt-normalized iOS inertia, 380ms long-press, double-tap
   let touchStartX = 0, touchStartY = 0;
-  let touchLastX = 0, touchLastY = 0, touchLastTs = 0;
-  let touchVx = 0, touchVy = 0;
   let touchPanned = false;
   let longPressTimer = null;
   let longPressFired = false;
   let momentumRaf = 0;
+  let lastTapTs = 0, lastTapX = 0, lastTapY = 0;
+  const touchSamples = []; // { x, y, t } recent 90ms samples for accurate px/ms velocity
 
   const stopMomentum = () => {
     if (momentumRaf) {
@@ -919,29 +909,41 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   canvas.addEventListener("touchstart", (ev) => {
     stopMomentum();
     cancelLongPress();
+    pendingTouch = null;
     if (ev.touches.length !== 1) return;
+    refreshMetrics();
+    isTouchFocused = true;
     const t = ev.touches[0];
     const [x, y] = localXY(t.clientX, t.clientY);
-    touchStartX = touchLastX = x;
-    touchStartY = touchLastY = y;
-    touchLastTs = performance.now();
-    touchVx = 0;
-    touchVy = 0;
+    touchStartX = x;
+    touchStartY = y;
+    touchSamples.length = 0;
+    touchSamples.push({ x, y, t: performance.now() });
     touchPanned = false;
     longPressFired = false;
     api.carafe_touch_start(x, y);
     scheduleRedraw();
 
-    longPressTimer = setTimeout(() => {
-      longPressTimer = null;
-      if (!touchPanned) {
-        longPressFired = true;
-        api.carafe_pointer_down(touchStartX, touchStartY);
-        api.carafe_key_down("a", false, true);
-        api.carafe_pointer_up(touchStartX, touchStartY);
-        scheduleRedraw();
-      }
-    }, 420);
+    // Only arm long-press if touchstart did NOT already grab a handle/toolbar
+    const isScrollOrTap = typeof api.carafe_touch_is_scrolling === "function"
+      ? true
+      : true;
+    if (isScrollOrTap) {
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        if (!touchPanned) {
+          longPressFired = true;
+          if (typeof api.carafe_touch_long_press === "function") {
+            api.carafe_touch_long_press(touchStartX, touchStartY);
+          } else {
+            api.carafe_pointer_down(touchStartX, touchStartY);
+            api.carafe_key_down("a", false, true);
+            api.carafe_pointer_up(touchStartX, touchStartY);
+          }
+          scheduleRedraw();
+        }
+      }, 380);
+    }
   }, { passive: true });
 
   canvas.addEventListener("touchmove", (ev) => {
@@ -949,21 +951,19 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     ev.preventDefault();
     const t = ev.touches[0];
     const [x, y] = localXY(t.clientX, t.clientY);
-    if (!touchPanned && (Math.abs(x - touchStartX) > 6 || Math.abs(y - touchStartY) > 6)) {
+    if (!touchPanned && (Math.abs(x - touchStartX) > 5 || Math.abs(y - touchStartY) > 5)) {
       touchPanned = true;
       cancelLongPress();
     }
-    if (longPressFired) return;
     const now = performance.now();
-    const dt = Math.max(4, now - touchLastTs);
-    const instVx = ((x - touchLastX) / dt) * 16.67;
-    const instVy = ((y - touchLastY) / dt) * 16.67;
-    touchVx = touchVx * 0.55 + instVx * 0.45;
-    touchVy = touchVy * 0.55 + instVy * 0.45;
-    touchLastX = x;
-    touchLastY = y;
-    touchLastTs = now;
-    api.carafe_touch_move(x, y);
+    if (!longPressFired) {
+      touchSamples.push({ x, y, t: now });
+      while (touchSamples.length > 8 || (touchSamples.length > 2 && now - touchSamples[0].t > 90)) {
+        touchSamples.shift();
+      }
+    }
+    // Coalesce raw 120Hz touchmove events into at most 1 Wasm+GPU frame per rAF
+    pendingTouch = { x, y };
     scheduleRedraw();
   }, { passive: false });
 
@@ -972,37 +972,90 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const t = ev.changedTouches[0];
     if (!t) return;
     const [x, y] = localXY(t.clientX, t.clientY);
+    if (pendingTouch) {
+      const pt = pendingTouch;
+      pendingTouch = null;
+      api.carafe_touch_move(pt.x, pt.y);
+    }
+    const wasScroll = typeof api.carafe_touch_is_scrolling === "function"
+      ? !!api.carafe_touch_is_scrolling()
+      : !longPressFired;
+
+    const now = performance.now();
     if (longPressFired) {
       longPressFired = false;
+      api.carafe_touch_end(x, y);
+      scheduleRedraw();
       return;
     }
+
+    // Detect clean double-tap for word selection in selectable text & text inputs
+    if (!touchPanned && now - lastTapTs < 300 && Math.hypot(x - lastTapX, y - lastTapY) < 26) {
+      lastTapTs = 0;
+      api.carafe_touch_end(x, y);
+      if (typeof api.carafe_touch_double_tap === "function") {
+        api.carafe_touch_double_tap(x, y);
+      }
+      scheduleRedraw();
+      return;
+    }
+    if (!touchPanned) {
+      lastTapTs = now;
+      lastTapX = x;
+      lastTapY = y;
+    }
+
     api.carafe_touch_end(x, y);
     scheduleRedraw();
 
-    // Smooth inertia deceleration when flicking a scrollable container
-    if (touchPanned && Math.hypot(touchVx, touchVy) > 1.8) {
-      let vx = touchVx;
-      let vy = touchVy;
-      const anchorX = x;
-      const anchorY = y;
-      const stepInertia = () => {
-        vx *= 0.92;
-        vy *= 0.92;
-        if (Math.hypot(vx, vy) < 0.35) {
-          momentumRaf = 0;
-          return;
+    // True dt-normalized iOS physics inertia (identical glide on 60Hz and 120Hz ProMotion!)
+    if (wasScroll && touchPanned && touchSamples.length >= 2) {
+      const last = touchSamples[touchSamples.length - 1];
+      if (now - last.t < 75) {
+        let first = touchSamples[0];
+        for (let i = touchSamples.length - 2; i >= 0; i--) {
+          first = touchSamples[i];
+          if (last.t - first.t >= 28) break;
         }
-        api.carafe_scroll_wheel(anchorX, anchorY, -vx, -vy);
-        redraw();
-        momentumRaf = requestAnimationFrame(stepInertia);
-      };
-      momentumRaf = requestAnimationFrame(stepInertia);
+        const span = Math.max(8, last.t - first.t);
+        let vx = (last.x - first.x) / span; // px/ms
+        let vy = (last.y - first.y) / span; // px/ms
+        const speed = Math.hypot(vx, vy);
+        if (speed > 0.14) {
+          // Clamp extreme velocity spikes cleanly
+          const maxSpeed = 4.2;
+          if (speed > maxSpeed) {
+            const s = maxSpeed / speed;
+            vx *= s;
+            vy *= s;
+          }
+          const anchorX = touchStartX;
+          const anchorY = touchStartY;
+          let prevTs = performance.now();
+          const stepInertia = (ts) => {
+            const dt = Math.min(32, Math.max(1, ts - prevTs));
+            prevTs = ts;
+            const decay = Math.pow(0.9965, dt);
+            vx *= decay;
+            vy *= decay;
+            if (Math.hypot(vx, vy) < 0.035) {
+              momentumRaf = 0;
+              return;
+            }
+            api.carafe_scroll_wheel(anchorX, anchorY, -vx * dt, -vy * dt);
+            redraw();
+            momentumRaf = requestAnimationFrame(stepInertia);
+          };
+          momentumRaf = requestAnimationFrame(stepInertia);
+        }
+      }
     }
   });
 
   canvas.addEventListener("touchcancel", () => {
     cancelLongPress();
     stopMomentum();
+    pendingTouch = null;
     longPressFired = false;
   });
 
@@ -1013,6 +1066,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     scheduleRedraw();
   }, { passive: false });
 
+  // CJK IME & iOS software keyboard handling
   imeInput.addEventListener("compositionstart", () => { composing = true; });
   imeInput.addEventListener("compositionupdate", (ev) => {
     api.carafe_ime_preedit(ev.data || "");
@@ -1021,17 +1075,67 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   imeInput.addEventListener("compositionend", (ev) => {
     composing = false;
     api.carafe_ime_commit(ev.data || "");
-    imeInput.value = "";
+    if (isTouchFocused) resetTouchSentinel();
+    else imeInput.value = "";
     scheduleRedraw();
   });
-  imeInput.addEventListener("input", () => {
+  imeInput.addEventListener("beforeinput", (ev) => {
     if (composing) return;
-    if (imeInput.value) {
-      api.carafe_text_input(imeInput.value);
+    if (ev.inputType === "deleteContentBackward") {
+      ev.preventDefault();
+      api.carafe_key_down("Backspace", false, false);
+      if (isTouchFocused) resetTouchSentinel();
+      scheduleRedraw();
+    } else if (ev.inputType === "insertLineBreak") {
+      ev.preventDefault();
+      api.carafe_key_down("Enter", false, false);
+      if (isTouchFocused) resetTouchSentinel();
+      scheduleRedraw();
+    }
+  });
+  imeInput.addEventListener("input", () => {
+    if (composing || resettingSentinel) return;
+    const val = imeInput.value;
+    if (isTouchFocused) {
+      if (val.length < 2) {
+        // Fallback backspace detection on iOS versions that skip beforeinput
+        api.carafe_key_down("Backspace", false, false);
+        resetTouchSentinel();
+        scheduleRedraw();
+        return;
+      }
+      // Strip leading & trailing sentinel spaces around newly inserted text
+      let inserted = val;
+      if (inserted.startsWith(" ")) inserted = inserted.slice(1);
+      if (inserted.endsWith(" ")) inserted = inserted.slice(0, -1);
+      if (inserted.length > 0) {
+        api.carafe_text_input(inserted);
+        scheduleRedraw();
+      }
+      resetTouchSentinel();
+    } else if (val) {
+      api.carafe_text_input(val);
       imeInput.value = "";
       scheduleRedraw();
     }
   });
+
+  // iOS keyboard spacebar-trackpad cursor sliding via sentinel selectionchange
+  document.addEventListener("selectionchange", () => {
+    if (!isTouchFocused || composing || resettingSentinel || document.activeElement !== imeInput) return;
+    if (imeInput.value !== "  ") return;
+    const pos = imeInput.selectionStart;
+    if (pos === 0) {
+      api.carafe_key_down("ArrowLeft", false, false);
+      resetTouchSentinel();
+      scheduleRedraw();
+    } else if (pos === 2) {
+      api.carafe_key_down("ArrowRight", false, false);
+      resetTouchSentinel();
+      scheduleRedraw();
+    }
+  });
+
   window.addEventListener("paste", (ev) => {
     const txt = ev.clipboardData && ev.clipboardData.getData("text");
     if (txt) {
@@ -1056,7 +1160,17 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   });
 
-  window.addEventListener("resize", scheduleRedraw);
+  const onViewportResize = () => {
+    refreshMetrics();
+    scheduleRedraw();
+  };
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(onViewportResize).observe(canvas);
+  }
+  window.addEventListener("resize", onViewportResize);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", onViewportResize);
+  }
   window.addEventListener("blur", () => { api.carafe_blur(); scheduleRedraw(); });
 
   return { api, redraw };

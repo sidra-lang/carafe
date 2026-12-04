@@ -20,7 +20,7 @@ use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, FontSans, FontMono, fontSans, fontMono, TextMeasurer, measureText, lineHeightOf,
     VisualLine, layoutVisualLines, caretVisualPos,
-    TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText,
+    TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText, editSnippetAround,
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanCode, SpanMuted, SpanAccent, SpanLink
 }
 use carafe.paint.{Painter, drawQuad, drawFillRect, drawTextRun, drawLine, drawImage, pushClip, popClip, currentClip}
@@ -159,8 +159,9 @@ pub data UiTree {
     scrollBarColor: Cell Color,
     onOverlayDismiss: Cell (Option (() -> Void)),
 
-    // Active pointer drag / touch scroll tracking
-    // dragMode: 0=none, 1=nodeDrag, 2=textSelect, 3=scrollbarV, 4=touchScroll
+    // Active pointer drag / touch scroll / touch handle tracking
+    // dragMode: 0=none, 1=nodeDrag, 2=textSelect, 3=scrollbarV, 4=touchScroll,
+    //           5=selStartHandle, 6=selEndHandle, 7=caretHandle, 8=selToolbarPress
     dragMode: Cell Int,
     dragNodeId: Cell Int,
     dragStartX: Cell Float,
@@ -168,7 +169,15 @@ pub data UiTree {
     dragInitScrollX: Cell Float,
     dragInitScrollY: Cell Float,
     touchMoved: Cell Bool,
+    touchInputMode: Cell Bool,
+    caretToolbarVisible: Cell Bool,
+    selStartHandleRect: Cell Rect,
+    selEndHandleRect: Cell Rect,
+    caretHandleRect: Cell Rect,
     selectionCopyRect: Cell Rect,
+    selectionAllRect: Cell Rect,
+    selectionCutRect: Cell Rect,
+    selectionPasteRect: Cell Rect,
     selectionCopyNodeId: Cell Int,
 }
 
@@ -304,7 +313,15 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         dragInitScrollX: cell 0.0,
         dragInitScrollY: cell 0.0,
         touchMoved: cell false,
+        touchInputMode: cell false,
+        caretToolbarVisible: cell false,
+        selStartHandleRect: cell rectZero(),
+        selEndHandleRect: cell rectZero(),
+        caretHandleRect: cell rectZero(),
         selectionCopyRect: cell rectZero(),
+        selectionAllRect: cell rectZero(),
+        selectionCutRect: cell rectZero(),
+        selectionPasteRect: cell rectZero(),
         selectionCopyNodeId: cell (-1),
     }
 }
@@ -1380,9 +1397,22 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
             paintSelectionRects(tree, p, base, @n.visualLines, inner.x, inner.y, lo, hi, @n.selectionColor)
         }
     };
-    let hits: Vec (Rect, String) = vecNew();
     let runs = @n.richRuns;
     let nr = vecLen(runs);
+    // Pass 1: inline code pill background quads (keeps GPU quad/glyph batches contiguous)
+    let qi = cell 0;
+    while (@qi < nr) {
+        match vecGet(runs, @qi) {
+            Some(run) -> match run.style {
+                SpanCode -> drawQuad(p, rect(inner.x + run.dx, inner.y + run.dy + 1.0, run.w, lh - 2.0), @n.richCodeBg, 0, edgesZero(), 3.0),
+                _ -> (),
+            },
+            None -> (),
+        };
+        qi <- @qi + 1
+    };
+    // Pass 2: text runs + link underlines
+    let hits: Vec (Rect, String) = vecNew();
     let i = cell 0;
     while (@i < nr) {
         match vecGet(runs, @i) {
@@ -1391,10 +1421,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                 let ry = inner.y + run.dy;
                 let f = fontForSpan(base, run.style);
                 match run.style {
-                    SpanCode -> {
-                        drawQuad(p, rect(rx, ry + 1.0, run.w, lh - 2.0), @n.richCodeBg, 0, edgesZero(), 3.0);
-                        drawTextRun(p, rx + 4.0, ry, run.w, f, @n.textColor, run.text)
-                    },
+                    SpanCode -> drawTextRun(p, rx + 4.0, ry, run.w, f, @n.textColor, run.text),
                     SpanBold -> drawTextRun(p, rx, ry, run.w, f, @n.textColor, run.text),
                     SpanMuted -> drawTextRun(p, rx, ry, run.w, f, @n.richMutedColor, run.text),
                     SpanAccent -> drawTextRun(p, rx, ry, run.w, f, @n.richAccentColor, run.text),
@@ -1569,40 +1596,194 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
     },
 }
 
-/// Paint a crisp floating flat `Copy` pill above an active read-only text selection (desktop & mobile).
-def paintSelectionCopyPill(tree: UiTree, p: Painter): Void = {
-    tree.selectionCopyRect <- rectZero();
-    tree.selectionCopyNodeId <- -1;
-    match treeGet(tree, @tree.focusedId) {
-        Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
+/// Compute viewport-space `(x, topY, lineHeight)` for byte offset `bytePos` inside a text/rich/input node.
+pub def textByteScreenPos(tree: UiTree, n: Node, bytePos: Int): (Float, Float, Float) = {
+    let f = @n.font;
+    let lh = lineHeightOf(f);
+    let inner = @n.innerRect;
+    if (@n.isTextInput) {
+        if (@n.multiline) {
+            let (rowIdx, cx) = caretVisualPos(tree.measurer, f, @n.visualLines, bytePos);
+            (inner.x + cx, inner.y - @n.inputScrollY + intToFloat(rowIdx) * lh, lh)
+        } else {
             let e = editClamp(@n.editState);
+            let clamped = if (bytePos < 0) 0 else if (bytePos > strLen(e.text)) strLen(e.text) else bytePos;
+            let cx = measureText(tree.measurer, f, strSlice(e.text, 0, clamped));
+            let ty = inner.y + maxFloat(0.0, (inner.h - lh) * 0.5);
+            (inner.x + cx, ty, lh)
+        }
+    } else if (@n.hasRichText) {
+        let (rowIdx, cx) = caretVisualPos(tree.measurer, f, @n.visualLines, bytePos);
+        (inner.x + cx, inner.y + intToFloat(rowIdx) * lh, lh)
+    } else {
+        let lines = @n.visualLines;
+        let nl = vecLen(lines);
+        let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
+        let startY = inner.y + maxFloat(0.0, (inner.h - totalH) * 0.5);
+        let (rowIdx, cx) = caretVisualPos(tree.measurer, f, lines, bytePos);
+        (inner.x + cx, startY + intToFloat(rowIdx) * lh, lh)
+    }
+}
+
+/// Paint a crisp flat floating cursor loupe pill above the active dragged caret/selection boundary.
+def paintCursorLoupe(tree: UiTree, p: Painter, n: Node, ax: Float, ay: Float, bytePos: Int): Void = {
+    let e = editClamp(@n.editState);
+    let (beforeTxt, afterTxt) = editSnippetAround(e.text, bytePos, 5);
+    let lf = FontSpec { family: FontSans, size: 13.0, weight: 500 };
+    let bw = measureText(tree.measurer, lf, beforeTxt);
+    let aw = measureText(tree.measurer, lf, afterTxt);
+    let padX = 10.0;
+    let pillW = maxFloat(48.0, bw + aw + padX * 2.0 + 4.0);
+    let pillH = 30.0;
+    let vpW = @tree.viewportW;
+    let px = clampFloat(8.0, maxFloat(8.0, vpW - pillW - 8.0), ax - pillW * 0.5);
+    let py = maxFloat(8.0, ay - pillH - 18.0);
+    drawQuad(p, rect(px, py, pillW, pillH), 0x181816FF, 0x3F3F3BFF, edgesAll(1.0), 6.0);
+    let textX = px + padX;
+    let textY = py + 6.0;
+    if (strLen(beforeTxt) > 0) {
+        drawTextRun(p, textX, textY, bw + 4.0, lf, 0xF7F7F4FF, beforeTxt)
+    };
+    let caretX = textX + bw + 1.0;
+    drawFillRect(p, rect(caretX, py + 6.0, 2.0, pillH - 12.0), @n.caretColor);
+    if (strLen(afterTxt) > 0) {
+        drawTextRun(p, caretX + 3.0, textY, aw + 4.0, lf, 0xD4D4CEFF, afterTxt)
+    }
+}
+
+/// Paint touch selection handles, editable caret drag handle, cursor loupe, and flat floating action bar.
+def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
+    tree.selStartHandleRect <- rectZero();
+    tree.selEndHandleRect <- rectZero();
+    tree.caretHandleRect <- rectZero();
+    tree.selectionCopyRect <- rectZero();
+    tree.selectionAllRect <- rectZero();
+    tree.selectionCutRect <- rectZero();
+    tree.selectionPasteRect <- rectZero();
+    tree.selectionCopyNodeId <- -1;
+
+    match treeGet(tree, @tree.focusedId) {
+        Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
+            let e = editClamp(@n.editState);
+            let vpW = @tree.viewportW;
+            let vpH = @tree.viewportH;
+            let dm = @tree.dragMode;
+            let handleCol = @n.caretColor;
+            let barFont = FontSpec { family: FontSans, size: 12.0, weight: 600 };
+
             if (editHasSelection(e)) {
+                let (lo, hi) = editSelRange(e);
+                let (sx, sy, lh) = textByteScreenPos(tree, n, lo);
+                let (ex, ey, _) = textByteScreenPos(tree, n, hi);
                 let r = @n.layoutRect;
-                let pillW = 62.0;
-                let pillH = 26.0;
-                let vpW = @tree.viewportW;
-                let vpH = @tree.viewportH;
-                let px = clampFloat(8.0, maxFloat(8.0, vpW - pillW - 8.0), r.x + r.w - pillW);
-                let py = if (r.y >= pillH + 10.0) r.y - pillH - 6.0
-                         else clampFloat(8.0, maxFloat(8.0, vpH - pillH - 8.0), r.y + 4.0);
-                let pillRect = rect(px, py, pillW, pillH);
-                tree.selectionCopyRect <- pillRect;
-                tree.selectionCopyNodeId <- n.id;
-                drawQuad(p, pillRect, 0x181816FF, 0x3F3F3BFF, edgesAll(1.0), 5.0);
-                drawTextRun(p, px + 14.0, py + 4.0, pillW - 16.0, FontSpec { family: FontSans, size: 12.0, weight: 600 }, 0xF7F7F4FF, "Copy")
+                let inView = sy + lh >= 0.0 && sy <= vpH || ey + lh >= 0.0 && ey <= vpH;
+                if (inView) {
+                    tree.selectionCopyNodeId <- n.id;
+
+                    // Draw crisp flat start/end selection handles (always on touch, or whenever dragging a handle)
+                    if (@tree.touchInputMode || dm == 5 || dm == 6) {
+                        // Start handle: vertical stem + top circular knob
+                        let knob = 11.0;
+                        drawFillRect(p, rect(sx - 1.0, sy, 2.0, lh), handleCol);
+                        drawQuad(p, rect(sx - knob * 0.5, sy - knob + 1.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
+                        tree.selStartHandleRect <- rect(sx - 22.0, sy - 24.0, 44.0, lh + 28.0);
+
+                        // End handle: vertical stem + bottom circular knob
+                        drawFillRect(p, rect(ex - 1.0, ey, 2.0, lh), handleCol);
+                        drawQuad(p, rect(ex - knob * 0.5, ey + lh - 1.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
+                        tree.selEndHandleRect <- rect(ex - 22.0, ey - 4.0, 44.0, lh + 28.0)
+                    };
+
+                    if (dm == 5 || dm == 6) {
+                        let (lx, ly, _) = textByteScreenPos(tree, n, e.cursor);
+                        paintCursorLoupe(tree, p, n, lx, ly, e.cursor)
+                    } else if (@n.isTextInput) {
+                        // Editable selection toolbar: [ Cut | Copy | Paste | All ]
+                        let btnW = 54.0;
+                        let barW = btnW * 4.0;
+                        let barH = 28.0;
+                        let midX = (sx + ex) * 0.5;
+                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), midX - barW * 0.5);
+                        let by = if (sy >= barH + 18.0) sy - barH - 14.0
+                                 else clampFloat(8.0, maxFloat(8.0, vpH - barH - 8.0), ey + lh + 16.0);
+                        drawQuad(p, rect(bx, by, barW, barH), 0x181816FF, 0x3F3F3BFF, edgesAll(1.0), 6.0);
+                        drawLine(p, bx + btnW, by + 5.0, bx + btnW, by + barH - 5.0, 1.0, 0x3F3F3BFF);
+                        drawLine(p, bx + btnW * 2.0, by + 5.0, bx + btnW * 2.0, by + barH - 5.0, 1.0, 0x3F3F3BFF);
+                        drawLine(p, bx + btnW * 3.0, by + 5.0, bx + btnW * 3.0, by + barH - 5.0, 1.0, 0x3F3F3BFF);
+                        drawTextRun(p, bx + 16.0, by + 5.0, btnW - 8.0, barFont, 0xF7F7F4FF, "Cut");
+                        drawTextRun(p, bx + btnW + 12.0, by + 5.0, btnW - 8.0, barFont, 0xF7F7F4FF, "Copy");
+                        drawTextRun(p, bx + btnW * 2.0 + 10.0, by + 5.0, btnW - 8.0, barFont, 0xF7F7F4FF, "Paste");
+                        drawTextRun(p, bx + btnW * 3.0 + 18.0, by + 5.0, btnW - 8.0, barFont, 0xF7F7F4FF, "All");
+                        tree.selectionCutRect <- rect(bx, by - 4.0, btnW, barH + 8.0);
+                        tree.selectionCopyRect <- rect(bx + btnW, by - 4.0, btnW, barH + 8.0);
+                        tree.selectionPasteRect <- rect(bx + btnW * 2.0, by - 4.0, btnW, barH + 8.0);
+                        tree.selectionAllRect <- rect(bx + btnW * 3.0, by - 4.0, btnW, barH + 8.0)
+                    } else {
+                        // Read-only selection toolbar: [ Copy | All ]
+                        let copyW = 60.0;
+                        let allW = 50.0;
+                        let barW = copyW + allW;
+                        let barH = 28.0;
+                        let anchorX = if (@tree.touchInputMode) (sx + ex) * 0.5 - barW * 0.5
+                                      else r.x + r.w - barW;
+                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), anchorX);
+                        let topAnchorY = if (@tree.touchInputMode) sy else r.y;
+                        let by = if (topAnchorY >= barH + 18.0) topAnchorY - barH - 14.0
+                                 else clampFloat(8.0, maxFloat(8.0, vpH - barH - 8.0), ey + lh + 16.0);
+                        drawQuad(p, rect(bx, by, barW, barH), 0x181816FF, 0x3F3F3BFF, edgesAll(1.0), 6.0);
+                        drawLine(p, bx + copyW, by + 5.0, bx + copyW, by + barH - 5.0, 1.0, 0x3F3F3BFF);
+                        drawTextRun(p, bx + 14.0, by + 5.0, copyW - 12.0, barFont, 0xF7F7F4FF, "Copy");
+                        drawTextRun(p, bx + copyW + 16.0, by + 5.0, allW - 12.0, barFont, 0xF7F7F4FF, "All");
+                        tree.selectionCopyRect <- rect(bx, by - 4.0, copyW, barH + 8.0);
+                        tree.selectionAllRect <- rect(bx + copyW, by - 4.0, allW, barH + 8.0)
+                    }
+                }
+            } else if (@n.isTextInput && (@tree.touchInputMode || dm == 7)) {
+                let caretByte = e.cursor + strLen(e.preedit);
+                let (cx, cy, lh) = textByteScreenPos(tree, n, caretByte);
+                let inView = cy + lh >= 0.0 && cy <= vpH;
+                if (inView) {
+                    tree.selectionCopyNodeId <- n.id;
+                    // Draw crisp flat draggable caret handle below the caret
+                    let knob = 14.0;
+                    drawFillRect(p, rect(cx - 1.0, cy + lh - 1.0, 2.0, 5.0), handleCol);
+                    drawQuad(p, rect(cx - knob * 0.5, cy + lh + 2.0, knob, knob), handleCol, 0xFFFFFFFF, edgesAll(1.5), knob * 0.5);
+                    tree.caretHandleRect <- rect(cx - 24.0, cy + lh - 6.0, 48.0, 36.0);
+
+                    if (dm == 7) {
+                        paintCursorLoupe(tree, p, n, cx, cy, e.cursor)
+                    } else if (@tree.caretToolbarVisible) {
+                        let hasTxt = strLen(e.text) > 0;
+                        let pasteW = 60.0;
+                        let allW = if (hasTxt) 50.0 else 0.0;
+                        let barW = pasteW + allW;
+                        let barH = 28.0;
+                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), cx - barW * 0.5);
+                        let by = if (cy >= barH + 14.0) cy - barH - 10.0
+                                 else clampFloat(8.0, maxFloat(8.0, vpH - barH - 8.0), cy + lh + 22.0);
+                        drawQuad(p, rect(bx, by, barW, barH), 0x181816FF, 0x3F3F3BFF, edgesAll(1.0), 6.0);
+                        drawTextRun(p, bx + 12.0, by + 5.0, pasteW - 10.0, barFont, 0xF7F7F4FF, "Paste");
+                        tree.selectionPasteRect <- rect(bx, by - 4.0, pasteW, barH + 8.0);
+                        if (hasTxt) {
+                            drawLine(p, bx + pasteW, by + 5.0, bx + pasteW, by + barH - 5.0, 1.0, 0x3F3F3BFF);
+                            drawTextRun(p, bx + pasteW + 16.0, by + 5.0, allW - 12.0, barFont, 0xF7F7F4FF, "All");
+                            tree.selectionAllRect <- rect(bx + pasteW, by - 4.0, allW, barH + 8.0)
+                        }
+                    }
+                }
             }
         },
         _ -> (),
     }
 }
 
-/// Paint the full retained tree (main root + floating overlay layer + active selection copy pill) into `p`.
+/// Paint the full retained tree (main root + floating overlay layer + active selection handles/toolbar) into `p`.
 pub def paintTree(tree: UiTree, p: Painter): Void = {
     paintNode(tree, p, tree.rootId);
     match treeGet(tree, tree.overlayRootId) {
         Some(ov) if (vecLen(@ov.children) > 0) -> paintNode(tree, p, tree.overlayRootId),
         _ -> (),
     };
-    paintSelectionCopyPill(tree, p);
+    paintSelectionOverlay(tree, p);
     tree.paintDirty <- false
 }
