@@ -1,30 +1,119 @@
 // Carafe Layer 3 (`carafe.tester`):
-// Deterministic headless UI test harness: drives pointer, keyboard, scroll, and CJK IME events,
-// audits layout & scroll invariants, and inspects rendered GPU frame buffers without a window.
+// Deterministic headless UI test harness: drives pointer, drag, touch scroll, keyboard,
+// clipboard, CJK IME, mock HTTP, SSE, and virtual clock timers without a window,
+// audits layout & scroll invariants, and inspects rendered GPU frame buffers.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use carafe.geom.{Rect, rectZero}
 use carafe.paint.FrameBuffers
-use carafe.flex.{Node, treeGet, auditScrollFaults}
+use carafe.text.fallbackMeasure
+use carafe.flex.{Node, auditScrollFaults}
+use carafe.async.{AsyncHost}
 use carafe.app.{
-    Runtime, headlessHost, runtimeCreate, runtimeStepFrame, runtimeForceFrame,
-    runtimePointerMove, runtimePointerDown, runtimePointerUp, runtimeScrollWheel,
-    runtimeKeyDown, runtimeTextInput, runtimeImePreedit, runtimeImeCommit, runtimeBlur
+    HostBridge, Runtime, runtimeCreate, runtimeStepFrame, runtimeForceFrame,
+    runtimePointerMove, runtimePointerDrag, runtimePointerDown, runtimePointerUp,
+    runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeScrollWheel,
+    runtimeKeyDown, runtimeTextInput, runtimeImePreedit, runtimeImeCommit, runtimeBlur,
+    runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseError, runtimeOnTimer,
+    runtimeOnClipboard
 }
 
-/// Deterministic headless test driver wrapping a Carafe `Runtime`.
+/// Captured outgoing HTTP request in headless `Tester`.
+pub data MockHttpReq : Eq {
+    id: Int,
+    method: String,
+    url: String,
+    headersJson: String,
+    body: String,
+}
+
+data MockTimer {
+    id: Int,
+    intervalMs: Int,
+    repeat: Bool,
+    nextFireMs: Cell Int,
+    alive: Cell Bool,
+}
+
+/// Deterministic headless test driver wrapping a Carafe `Runtime` and virtual async host.
 pub data Tester {
     rt: Runtime,
     w: Float,
     h: Float,
+    clockMs: Cell Int,
+    clipboard: Cell String,
+    openedUrls: Vec String,
+    httpQueue: Vec MockHttpReq,
+    sseSubs: Vec (Int, String),
+    timers: Vec MockTimer,
+    redrawRequests: Cell Int,
 }
 
-/// Create a headless `Tester` at viewport `(w, h)` and run the initial layout + paint frame.
+/// Create a headless `Tester` at viewport `(w, h)` with virtual HTTP/SSE/Timer/Clipboard host.
 pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
-    let rt = runtimeCreate(w, h, headlessHost(), build);
+    let clockMs = cell 0;
+    let clipboard = cell "";
+    let openedUrls: Vec String = vecNew();
+    let httpQueue: Vec MockHttpReq = vecNew();
+    let sseSubs: Vec (Int, String) = vecNew();
+    let timers: Vec MockTimer = vecNew();
+    let redrawRequests = cell 0;
+
+    let rtRef: Cell (Option Runtime) = cell None;
+    let aHost = AsyncHost {
+        httpSend: (id, method, url, hdrs, body) -> vecPush(httpQueue, MockHttpReq {
+            id: id, method: method, url: url, headersJson: hdrs, body: body,
+        }),
+        sseOpen: (id, url) -> vecPush(sseSubs, (id, url)),
+        sseClose: _ -> (),
+        timerStart: (id, ms, rep) -> vecPush(timers, MockTimer {
+            id: id, intervalMs: ms, repeat: rep, nextFireMs: cell (@clockMs + ms), alive: cell true,
+        }),
+        timerStop: tid -> {
+            let n = vecLen(timers);
+            let i = cell 0;
+            while (@i < n) {
+                match vecGet(timers, @i) {
+                    Some(tm) if (tm.id == tid) -> tm.alive <- false,
+                    _ -> (),
+                };
+                i <- @i + 1
+            }
+        },
+        clipboardWrite: txt -> clipboard <- txt,
+        clipboardRead: () -> match @rtRef {
+            Some(r) -> runtimeOnClipboard(r, @clipboard),
+            None -> (),
+        },
+        openUrl: url -> vecPush(openedUrls, url),
+        requestRedraw: () -> redrawRequests <- @redrawRequests + 1,
+    };
+
+    let host = HostBridge {
+        measureText: fallbackMeasure,
+        present: _ -> (),
+        setCursor: _ -> (),
+        focusIme: (_, _, _, _, _, _) -> (),
+        blurIme: () -> (),
+        asyncHost: aHost,
+    };
+
+    let rt = runtimeCreate(w, h, host, build);
+    rtRef <- Some(rt);
     let _ = runtimeStepFrame(rt, w, h);
-    Tester { rt: rt, w: w, h: h }
+    Tester {
+        rt: rt,
+        w: w,
+        h: h,
+        clockMs: clockMs,
+        clipboard: clipboard,
+        openedUrls: openedUrls,
+        httpQueue: httpQueue,
+        sseSubs: sseSubs,
+        timers: timers,
+        redrawRequests: redrawRequests,
+    }
 }
 
 /// Step a frame if dirty; returns `true` if a new frame was emitted.
@@ -74,6 +163,26 @@ pub def testerClickTag(t: Tester, tag: String): Bool = match testerFindTag(t, ta
     None -> false,
 }
 
+/// Drag from `(x1, y1)` to `(x2, y2)` (drives text selection, scrollbar drag, and SplitPane resize).
+pub def testerDrag(t: Tester, x1: Float, y1: Float, x2: Float, y2: Float): Void = {
+    runtimePointerMove(t.rt, x1, y1);
+    runtimePointerDown(t.rt, x1, y1);
+    runtimePointerDrag(t.rt, (x1 + x2) * 0.5, (y1 + y2) * 0.5);
+    runtimePointerDrag(t.rt, x2, y2);
+    runtimePointerUp(t.rt, x2, y2);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
+/// Simulate touch pan gesture from `(x1, y1)` to `(x2, y2)` (mobile touch scroll).
+pub def testerTouchDrag(t: Tester, x1: Float, y1: Float, x2: Float, y2: Float): Void = {
+    runtimeTouchStart(t.rt, x1, y1);
+    runtimeTouchMove(t.rt, x2, y2);
+    runtimeTouchEnd(t.rt, x2, y2);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
 /// Scroll at `(x, y)` by `(dx, dy)` and step a frame.
 pub def testerScrollAt(t: Tester, x: Float, y: Float, dx: Float, dy: Float): Void = {
     runtimeScrollWheel(t.rt, x, y, dx, dy);
@@ -108,7 +217,61 @@ pub def testerImeCommit(t: Tester, txt: String): Void = {
     ()
 }
 
-/// Return any scroll container layout faults (empty means all scroll containers are cleanly bounded).
+/// Resolve a mocked HTTP request deterministically and step a frame.
+pub def testerResolveHttp(t: Tester, reqId: Int, status: Int, body: String): Void = {
+    runtimeOnHttpResponse(t.rt, reqId, status, body);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
+/// Inject a mocked SSE event deterministically and step a frame.
+pub def testerPushSse(t: Tester, subId: Int, eventType: String, payload: String): Void = {
+    runtimeOnSseEvent(t.rt, subId, eventType, payload);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
+/// Advance the virtual clock by `deltaMs`, firing all due `setTimeout`/`setInterval` timers cleanly.
+pub def testerAdvanceMs(t: Tester, deltaMs: Int): Void = {
+    let target = @t.clockMs + deltaMs;
+    t.clockMs <- target;
+    let n = vecLen(t.timers);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(t.timers, @i) {
+            Some(tm) if (@tm.alive && @tm.nextFireMs <= target) -> {
+                if (tm.repeat && tm.intervalMs > 0) {
+                    while (@tm.alive && @tm.nextFireMs <= target) {
+                        tm.nextFireMs <- @tm.nextFireMs + tm.intervalMs;
+                        runtimeOnTimer(t.rt, tm.id)
+                    }
+                } else {
+                    tm.alive <- false;
+                    runtimeOnTimer(t.rt, tm.id)
+                }
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
+/// Inspect or set headless clipboard contents.
+pub def testerClipboard(t: Tester): String = @t.clipboard
+pub def testerSetClipboard(t: Tester, txt: String): Void = t.clipboard <- txt
+
+/// Inspect URLs opened via `openUrl`.
+pub def testerOpenedUrls(t: Tester): Vec String = t.openedUrls
+
+/// Inspect captured outgoing HTTP requests.
+pub def testerHttpQueue(t: Tester): Vec MockHttpReq = t.httpQueue
+
+/// Inspect registered SSE subscriptions `(subId, url)`.
+pub def testerSseSubs(t: Tester): Vec (Int, String) = t.sseSubs
+
+/// Return any scroll container layout faults.
 pub def testerScrollFaults(t: Tester): Vec String = auditScrollFaults(t.rt.tree)
 
 /// Check whether the last rendered frame contains a specific interned string `needle`.
@@ -123,4 +286,10 @@ pub def testerHasDrawnText(t: Tester, needle: String): Bool = match @t.rt.lastFr
         };
         @found
     },
+}
+
+/// Return number of `OP_IMAGE` draw calls in the last rendered frame.
+pub def testerImageCount(t: Tester): Int = match @t.rt.lastFrame {
+    None -> 0,
+    Some(fb) -> fb.imageCount,
 }

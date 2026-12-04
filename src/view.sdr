@@ -1,6 +1,7 @@
 // Carafe Layer 2 (`carafe.view`):
 // Retained Scoped Builder DSL with Implicit Parent Stack, `|>` pipe modifiers polymorphic
-// over `Live s a | s -> a`, and keyed `when` / `switchView` / `each` reactive reconciliation.
+// over `Live s a | s -> a`, keyed `when` / `switchView` / `each`, `ScrollController`,
+// `virtualList`, `richText`, `image` (`OP_IMAGE`), and floating `overlay` layers.
 
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
@@ -14,14 +15,15 @@ use carafe.geom.{
     Align, AlignStart, AlignMid, AlignEnd, AlignStretch,
     Justify, JustifyStart, JustifyMid, JustifyEnd, JustifyBetween,
     CursorKind, CursorDefault, CursorPointer, CursorText,
-    edgesAll, edgesXY, edgesTRBL
+    edgesAll, edgesXY, edgesTRBL, maxFloat, clampFloat, clampInt
 }
 use carafe.color.Color
 use carafe.signal.{
-    Signal, signal, get, set, Live, bindLive,
-    Owner, ownerChild, withOwner
+    Signal, signal, get, set, peek, effect, Live, bindLive,
+    Owner, ownerChild, withOwner, onCleanup
 }
-use carafe.text.{FontSpec, FontSans, FontMono}
+use carafe.text.{FontSpec, FontSans, FontMono, TextSpan}
+use carafe.paint.{ImageFit, imageFitCode}
 use carafe.flex.{
     UiTree, Node, treeGet, treeAddChild, treeDisposeNode, treeClearChildren, treeSetChildren,
     markLayoutDirty, markPaintDirty
@@ -31,6 +33,63 @@ use carafe.flex.{
 pub data View {
     tree: UiTree,
     id: Int,
+}
+
+/// Programmatic scroll handle attached to a `scrollBox` via `|> bindScroll(ctrl)`.
+pub opaque data ScrollController {
+    tree: Cell (Option UiTree),
+    nodeId: Cell Int,
+}
+
+/// Create an unbound `ScrollController`.
+pub def scrollController(): ScrollController = ScrollController {
+    tree: cell None,
+    nodeId: cell (-1),
+}
+
+/// Scroll to explicit vertical offset `y`.
+pub def scrollToY(sc: ScrollController, y: Float): Void = match @sc.tree {
+    Some(t) -> match treeGet(t, @sc.nodeId) {
+        Some(n) -> {
+            let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+            let cy = clampFloat(0.0, maxY, y);
+            n.scrollY <- cy;
+            if (@n.stickToBottom) {
+                n.pinnedBottom <- (maxY - cy) <= 12.0
+            };
+            match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, cy), None -> () };
+            markLayoutDirty(t)
+        },
+        None -> (),
+    },
+    None -> (),
+}
+
+/// Scroll cleanly to the top of the bound `scrollBox`.
+pub def scrollToTop(sc: ScrollController): Void = scrollToY(sc, 0.0)
+
+/// Scroll cleanly to the bottom of the bound `scrollBox` (and re-pin `stickToBottom`).
+pub def scrollToBottom(sc: ScrollController): Void = match @sc.tree {
+    Some(t) -> match treeGet(t, @sc.nodeId) {
+        Some(n) -> {
+            n.pinnedBottom <- true;
+            let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+            n.scrollY <- maxY;
+            match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, maxY), None -> () };
+            markLayoutDirty(t)
+        },
+        None -> (),
+    },
+    None -> (),
+}
+
+/// Current vertical scroll offset of `sc`.
+pub def scrollOffsetY(sc: ScrollController): Float = match @sc.tree {
+    Some(t) -> match treeGet(t, @sc.nodeId) {
+        Some(n) -> @n.scrollY,
+        None -> 0.0,
+    },
+    None -> 0.0,
 }
 
 // Implicit render-thread build context (eliminates threading `parent` everywhere).
@@ -69,6 +128,7 @@ pub def mountView(tree: UiTree, build: () -> Void): View = {
     match treeGet(tree, tree.rootId) {
         Some(root) -> {
             treeClearChildren(tree, tree.rootId);
+            treeClearChildren(tree, tree.overlayRootId);
             withBuildScope(tree, tree.rootId, root.owner, build)
         },
         None -> (),
@@ -153,6 +213,19 @@ pub def scrollBox(build: () -> Void): View = {
     v |> body(build)
 }
 
+/// Horizontally scrollable container (ideal for code blocks & Git diffs).
+pub def scrollBoxX(build: () -> Void): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> {
+        n.dir <- DirCol;
+        n.scrollXEnabled <- true;
+        n.clip <- true;
+        n.width <- SizeGrow(1.0);
+        n.align <- AlignStart
+    });
+    v |> body(build)
+}
+
 /// Polymorphic text node: accepts static `String`/`Int`/`Float`/`Bool`, `Signal a`, `Memo a`, or `() -> a`!
 pub def (Live s a, Show a) => text(src: s): View = {
     let v = allocNode();
@@ -169,8 +242,35 @@ pub def (Live s a, Show a) => text(src: s): View = {
     v
 }
 
+/// Lightweight inline rich-text node supporting plain, bold, inline `code`, muted, accent, and clickable links.
+pub def (Live s (List TextSpan)) => richText(src: s): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> {
+        n.hasRichText <- true;
+        withOwner(n.owner, () -> bindLive(src, spans -> {
+            n.richSpans <- spans;
+            markLayoutDirty(v.tree)
+        }))
+    });
+    v
+}
+
+/// GPU image node (`OP_IMAGE`) loading an async URL or local file path (polymorphic over `Live s String`).
+pub def (Live s String) => image(src: s): View = {
+    let v = allocNode();
+    let _ = withNode(v, n -> {
+        withOwner(n.owner, () -> bindLive(src, url -> {
+            if (@n.imageUrl != url) {
+                n.imageUrl <- url;
+                markPaintDirty(v.tree)
+            }
+        }))
+    });
+    v
+}
+
 // ============================================================================
-// Reactive Control Flow (`when`, `switchView`, keyed `each`)
+// Reactive Control Flow (`when`, `switchView`, keyed `each`, `virtualList`, `overlay`)
 // ============================================================================
 
 /// Conditionally mount/unmount a subtree when `cond` toggles (auto-disposes owned effects on unmount).
@@ -278,7 +378,6 @@ pub def (Live s (List a), Eq k, Hash k) => each(
                         Nil -> (),
                     }
                 };
-                // Dispose removed keys
                 let oldEntries = mapEntries(oldMap);
                 let ne = vecLen(oldEntries);
                 let ei = cell 0;
@@ -299,6 +398,155 @@ pub def (Live s (List a), Eq k, Hash k) => each(
         None -> (),
     };
     slot
+}
+
+/// O(visible) virtualized scrollable list for thousands of rows (`itemHeight` fixed per row).
+/// Only mounts `[firstVisible - overscan .. lastVisible + overscan]` retained nodes!
+pub def (Live s (Vec a)) => virtualList(
+    items: s,
+    itemHeight: Float,
+    renderRow: (Int, a) -> Void
+): View = {
+    let rowH = maxFloat(8.0, itemHeight);
+    let scrollYSig = signal(0.0);
+    let itemsSig: Signal (Vec a) = signal(vecNew());
+    let scView = scrollBox(() -> {
+        let topPad = emptyBox() |> fillW;
+        let windowSlot = allocNode();
+        let botPad = emptyBox() |> fillW;
+        let prevRange: Cell (Int, Int, Int) = cell (-1, -1, -1);
+
+        match treeGet(windowSlot.tree, windowSlot.id) {
+            Some(wn) -> {
+                wn.dir <- DirCol;
+                wn.align <- AlignStretch;
+                withOwner(wn.owner, () -> {
+                    bindLive(items, vec -> set(itemsSig, vec));
+                    effect(() -> {
+                        let dataVec = get(itemsSig);
+                        let sy = get(scrollYSig);
+                        let total = vecLen(dataVec);
+                        let vpH = match treeGet(windowSlot.tree, windowSlot.id) {
+                            Some(wNode) -> match treeGet(windowSlot.tree, @wNode.parent) {
+                                Some(scNode) -> maxFloat(240.0, (@scNode.innerRect).h),
+                                None -> 400.0,
+                            },
+                            None -> 400.0,
+                        };
+                        let overscan = 3;
+                        let first = clampInt(0, if (total > 0) total - 1 else 0, floatToInt(sy / rowH) - overscan);
+                        let visCount = floatToInt(vpH / rowH) + overscan * 2 + 2;
+                        let lastExcl = if (total == 0) 0 else clampInt(first, total, first + visCount);
+
+                        let topH = intToFloat(first) * rowH;
+                        let botH = intToFloat(if (total > lastExcl) total - lastExcl else 0) * rowH;
+                        let _ = withNode(topPad, (n: Node) -> n.height <- SizeFixed(topH));
+                        let _ = withNode(botPad, (n: Node) -> n.height <- SizeFixed(botH));
+
+                        let (pf, pl, pt) = @prevRange;
+                        if (pf != first || pl != lastExcl || pt != total) {
+                            prevRange <- (first, lastExcl, total);
+                            treeClearChildren(windowSlot.tree, windowSlot.id);
+                            let idx = cell first;
+                            while (@idx < lastExcl) {
+                                match vecGet(dataVec, @idx) {
+                                    Some(val) -> {
+                                        let rOwn = ownerChild();
+                                        let rId = treeAddChild(windowSlot.tree, windowSlot.id, rOwn);
+                                        match treeGet(windowSlot.tree, rId) {
+                                            Some(rn) -> {
+                                                rn.dir <- DirCol;
+                                                rn.align <- AlignStretch;
+                                                rn.height <- SizeFixed(rowH)
+                                            },
+                                            None -> (),
+                                        };
+                                        let curIdx = @idx;
+                                        withBuildScope(windowSlot.tree, rId, rOwn, () -> renderRow(curIdx, val))
+                                    },
+                                    None -> (),
+                                };
+                                idx <- @idx + 1
+                            };
+                            markLayoutDirty(windowSlot.tree)
+                        }
+                    })
+                })
+            },
+            None -> (),
+        };
+        ()
+    });
+    withNode(scView, (n: Node) -> {
+        n.onScrollChange <- Some((_, sy) -> set(scrollYSig, sy))
+    })
+}
+
+/// Mount a floating overlay (modal / popover / menu) into the top-level `overlayRootId`
+/// whenever `open` is `true`, wiring `Escape` dismissal automatically.
+pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> Void): View = {
+    let anchor = allocNode();
+    let mountedId: Cell Int = cell (-1);
+    let t = anchor.tree;
+    let unmount = () -> {
+        let mid = @mountedId;
+        if (mid >= 0) {
+            treeDisposeNode(t, mid);
+            // Remove dead child from overlayRootId
+            match treeGet(t, t.overlayRootId) {
+                Some(ov) -> {
+                    let old = @ov.children;
+                    let kept: Vec Int = vecNew();
+                    let n = vecLen(old);
+                    let i = cell 0;
+                    while (@i < n) {
+                        match vecGet(old, @i) {
+                            Some(cid) if (cid != mid) -> vecPush(kept, cid),
+                            _ -> (),
+                        };
+                        i <- @i + 1
+                    };
+                    ov.children <- kept;
+                    if (vecLen(kept) == 0) { t.onOverlayDismiss <- None }
+                },
+                None -> (),
+            };
+            mountedId <- -1;
+            markLayoutDirty(t)
+        }
+    };
+    match treeGet(t, anchor.id) {
+        Some(an) -> {
+            an.visible <- false;
+            withOwner(an.owner, () -> {
+                onCleanup(unmount);
+                bindLive(open, isOpen -> {
+                    if (isOpen && @mountedId < 0) {
+                        let ovOwn = ownerChild();
+                        let nid = treeAddChild(t, t.overlayRootId, ovOwn);
+                        match treeGet(t, nid) {
+                            Some(onode) -> {
+                                onode.dir <- DirStack;
+                                onode.width <- SizeGrow(1.0);
+                                onode.height <- SizeGrow(1.0);
+                                onode.align <- AlignMid;
+                                onode.justify <- JustifyMid
+                            },
+                            None -> (),
+                        };
+                        mountedId <- nid;
+                        t.onOverlayDismiss <- Some(onDismiss);
+                        withBuildScope(t, nid, ovOwn, render);
+                        markLayoutDirty(t)
+                    } else if (!isOpen && @mountedId >= 0) {
+                        unmount()
+                    }
+                })
+            })
+        },
+        None -> (),
+    };
+    anchor
 }
 
 // ============================================================================
@@ -409,6 +657,45 @@ pub def justifyBetween(v: View): View = withNode(v, n -> { n.justify <- JustifyB
 
 /// Enable clipping to node bounds.
 pub def clip(v: View): View = withNode(v, n -> { n.clip <- true; markPaintDirty(v.tree) })
+
+/// Bind a programmatic `ScrollController` to a `scrollBox`.
+pub def bindScroll(sc: ScrollController): View -> View = (v: View) -> {
+    sc.tree <- Some(v.tree);
+    sc.nodeId <- v.id;
+    v
+}
+
+/// Auto-stick a `scrollBox` to the bottom as new items arrive (ideal for chat feeds).
+pub def stickToBottom(v: View): View = withNode(v, n -> {
+    n.stickToBottom <- true;
+    n.pinnedBottom <- true;
+    markLayoutDirty(v.tree)
+})
+
+/// Enable horizontal scrolling on a container.
+pub def scrollX(v: View): View = withNode(v, n -> {
+    n.scrollXEnabled <- true;
+    n.clip <- true;
+    markLayoutDirty(v.tree)
+})
+
+/// Observe scroll offset `(scrollX, scrollY)`.
+pub def onScroll(cb: (Float, Float) -> Void): View -> View = (v: View) -> withNode(v, n -> {
+    n.onScrollChange <- Some(cb)
+})
+
+/// Set `ImageFit` mode on an `image(...)` node.
+pub def imageFit(fit: ImageFit): View -> View = (v: View) -> withNode(v, n -> {
+    n.imageFit <- imageFitCode(fit);
+    markPaintDirty(v.tree)
+})
+
+/// Make a read-only `text(...)` node drag-selectable and copyable via `Cmd+C`.
+pub def selectable(v: View): View = withNode(v, (n: Node) -> {
+    n.selectable <- true;
+    n.focusable <- true;
+    n.cursor <- CursorText
+})
 
 /// Reactive visibility toggle (polymorphic over `Live s Bool`).
 pub def (Live s Bool) => visible(src: s): View -> View = (v: View) -> withNode(v, n ->
@@ -526,6 +813,12 @@ pub def onHover(cb: Bool -> Void): View -> View = (v: View) -> withNode(v, (n: N
     n.onHoverChange <- Some(cb)
 })
 
+/// Attach pointer drag handlers (used by `splitPane` and sliders).
+pub def onDrag(onStart: (Float, Float) -> Void, onMove: (Float, Float, Float, Float) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
+    n.onDragStart <- Some(onStart);
+    n.onDrag <- Some(onMove)
+})
+
 /// Attach keyboard handler `(key, shift, cmdOrCtrl) -> handled`.
 pub def onKey(cb: (String, Bool, Bool) -> Bool): View -> View = (v: View) -> withNode(v, (n: Node) -> {
     n.onKeyDown <- Some(cb);
@@ -538,6 +831,6 @@ pub def cursor(c: CursorKind): View -> View = (v: View) -> withNode(v, (n: Node)
 })
 
 /// Tag a node with a test/debug identifier for `Tester` queries.
-pub def testId(name: String): View -> View = (v: View) -> withNode(v, n -> {
+pub def testId(name: String): View -> View = (v: View) -> withNode(v, (n: Node) -> {
     n.tag <- name
 })

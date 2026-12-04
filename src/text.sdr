@@ -1,9 +1,10 @@
 // Carafe Layer 1 (`carafe.text`):
 // UTF-8 codepoint boundaries, host-backed cached text shaping/measurement,
-// CJK + word-aware line wrapping, cursor hit-testing, and text editing + IME state.
+// CJK + word-aware visual line layout with exact byte ranges, multi-line hit-testing,
+// undo/redo text editing + CJK IME model, and lightweight inline Rich Text spans.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapLen, mapClear}
 use std.str.{intToStr}
 use carafe.geom.{minInt, maxInt, clampInt}
@@ -19,6 +20,37 @@ pub data FontSpec : Eq {
     family: FontFamily,
     size: Float,
     weight: Int,
+}
+
+/// Inline rich-text span style for chat messages, inline code, and links.
+pub data SpanStyle : Eq {
+    SpanPlain,
+    SpanBold,
+    SpanCode,
+    SpanMuted,
+    SpanAccent,
+    SpanLink(String),
+}
+
+/// Single inline rich-text run.
+pub data TextSpan : Eq {
+    text: String,
+    style: SpanStyle,
+}
+
+/// Convenience constructors for rich-text spans.
+pub def spanPlain(s: String): TextSpan = TextSpan { text: s, style: SpanPlain }
+pub def spanBold(s: String): TextSpan = TextSpan { text: s, style: SpanBold }
+pub def spanCode(s: String): TextSpan = TextSpan { text: s, style: SpanCode }
+pub def spanMuted(s: String): TextSpan = TextSpan { text: s, style: SpanMuted }
+pub def spanAccent(s: String): TextSpan = TextSpan { text: s, style: SpanAccent }
+pub def spanLink(s: String, url: String): TextSpan = TextSpan { text: s, style: SpanLink(url) }
+
+/// Visual wrapped line with exact source byte offsets `[startByte, endByte]` for multi-line hit-testing & selection.
+pub data VisualLine : Eq {
+    text: String,
+    startByte: Int,
+    endByte: Int,
 }
 
 /// Construct a sans-serif `FontSpec` (normal weight 400).
@@ -156,12 +188,13 @@ pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float = {
 /// Standard line height for `font`.
 pub verified def lineHeightOf(font: FontSpec): Float = font.size * 1.42
 
-/// Wrap `text` into visual lines fitting within `maxWidth` (`<= 0.0` disables wrapping except `\n`).
-pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec String = {
-    let out: Vec String = vecNew();
+/// Wrap `text` into `VisualLine`s with exact source byte ranges `[startByte, endByte]`.
+/// `maxWidth <= 0.0` splits only on explicit `\n`.
+pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec VisualLine = {
+    let out: Vec VisualLine = vecNew();
     let n = strLen(text);
     if (n == 0) {
-        vecPush(out, "");
+        vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0 });
         out
     } else {
         let lineStart = cell 0;
@@ -170,7 +203,11 @@ pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float)
         while (@i < n) {
             let b = strByteAt(text, @i);
             if (b == 10) {
-                vecPush(out, strSlice(text, @lineStart, @i));
+                vecPush(out, VisualLine {
+                    text: strSlice(text, @lineStart, @i),
+                    startByte: @lineStart,
+                    endByte: @i,
+                });
                 i <- @i + 1;
                 lineStart <- @i;
                 lastBreak <- -1
@@ -180,8 +217,11 @@ pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float)
                 let cand = strSlice(text, @lineStart, nextI);
                 if (maxWidth > 0.0 && @i > @lineStart && measureText(m, font, cand) > maxWidth) {
                     if (@lastBreak > @lineStart) {
-                        vecPush(out, strSlice(text, @lineStart, @lastBreak));
-                        // Skip single space right after break
+                        vecPush(out, VisualLine {
+                            text: strSlice(text, @lineStart, @lastBreak),
+                            startByte: @lineStart,
+                            endByte: @lastBreak,
+                        });
                         let resume = if (@lastBreak < n && strByteAt(text, @lastBreak) == 32) {
                             @lastBreak + 1
                         } else {
@@ -193,7 +233,11 @@ pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float)
                             i <- resume
                         }
                     } else {
-                        vecPush(out, strSlice(text, @lineStart, @i));
+                        vecPush(out, VisualLine {
+                            text: strSlice(text, @lineStart, @i),
+                            startByte: @lineStart,
+                            endByte: @i,
+                        });
                         lineStart <- @i;
                         lastBreak <- -1
                     }
@@ -208,10 +252,30 @@ pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float)
             }
         };
         if (@lineStart <= n) {
-            vecPush(out, strSlice(text, @lineStart, n))
+            vecPush(out, VisualLine {
+                text: strSlice(text, @lineStart, n),
+                startByte: @lineStart,
+                endByte: n,
+            })
         };
         out
     }
+}
+
+/// Wrap `text` into plain line strings (compat helper over `layoutVisualLines`).
+pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec String = {
+    let vls = layoutVisualLines(m, font, text, maxWidth);
+    let out: Vec String = vecNew();
+    let n = vecLen(vls);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(vls, @i) {
+            Some(vl) -> vecPush(out, vl.text),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    out
 }
 
 /// Hit-test a local horizontal offset `x` in `text`, returning the nearest UTF-8 byte boundary.
@@ -239,22 +303,114 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
     }
 }
 
+/// Hit-test `(localX, localY)` across wrapped `VisualLine`s, returning exact source byte offset.
+pub def hitTestVisualLines(
+    m: TextMeasurer,
+    font: FontSpec,
+    lines: Vec VisualLine,
+    localX: Float,
+    localY: Float
+): Int = {
+    let nl = vecLen(lines);
+    if (nl <= 0) 0
+    else {
+        let lh = lineHeightOf(font);
+        let rawRow = if (lh > 0.0) floatToInt(localY / lh) else 0;
+        let rowIdx = clampInt(0, nl - 1, rawRow);
+        match vecGet(lines, rowIdx) {
+            Some(vl) -> vl.startByte + hitTestTextX(m, font, vl.text, localX),
+            None -> 0,
+        }
+    }
+}
+
+/// Find the visual line index containing byte offset `pos`.
+pub def visualLineForByte(lines: Vec VisualLine, pos: Int): Int = {
+    let nl = vecLen(lines);
+    if (nl <= 0) 0
+    else {
+        let i = cell 0;
+        let best = cell (nl - 1);
+        let found = cell false;
+        while (@i < nl && !(@found)) {
+            match vecGet(lines, @i) {
+                Some(vl) -> if (pos <= vl.endByte) {
+                    best <- @i;
+                    found <- true
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        @best
+    }
+}
+
+/// Compute visual `(lineIdx, xOffset)` of byte offset `pos` in `lines`.
+pub def caretVisualPos(
+    m: TextMeasurer,
+    font: FontSpec,
+    lines: Vec VisualLine,
+    pos: Int
+): (Int, Float) = {
+    let idx = visualLineForByte(lines, pos);
+    match vecGet(lines, idx) {
+        Some(vl) -> {
+            let rel = clampInt(0, strLen(vl.text), pos - vl.startByte);
+            let x = measureText(m, font, strSlice(vl.text, 0, rel));
+            (idx, x)
+        },
+        None -> (0, 0.0),
+    }
+}
+
 // ============================================================================
-// Pure Text Editing & IME Composition Model
+// Pure Text Editing, Undo/Redo History & IME Composition Model
 // ============================================================================
 
-/// Pure text editing state with selection anchor and live IME composition preedit.
+/// Snapshot entry for undo/redo stack.
+pub data EditSnap : Eq {
+    text: String,
+    cursor: Int,
+    anchor: Int,
+}
+
+/// Pure text editing state with selection anchor, live IME composition preedit, and undo/redo stacks.
 pub data TextEdit : Eq {
     text: String,
     cursor: Int,
     anchor: Int,
     preedit: String,
+    undoStack: List EditSnap,
+    redoStack: List EditSnap,
+}
+
+def trimSnaps(xs: List EditSnap, maxN: Int): List EditSnap = {
+    let acc: Vec EditSnap = vecNew();
+    let cur = cell xs;
+    let cnt = cell 0;
+    while (@cnt < maxN && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(h, t) -> {
+                vecPush(acc, h);
+                cur <- t;
+                cnt <- @cnt + 1
+            },
+            Nil -> (),
+        }
+    };
+    vecToList(acc)
+}
+
+def pushUndo(e: TextEdit): List EditSnap = {
+    let snap = EditSnap { text: e.text, cursor: e.cursor, anchor: e.anchor };
+    trimSnaps(Cons(snap, e.undoStack), 64)
 }
 
 /// Construct an edit state with cursor at the end of `s`.
 pub def editNew(s: String): TextEdit = {
     let n = strLen(s);
-    TextEdit { text: s, cursor: n, anchor: n, preedit: "" }
+    TextEdit { text: s, cursor: n, anchor: n, preedit: "", undoStack: Nil, redoStack: Nil }
 }
 
 /// Clamp cursor & anchor to valid byte offsets.
@@ -265,6 +421,8 @@ pub def editClamp(e: TextEdit): TextEdit = {
         cursor: clampInt(0, n, e.cursor),
         anchor: clampInt(0, n, e.anchor),
         preedit: e.preedit,
+        undoStack: e.undoStack,
+        redoStack: e.redoStack,
     }
 }
 
@@ -282,32 +440,65 @@ pub def editSelected(e: TextEdit): String = {
     if (lo == hi) "" else strSlice(ce.text, lo, hi)
 }
 
-/// Delete active selection if any, returning updated state.
+/// Move cursor to byte offset `pos` (preserving anchor when `extend == true`).
+pub def editSetCursor(e: TextEdit, pos: Int, extend: Bool): TextEdit = {
+    let n = strLen(e.text);
+    let nc = clampInt(0, n, pos);
+    let na = if (extend) clampInt(0, n, e.anchor) else nc;
+    TextEdit {
+        text: e.text,
+        cursor: nc,
+        anchor: na,
+        preedit: "",
+        undoStack: e.undoStack,
+        redoStack: e.redoStack,
+    }
+}
+
+/// Delete active selection if any, returning updated state (records undo snapshot).
 pub def editDeleteSelection(e: TextEdit): TextEdit = {
     let ce = editClamp(e);
     let (lo, hi) = editSelRange(ce);
     if (lo == hi) ce
     else {
         let next = strSlice(ce.text, 0, lo) + strSlice(ce.text, hi, strLen(ce.text));
-        TextEdit { text: next, cursor: lo, anchor: lo, preedit: "" }
+        TextEdit {
+            text: next,
+            cursor: lo,
+            anchor: lo,
+            preedit: "",
+            undoStack: pushUndo(ce),
+            redoStack: Nil,
+        }
     }
 }
 
-/// Insert `ins` at cursor (replacing any active selection) and clear preedit.
+/// Insert `ins` at cursor (replacing any active selection), recording undo history.
 pub def editInsert(e: TextEdit, ins: String): TextEdit = {
-    let base = editDeleteSelection(e);
-    let n = strLen(base.text);
-    let c = clampInt(0, n, base.cursor);
-    let next = strSlice(base.text, 0, c) + ins + strSlice(base.text, c, n);
-    let nc = c + strLen(ins);
-    TextEdit { text: next, cursor: nc, anchor: nc, preedit: "" }
+    let ce = editClamp(e);
+    let undo = pushUndo(ce);
+    let (lo, hi) = editSelRange(ce);
+    let n = strLen(ce.text);
+    let next = strSlice(ce.text, 0, lo) + ins + strSlice(ce.text, hi, n);
+    let nc = lo + strLen(ins);
+    TextEdit {
+        text: next,
+        cursor: nc,
+        anchor: nc,
+        preedit: "",
+        undoStack: undo,
+        redoStack: Nil,
+    }
 }
 
 /// Delete selection or one UTF-8 codepoint before cursor.
 pub def editBackspace(e: TextEdit): TextEdit = {
     let ce = editClamp(e);
     if (strLen(ce.preedit) > 0) {
-        TextEdit { text: ce.text, cursor: ce.cursor, anchor: ce.anchor, preedit: "" }
+        TextEdit {
+            text: ce.text, cursor: ce.cursor, anchor: ce.anchor, preedit: "",
+            undoStack: ce.undoStack, redoStack: ce.redoStack,
+        }
     } else if (editHasSelection(ce)) {
         editDeleteSelection(ce)
     } else if (ce.cursor <= 0) {
@@ -315,7 +506,14 @@ pub def editBackspace(e: TextEdit): TextEdit = {
     } else {
         let prev = utf8Prev(ce.text, ce.cursor);
         let next = strSlice(ce.text, 0, prev) + strSlice(ce.text, ce.cursor, strLen(ce.text));
-        TextEdit { text: next, cursor: prev, anchor: prev, preedit: "" }
+        TextEdit {
+            text: next,
+            cursor: prev,
+            anchor: prev,
+            preedit: "",
+            undoStack: pushUndo(ce),
+            redoStack: Nil,
+        }
     }
 }
 
@@ -329,8 +527,47 @@ pub def editDelete(e: TextEdit): TextEdit = {
     } else {
         let nxt = utf8Next(ce.text, ce.cursor);
         let next = strSlice(ce.text, 0, ce.cursor) + strSlice(ce.text, nxt, strLen(ce.text));
-        TextEdit { text: next, cursor: ce.cursor, anchor: ce.cursor, preedit: "" }
+        TextEdit {
+            text: next,
+            cursor: ce.cursor,
+            anchor: ce.cursor,
+            preedit: "",
+            undoStack: pushUndo(ce),
+            redoStack: Nil,
+        }
     }
+}
+
+/// Undo last text mutation (`Cmd+Z`).
+pub def editUndo(e: TextEdit): TextEdit = match e.undoStack {
+    Nil -> e,
+    Cons(prev, rest) -> {
+        let curSnap = EditSnap { text: e.text, cursor: e.cursor, anchor: e.anchor };
+        TextEdit {
+            text: prev.text,
+            cursor: prev.cursor,
+            anchor: prev.anchor,
+            preedit: "",
+            undoStack: rest,
+            redoStack: trimSnaps(Cons(curSnap, e.redoStack), 64),
+        }
+    },
+}
+
+/// Redo last undone mutation (`Cmd+Shift+Z`).
+pub def editRedo(e: TextEdit): TextEdit = match e.redoStack {
+    Nil -> e,
+    Cons(nxt, rest) -> {
+        let curSnap = EditSnap { text: e.text, cursor: e.cursor, anchor: e.anchor };
+        TextEdit {
+            text: nxt.text,
+            cursor: nxt.cursor,
+            anchor: nxt.anchor,
+            preedit: "",
+            undoStack: trimSnaps(Cons(curSnap, e.undoStack), 64),
+            redoStack: rest,
+        }
+    },
 }
 
 /// Move cursor left by one codepoint (preserving anchor when `extend == true`).
@@ -342,8 +579,7 @@ pub def editMoveLeft(e: TextEdit, extend: Bool): TextEdit = {
     } else {
         utf8Prev(ce.text, ce.cursor)
     };
-    let na = if (extend) ce.anchor else nc;
-    TextEdit { text: ce.text, cursor: nc, anchor: na, preedit: "" }
+    editSetCursor(ce, nc, extend)
 }
 
 /// Move cursor right by one codepoint (preserving anchor when `extend == true`).
@@ -355,39 +591,90 @@ pub def editMoveRight(e: TextEdit, extend: Bool): TextEdit = {
     } else {
         utf8Next(ce.text, ce.cursor)
     };
-    let na = if (extend) ce.anchor else nc;
-    TextEdit { text: ce.text, cursor: nc, anchor: na, preedit: "" }
+    editSetCursor(ce, nc, extend)
 }
 
-/// Move cursor to start of text.
-pub def editMoveHome(e: TextEdit, extend: Bool): TextEdit = {
+/// Move cursor up one visual line preserving horizontal pixel column.
+pub def editMoveUp(m: TextMeasurer, font: FontSpec, lines: Vec VisualLine, e: TextEdit, extend: Bool): TextEdit = {
     let ce = editClamp(e);
-    let na = if (extend) ce.anchor else 0;
-    TextEdit { text: ce.text, cursor: 0, anchor: na, preedit: "" }
+    let (rowIdx, colX) = caretVisualPos(m, font, lines, ce.cursor);
+    if (rowIdx <= 0) editSetCursor(ce, 0, extend)
+    else match vecGet(lines, rowIdx - 1) {
+        Some(vl) -> editSetCursor(ce, vl.startByte + hitTestTextX(m, font, vl.text, colX), extend),
+        None -> ce,
+    }
 }
+
+/// Move cursor down one visual line preserving horizontal pixel column.
+pub def editMoveDown(m: TextMeasurer, font: FontSpec, lines: Vec VisualLine, e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let nl = vecLen(lines);
+    let (rowIdx, colX) = caretVisualPos(m, font, lines, ce.cursor);
+    if (rowIdx >= nl - 1) editSetCursor(ce, strLen(ce.text), extend)
+    else match vecGet(lines, rowIdx + 1) {
+        Some(vl) -> editSetCursor(ce, vl.startByte + hitTestTextX(m, font, vl.text, colX), extend),
+        None -> ce,
+    }
+}
+
+/// Move cursor to start of text (or start of visual line when `lines` has >1 lines).
+pub def editMoveHome(e: TextEdit, extend: Bool): TextEdit =
+    editSetCursor(editClamp(e), 0, extend)
 
 /// Move cursor to end of text.
 pub def editMoveEnd(e: TextEdit, extend: Bool): TextEdit = {
     let ce = editClamp(e);
-    let n = strLen(ce.text);
-    let na = if (extend) ce.anchor else n;
-    TextEdit { text: ce.text, cursor: n, anchor: na, preedit: "" }
+    editSetCursor(ce, strLen(ce.text), extend)
+}
+
+/// Move cursor to start of current visual line.
+pub def editMoveLineStart(lines: Vec VisualLine, e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let idx = visualLineForByte(lines, ce.cursor);
+    match vecGet(lines, idx) {
+        Some(vl) -> editSetCursor(ce, vl.startByte, extend),
+        None -> editMoveHome(ce, extend),
+    }
+}
+
+/// Move cursor to end of current visual line.
+pub def editMoveLineEnd(lines: Vec VisualLine, e: TextEdit, extend: Bool): TextEdit = {
+    let ce = editClamp(e);
+    let idx = visualLineForByte(lines, ce.cursor);
+    match vecGet(lines, idx) {
+        Some(vl) -> editSetCursor(ce, vl.endByte, extend),
+        None -> editMoveEnd(ce, extend),
+    }
 }
 
 /// Select all text.
 pub def editSelectAll(e: TextEdit): TextEdit = {
     let n = strLen(e.text);
-    TextEdit { text: e.text, cursor: n, anchor: 0, preedit: "" }
+    TextEdit {
+        text: e.text,
+        cursor: n,
+        anchor: 0,
+        preedit: "",
+        undoStack: e.undoStack,
+        redoStack: e.redoStack,
+    }
 }
 
 /// Update live IME preedit (composition string shown underlined at cursor).
 pub def editSetPreedit(e: TextEdit, pre: String): TextEdit =
-    TextEdit { text: e.text, cursor: e.cursor, anchor: e.anchor, preedit: pre }
+    TextEdit {
+        text: e.text,
+        cursor: e.cursor,
+        anchor: e.anchor,
+        preedit: pre,
+        undoStack: e.undoStack,
+        redoStack: e.redoStack,
+    }
 
 /// Commit IME text and clear preedit.
 pub def editCommitPreedit(e: TextEdit, committed: String): TextEdit =
     if (strLen(committed) == 0) {
-        TextEdit { text: e.text, cursor: e.cursor, anchor: e.anchor, preedit: "" }
+        editSetPreedit(e, "")
     } else {
         editInsert(e, committed)
     }

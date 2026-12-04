@@ -1,25 +1,32 @@
 // Carafe Layer 4 (`carafe.kit`):
 // Crisp, flat, solid-fill + 1px border general-purpose controls (zero gradients, zero shadows),
 // all reactive to `carafe.theme.theme()` and polymorphic over `Live`.
+// Includes M2 + Loom-ready controls: `textArea`, `selectableText`, `richParagraph`, `codeBlock`,
+// `disclosure`, `splitPane`, `modal`, and `popover`.
 
 use std.option.{Option, Some, None}
 use std.control.{(|>)}
 use std.show.{Show, show}
 use std.str.{intToStr, floatToStr}
-use carafe.geom.{CursorPointer, CursorText, JustifyStart, JustifyEnd, edgesAll, edgesXY, maxFloat, minFloat}
-use carafe.color.{Color, transparent}
+use carafe.geom.{
+    CursorPointer, CursorText, JustifyStart, JustifyEnd,
+    edgesAll, edgesXY, maxFloat, minFloat, clampFloat
+}
+use carafe.color.{Color, transparent, rgba}
 use carafe.signal.{
     Signal, signal, get, set, update, peek, Live, bindLive,
     withOwner, (:=), (+=), (-=), (~=)
 }
-use carafe.text.{editNew, editClamp}
+use carafe.text.{TextSpan, editNew}
 use carafe.flex.{Node, markLayoutDirty, markPaintDirty}
+use carafe.async.{copyText, setTimeout}
 use carafe.view.{
-    View, allocNode, withNode, col, row, emptyBox, spacer, text,
-    fill, fillW, width, height, minWidth, minHeight, pad, padXY, gap,
-    alignMid, alignStretch, justifyMid, justifyBetween,
+    View, allocNode, withNode, col, row, stack, emptyBox, spacer, scrollBoxX, text, richText,
+    when, overlay,
+    fill, fillW, fillH, width, height, minWidth, minHeight, maxWidth, pad, padXY, gap,
+    alignStart, alignMid, alignStretch, justifyMid, justifyBetween, clip,
     bg, hoverBg, activeBg, border, borderTRBL, focusBorder, radius,
-    size, weight, bold, mono, wrap, ink, onClick, cursor, testId
+    size, weight, bold, mono, wrap, selectable, ink, onClick, onDrag, cursor, testId
 }
 use carafe.theme.{theme}
 
@@ -30,6 +37,71 @@ pub def (Live s a, Show a) => heading(src: s): View =
 /// Secondary muted label text.
 pub def (Live s a, Show a) => mutedText(src: s): View =
     text(src) |> size(13.0) |> ink(() -> theme().inkMuted)
+
+/// Read-only wrapped text supporting mouse drag selection and `Cmd+C` copy.
+pub def (Live s a, Show a) => selectableText(src: s): View = {
+    let v = text(src) |> size(13.5) |> wrap |> selectable |> ink(() -> theme().ink);
+    withNode(v, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> theme(), th -> {
+        n.selectionColor <- th.selection;
+        markPaintDirty(v.tree)
+    })))
+}
+
+/// Theme-wired inline rich text (supports plain, bold, inline `code`, muted, accent, and clickable links).
+pub def (Live s (List TextSpan)) => richParagraph(spans: s): View = {
+    let v = richText(spans) |> fillW |> size(13.5);
+    withNode(v, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> theme(), th -> {
+        n.textColor <- th.ink;
+        n.richCodeBg <- th.surfaceAlt;
+        n.richLinkColor <- th.accent;
+        n.richMutedColor <- th.inkMuted;
+        n.richAccentColor <- th.accent;
+        markPaintDirty(v.tree)
+    })))
+}
+
+/// Horizontally scrollable monospace code block with crisp 1px border and one-click Copy button.
+pub def (Live s String) => codeBlock(codeSrc: s): View = {
+    let copied = signal(false);
+    let latestCode = cell "";
+    col(() -> {
+        let _ = row(() -> {
+            let _ = text("code") |> size(11.5) |> mono |> ink(() -> theme().inkSubtle);
+            let _ = spacer();
+            let _ = ghostButton(
+                () -> if (get(copied)) "Copied" else "Copy",
+                () -> {
+                    copyText(@latestCode);
+                    copied := true;
+                    let _ = setTimeout(1200, () -> copied := false);
+                    ()
+                }
+            ) |> padXY(8.0, 2.0) |> testId("code-copy");
+            ()
+        })
+            |> fillW
+            |> padXY(10.0, 4.0)
+            |> alignMid
+            |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border);
+
+        let _ = scrollBoxX(() -> {
+            let tv = text(codeSrc) |> mono |> size(12.5) |> selectable |> ink(() -> theme().ink);
+            let _ = withNode(tv, (n: Node) -> withOwner(n.owner, () -> {
+                bindLive(codeSrc, s -> latestCode <- s);
+                bindLive(() -> theme(), th -> {
+                    n.selectionColor <- th.selection;
+                    markPaintDirty(tv.tree)
+                })
+            }));
+            ()
+        }) |> fillW |> pad(10.0);
+        ()
+    })
+        |> fillW
+        |> bg(() -> theme().surfaceAlt)
+        |> border(1.0, () -> theme().border)
+        |> radius(5.0)
+}
 
 /// Subtle 1px horizontal divider.
 pub def divider(): View =
@@ -119,11 +191,10 @@ pub def (Live s a, Show a) => ghostButton(label: s, onPress: () -> Void): View =
         |> radius(5.0)
         |> onClick(onPress)
 
-/// Two-way bound single-line text input with real shaped hit-testing, selection, and CJK IME.
-pub def textInput(sig: Signal String, placeholderStr: String): View = {
-    let v = allocNode();
+def bindTextInputNode(v: View, sig: Signal String, placeholderStr: String, isMultiline: Bool): View = {
     let _ = withNode(v, (n: Node) -> {
         n.isTextInput <- true;
+        n.multiline <- isMultiline;
         n.focusable <- true;
         n.cursor <- CursorText;
         n.placeholder <- placeholderStr;
@@ -133,12 +204,11 @@ pub def textInput(sig: Signal String, placeholderStr: String): View = {
                 set(sig, next)
             }
         });
-        // Keep node's editState synced if signal changes externally
         withOwner(n.owner, () -> bindLive(sig, extVal -> {
             let cur = @n.editState;
             if (cur.text != extVal) {
                 n.editState <- editNew(extVal);
-                markPaintDirty(v.tree)
+                markLayoutDirty(v.tree)
             }
         }));
         withOwner(n.owner, () -> bindLive(() -> theme(), th -> {
@@ -155,13 +225,192 @@ pub def textInput(sig: Signal String, placeholderStr: String): View = {
         n.pad <- edgesXY(10.0, 7.0);
         n.radius <- 5.0
     });
-    v |> fillW |> height(34.0)
+    v
 }
 
-/// Attach `onSubmit` callback to a `textInput`.
-pub def onSubmit(cb: String -> Void): View -> View = v -> withNode(v, (n: Node) -> {
+/// Two-way bound single-line text input with real shaped hit-testing, drag selection, clipboard & CJK IME.
+pub def textInput(sig: Signal String, placeholderStr: String): View =
+    bindTextInputNode(allocNode(), sig, placeholderStr, false) |> fillW |> height(34.0)
+
+/// Two-way bound multi-line text editor (`textArea`) with wrapping, Up/Down arrows, internal scroll,
+/// undo/redo (`Cmd+Z`), clipboard (`Cmd+C/X/V`), drag selection, and CJK IME.
+pub def textArea(sig: Signal String, placeholderStr: String): View =
+    bindTextInputNode(allocNode(), sig, placeholderStr, true) |> fillW |> height(112.0)
+
+/// Configure a `textArea` so plain `Enter` submits and `Shift+Enter` inserts a newline (chat composer mode).
+pub def submitOnEnter(v: View): View = withNode(v, (n: Node) -> {
+    n.submitOnEnter <- true
+})
+
+/// Attach `onSubmit` callback to a `textInput` or `textArea`.
+pub def onSubmit(cb: String -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
     n.onEditSubmit <- Some(cb)
 })
+
+/// Collapsible `<details>`-style disclosure panel (ideal for tool calls, handovers, and transcripts).
+pub def disclosure(title: String, defaultOpen: Bool, content: () -> Void): View = {
+    let isOpen = signal(defaultOpen);
+    col(() -> {
+        let _ = row(() -> {
+            let _ = text(() -> if (get(isOpen)) "v" else ">")
+                |> size(11.5)
+                |> mono
+                |> bold
+                |> ink(() -> theme().inkMuted);
+            let _ = text(title) |> size(13.0) |> weight(600) |> ink(() -> theme().ink);
+            let _ = spacer();
+            let _ = text(() -> if (get(isOpen)) "Collapse" else "Expand")
+                |> size(11.5)
+                |> ink(() -> theme().inkSubtle);
+            ()
+        })
+            |> fillW
+            |> padXY(12.0, 8.0)
+            |> gap(8.0)
+            |> alignMid
+            |> bg(() -> theme().surfaceAlt)
+            |> hoverBg(() -> theme().surfaceHover)
+            |> onClick(() -> isOpen ~= (b -> !b))
+            |> testId("disclosure:" + title);
+
+        let _ = when(isOpen, () -> {
+            let _ = col(content)
+                |> fillW
+                |> pad(12.0)
+                |> gap(8.0)
+                |> alignStretch
+                |> borderTRBL(1.0, 0.0, 0.0, 0.0, () -> theme().border);
+            ()
+        }) |> fillW;
+        ()
+    })
+        |> fillW
+        |> bg(() -> theme().surface)
+        |> border(1.0, () -> theme().border)
+        |> radius(5.0)
+        |> clip
+}
+
+/// Horizontally resizable two-pane split container with a crisp draggable divider handle.
+pub def splitPane(
+    leftWidth: Signal Float,
+    minLeft: Float,
+    maxLeft: Float,
+    leftPane: () -> Void,
+    rightPane: () -> Void
+): View = {
+    let startW = cell 0.0;
+    row(() -> {
+        let _ = col(leftPane)
+            |> width(leftWidth)
+            |> fillH
+            |> alignStretch
+            |> clip;
+
+        let _ = emptyBox()
+            |> width(5.0)
+            |> fillH
+            |> bg(() -> theme().border)
+            |> hoverBg(() -> theme().accent)
+            |> activeBg(() -> theme().accent)
+            |> cursor(CursorPointer)
+            |> onDrag(
+                (_x, _y) -> startW <- peek(leftWidth),
+                (sx, _sy, cx, _cy) -> {
+                    let next = clampFloat(minLeft, maxLeft, @startW + (cx - sx));
+                    leftWidth := next
+                }
+            )
+            |> testId("split-handle");
+
+        let _ = col(rightPane)
+            |> fill
+            |> alignStretch
+            |> clip;
+        ()
+    }) |> fill |> alignStretch
+}
+
+/// Floating centered flat modal dialog mounted in the top-level overlay layer.
+/// Dismisses on backdrop click or `Escape`.
+pub def modal(open: Signal Bool, title: String, content: () -> Void): View =
+    overlay(open, () -> open := false, () -> {
+        let _ = stack(() -> {
+            // Flat translucent scrim backdrop
+            let _ = emptyBox()
+                |> fill
+                |> bg(rgba(15, 17, 21, 140))
+                |> onClick(() -> open := false)
+                |> testId("modal-backdrop");
+
+            // Crisp flat modal surface
+            let _ = col(() -> {
+                let _ = row(() -> {
+                    let _ = heading(title);
+                    let _ = spacer();
+                    let _ = ghostButton("Close", () -> open := false) |> testId("modal-close");
+                    ()
+                })
+                    |> fillW
+                    |> padXY(16.0, 12.0)
+                    |> alignMid
+                    |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border);
+
+                let _ = col(content)
+                    |> fillW
+                    |> pad(16.0)
+                    |> gap(12.0)
+                    |> alignStretch;
+                ()
+            })
+                |> width(460.0)
+                |> bg(() -> theme().surface)
+                |> border(1.0, () -> theme().borderStrong)
+                |> radius(6.0)
+                |> testId("modal-dialog");
+            ()
+        }) |> fill |> alignMid |> justifyMid;
+        ()
+    })
+
+/// Floating flat popover / menu sheet mounted in the top-level overlay layer.
+pub def popover(open: Signal Bool, title: String, content: () -> Void): View =
+    overlay(open, () -> open := false, () -> {
+        let _ = stack(() -> {
+            let _ = emptyBox()
+                |> fill
+                |> bg(rgba(15, 17, 21, 48))
+                |> onClick(() -> open := false)
+                |> testId("popover-backdrop");
+
+            let _ = col(() -> {
+                let _ = row(() -> {
+                    let _ = text(title) |> size(13.0) |> bold |> ink(() -> theme().ink);
+                    let _ = spacer();
+                    let _ = ghostButton("x", () -> open := false) |> padXY(6.0, 2.0);
+                    ()
+                })
+                    |> fillW
+                    |> padXY(12.0, 8.0)
+                    |> alignMid
+                    |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border);
+
+                let _ = col(content)
+                    |> fillW
+                    |> pad(10.0)
+                    |> gap(6.0)
+                    |> alignStretch;
+                ()
+            })
+                |> width(300.0)
+                |> bg(() -> theme().surface)
+                |> border(1.0, () -> theme().borderStrong)
+                |> radius(6.0)
+                |> testId("popover-panel");
+            ()
+        }) |> fill |> alignMid |> justifyMid;
+        ()
+    })
 
 /// Flat crisp checkbox bound to `Signal Bool`.
 pub def checkbox(label: String, checked: Signal Bool): View =

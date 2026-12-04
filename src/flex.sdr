@@ -1,9 +1,10 @@
 // Carafe Layer 1 (`carafe.flex`):
-// Retained Arena Node Tree, Two-Pass Flexbox + Stack Layout Engine (with width-aware wrapped text),
-// Hit-Testing, Scroll/Layout Invariant Auditing, and Clipped GPU Painting.
+// Retained Arena Node Tree (with Overlay Root), Two-Pass Flexbox + Stack Layout Engine,
+// Multi-line TextArea & Selectable Text, Rich Spans, OP_IMAGE, Horizontal & Stick-to-Bottom Scroll,
+// Scrollbar Drag Hit Rects, Hit-Testing, Scroll/Layout Invariant Auditing, and Clipped GPU Painting.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet, vecClear}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use std.str.intToStr
 use carafe.geom.{
     Rect, Edges, AxisSize, SizeFit, SizeFixed, SizeGrow, SizePercent,
@@ -14,20 +15,22 @@ use carafe.geom.{
     rect, rectZero, rectContains, rectInsetEdges, rectIntersect, rectIsEmpty,
     edgesZero, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat
 }
-use carafe.color.{Color, colorA, transparent, withAlpha}
+use carafe.color.{Color, colorA, transparent}
 use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.text.{
-    FontSpec, fontSans, TextMeasurer, measureText, lineHeightOf, wrapText,
-    TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText
+    FontSpec, FontSans, FontMono, fontSans, fontMono, TextMeasurer, measureText, lineHeightOf,
+    VisualLine, layoutVisualLines, caretVisualPos,
+    TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText,
+    TextSpan, SpanStyle, SpanPlain, SpanBold, SpanCode, SpanMuted, SpanAccent, SpanLink
 }
-use carafe.paint.{Painter, drawQuad, drawFillRect, drawTextRun, drawLine, pushClip, popClip}
+use carafe.paint.{Painter, drawQuad, drawFillRect, drawTextRun, drawLine, drawImage, pushClip, popClip}
 
 /// Stable index into `UiTree`'s retained node arena.
 pub data NodeId : Eq {
     NodeId(Int),
 }
 
-/// Retained UI node storing layout, styling, text, interaction, and computed geometry.
+/// Retained UI node storing layout, styling, text/rich/image, interaction, and computed geometry.
 pub data Node {
     id: Int,
     alive: Cell Bool,
@@ -50,8 +53,15 @@ pub data Node {
     justify: Cell Justify,
     clip: Cell Bool,
     scrollable: Cell Bool,
+    scrollXEnabled: Cell Bool,
     scrollY: Cell Float,
+    scrollX: Cell Float,
     contentH: Cell Float,
+    contentW: Cell Float,
+    stickToBottom: Cell Bool,
+    pinnedBottom: Cell Bool,
+    onScrollChange: Cell (Option ((Float, Float) -> Void)),
+    scrollbarTrackRect: Cell Rect,
 
     // Visual properties (flat fills + crisp borders, zero gradients/shadows)
     bg: Cell Color,
@@ -62,13 +72,29 @@ pub data Node {
     borders: Cell Edges,
     radius: Cell Float,
 
-    // Text & TextInput properties
+    // Image properties (`OP_IMAGE`)
+    imageUrl: Cell String,
+    imageFit: Cell Int,
+
+    // Text, Selectable Text, Rich Spans & Single/Multi-Line Input properties
     hasText: Cell Bool,
     text: Cell String,
     font: Cell FontSpec,
     textColor: Cell Color,
     wrap: Cell Bool,
+    selectable: Cell Bool,
+    hasRichText: Cell Bool,
+    richSpans: Cell (List TextSpan),
+    richCodeBg: Cell Color,
+    richLinkColor: Cell Color,
+    richMutedColor: Cell Color,
+    richAccentColor: Cell Color,
+    richLinkHits: Cell (Vec (Rect, String)),
+
     isTextInput: Cell Bool,
+    multiline: Cell Bool,
+    submitOnEnter: Cell Bool,
+    inputScrollY: Cell Float,
     placeholder: Cell String,
     placeholderColor: Cell Color,
     selectionColor: Cell Color,
@@ -83,6 +109,8 @@ pub data Node {
     onClick: Cell (Option (() -> Void)),
     onHoverChange: Cell (Option (Bool -> Void)),
     onKeyDown: Cell (Option ((String, Bool, Bool) -> Bool)),
+    onDragStart: Cell (Option ((Float, Float) -> Void)),
+    onDrag: Cell (Option ((Float, Float, Float, Float) -> Void)),
     tag: Cell String,
 
     // Computed layout cache
@@ -90,13 +118,14 @@ pub data Node {
     fitH: Cell Float,
     layoutRect: Cell Rect,
     innerRect: Cell Rect,
-    wrappedLines: Cell (Vec String),
+    visualLines: Cell (Vec VisualLine),
 }
 
-/// Complete retained UI tree, interaction focus state, and dirty flags.
+/// Complete retained UI tree, overlay root, interaction/drag state, and dirty flags.
 pub data UiTree {
     nodes: Vec Node,
     rootId: Int,
+    overlayRootId: Int,
     measurer: TextMeasurer,
     bgColor: Cell Color,
     viewportW: Cell Float,
@@ -110,6 +139,17 @@ pub data UiTree {
     cursorKind: Cell CursorKind,
     caretBlinkOn: Cell Bool,
     scrollBarColor: Cell Color,
+    onOverlayDismiss: Cell (Option (() -> Void)),
+
+    // Active pointer drag / touch scroll tracking
+    // dragMode: 0=none, 1=nodeDrag, 2=textSelect, 3=scrollbarV, 4=touchScroll
+    dragMode: Cell Int,
+    dragNodeId: Cell Int,
+    dragStartX: Cell Float,
+    dragStartY: Cell Float,
+    dragInitScrollX: Cell Float,
+    dragInitScrollY: Cell Float,
+    touchMoved: Cell Bool,
 }
 
 def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
@@ -133,8 +173,15 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
     justify: cell JustifyStart,
     clip: cell false,
     scrollable: cell false,
+    scrollXEnabled: cell false,
     scrollY: cell 0.0,
+    scrollX: cell 0.0,
     contentH: cell 0.0,
+    contentW: cell 0.0,
+    stickToBottom: cell false,
+    pinnedBottom: cell true,
+    onScrollChange: cell None,
+    scrollbarTrackRect: cell rectZero(),
 
     bg: cell transparent(),
     hoverBg: cell transparent(),
@@ -144,12 +191,27 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
     borders: cell edgesZero(),
     radius: cell 0.0,
 
+    imageUrl: cell "",
+    imageFit: cell 0,
+
     hasText: cell false,
     text: cell "",
     font: cell fontSans(14.0),
     textColor: cell 0x18181BFF,
     wrap: cell false,
+    selectable: cell false,
+    hasRichText: cell false,
+    richSpans: cell Nil,
+    richCodeBg: cell 0xEFEFEBFF,
+    richLinkColor: cell 0x1D4ED8FF,
+    richMutedColor: cell 0x52525BFF,
+    richAccentColor: cell 0x1D4ED8FF,
+    richLinkHits: cell vecNew(),
+
     isTextInput: cell false,
+    multiline: cell false,
+    submitOnEnter: cell false,
+    inputScrollY: cell 0.0,
     placeholder: cell "",
     placeholderColor: cell 0x9CA3AFFF,
     selectionColor: cell 0x2563EB44,
@@ -163,25 +225,35 @@ def makeNode(id: Int, parentId: Int, owner: Owner): Node = Node {
     onClick: cell None,
     onHoverChange: cell None,
     onKeyDown: cell None,
+    onDragStart: cell None,
+    onDrag: cell None,
     tag: cell "",
 
     fitW: cell 0.0,
     fitH: cell 0.0,
     layoutRect: cell rectZero(),
     innerRect: cell rectZero(),
-    wrappedLines: cell vecNew(),
+    visualLines: cell vecNew(),
 }
 
-/// Create a fresh retained `UiTree` with a root node `0`.
+/// Create a fresh retained `UiTree` with root node `0` and floating overlay root `1`.
 pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree = {
     let nodes: Vec Node = vecNew();
     let root = makeNode(0, -1, ownerNew());
     root.width <- SizeFixed(w);
     root.height <- SizeFixed(h);
     vecPush(nodes, root);
+
+    let overlay = makeNode(1, -1, ownerNew());
+    overlay.dir <- DirStack;
+    overlay.width <- SizeFixed(w);
+    overlay.height <- SizeFixed(h);
+    vecPush(nodes, overlay);
+
     UiTree {
         nodes: nodes,
         rootId: 0,
+        overlayRootId: 1,
         measurer: measurer,
         bgColor: cell bg,
         viewportW: cell w,
@@ -195,6 +267,14 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         cursorKind: cell CursorDefault,
         caretBlinkOn: cell true,
         scrollBarColor: cell 0x94A3B888,
+        onOverlayDismiss: cell None,
+        dragMode: cell 0,
+        dragNodeId: cell (-1),
+        dragStartX: cell 0.0,
+        dragStartY: cell 0.0,
+        dragInitScrollX: cell 0.0,
+        dragInitScrollY: cell 0.0,
+        touchMoved: cell false,
     }
 }
 
@@ -235,6 +315,10 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         if (@tree.hoveredId == id) { tree.hoveredId <- -1 };
         if (@tree.pressedId == id) { tree.pressedId <- -1 };
         if (@tree.focusedId == id) { tree.focusedId <- -1 };
+        if (@tree.dragNodeId == id) {
+            tree.dragNodeId <- -1;
+            tree.dragMode <- 0
+        };
         let chs = @n.children;
         let len = vecLen(chs);
         let i = cell 0;
@@ -280,6 +364,51 @@ pub def treeSetChildren(tree: UiTree, parentId: Int, nextChildren: Vec Int): Voi
 }
 
 // ============================================================================
+// Rich Span Measurement Helper
+// ============================================================================
+
+def fontForSpan(base: FontSpec, st: SpanStyle): FontSpec = match st {
+    SpanBold -> FontSpec { family: base.family, size: base.size, weight: 600 },
+    SpanCode -> FontSpec { family: FontMono, size: maxFloat(11.0, base.size - 1.0), weight: 400 },
+    _ -> base,
+}
+
+def measureRichSpanWidth(m: TextMeasurer, base: FontSpec, sp: TextSpan): Float = {
+    let f = fontForSpan(base, sp.style);
+    let w = measureText(m, f, sp.text);
+    match sp.style {
+        SpanCode -> w + 8.0,
+        _ -> w,
+    }
+}
+
+def measureRichHeight(m: TextMeasurer, base: FontSpec, spans: List TextSpan, maxW: Float): (Float, Float) = {
+    let lh = lineHeightOf(base);
+    let lineW = cell 0.0;
+    let maxLineW = cell 0.0;
+    let lines = cell 1;
+    let cur = cell spans;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(sp, rest) -> {
+                cur <- rest;
+                let w = measureRichSpanWidth(m, base, sp);
+                if (maxW > 0.0 && @lineW > 0.0 && @lineW + w > maxW) {
+                    maxLineW <- maxFloat(@maxLineW, @lineW);
+                    lineW <- w;
+                    lines <- @lines + 1
+                } else {
+                    lineW <- @lineW + w
+                }
+            },
+            Nil -> (),
+        }
+    };
+    maxLineW <- maxFloat(@maxLineW, @lineW);
+    (@maxLineW, intToFloat(@lines) * lh)
+}
+
+// ============================================================================
 // Two-Pass Flexbox Layout Engine
 // ============================================================================
 
@@ -309,13 +438,31 @@ def intrinsicMeasure(tree: UiTree, id: Int): (Float, Float) = match treeGet(tree
             let shown = if (strLen(txt) > 0) txt else @n.placeholder;
             let tw = measureText(tree.measurer, f, shown);
             contentW <- maxFloat(120.0, tw + 8.0);
-            contentH <- lineHeightOf(f)
+            contentH <- if (@n.multiline) lineHeightOf(f) * 4.0 else lineHeightOf(f)
+        } else if (@n.hasRichText) {
+            let (rw, rh) = measureRichHeight(tree.measurer, @n.font, @n.richSpans, 0.0);
+            contentW <- rw;
+            contentH <- rh
         } else if (@n.hasText) {
             let f = @n.font;
             let txt = @n.text;
-            let tw = measureText(tree.measurer, f, txt);
-            contentW <- tw;
-            contentH <- lineHeightOf(f)
+            let lines = layoutVisualLines(tree.measurer, f, txt, 0.0);
+            let nl = vecLen(lines);
+            let maxW = cell 0.0;
+            let li = cell 0;
+            while (@li < nl) {
+                match vecGet(lines, @li) {
+                    Some(vl) -> maxW <- maxFloat(@maxW, measureText(tree.measurer, f, vl.text)),
+                    None -> (),
+                };
+                li <- @li + 1
+            };
+            contentW <- @maxW;
+            let cnt = if (nl > 0) nl else 1;
+            contentH <- intToFloat(cnt) * lineHeightOf(f)
+        } else if (strLen(@n.imageUrl) > 0) {
+            contentW <- 160.0;
+            contentH <- 120.0
         } else {
             let chs = @n.children;
             let len = vecLen(chs);
@@ -375,8 +522,7 @@ def intrinsicMeasure(tree: UiTree, id: Int): (Float, Float) = match treeGet(tree
     },
 }
 
-/// Compute exact height of a `SizeFit` node given a resolved outer width `availW`
-/// (handles wrapped text paragraphs cleanly before vertical sibling placement).
+/// Compute exact height of a `SizeFit` node given a resolved outer width `availW`.
 def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float): Float = match treeGet(tree, id) {
     None -> 0.0,
     Some(n) -> if (!(@n.alive) || !(@n.visible)) 0.0
@@ -385,14 +531,17 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float): Float = matc
         _ -> {
             let p = @n.pad;
             let innerW = maxFloat(0.0, availW - edgesHoriz(p));
-            if (@n.hasText && @n.wrap && !(@n.isTextInput)) {
+            if (@n.hasRichText) {
+                let (_, rh) = measureRichHeight(tree.measurer, @n.font, @n.richSpans, innerW);
+                clampDim(rh + edgesVert(p), @n.minH, @n.maxH)
+            } else if (@n.hasText && @n.wrap && !(@n.isTextInput)) {
                 let f = @n.font;
-                let lines = wrapText(tree.measurer, f, @n.text, innerW);
+                let lines = layoutVisualLines(tree.measurer, f, @n.text, innerW);
                 let lh = lineHeightOf(f);
                 let lineCnt = if (vecLen(lines) > 0) vecLen(lines) else 1;
                 let h = intToFloat(lineCnt) * lh + edgesVert(p);
                 clampDim(h, @n.minH, @n.maxH)
-            } else if (!(@n.hasText) && !(@n.isTextInput) && !(@n.scrollable)) {
+            } else if (!(@n.hasText) && !(@n.isTextInput) && !(@n.scrollable) && strLen(@n.imageUrl) == 0) {
                 match @n.dir {
                     DirCol -> {
                         let chs = @n.children;
@@ -445,15 +594,31 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
         let inner = rectInsetEdges(bounds, @n.pad);
         n.innerRect <- inner;
 
-        if (@n.hasText && !(@n.isTextInput)) {
+        if (@n.isTextInput) {
             let f = @n.font;
-            let lines = if (@n.wrap) wrapText(tree.measurer, f, @n.text, inner.w)
-                        else wrapText(tree.measurer, f, @n.text, 0.0);
-            n.wrappedLines <- lines
-        } else if (!(@n.isTextInput)) {
+            let disp = editDisplayText(@n.editState);
+            let lines = if (@n.multiline) layoutVisualLines(tree.measurer, f, disp, maxFloat(24.0, inner.w - 4.0))
+                        else layoutVisualLines(tree.measurer, f, disp, 0.0);
+            n.visualLines <- lines;
+            let lh = lineHeightOf(f);
+            let totalH = intToFloat(if (vecLen(lines) > 0) vecLen(lines) else 1) * lh;
+            n.contentH <- totalH;
+            let maxSy = maxFloat(0.0, totalH - inner.h);
+            n.inputScrollY <- clampFloat(0.0, maxSy, @n.inputScrollY)
+        } else if (@n.hasText && !(@n.hasRichText)) {
+            let f = @n.font;
+            let lines = if (@n.wrap) layoutVisualLines(tree.measurer, f, @n.text, inner.w)
+                        else layoutVisualLines(tree.measurer, f, @n.text, 0.0);
+            n.visualLines <- lines;
+            if (@n.selectable) {
+                let curEdit = @n.editState;
+                if (curEdit.text != @n.text) {
+                    n.editState <- editNew(@n.text)
+                }
+            }
+        } else if (!(@n.hasRichText) && strLen(@n.imageUrl) == 0) {
             let chs = @n.children;
             let len = vecLen(chs);
-            // Collect visible children
             let vis: Vec Int = vecNew();
             let i = cell 0;
             while (@i < len) {
@@ -469,7 +634,10 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
             let vn = vecLen(vis);
             if (vn == 0) {
                 n.contentH <- 0.0;
-                n.scrollY <- 0.0
+                n.contentW <- 0.0;
+                n.scrollY <- 0.0;
+                n.scrollX <- 0.0;
+                n.scrollbarTrackRect <- rectZero()
             } else {
                 let d = @n.dir;
                 let g = @n.gap;
@@ -512,10 +680,12 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                             };
                             si <- @si + 1
                         };
-                        n.contentH <- inner.h
+                        n.contentH <- inner.h;
+                        n.contentW <- inner.w
                     },
 
                     DirRow -> {
+                        let isScrollX = @n.scrollXEnabled;
                         let fixedSum = cell 0.0;
                         let growSum = cell 0.0;
                         let ri = cell 0;
@@ -523,10 +693,10 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                             match vecGet(vis, @ri) {
                                 Some(cid) -> match treeGet(tree, cid) {
                                     Some(cn) -> match @cn.width {
-                                        SizeGrow(gw) -> growSum <- @growSum + maxFloat(0.01, gw),
+                                        SizeGrow(gw) if (!isScrollX) -> growSum <- @growSum + maxFloat(0.01, gw),
                                         SizePercent(pct) -> fixedSum <- @fixedSum + clampDim(inner.w * pct, @cn.minW, @cn.maxW),
                                         SizeFixed(fw) -> fixedSum <- @fixedSum + clampDim(fw, @cn.minW, @cn.maxW),
-                                        SizeFit -> fixedSum <- @fixedSum + @cn.fitW,
+                                        _ -> fixedSum <- @fixedSum + @cn.fitW,
                                     },
                                     None -> (),
                                 },
@@ -543,13 +713,13 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                 Some(cid) -> match treeGet(tree, cid) {
                                     Some(cn) -> {
                                         let w = match @cn.width {
-                                            SizeGrow(gw) -> {
+                                            SizeGrow(gw) if (!isScrollX) -> {
                                                 let share = if (@growSum > 0.0) availGrow * (maxFloat(0.01, gw) / @growSum) else 0.0;
                                                 clampDim(share, @cn.minW, @cn.maxW)
                                             },
                                             SizePercent(pct) -> clampDim(inner.w * pct, @cn.minW, @cn.maxW),
                                             SizeFixed(fw) -> clampDim(fw, @cn.minW, @cn.maxW),
-                                            SizeFit -> @cn.fitW,
+                                            _ -> @cn.fitW,
                                         };
                                         arraySet(widths, @wi, w);
                                         usedW <- @usedW + w
@@ -560,15 +730,20 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                             };
                             wi <- @wi + 1
                         };
-                        let extra = maxFloat(0.0, inner.w - @usedW);
+                        n.contentW <- @usedW;
+                        let maxScrollX = maxFloat(0.0, @usedW - inner.w);
+                        let sx = if (isScrollX) clampFloat(0.0, maxScrollX, @n.scrollX) else 0.0;
+                        n.scrollX <- sx;
+
+                        let extra = if (isScrollX) 0.0 else maxFloat(0.0, inner.w - @usedW);
                         let startX = match @n.justify {
-                            JustifyStart -> inner.x,
-                            JustifyMid -> inner.x + extra * 0.5,
-                            JustifyEnd -> inner.x + extra,
-                            JustifyBetween -> inner.x,
+                            JustifyStart -> inner.x - sx,
+                            JustifyMid -> inner.x + extra * 0.5 - sx,
+                            JustifyEnd -> inner.x + extra - sx,
+                            JustifyBetween -> inner.x - sx,
                         };
                         let stepGap = match @n.justify {
-                            JustifyBetween if (vn > 1) -> g + extra / intToFloat(vn - 1),
+                            JustifyBetween if (!isScrollX && vn > 1) -> g + extra / intToFloat(vn - 1),
                             _ -> g,
                         };
                         let curX = cell startX;
@@ -607,12 +782,14 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
 
                     DirCol -> {
                         let isScroll = @n.scrollable;
+                        let isScrollX = @n.scrollXEnabled;
                         let scrollPadRight = if (isScroll) 10.0 else 0.0;
                         let availW = maxFloat(0.0, inner.w - scrollPadRight);
                         let widths = arrayNew(vn, 0.0);
                         let fixedH = arrayNew(vn, 0.0);
                         let fixedSum = cell 0.0;
                         let growSum = cell 0.0;
+                        let maxChildW = cell availW;
 
                         let ci = cell 0;
                         while (@ci < vn) {
@@ -623,11 +800,16 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                             SizeFixed(fw) -> clampDim(fw, @cn.minW, @cn.maxW),
                                             SizePercent(pct) -> clampDim(availW * pct, @cn.minW, @cn.maxW),
                                             SizeGrow(_) -> clampDim(availW, @cn.minW, @cn.maxW),
-                                            SizeFit -> match @n.align {
-                                                AlignStretch -> clampDim(availW, @cn.minW, @cn.maxW),
-                                                _ -> clampDim(minFloat(@cn.fitW, availW), @cn.minW, @cn.maxW),
+                                            SizeFit -> if (isScrollX) {
+                                                maxFloat(availW, @cn.fitW)
+                                            } else {
+                                                match @n.align {
+                                                    AlignStretch -> clampDim(availW, @cn.minW, @cn.maxW),
+                                                    _ -> clampDim(minFloat(@cn.fitW, availW), @cn.minW, @cn.maxW),
+                                                }
                                             },
                                         };
+                                        maxChildW <- maxFloat(@maxChildW, cw);
                                         arraySet(widths, @ci, cw);
                                         match @cn.height {
                                             SizeGrow(gw) -> if (isScroll) {
@@ -687,9 +869,23 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                         };
 
                         n.contentH <- @usedH;
+                        n.contentW <- @maxChildW;
                         let maxScroll = maxFloat(0.0, @usedH - inner.h);
-                        let sy = if (isScroll) clampFloat(0.0, maxScroll, @n.scrollY) else 0.0;
+                        let sy = if (isScroll) {
+                            if (@n.stickToBottom && @n.pinnedBottom) maxScroll
+                            else clampFloat(0.0, maxScroll, @n.scrollY)
+                        } else 0.0;
                         n.scrollY <- sy;
+
+                        let maxScrollX = maxFloat(0.0, @maxChildW - availW);
+                        let sx = if (isScrollX) clampFloat(0.0, maxScrollX, @n.scrollX) else 0.0;
+                        n.scrollX <- sx;
+
+                        if (isScroll && @usedH > inner.h && inner.h > 8.0) {
+                            n.scrollbarTrackRect <- rect(bounds.x + bounds.w - 12.0, inner.y, 12.0, inner.h)
+                        } else {
+                            n.scrollbarTrackRect <- rectZero()
+                        };
 
                         let extra = if (isScroll) 0.0 else maxFloat(0.0, inner.h - @usedH);
                         let startY = match @n.justify {
@@ -711,10 +907,10 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
                                         let cw = arrayGet(widths, @pi);
                                         let ch = arrayGet(heights, @pi);
                                         let cx = match @n.align {
-                                            AlignStart -> inner.x,
-                                            AlignMid -> inner.x + (availW - cw) * 0.5,
-                                            AlignEnd -> inner.x + (availW - cw),
-                                            AlignStretch -> inner.x,
+                                            AlignStart -> inner.x - sx,
+                                            AlignMid -> inner.x + (availW - cw) * 0.5 - sx,
+                                            AlignEnd -> inner.x + (availW - cw) - sx,
+                                            AlignStretch -> inner.x - sx,
                                         };
                                         layoutSubtree(tree, cid, rect(cx, @curY, cw, ch));
                                         curY <- @curY + ch + stepGap
@@ -732,7 +928,7 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect): Void = match treeGet(tre
     },
 }
 
-/// Run full two-pass layout when `layoutDirty` is set (or viewport changed).
+/// Run full two-pass layout on both main root and floating overlay root when dirty.
 pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
     if (@tree.viewportW != w || @tree.viewportH != h) {
         tree.viewportW <- w;
@@ -748,8 +944,17 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
             },
             None -> (),
         };
+        match treeGet(tree, tree.overlayRootId) {
+            Some(ov) -> {
+                ov.width <- SizeFixed(w);
+                ov.height <- SizeFixed(h)
+            },
+            None -> (),
+        };
         let _ = intrinsicMeasure(tree, tree.rootId);
         layoutSubtree(tree, tree.rootId, rect(0.0, 0.0, w, h));
+        let _ = intrinsicMeasure(tree, tree.overlayRootId);
+        layoutSubtree(tree, tree.overlayRootId, rect(0.0, 0.0, w, h));
         tree.layoutDirty <- false
     }
 }
@@ -766,7 +971,7 @@ def hitTestRec(tree: UiTree, id: Int, px: Float, py: Float, clipRect: Rect): Int
         let vis = rectIntersect(r, clipRect);
         if (!rectContains(vis, px, py)) -1
         else {
-            let nextClip = if (@n.clip || @n.scrollable) vis else clipRect;
+            let nextClip = if (@n.clip || @n.scrollable || @n.scrollXEnabled) vis else clipRect;
             let chs = @n.children;
             let i = cell (vecLen(chs) - 1);
             let hit = cell (-1);
@@ -785,17 +990,39 @@ def hitTestRec(tree: UiTree, id: Int, px: Float, py: Float, clipRect: Rect): Int
     },
 }
 
-/// Find the topmost visible node at `(px, py)` respecting clip boundaries.
-pub def hitTest(tree: UiTree, px: Float, py: Float): Int =
-    hitTestRec(tree, tree.rootId, px, py, rect(0.0, 0.0, @tree.viewportW, @tree.viewportH))
+/// Find the topmost visible node at `(px, py)` (checks active overlay layer first, then main tree).
+pub def hitTest(tree: UiTree, px: Float, py: Float): Int = {
+    let vp = rect(0.0, 0.0, @tree.viewportW, @tree.viewportH);
+    let ovHit = match treeGet(tree, tree.overlayRootId) {
+        Some(ov) if (vecLen(@ov.children) > 0) -> {
+            let chs = @ov.children;
+            let i = cell (vecLen(chs) - 1);
+            let h = cell (-1);
+            while (@i >= 0 && @h < 0) {
+                match vecGet(chs, @i) {
+                    Some(cid) -> {
+                        let ch = hitTestRec(tree, cid, px, py, vp);
+                        if (ch >= 0) { h <- ch }
+                    },
+                    None -> (),
+                };
+                i <- @i - 1
+            };
+            @h
+        },
+        _ -> -1,
+    };
+    if (ovHit >= 0) ovHit
+    else hitTestRec(tree, tree.rootId, px, py, vp)
+}
 
-/// Walk ancestors from `id` upward looking for the nearest scrollable node.
+/// Walk ancestors from `id` upward looking for the nearest scrollable node (vertical or horizontal).
 pub def findScrollAncestor(tree: UiTree, id: Int): Int = {
     let cur = cell id;
     let found = cell (-1);
     while (@cur >= 0 && @found < 0) {
         match treeGet(tree, @cur) {
-            Some(n) -> if (@n.scrollable) {
+            Some(n) -> if (@n.scrollable || @n.scrollXEnabled) {
                 found <- @cur
             } else {
                 cur <- @n.parent
@@ -835,6 +1062,77 @@ pub def auditScrollFaults(tree: UiTree): Vec String = {
 // Retained Tree Painter (Batched 4-Primitive GPU Command Emission)
 // ============================================================================
 
+def paintSelectionRects(
+    tree: UiTree,
+    p: Painter,
+    f: FontSpec,
+    lines: Vec VisualLine,
+    baseX: Float,
+    baseY: Float,
+    lo: Int,
+    hi: Int,
+    selCol: Color
+): Void = {
+    let lh = lineHeightOf(f);
+    let nl = vecLen(lines);
+    let i = cell 0;
+    while (@i < nl) {
+        match vecGet(lines, @i) {
+            Some(vl) -> {
+                if (hi > vl.startByte && lo < vl.endByte) {
+                    let s0 = if (lo > vl.startByte) lo - vl.startByte else 0;
+                    let s1 = if (hi < vl.endByte) hi - vl.startByte else strLen(vl.text);
+                    let sx = baseX + measureText(tree.measurer, f, strSlice(vl.text, 0, s0));
+                    let ex = baseX + measureText(tree.measurer, f, strSlice(vl.text, 0, s1));
+                    drawFillRect(p, rect(sx, baseY + intToFloat(@i) * lh, maxFloat(3.0, ex - sx), lh), selCol)
+                }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
+    let base = @n.font;
+    let lh = lineHeightOf(base);
+    let hits: Vec (Rect, String) = vecNew();
+    let curX = cell inner.x;
+    let curY = cell inner.y;
+    let cur = cell @n.richSpans;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(sp, rest) -> {
+                cur <- rest;
+                let f = fontForSpan(base, sp.style);
+                let w = measureRichSpanWidth(tree.measurer, base, sp);
+                if (inner.w > 0.0 && @curX > inner.x && (@curX - inner.x) + w > inner.w) {
+                    curX <- inner.x;
+                    curY <- @curY + lh
+                };
+                match sp.style {
+                    SpanCode -> {
+                        drawQuad(p, rect(@curX, @curY + 1.0, w, lh - 2.0), @n.richCodeBg, 0, edgesZero(), 3.0);
+                        drawTextRun(p, @curX + 4.0, @curY, w, f, @n.textColor, sp.text)
+                    },
+                    SpanBold -> drawTextRun(p, @curX, @curY, w, f, @n.textColor, sp.text),
+                    SpanMuted -> drawTextRun(p, @curX, @curY, w, f, @n.richMutedColor, sp.text),
+                    SpanAccent -> drawTextRun(p, @curX, @curY, w, f, @n.richAccentColor, sp.text),
+                    SpanLink(url) -> {
+                        drawTextRun(p, @curX, @curY, w, f, @n.richLinkColor, sp.text);
+                        drawLine(p, @curX, @curY + lh - 2.0, @curX + w, @curY + lh - 2.0, 1.0, @n.richLinkColor);
+                        vecPush(hits, (rect(@curX, @curY, w, lh), url))
+                    },
+                    SpanPlain -> drawTextRun(p, @curX, @curY, w, f, @n.textColor, sp.text),
+                };
+                curX <- @curX + w
+            },
+            Nil -> (),
+        }
+    };
+    n.richLinkHits <- hits
+}
+
 def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id) {
     None -> (),
     Some(n) -> if (@n.alive && @n.visible) {
@@ -851,58 +1149,103 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                    else @n.borderColor;
         drawQuad(p, r, fill, bCol, @n.borders, @n.radius);
 
-        let shouldClip = @n.clip || @n.scrollable || @n.isTextInput;
+        if (strLen(@n.imageUrl) > 0) {
+            drawImage(p, inner, @n.imageUrl, @n.radius, @n.imageFit)
+        };
+
+        let shouldClip = @n.clip || @n.scrollable || @n.scrollXEnabled || @n.isTextInput;
         if (shouldClip) {
-            pushClip(p, if (@n.scrollable) r else inner)
+            pushClip(p, if (@n.scrollable || @n.scrollXEnabled) r else inner)
         };
 
         if (@n.isTextInput) {
             let f = @n.font;
             let lh = lineHeightOf(f);
-            let ty = inner.y + maxFloat(0.0, (inner.h - lh) * 0.5);
             let e = editClamp(@n.editState);
             let disp = editDisplayText(e);
-            if (strLen(disp) == 0) {
-                drawTextRun(p, inner.x, ty, inner.w, f, @n.placeholderColor, @n.placeholder)
-            } else {
-                // Draw selection highlight behind text
-                if (isFocus && editHasSelection(e)) {
-                    let (lo, hi) = editSelRange(e);
-                    let sx = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, lo));
-                    let ex = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, hi));
-                    drawFillRect(p, rect(sx, ty, maxFloat(2.0, ex - sx), lh), @n.selectionColor)
+            let lines = @n.visualLines;
+
+            if (@n.multiline) {
+                let sy = @n.inputScrollY;
+                let baseY = inner.y - sy;
+                if (strLen(disp) == 0) {
+                    drawTextRun(p, inner.x, baseY, inner.w, f, @n.placeholderColor, @n.placeholder)
+                } else {
+                    if (isFocus && editHasSelection(e)) {
+                        let (lo, hi) = editSelRange(e);
+                        paintSelectionRects(tree, p, f, lines, inner.x, baseY, lo, hi, @n.selectionColor)
+                    };
+                    let nl = vecLen(lines);
+                    let li = cell 0;
+                    while (@li < nl) {
+                        match vecGet(lines, @li) {
+                            Some(vl) -> drawTextRun(p, inner.x, baseY + intToFloat(@li) * lh, inner.w, f, @n.textColor, vl.text),
+                            None -> (),
+                        };
+                        li <- @li + 1
+                    };
+                    if (isFocus && strLen(e.preedit) > 0) {
+                        let (pRow, pX) = caretVisualPos(tree.measurer, f, lines, e.cursor);
+                        let pw = measureText(tree.measurer, f, e.preedit);
+                        let uy = baseY + intToFloat(pRow + 1) * lh - 2.0;
+                        drawLine(p, inner.x + pX, uy, inner.x + pX + pw, uy, 1.5, @n.caretColor)
+                    }
                 };
-                drawTextRun(p, inner.x, ty, inner.w, f, @n.textColor, disp);
-                // Underline live IME preedit composition string
-                if (isFocus && strLen(e.preedit) > 0) {
-                    let px1 = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, e.cursor));
-                    let pw = measureText(tree.measurer, f, e.preedit);
-                    let uy = ty + lh - 2.0;
-                    drawLine(p, px1, uy, px1 + pw, uy, 1.5, @n.caretColor)
+                if (isFocus && @tree.caretBlinkOn) {
+                    let caretByte = e.cursor + strLen(e.preedit);
+                    let (cRow, cX) = caretVisualPos(tree.measurer, f, lines, caretByte);
+                    drawFillRect(p, rect(inner.x + cX, baseY + intToFloat(cRow) * lh + 1.0, 1.5, maxFloat(12.0, lh - 2.0)), @n.caretColor)
                 }
-            };
-            // Draw crisp caret when focused
-            if (isFocus && @tree.caretBlinkOn) {
-                let prefix = strSlice(e.text, 0, e.cursor) + e.preedit;
-                let cx = inner.x + measureText(tree.measurer, f, prefix);
-                drawFillRect(p, rect(cx, ty + 1.0, 1.5, maxFloat(12.0, lh - 2.0)), @n.caretColor)
+            } else {
+                let ty = inner.y + maxFloat(0.0, (inner.h - lh) * 0.5);
+                if (strLen(disp) == 0) {
+                    drawTextRun(p, inner.x, ty, inner.w, f, @n.placeholderColor, @n.placeholder)
+                } else {
+                    if (isFocus && editHasSelection(e)) {
+                        let (lo, hi) = editSelRange(e);
+                        let sx = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, lo));
+                        let ex = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, hi));
+                        drawFillRect(p, rect(sx, ty, maxFloat(2.0, ex - sx), lh), @n.selectionColor)
+                    };
+                    drawTextRun(p, inner.x, ty, inner.w, f, @n.textColor, disp);
+                    if (isFocus && strLen(e.preedit) > 0) {
+                        let px1 = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, e.cursor));
+                        let pw = measureText(tree.measurer, f, e.preedit);
+                        let uy = ty + lh - 2.0;
+                        drawLine(p, px1, uy, px1 + pw, uy, 1.5, @n.caretColor)
+                    }
+                };
+                if (isFocus && @tree.caretBlinkOn) {
+                    let prefix = strSlice(e.text, 0, e.cursor) + e.preedit;
+                    let cx = inner.x + measureText(tree.measurer, f, prefix);
+                    drawFillRect(p, rect(cx, ty + 1.0, 1.5, maxFloat(12.0, lh - 2.0)), @n.caretColor)
+                }
             }
+        } else if (@n.hasRichText) {
+            paintRichSpans(tree, p, n, inner)
         } else if (@n.hasText) {
             let f = @n.font;
             let lh = lineHeightOf(f);
-            let lines = @n.wrappedLines;
+            let lines = @n.visualLines;
             let nl = vecLen(lines);
-            let totalH = intToFloat(nl) * lh;
+            let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
             let startY = inner.y + maxFloat(0.0, (inner.h - totalH) * 0.5);
+            if (@n.selectable) {
+                let e = editClamp(@n.editState);
+                if (editHasSelection(e)) {
+                    let (lo, hi) = editSelRange(e);
+                    paintSelectionRects(tree, p, f, lines, inner.x, startY, lo, hi, @n.selectionColor)
+                }
+            };
             let li = cell 0;
             while (@li < nl) {
                 match vecGet(lines, @li) {
-                    Some(line) -> drawTextRun(p, inner.x, startY + intToFloat(@li) * lh, inner.w, f, @n.textColor, line),
+                    Some(vl) -> drawTextRun(p, inner.x, startY + intToFloat(@li) * lh, inner.w, f, @n.textColor, vl.text),
                     None -> (),
                 };
                 li <- @li + 1
             }
-        } else {
+        } else if (strLen(@n.imageUrl) == 0) {
             let chs = @n.children;
             let len = vecLen(chs);
             let i = cell 0;
@@ -913,7 +1256,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 };
                 i <- @i + 1
             };
-            // Crisp flat scrollbar thumb when scrollable content overflows
+            // Vertical scrollbar thumb
             if (@n.scrollable && @n.contentH > inner.h && inner.h > 8.0) {
                 let trackH = inner.h;
                 let ratio = clampFloat(0.08, 1.0, inner.h / @n.contentH);
@@ -923,6 +1266,17 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 let thumbY = inner.y + frac * (trackH - thumbH);
                 let thumbX = r.x + r.w - 7.0;
                 drawQuad(p, rect(thumbX, thumbY, 4.0, thumbH), @tree.scrollBarColor, 0, edgesZero(), 2.0)
+            };
+            // Horizontal scrollbar thumb
+            if (@n.scrollXEnabled && @n.contentW > inner.w && inner.w > 8.0) {
+                let trackW = inner.w;
+                let ratio = clampFloat(0.08, 1.0, inner.w / @n.contentW);
+                let thumbW = maxFloat(24.0, trackW * ratio);
+                let maxScrollX = maxFloat(1.0, @n.contentW - inner.w);
+                let frac = clampFloat(0.0, 1.0, @n.scrollX / maxScrollX);
+                let thumbX = inner.x + frac * (trackW - thumbW);
+                let thumbY = r.y + r.h - 6.0;
+                drawQuad(p, rect(thumbX, thumbY, thumbW, 4.0), @tree.scrollBarColor, 0, edgesZero(), 2.0)
             }
         };
 
@@ -932,8 +1286,12 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
     },
 }
 
-/// Paint the full retained tree into `p`.
+/// Paint the full retained tree (main root + floating overlay layer) into `p`.
 pub def paintTree(tree: UiTree, p: Painter): Void = {
     paintNode(tree, p, tree.rootId);
+    match treeGet(tree, tree.overlayRootId) {
+        Some(ov) if (vecLen(@ov.children) > 0) -> paintNode(tree, p, tree.overlayRootId),
+        _ -> (),
+    };
     tree.paintDirty <- false
 }
