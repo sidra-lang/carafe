@@ -7,7 +7,7 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use carafe.geom.{
     Rect, CursorKind, CursorDefault, CursorPointer, CursorText,
-    rectContains, maxFloat, clampFloat, absFloat
+    rectZero, rectContains, maxFloat, clampFloat, absFloat
 }
 use carafe.text.{
     TextEdit, hitTestTextX, hitTestVisualLines, caretVisualPos, lineHeightOf,
@@ -18,7 +18,7 @@ use carafe.text.{
     editSelectAll, editSetPreedit, editCommitPreedit
 }
 use carafe.flex.{
-    UiTree, Node, treeGet, hitTest, findScrollAncestor,
+    UiTree, Node, treeGet, hitTest, findScrollAncestor, shiftScrollChildren,
     markLayoutDirty, markPaintDirty
 }
 use carafe.async.{copyText, pasteText, openUrl}
@@ -137,20 +137,23 @@ def setScrollOffset(tree: UiTree, n: Node, nextX: Float, nextY: Float): Bool = {
     let inner = @n.innerRect;
     let maxY = maxFloat(0.0, @n.contentH - inner.h);
     let maxX = maxFloat(0.0, @n.contentW - inner.w);
-    let cy = if (@n.scrollable) clampFloat(0.0, maxY, nextY) else @n.scrollY;
-    let cx = if (@n.scrollXEnabled) clampFloat(0.0, maxX, nextX) else @n.scrollX;
-    let changed = cy != @n.scrollY || cx != @n.scrollX;
+    let oldX = @n.scrollX;
+    let oldY = @n.scrollY;
+    let cy = if (@n.scrollable) clampFloat(0.0, maxY, nextY) else oldY;
+    let cx = if (@n.scrollXEnabled) clampFloat(0.0, maxX, nextX) else oldX;
+    let changed = cy != oldY || cx != oldX;
     if (changed) {
         n.scrollY <- cy;
         n.scrollX <- cx;
         if (@n.stickToBottom) {
             n.pinnedBottom <- (maxY - cy) <= 12.0
         };
+        shiftScrollChildren(tree, n, oldX - cx, oldY - cy);
         match @n.onScrollChange {
             Some(cb) -> cb(cx, cy),
             None -> (),
         };
-        markLayoutDirty(tree)
+        markPaintDirty(tree)
     };
     changed
 }
@@ -180,7 +183,9 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
             };
             markPaintDirty(tree)
         };
-        let nextCursor = match treeGet(tree, nextHover) {
+        let nextCursor = if (@tree.selectionCopyNodeId >= 0 && rectContains(@tree.selectionCopyRect, x, y)) {
+            CursorPointer
+        } else match treeGet(tree, nextHover) {
             Some(n) -> if (@n.isTextInput || @n.selectable) {
                 CursorText
             } else if (@n.hasRichText) {
@@ -249,8 +254,28 @@ pub def handlePointerDrag(tree: UiTree, x: Float, y: Float): Void = {
     }
 }
 
-/// Handle pointer press at `(x, y)`; handles rich links, scrollbar drag, SplitPane drag, focus & caret.
+/// Handle pointer press at `(x, y)`; handles floating selection Copy pill, rich links, scrollbar drag, SplitPane drag, focus & caret.
 pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect = {
+    // 0. Check floating read-only selection `Copy` pill first
+    let copyNid = @tree.selectionCopyNodeId;
+    if (copyNid >= 0 && rectContains(@tree.selectionCopyRect, x, y)) {
+        match treeGet(tree, copyNid) {
+            Some(sn) if (@sn.alive && @sn.selectable) -> {
+                let e = editClamp(@sn.editState);
+                let sel = editSelected(e);
+                if (strLen(sel) > 0) { copyText(sel) };
+                sn.editState <- editSetCursor(e, e.cursor, false)
+            },
+            _ -> (),
+        };
+        tree.selectionCopyRect <- rectZero();
+        tree.selectionCopyNodeId <- -1;
+        tree.dragMode <- 0;
+        tree.dragNodeId <- -1;
+        tree.pressedId <- -1;
+        markPaintDirty(tree);
+        EffNone
+    } else {
     let rawHit = hitTest(tree, x, y);
     tree.dragMode <- 0;
     tree.dragNodeId <- -1;
@@ -303,6 +328,15 @@ pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect = {
             Some(n) if (@n.focusable || @n.isTextInput || @n.selectable) -> target,
             _ -> -1,
         };
+        if (prevFocus >= 0 && prevFocus != nextFocus) {
+            match treeGet(tree, prevFocus) {
+                Some(prevNode) if (@prevNode.selectable && !(@prevNode.isTextInput)) -> {
+                    let pe = editClamp(@prevNode.editState);
+                    prevNode.editState <- editSetCursor(pe, pe.cursor, false)
+                },
+                _ -> (),
+            }
+        };
         tree.focusedId <- nextFocus;
 
         // 4. Place caret & arm drag-selection on editable or selectable text
@@ -319,6 +353,7 @@ pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect = {
 
         markPaintDirty(tree);
         if (nextFocus != prevFocus || nextFocus >= 0) imeEffectForFocus(tree) else EffNone
+    }
     }
 }
 
