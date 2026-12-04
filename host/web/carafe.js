@@ -973,8 +973,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     nsDiv.appendChild(nsSizer);
     document.body.appendChild(nsDiv);
 
-    // Native 120Hz UIScrollView listeners: zero JS/WebGL during scroll; clean tap/long-press handoff
-    let ntStartX = 0, ntStartY = 0, ntStartScroll = 0, ntMoved = false, ntLongPressed = false, ntWasCoasting = false;
+    // Native 120Hz UIScrollView listeners: zero JS/WebGL during scroll; clean tap/long-press/horiz-pan handoff
+    let ntStartX = 0, ntStartY = 0, ntStartScroll = 0, ntMoved = false, ntLongPressed = false, ntHorizPan = false, ntWasCoasting = false;
     let ntLastScrollTs = 0;
     let ntLongTimer = null;
     const cancelNtLong = () => {
@@ -1016,6 +1016,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       ntWasCoasting = (performance.now() - ntLastScrollTs) < 80;
       ntMoved = ntWasCoasting;
       ntLongPressed = false;
+      ntHorizPan = false;
       ntLongTimer = setTimeout(() => {
         ntLongTimer = null;
         if (!ntMoved && Math.abs(nsDiv.scrollTop - ntStartScroll) < 2) {
@@ -1037,12 +1038,24 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (ev.touches.length !== 1) return;
       const t = ev.touches[0];
       const [x, y] = nsLocalXY(t.clientX, t.clientY);
-      if (ntLongPressed) {
+      if (ntLongPressed || ntHorizPan) {
         pendingTouch = { x, y };
         scheduleRedraw();
         return;
       }
-      if (!ntMoved && (Math.hypot(x - ntStartX, y - ntStartY) > 8 || Math.abs(nsDiv.scrollTop - ntStartScroll) > 2)) {
+      const dx = x - ntStartX;
+      const dy = y - ntStartY;
+      if (!ntMoved && Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy) * 1.25 && Math.abs(nsDiv.scrollTop - ntStartScroll) < 2) {
+        ntHorizPan = true;
+        ntMoved = true;
+        cancelNtLong();
+        syncNativeScrollToWasm();
+        api.carafe_touch_start(ntStartX, ntStartY);
+        pendingTouch = { x, y };
+        scheduleRedraw();
+        return;
+      }
+      if (!ntMoved && (Math.hypot(dx, dy) > 8 || Math.abs(nsDiv.scrollTop - ntStartScroll) > 2)) {
         ntMoved = true;
         cancelNtLong();
       }
@@ -1054,8 +1067,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       const t = ev.changedTouches[0];
       if (!t) return;
       const [x, y] = nsLocalXY(t.clientX, t.clientY);
-      if (ntLongPressed) {
+      if (ntLongPressed || ntHorizPan) {
         ntLongPressed = false;
+        ntHorizPan = false;
+        if (pendingTouch) {
+          const pt = pendingTouch;
+          pendingTouch = null;
+          api.carafe_touch_move(pt.x, pt.y);
+        }
         api.carafe_touch_end(x, y);
         scheduleRedraw();
         return;
@@ -1085,7 +1104,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     nsDiv.addEventListener("touchcancel", () => {
       cancelNtLong();
       ns.touchActive = false;
-      ntLongPressed = false;
+      if (ntLongPressed || ntHorizPan) {
+        ntLongPressed = false;
+        ntHorizPan = false;
+        pendingTouch = null;
+        api.carafe_touch_end(ntStartX, ntStartY);
+        scheduleRedraw();
+      }
     });
   };
 
@@ -1999,10 +2024,15 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (!touchPanned && (Math.abs(x - touchStartX) > 4 || Math.abs(y - touchStartY) > 4)) {
       touchPanned = true;
       cancelLongPress();
-      if (comp && !comp.moved) {
+      const dx0 = x - touchStartX;
+      const dy0 = y - touchStartY;
+      if (comp && Math.abs(dx0) > Math.abs(dy0) * 1.15) {
+        // Horizontal swipe intent: release vertical GPU fast-path so Wasm can pan nested scrollBoxX
+        stopScrollLoop();
+        comp = null;
+      } else if (comp && !comp.moved) {
         comp.moved = true;
         // Anchor smoothly near first delivered touchmove so Safari's initial touch slop never teleports +25px
-        const dy0 = y - touchStartY;
         comp.startY = y - Math.sign(dy0) * Math.min(4, Math.abs(dy0));
       }
     }

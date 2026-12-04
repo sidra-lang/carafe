@@ -21,7 +21,7 @@ use carafe.text.{
     editSelectAll, editSetPreedit, editCommitPreedit
 }
 use carafe.flex.{
-    UiTree, Node, treeGet, treeGetGen, hitTest, findScrollAncestor, shiftScrollChildren,
+    UiTree, Node, treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
     richHitTestPoint, markNodeLayoutDirty, markPaintDirty
 }
 use carafe.async.{copyText, pasteText, openUrl}
@@ -611,11 +611,16 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
 }
 
 /// Mobile / touch gesture start at `(x, y)` (prioritizes selection toolbar, draggable handles, then scroll pan).
+/// Captures both nested horizontal (`scrollBoxX`) and outer vertical (`scrollBox`) ancestors so
+/// vertical swipes over wide tables/code/formulas/charts seamlessly scroll the outer vertical stream.
 pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
     tree.touchInputMode <- true;
     tree.touchMoved <- false;
     tree.dragStartX <- x;
     tree.dragStartY <- y;
+    tree.dragScrollXNodeId <- -1;
+    tree.dragScrollYNodeId <- -1;
+    tree.dragAxisLock <- 0;
     if (pointInSelectionToolbar(tree, x, y)) {
         tree.dragMode <- 8;
         tree.dragNodeId <- @tree.selectionCopyNodeId;
@@ -624,16 +629,22 @@ pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
         EffNone
     } else {
         let rawHit = hitTest(tree, x, y);
-        let scId = if (rawHit >= 0) findScrollAncestor(tree, rawHit) else -1;
-        if (scId >= 0) {
-            match treeGet(tree, scId) {
-                Some(n) -> {
-                    tree.dragMode <- 4;
-                    tree.dragNodeId <- scId;
-                    tree.dragInitScrollX <- @n.scrollX;
-                    tree.dragInitScrollY <- @n.scrollY
-                },
-                None -> (),
+        let scX = if (rawHit >= 0) findScrollAncestorX(tree, rawHit) else -1;
+        let scY = if (rawHit >= 0) findScrollAncestorY(tree, rawHit) else -1;
+        tree.dragScrollXNodeId <- scX;
+        tree.dragScrollYNodeId <- scY;
+        tree.dragAxisLock <- if (scX >= 0 && scY >= 0) 0 else if (scX >= 0) 1 else if (scY >= 0) 2 else 0;
+        let primaryId = if (scY >= 0) scY else scX;
+        if (primaryId >= 0) {
+            tree.dragMode <- 4;
+            tree.dragNodeId <- primaryId;
+            match treeGet(tree, scX) {
+                Some(nx) -> tree.dragInitScrollX <- @nx.scrollX,
+                None -> tree.dragInitScrollX <- 0.0,
+            };
+            match treeGet(tree, scY) {
+                Some(ny) -> tree.dragInitScrollY <- @ny.scrollY,
+                None -> tree.dragInitScrollY <- 0.0,
             }
         } else {
             tree.dragMode <- 0;
@@ -643,7 +654,7 @@ pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
     }
 }
 
-/// Mobile / touch gesture move at `(x, y)` (smooth zero-jump touch scroll & live handle/caret dragging).
+/// Mobile / touch gesture move at `(x, y)` (smooth zero-jump directional touch scroll & live handle/caret dragging).
 pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
     let mode = @tree.dragMode;
     if (mode == 5 || mode == 6 || mode == 7) {
@@ -659,6 +670,26 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
         let dy = y - @tree.dragStartY;
         if (!(@tree.touchMoved) && (absFloat(dx) > 4.0 || absFloat(dy) > 4.0)) {
             tree.touchMoved <- true;
+            // Lock scroll axis once intent is clear when both nested X and outer Y scrollers exist
+            if (mode == 4 && @tree.dragAxisLock == 0) {
+                let scX = @tree.dragScrollXNodeId;
+                let scY = @tree.dragScrollYNodeId;
+                if (scX >= 0 && scY >= 0) {
+                    if (absFloat(dx) > absFloat(dy) * 1.15) {
+                        tree.dragAxisLock <- 1;
+                        tree.dragNodeId <- scX
+                    } else {
+                        tree.dragAxisLock <- 2;
+                        tree.dragNodeId <- scY
+                    }
+                } else if (scX >= 0) {
+                    tree.dragAxisLock <- 1;
+                    tree.dragNodeId <- scX
+                } else if (scY >= 0) {
+                    tree.dragAxisLock <- 2;
+                    tree.dragNodeId <- scY
+                }
+            };
             // Subtract initial 4px deadzone cleanly so scrolling starts smoothly without jumping
             tree.dragStartX <- @tree.dragStartX + clampFloat(-4.0, 4.0, dx);
             tree.dragStartY <- @tree.dragStartY + clampFloat(-4.0, 4.0, dy)
@@ -666,12 +697,31 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
         if (@tree.touchMoved && mode == 4) {
             let sdx = x - @tree.dragStartX;
             let sdy = y - @tree.dragStartY;
-            match treeGet(tree, @tree.dragNodeId) {
-                Some(n) -> {
-                    let _ = setScrollOffset(tree, n, @tree.dragInitScrollX - sdx, @tree.dragInitScrollY - sdy);
-                    ()
-                },
-                None -> (),
+            let axis = @tree.dragAxisLock;
+            if (axis == 1) {
+                match treeGet(tree, @tree.dragScrollXNodeId) {
+                    Some(n) -> {
+                        let _ = setScrollOffset(tree, n, @tree.dragInitScrollX - sdx, @n.scrollY);
+                        ()
+                    },
+                    None -> (),
+                }
+            } else if (axis == 2) {
+                match treeGet(tree, @tree.dragScrollYNodeId) {
+                    Some(n) -> {
+                        let _ = setScrollOffset(tree, n, @n.scrollX, @tree.dragInitScrollY - sdy);
+                        ()
+                    },
+                    None -> (),
+                }
+            } else {
+                match treeGet(tree, @tree.dragNodeId) {
+                    Some(n) -> {
+                        let _ = setScrollOffset(tree, n, @tree.dragInitScrollX - sdx, @tree.dragInitScrollY - sdy);
+                        ()
+                    },
+                    None -> (),
+                }
             }
         }
     }
@@ -683,6 +733,9 @@ pub def handleTouchEnd(tree: UiTree, x: Float, y: Float): HostEffect = {
     let wasDrag = @tree.dragMode;
     tree.dragMode <- 0;
     tree.dragNodeId <- -1;
+    tree.dragScrollXNodeId <- -1;
+    tree.dragScrollYNodeId <- -1;
+    tree.dragAxisLock <- 0;
     tree.touchMoved <- false;
     if (wasDrag == 5 || wasDrag == 6 || wasDrag == 7) {
         markPaintDirty(tree);
@@ -775,7 +828,48 @@ pub def handleTouchDoubleTap(tree: UiTree, x: Float, y: Float): HostEffect = {
     }
 }
 
-/// Handle scroll wheel delta `(dx, dy)` at `(x, y)` (supports vertical, horizontal, and multi-line TextArea scroll).
+/// Scroll chaining along each axis independently: vertical deltas pass straight through horizontal-only
+/// `scrollBoxX` containers to the enclosing vertical `scrollBox`, and horizontal deltas chain upward when at edge.
+def scrollChainAxes(tree: UiTree, startId: Int, dx: Float, dy: Float): Bool = {
+    let moved = cell false;
+    if (absFloat(dx) > 0.0001) {
+        let curX = cell startId;
+        let doneX = cell false;
+        while (@curX >= 0 && !(@doneX)) {
+            match treeGet(tree, @curX) {
+                Some(n) -> {
+                    if (@n.scrollXEnabled && setScrollOffset(tree, n, @n.scrollX + dx, @n.scrollY)) {
+                        moved <- true;
+                        doneX <- true
+                    } else {
+                        curX <- @n.parent
+                    }
+                },
+                None -> curX <- -1,
+            }
+        }
+    };
+    if (absFloat(dy) > 0.0001) {
+        let curY = cell startId;
+        let doneY = cell false;
+        while (@curY >= 0 && !(@doneY)) {
+            match treeGet(tree, @curY) {
+                Some(n) -> {
+                    if (@n.scrollable && setScrollOffset(tree, n, @n.scrollX, @n.scrollY + dy)) {
+                        moved <- true;
+                        doneY <- true
+                    } else {
+                        curY <- @n.parent
+                    }
+                },
+                None -> curY <- -1,
+            }
+        }
+    };
+    @moved
+}
+
+/// Handle scroll wheel delta `(dx, dy)` at `(x, y)` (supports vertical, horizontal, nested axis chaining, and multi-line TextArea scroll).
 pub def handleScrollWheel(tree: UiTree, x: Float, y: Float, dx: Float, dy: Float): Bool = {
     let rawHit = hitTest(tree, x, y);
     // Scroll focused/hovered multi-line TextArea directly first
@@ -788,20 +882,10 @@ pub def handleScrollWheel(tree: UiTree, x: Float, y: Float, dx: Float, dy: Float
                 markPaintDirty(tree);
                 true
             } else {
-                let scId = findScrollAncestor(tree, @n.parent);
-                match treeGet(tree, scId) {
-                    Some(sc) -> setScrollOffset(tree, sc, @sc.scrollX + dx, @sc.scrollY + dy),
-                    None -> false,
-                }
+                scrollChainAxes(tree, @n.parent, dx, dy)
             }
         },
-        _ -> {
-            let scId = if (rawHit >= 0) findScrollAncestor(tree, rawHit) else -1;
-            match treeGet(tree, scId) {
-                Some(n) -> setScrollOffset(tree, n, @n.scrollX + dx, @n.scrollY + dy),
-                None -> false,
-            }
-        },
+        _ -> if (rawHit >= 0) scrollChainAxes(tree, rawHit, dx, dy) else false,
     }
 }
 
