@@ -998,17 +998,20 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         deltaY, Math.min(ns.maxScrollY, tileY), ns.maxScrollY,
         ns.innerY, ns.innerH, ns.contentH, true
       );
+      renderer.gl.flush();
       const srcH = Math.max(1, Math.min(canvas.height - srcY, Math.round(sliceH * dpr)));
       const slot = nsTiles[used++];
       if (slot.el.width !== srcW || slot.el.height !== srcH) {
         slot.el.width = srcW;
         slot.el.height = srcH;
       }
-      slot.el.style.width = `${ns.clipW}px`;
-      slot.el.style.height = `${sliceH}px`;
+      slot.el.style.width = `${srcW / dpr}px`;
+      slot.el.style.height = `${srcH / dpr}px`;
       slot.el.style.transform = `translate3d(0, ${tileY}px, 0)`;
       slot.el.style.display = "block";
       slot.ctx.drawImage(canvas, srcX, srcY, srcW, srcH, 0, 0, srcW, srcH);
+      // Force WebKit's deferred 2D display list to snapshot the WebGL framebuffer before the next tile/restore overwrites it
+      slot.ctx.getImageData(0, 0, 1, 1);
 
       if (tileY < pMin) pMin = tileY;
       if (tileY + sliceH > pMax) pMax = tileY + sliceH;
