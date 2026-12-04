@@ -88,6 +88,13 @@ const drewVirt = glue.carafe_step_frame(1040, 720);
 assert.equal(drewVirt, true);
 assert(lastStrs.includes("O(visible) 虚拟列表（2,000 行）"), "expected VirtualList heading");
 
+// Verify mobile touch & scroll compositor exports exist and skip virtualList for native tile scroll
+assert.equal(typeof glue.carafe_scroll_info, "function", "expected carafe_scroll_info export");
+assert.equal(typeof glue.carafe_touch_long_press, "function", "expected carafe_touch_long_press export");
+assert.equal(typeof glue.carafe_touch_double_tap, "function", "expected carafe_touch_double_tap export");
+assert.equal(typeof glue.carafe_touch_is_scrolling, "function", "expected carafe_touch_is_scrolling export");
+assert.equal(glue.carafe_scroll_info(100), 0, "virtualList must not advertise ±1400px native tile overscan");
+
 // Stateful WasmGC HMR round-trip: save snapshot -> dispose -> instantiate fresh Wasm -> restore -> verify state survived
 assert.equal(typeof glue.carafe_hmr_save, "function", "expected carafe_hmr_save export");
 assert.equal(typeof glue.carafe_hmr_restore, "function", "expected carafe_hmr_restore export");
@@ -118,7 +125,7 @@ assert(lastStrs.includes("tick 1s"), "post-HMR Workspace tab must render restore
 
 // Verify fetch-based Web SSE parser handles named events (`event: state`), multi-line data,
 // heartbeat comments (`: ping`), CRLF, chunk boundaries, and EOF / clean abort parity with Apple.
-const { openSseStream } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
+const { openSseStream, CarafeWebGLRenderer } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
 const sseEvents = [];
 const sseErrors = [];
 const enc = new TextEncoder();
@@ -168,4 +175,126 @@ abortStream.close();
 await new Promise((r) => setTimeout(r, 20));
 assert.equal(abortErrors, 0, "explicit close() must not emit onError");
 
-console.log(`[PASS] WasmGC M2 showcase + Web SSE fetch-stream smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
+// Verify CarafeWebGLRenderer multi-batch VBO replay (supporting OP_IMAGE during compositor scroll)
+// and content-space tile hash invariance across unrelated mutations & scroll refills.
+{
+  let drawCalls = 0;
+  let totalInstances = 0;
+  const boundOffsets = [];
+  const boundImgTexs = [];
+  let activeUnit = 0;
+  const mockGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, FLOAT: 7, TEXTURE_2D: 8,
+    TEXTURE_MIN_FILTER: 9, TEXTURE_MAG_FILTER: 10, TEXTURE_WRAP_S: 11, TEXTURE_WRAP_T: 12,
+    NEAREST: 13, LINEAR: 14, CLAMP_TO_EDGE: 15, RGBA: 16, UNSIGNED_BYTE: 17,
+    MAX_TEXTURE_SIZE: 18, BLEND: 19, ONE: 20, ONE_MINUS_SRC_ALPHA: 21, COLOR_BUFFER_BIT: 22,
+    TEXTURE0: 100, TEXTURE1: 101, TEXTURE2: 102, TRIANGLES: 23, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 24,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getUniformLocation: (_p, name) => name,
+    createVertexArray: () => ({}),
+    createBuffer: () => ({}),
+    bindVertexArray: () => {},
+    bindBuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: (loc, _sz, _ty, _norm, _stride, offset) => { if (loc === 0) boundOffsets.push(offset); },
+    vertexAttribDivisor: () => {},
+    createTexture: () => ({ id: Math.random() }),
+    activeTexture: (u) => { activeUnit = u; },
+    bindTexture: (_t, tex) => { if (activeUnit === 102) boundImgTexs.push(tex); },
+    texParameteri: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    pixelStorei: () => {},
+    getParameter: () => 4096,
+    useProgram: () => {},
+    uniform1i: () => {},
+    uniform1f: () => {},
+    uniform2f: () => {},
+    uniform4f: () => {},
+    viewport: () => {},
+    enable: () => {},
+    blendFunc: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    drawArraysInstanced: (_m, _f, _c, insts) => { drawCalls += 1; totalInstances += insts; },
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        setTransform: () => {},
+        clearRect: () => {},
+        scale: () => {},
+        fillText: () => {},
+        measureText: (s) => ({ width: s.length * 8 }),
+      }),
+    }),
+  };
+  try {
+    const mockCanvas = { width: 400, height: 600, getContext: () => mockGl };
+    const r = new CarafeWebGLRenderer(mockCanvas, null, {});
+    const texA = { tag: "imgA" };
+    const texB = { tag: "imgB" };
+    r.imgCache.set("imgA", { tex: texA, texId: 101, width: 64, height: 64, loading: false });
+    r.imgCache.set("imgB", { tex: texB, texId: 102, width: 64, height: 64, loading: false });
+
+    // Frame with Quad -> ImageA -> Quad -> ImageB inside scroll clip (0, 60, 400, 400)
+    const ops = [1, 4, 1, 4];
+    const mkFrame = (scrollY, outerX) => {
+      const f32s = [
+        // Quad 0 (outside scroll, e.g. composer/header): changes with outerX
+        outerX, 10, 100, 20, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 50,
+        // Image A (inside scroll at contentY = 100)
+        10, 100 - scrollY, 48, 48, 4, 0, 60, 400, 400,
+        // Quad 1 (inside scroll at contentY = 160)
+        10, 160 - scrollY, 200, 30, 0.9, 0.9, 0.9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60, 400, 400,
+        // Image B (inside scroll at contentY = 220)
+        10, 220 - scrollY, 48, 48, 4, 0, 60, 400, 400,
+      ];
+      return f32s;
+    };
+    const i32s = [0, 0, 1, 0];
+    const strs = ["imgA", "imgB"];
+
+    drawCalls = 0; totalInstances = 0; boundOffsets.length = 0; boundImgTexs.length = 0;
+    r.present(ops, ops.length, mkFrame(0, 10), 62, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
+    assert.equal(r.canCompScroll(), true, "OP_IMAGE frames must still support compositor scroll");
+    assert.equal(r.batches.length, 2, "2 distinct OP_IMAGE textures should emit 2 contiguous batches");
+    assert.equal(drawCalls, 2);
+    assert.equal(totalInstances, 4);
+
+    // Replay compositor scroll across all batches
+    drawCalls = 0; totalInstances = 0; boundOffsets.length = 0;
+    assert.equal(r.presentCompScroll(0, 60, 400, 400, -40, 40, 800, 60, 400, 1200, false), true);
+    assert.equal(drawCalls, 2, "presentCompScroll must replay both image batches");
+    assert.equal(totalInstances, 4);
+    assert.equal(boundOffsets[boundOffsets.length - 1], 3 * 22 * 4, "batch 1 must bind vertexAttribPointer offset at instance 3");
+
+    // Hash invariance: typing outside scroll (outerX changes 10 -> 55) must keep tile hash identical!
+    const h0 = r.computeTileHash(0, 60, 400, 400, 0, 0, 400, 0xFFFFFFFF, 2);
+    r.present(ops, ops.length, mkFrame(0, 55), 62, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
+    const hAfterOuterMut = r.computeTileHash(0, 60, 400, 400, 0, 0, 400, 0xFFFFFFFF, 2);
+    assert.equal(hAfterOuterMut, h0, "mutation outside scroll clip must not invalidate scroll tile hash");
+
+    // Hash invariance across scroll refill (scrollY shifts 0 -> 120, content-space positions unchanged)
+    r.present(ops, ops.length, mkFrame(120, 55), 62, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
+    const hAfterRefill = r.computeTileHash(0, 60, 400, 400, 120, 0, 400, 0xFFFFFFFF, 2);
+    assert.equal(hAfterRefill, h0, "overlapping tile hash must remain identical across scroll refill");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
+console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE compositor scroll & tile-hash smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);

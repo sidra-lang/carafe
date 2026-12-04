@@ -379,7 +379,7 @@ void carafe_host_timer_stop(int32_t timerId) {
 }
 
 // ============================================================================
-// Unified Metal Shaders (SDF Quad + CoreText Glyph Atlas + Rounded OP_IMAGE)
+// Unified Metal Uber Shader (SDF Quad + Dual-Page CoreText Atlas + Rounded OP_IMAGE)
 // ============================================================================
 
 static NSString * const kCarafeMetalShaders = @""
@@ -392,18 +392,18 @@ static NSString * const kCarafeMetalShaders = @""
 "    float  _pad;\n"
 "};\n"
 "\n"
-"struct QuadInstance {\n"
+"struct UberInstance {\n"
 "    float4 bounds;      // x, y, w, h\n"
-"    float4 fill;        // r, g, b, a\n"
-"    float4 borderColor; // r, g, b, a\n"
-"    float4 borders;     // top, right, bottom, left\n"
-"    float2 extra;       // radius, flags\n"
-"    float2 _pad;\n"
+"    float4 fill;        // mode 0: fill rgba; mode 1/2/3: uv (u0, v0, u1, v1)\n"
+"    float4 borderColor; // mode 0: border rgba\n"
+"    float4 borders;     // mode 0: top, right, bottom, left\n"
+"    float4 extra;       // radius, mode (0=quad, 1=atlas0, 2=atlas1, 3=image), 0, 0\n"
 "    float4 clip;        // cx, cy, cw, ch\n"
 "};\n"
 "\n"
-"struct QuadOut {\n"
+"struct UberOut {\n"
 "    float4 pos [[position]];\n"
+"    float2 uv;\n"
 "    float2 localPos;\n"
 "    float2 screenPos;\n"
 "    float4 bounds [[flat]];\n"
@@ -411,6 +411,7 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 borderColor [[flat]];\n"
 "    float4 borders [[flat]];\n"
 "    float  radius [[flat]];\n"
+"    int    mode [[flat]];\n"
 "    float4 clip [[flat]];\n"
 "};\n"
 "\n"
@@ -420,22 +421,23 @@ static NSString * const kCarafeMetalShaders = @""
 "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;\n"
 "}\n"
 "\n"
-"vertex QuadOut quad_vs(\n"
+"vertex UberOut uber_vs(\n"
 "    uint vid [[vertex_id]],\n"
 "    uint iid [[instance_id]],\n"
 "    constant Uniforms &u [[buffer(0)]],\n"
-"    constant QuadInstance *insts [[buffer(1)]]\n"
+"    constant UberInstance *insts [[buffer(1)]]\n"
 ") {\n"
-"    QuadInstance q = insts[iid];\n"
-"    float2 corner = float2((vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,\n"
-"                           (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0);\n"
-"    bool isFlat = (q.extra.x <= 0.001 && q.borderColor.a <= 0.001);\n"
+"    UberInstance q = insts[iid];\n"
+"    int mode = int(q.extra.y + 0.5);\n"
+"    bool isQuad = (mode == 0);\n"
+"    bool isFlat = (!isQuad) || (q.extra.x <= 0.001 && q.borderColor.a <= 0.001);\n"
 "    float2 pad = isFlat ? float2(0.0, 0.0) : float2(1.0, 1.0);\n"
-"    QuadOut o;\n"
+"    UberOut o;\n"
 "    if (q.clip.z <= 0.0 || q.clip.w <= 0.0 ||\n"
 "        q.bounds.x + q.bounds.z + pad.x < q.clip.x || q.bounds.x - pad.x > q.clip.x + q.clip.z ||\n"
 "        q.bounds.y + q.bounds.w + pad.y < q.clip.y || q.bounds.y - pad.y > q.clip.y + q.clip.w) {\n"
 "        o.pos = float4(-2.0, -2.0, 0.0, 1.0);\n"
+"        o.uv = float2(0.0);\n"
 "        o.localPos = float2(0.0);\n"
 "        o.screenPos = float2(-1.0);\n"
 "        o.bounds = float4(0.0);\n"
@@ -443,13 +445,17 @@ static NSString * const kCarafeMetalShaders = @""
 "        o.borderColor = float4(0.0);\n"
 "        o.borders = float4(0.0);\n"
 "        o.radius = 0.0;\n"
+"        o.mode = 0;\n"
 "        o.clip = float4(0.0);\n"
 "        return o;\n"
 "    }\n"
+"    float2 corner = float2((vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,\n"
+"                           (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0);\n"
 "    float2 p = (q.bounds.xy - pad) + corner * (q.bounds.zw + pad * 2.0);\n"
 "    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,\n"
 "                        1.0 - (p.y / u.viewport.y) * 2.0);\n"
 "    o.pos = float4(ndc, 0.0, 1.0);\n"
+"    o.uv = isQuad ? float2(0.0) : mix(q.fill.xy, q.fill.zw, corner);\n"
 "    o.localPos = p - q.bounds.xy;\n"
 "    o.screenPos = p;\n"
 "    o.bounds = q.bounds;\n"
@@ -457,109 +463,57 @@ static NSString * const kCarafeMetalShaders = @""
 "    o.borderColor = q.borderColor;\n"
 "    o.borders = q.borders;\n"
 "    o.radius = q.extra.x;\n"
+"    o.mode = mode;\n"
 "    o.clip = q.clip;\n"
 "    return o;\n"
 "}\n"
 "\n"
-"fragment float4 quad_fs(QuadOut in [[stage_in]], constant Uniforms &u [[buffer(0)]]) {\n"
-"    if (in.screenPos.x < in.clip.x || in.screenPos.x > in.clip.x + in.clip.z ||\n"
-"        in.screenPos.y < in.clip.y || in.screenPos.y > in.clip.y + in.clip.w) {\n"
-"        discard_fragment();\n"
-"    }\n"
-"    if (in.radius <= 0.001 && in.borderColor.a <= 0.001) {\n"
-"        float a = in.fill.a;\n"
-"        return float4(in.fill.rgb * a, a);\n"
-"    }\n"
-"    float aa = 0.65 / max(1.0, u.dpr);\n"
-"    float2 halfSz = in.bounds.zw * 0.5;\n"
-"    float outerD = sdRoundedBox(in.localPos - halfSz, halfSz, in.radius);\n"
-"    float outerAlpha = 1.0 - smoothstep(-aa, aa, outerD);\n"
-"    if (outerAlpha <= 0.001) discard_fragment();\n"
-"\n"
-"    float4 col = in.fill;\n"
-"    float bT = in.borders.x, bR = in.borders.y, bB = in.borders.z, bL = in.borders.w;\n"
-"    if (in.borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {\n"
-"        float2 innerMin = float2(bL > 0.0 ? bL : -2.0, bT > 0.0 ? bT : -2.0);\n"
-"        float2 innerMax = in.bounds.zw - float2(bR > 0.0 ? bR : -2.0, bB > 0.0 ? bB : -2.0);\n"
-"        float2 innerSz = max(float2(0.0), innerMax - innerMin);\n"
-"        float2 innerHalf = innerSz * 0.5;\n"
-"        float2 innerCenter = innerMin + innerHalf;\n"
-"        float maxB = max(max(bT, bB), max(bL, bR));\n"
-"        float innerR = max(0.0, in.radius - maxB);\n"
-"        float innerD = sdRoundedBox(in.localPos - innerCenter, innerHalf, innerR);\n"
-"        float borderMask = smoothstep(-aa, aa, innerD);\n"
-"        col = mix(col, in.borderColor, borderMask);\n"
-"    }\n"
-"    float a = col.a * outerAlpha;\n"
-"    return float4(col.rgb * a, a);\n"
-"}\n"
-"\n"
-"struct GlyphInstance {\n"
-"    float4 dst;    // x, y, w, h\n"
-"    float4 uv;     // u0, v0, u1, v1\n"
-"    float4 extra;  // radius, 0, 0, 0\n"
-"    float4 clip;   // cx, cy, cw, ch\n"
-"};\n"
-"\n"
-"struct GlyphOut {\n"
-"    float4 pos [[position]];\n"
-"    float2 uv;\n"
-"    float2 localPos;\n"
-"    float2 size [[flat]];\n"
-"    float  radius [[flat]];\n"
-"    float2 screenPos;\n"
-"    float4 clip [[flat]];\n"
-"};\n"
-"\n"
-"vertex GlyphOut glyph_vs(\n"
-"    uint vid [[vertex_id]],\n"
-"    uint iid [[instance_id]],\n"
+"fragment float4 uber_fs(\n"
+"    UberOut in [[stage_in]],\n"
 "    constant Uniforms &u [[buffer(0)]],\n"
-"    constant GlyphInstance *insts [[buffer(1)]]\n"
-") {\n"
-"    GlyphInstance g = insts[iid];\n"
-"    GlyphOut o;\n"
-"    if (g.clip.z <= 0.0 || g.clip.w <= 0.0 ||\n"
-"        g.dst.x + g.dst.z < g.clip.x || g.dst.x > g.clip.x + g.clip.z ||\n"
-"        g.dst.y + g.dst.w < g.clip.y || g.dst.y > g.clip.y + g.clip.w) {\n"
-"        o.pos = float4(-2.0, -2.0, 0.0, 1.0);\n"
-"        o.uv = float2(0.0);\n"
-"        o.localPos = float2(0.0);\n"
-"        o.size = float2(0.0);\n"
-"        o.radius = 0.0;\n"
-"        o.screenPos = float2(-1.0);\n"
-"        o.clip = float4(0.0);\n"
-"        return o;\n"
-"    }\n"
-"    float2 corner = float2((vid == 1 || vid == 4 || vid == 5) ? 1.0 : 0.0,\n"
-"                           (vid == 2 || vid == 3 || vid == 5) ? 1.0 : 0.0);\n"
-"    float2 p = g.dst.xy + corner * g.dst.zw;\n"
-"    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,\n"
-"                        1.0 - (p.y / u.viewport.y) * 2.0);\n"
-"    o.pos = float4(ndc, 0.0, 1.0);\n"
-"    o.uv = mix(g.uv.xy, g.uv.zw, corner);\n"
-"    o.localPos = p - g.dst.xy;\n"
-"    o.size = g.dst.zw;\n"
-"    o.radius = g.extra.x;\n"
-"    o.screenPos = p;\n"
-"    o.clip = g.clip;\n"
-"    return o;\n"
-"}\n"
-"\n"
-"fragment float4 glyph_fs(\n"
-"    GlyphOut in [[stage_in]],\n"
-"    constant Uniforms &u [[buffer(0)]],\n"
-"    texture2d<float> atlas [[texture(0)]],\n"
+"    texture2d<float> atlas0 [[texture(0)]],\n"
+"    texture2d<float> atlas1 [[texture(1)]],\n"
+"    texture2d<float> imgTex [[texture(2)]],\n"
 "    sampler smp [[sampler(0)]]\n"
 ") {\n"
 "    if (in.screenPos.x < in.clip.x || in.screenPos.x > in.clip.x + in.clip.z ||\n"
 "        in.screenPos.y < in.clip.y || in.screenPos.y > in.clip.y + in.clip.w) {\n"
 "        discard_fragment();\n"
 "    }\n"
-"    float4 c = atlas.sample(smp, in.uv);\n"
-"    if (in.radius > 0.0) {\n"
+"    if (in.mode == 0) {\n"
+"        if (in.radius <= 0.001 && in.borderColor.a <= 0.001) {\n"
+"            float a = in.fill.a;\n"
+"            return float4(in.fill.rgb * a, a);\n"
+"        }\n"
 "        float aa = 0.65 / max(1.0, u.dpr);\n"
-"        float2 halfSz = in.size * 0.5;\n"
+"        float2 halfSz = in.bounds.zw * 0.5;\n"
+"        float outerD = sdRoundedBox(in.localPos - halfSz, halfSz, in.radius);\n"
+"        float outerAlpha = 1.0 - smoothstep(-aa, aa, outerD);\n"
+"        if (outerAlpha <= 0.001) discard_fragment();\n"
+"\n"
+"        float4 col = in.fill;\n"
+"        float bT = in.borders.x, bR = in.borders.y, bB = in.borders.z, bL = in.borders.w;\n"
+"        if (in.borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {\n"
+"            float2 innerMin = float2(bL > 0.0 ? bL : -2.0, bT > 0.0 ? bT : -2.0);\n"
+"            float2 innerMax = in.bounds.zw - float2(bR > 0.0 ? bR : -2.0, bB > 0.0 ? bB : -2.0);\n"
+"            float2 innerSz = max(float2(0.0), innerMax - innerMin);\n"
+"            float2 innerHalf = innerSz * 0.5;\n"
+"            float2 innerCenter = innerMin + innerHalf;\n"
+"            float maxB = max(max(bT, bB), max(bL, bR));\n"
+"            float innerR = max(0.0, in.radius - maxB);\n"
+"            float innerD = sdRoundedBox(in.localPos - innerCenter, innerHalf, innerR);\n"
+"            float borderMask = smoothstep(-aa, aa, innerD);\n"
+"            col = mix(col, in.borderColor, borderMask);\n"
+"        }\n"
+"        float a = col.a * outerAlpha;\n"
+"        return float4(col.rgb * a, a);\n"
+"    }\n"
+"    float4 c = (in.mode == 1)\n"
+"        ? atlas0.sample(smp, in.uv)\n"
+"        : ((in.mode == 2) ? atlas1.sample(smp, in.uv) : imgTex.sample(smp, in.uv));\n"
+"    if (in.radius > 0.001) {\n"
+"        float aa = 0.65 / max(1.0, u.dpr);\n"
+"        float2 halfSz = in.bounds.zw * 0.5;\n"
 "        float d = sdRoundedBox(in.localPos - halfSz, halfSz, in.radius);\n"
 "        float mask = 1.0 - smoothstep(-aa, aa, d);\n"
 "        if (mask <= 0.001) discard_fragment();\n"
@@ -569,7 +523,7 @@ static NSString * const kCarafeMetalShaders = @""
 "}\n";
 
 // ============================================================================
-// Metal GPU Renderer + Dynamic CoreText Atlas + Async OP_IMAGE Texture Cache
+// Metal GPU Renderer + Dual-Page CoreText Atlas + Triple-Buffered Ring VBO
 // ============================================================================
 
 typedef struct {
@@ -583,21 +537,51 @@ typedef struct {
     float fill[4];
     float borderColor[4];
     float borders[4];
-    float extra[2];
-    float _pad[2];
-    float clip[4];
-} QuadInstCPU;
-
-typedef struct {
-    float dst[4];
-    float uv[4];
     float extra[4];
     float clip[4];
-} GlyphInstCPU;
+} UberInstCPU;
+
+_Static_assert(sizeof(UberInstCPU) == 96, "UberInstCPU must match MSL UberInstance (96 bytes)");
+
+typedef struct {
+    int32_t start;
+    int32_t count;
+    int32_t imgIdx;
+} UberBatchCPU;
+
+static inline void carafe_push_uber(
+    UberInstCPU **instBuf, int32_t *instCount, int32_t *instCap,
+    UberBatchCPU **batches, int32_t *batchCount, int32_t *batchCap,
+    int32_t *curBatchImgIdx, const UberInstCPU *inst, int32_t imgIdx
+) {
+    if (*instCount >= *instCap) {
+        *instCap = (*instCap > 0) ? (*instCap * 2) : 512;
+        *instBuf = (UberInstCPU *)realloc(*instBuf, (size_t)(*instCap) * sizeof(UberInstCPU));
+    }
+    if (*batchCount == 0 || (imgIdx >= 0 && *curBatchImgIdx >= 0 && imgIdx != *curBatchImgIdx)) {
+        if (*batchCount >= *batchCap) {
+            *batchCap = (*batchCap > 0) ? (*batchCap * 2) : 32;
+            *batches = (UberBatchCPU *)realloc(*batches, (size_t)(*batchCap) * sizeof(UberBatchCPU));
+        }
+        (*batches)[*batchCount].start = *instCount;
+        (*batches)[*batchCount].count = 1;
+        (*batches)[*batchCount].imgIdx = imgIdx;
+        (*batchCount)++;
+        *curBatchImgIdx = imgIdx;
+    } else {
+        if (imgIdx >= 0 && *curBatchImgIdx < 0) {
+            (*batches)[*batchCount - 1].imgIdx = imgIdx;
+            *curBatchImgIdx = imgIdx;
+        }
+        (*batches)[*batchCount - 1].count++;
+    }
+    (*instBuf)[(*instCount)++] = *inst;
+}
 
 @interface CarafeAtlasEntry : NSObject
 @property (nonatomic) float u0, v0, u1, v1;
 @property (nonatomic) float logicalW, logicalH;
+@property (nonatomic) int page;
 @end
 @implementation CarafeAtlasEntry
 @end
@@ -610,42 +594,76 @@ typedef struct {
 @implementation CarafeImgEntry
 @end
 
+#if CARAFE_IOS
 #define ATLAS_SIZE 2048
+#else
+#define ATLAS_SIZE 4096
+#endif
+#define CARAFE_MAX_IN_FLIGHT 3
 
 @interface CarafeMetalRenderer : NSObject {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
-    id<MTLRenderPipelineState> _quadPipe;
-    id<MTLRenderPipelineState> _glyphPipe;
+    id<MTLRenderPipelineState> _uberPipe;
     id<MTLSamplerState> _sampler;
-    id<MTLTexture> _atlasTex;
+    id<MTLTexture> _atlasTex[2];
+    id<MTLTexture> _dummyTex;
+    int _activePage;
+    BOOL _pageUsed[2];
     int _shelfX, _shelfY, _shelfH;
-    NSMutableDictionary<NSString *, CarafeAtlasEntry *> *_textCache;
+    NSMutableDictionary<NSString *, CarafeAtlasEntry *> *_textCache[2];
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
     float _cachedDpr;
-    QuadInstCPU *_qBatch;
-    int32_t _qCap;
-    GlyphInstCPU *_gBatch;
-    int32_t _gCap;
+
+    dispatch_semaphore_t _inFlightSem;
+    id<MTLBuffer> _ringBufs[CARAFE_MAX_IN_FLIGHT];
+    size_t _ringCaps[CARAFE_MAX_IN_FLIGHT];
+    int _ringSlot;
+    id<MTLCommandBuffer> _lastCmd;
+
+    UberInstCPU *_instBuf;
+    int32_t _instCap;
+    UberBatchCPU *_batches;
+    int32_t _batchCap;
     uint8_t *_glyphScratch;
     size_t _glyphScratchCap;
 }
 @property (nonatomic, readonly) id<MTLDevice> device;
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
+- (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 - (void)renderIntoTexture:(id<MTLTexture>)target logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 @end
 
 @implementation CarafeMetalRenderer
 @synthesize device = _device;
 
+- (id<MTLTexture>)createAtlasTexture {
+    MTLTextureDescriptor *tDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:ATLAS_SIZE
+                                                                                    height:ATLAS_SIZE
+                                                                                 mipmapped:NO];
+    tDesc.usage = MTLTextureUsageShaderRead;
+    return [_device newTextureWithDescriptor:tDesc];
+}
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device {
     self = [super init];
     if (!self) return nil;
     _device = device;
     _queue = [device newCommandQueue];
-    _textCache = [[NSMutableDictionary alloc] initWithCapacity:512];
+    _textCache[0] = [[NSMutableDictionary alloc] initWithCapacity:512];
+    _textCache[1] = [[NSMutableDictionary alloc] initWithCapacity:256];
     _imgCache = [[NSMutableDictionary alloc] initWithCapacity:64];
     _cachedDpr = 0.0f;
+    _activePage = 0;
+    _pageUsed[0] = NO;
+    _pageUsed[1] = NO;
+    _inFlightSem = dispatch_semaphore_create(CARAFE_MAX_IN_FLIGHT);
+    _ringSlot = 0;
+    for (int i = 0; i < CARAFE_MAX_IN_FLIGHT; i++) {
+        _ringBufs[i] = nil;
+        _ringCaps[i] = 0;
+    }
 
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:kCarafeMetalShaders options:nil error:&err];
@@ -654,45 +672,43 @@ typedef struct {
         return nil;
     }
 
-    MTLRenderPipelineDescriptor *qDesc = [[MTLRenderPipelineDescriptor alloc] init];
-    qDesc.vertexFunction = [lib newFunctionWithName:@"quad_vs"];
-    qDesc.fragmentFunction = [lib newFunctionWithName:@"quad_fs"];
-    qDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    qDesc.colorAttachments[0].blendingEnabled = YES;
-    qDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-    qDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    qDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-    qDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    _quadPipe = [device newRenderPipelineStateWithDescriptor:qDesc error:&err];
-    if (!_quadPipe) return nil;
-
-    MTLRenderPipelineDescriptor *gDesc = [[MTLRenderPipelineDescriptor alloc] init];
-    gDesc.vertexFunction = [lib newFunctionWithName:@"glyph_vs"];
-    gDesc.fragmentFunction = [lib newFunctionWithName:@"glyph_fs"];
-    gDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    gDesc.colorAttachments[0].blendingEnabled = YES;
-    gDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-    gDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    gDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-    gDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    _glyphPipe = [device newRenderPipelineStateWithDescriptor:gDesc error:&err];
-    if (!_glyphPipe) return nil;
+    MTLRenderPipelineDescriptor *uDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    uDesc.vertexFunction = [lib newFunctionWithName:@"uber_vs"];
+    uDesc.fragmentFunction = [lib newFunctionWithName:@"uber_fs"];
+    uDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    uDesc.colorAttachments[0].blendingEnabled = YES;
+    uDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    uDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    uDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    uDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    _uberPipe = [device newRenderPipelineStateWithDescriptor:uDesc error:&err];
+    if (!_uberPipe) {
+        fprintf(stderr, "carafe: Metal pipeline create failed: %s\n", err.localizedDescription.UTF8String);
+        return nil;
+    }
 
     MTLSamplerDescriptor *sDesc = [[MTLSamplerDescriptor alloc] init];
     sDesc.minFilter = MTLSamplerMinMagFilterLinear;
     sDesc.magFilter = MTLSamplerMinMagFilterLinear;
     _sampler = [device newSamplerStateWithDescriptor:sDesc];
 
-    MTLTextureDescriptor *tDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                     width:ATLAS_SIZE
-                                                                                    height:ATLAS_SIZE
+    // Page 0 allocated eagerly; Page 1 allocated lazily on first rotation
+    _atlasTex[0] = [self createAtlasTexture];
+    _atlasTex[1] = nil;
+
+    MTLTextureDescriptor *dDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:1
+                                                                                    height:1
                                                                                  mipmapped:NO];
-    tDesc.usage = MTLTextureUsageShaderRead;
-    _atlasTex = [device newTextureWithDescriptor:tDesc];
-    _qCap = 256;
-    _qBatch = (QuadInstCPU *)malloc(sizeof(QuadInstCPU) * (size_t)_qCap);
-    _gCap = 256;
-    _gBatch = (GlyphInstCPU *)malloc(sizeof(GlyphInstCPU) * (size_t)_gCap);
+    dDesc.usage = MTLTextureUsageShaderRead;
+    _dummyTex = [device newTextureWithDescriptor:dDesc];
+    uint32_t zeroPx = 0;
+    [_dummyTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zeroPx bytesPerRow:4];
+
+    _instCap = 512;
+    _instBuf = (UberInstCPU *)malloc(sizeof(UberInstCPU) * (size_t)_instCap);
+    _batchCap = 32;
+    _batches = (UberBatchCPU *)malloc(sizeof(UberBatchCPU) * (size_t)_batchCap);
     _glyphScratch = NULL;
     _glyphScratchCap = 0;
     [self resetAtlasWithDpr:2.0f];
@@ -700,17 +716,50 @@ typedef struct {
 }
 
 - (void)dealloc {
-    free(_qBatch);
-    free(_gBatch);
+    if (_lastCmd) {
+        [_lastCmd waitUntilCompleted];
+        _lastCmd = nil;
+    }
+    free(_instBuf);
+    free(_batches);
     free(_glyphScratch);
 }
 
+- (void)waitForPendingGpuBeforeAtlasOverwrite {
+    if (_lastCmd) {
+        [_lastCmd waitUntilCompleted];
+        _lastCmd = nil;
+    }
+}
+
 - (void)resetAtlasWithDpr:(float)dpr {
+    if (_pageUsed[0] || _pageUsed[1]) {
+        [self waitForPendingGpuBeforeAtlasOverwrite];
+    }
+    _activePage = 0;
+    _pageUsed[0] = NO;
+    _pageUsed[1] = NO;
     _shelfX = 2;
     _shelfY = 2;
     _shelfH = 0;
     _cachedDpr = dpr;
-    [_textCache removeAllObjects];
+    [_textCache[0] removeAllObjects];
+    [_textCache[1] removeAllObjects];
+}
+
+- (void)rotateAtlasPage {
+    int nextPage = 1 - _activePage;
+    if (!_atlasTex[nextPage]) {
+        _atlasTex[nextPage] = [self createAtlasTexture];
+    } else if (_pageUsed[nextPage]) {
+        [self waitForPendingGpuBeforeAtlasOverwrite];
+    }
+    _activePage = nextPage;
+    _pageUsed[nextPage] = NO;
+    _shelfX = 2;
+    _shelfY = 2;
+    _shelfH = 0;
+    [_textCache[nextPage] removeAllObjects];
 }
 
 - (id<MTLTexture>)decodeImageData:(NSData *)data outW:(float *)outW outH:(float *)outH {
@@ -812,7 +861,9 @@ typedef struct {
                     | (((uint32_t)lrintf(b * 255.0f) & 0xFF) << 8)
                     |  ((uint32_t)lrintf(a * 255.0f) & 0xFF);
     NSString *key = [NSString stringWithFormat:@"%d:%.1f:%d:%08x:%@", fid, sz, wt, colKey, str];
-    CarafeAtlasEntry *existing = _textCache[key];
+    CarafeAtlasEntry *existing = _textCache[_activePage][key];
+    if (existing) return existing;
+    existing = _textCache[1 - _activePage][key];
     if (existing) return existing;
 
     CTFontRef font = carafe_ctfont(fid, sz, wt);
@@ -845,7 +896,9 @@ typedef struct {
         _shelfY += _shelfH + 2;
         _shelfH = 0;
     }
-    if (_shelfY + pxH + 2 >= ATLAS_SIZE) [self resetAtlasWithDpr:dpr];
+    if (_shelfY + pxH + 2 >= ATLAS_SIZE) {
+        [self rotateAtlasPage];
+    }
 
     size_t bytesPerRow = (size_t)pxW * 4;
     size_t needBytes = (size_t)pxH * bytesPerRow;
@@ -883,7 +936,8 @@ typedef struct {
         CGContextRelease(cg);
 
         MTLRegion reg = MTLRegionMake2D((NSUInteger)_shelfX, (NSUInteger)_shelfY, (NSUInteger)pxW, (NSUInteger)pxH);
-        [_atlasTex replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
+        [_atlasTex[_activePage] replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
+        _pageUsed[_activePage] = YES;
     }
     if (usedTemp) free(buf);
     CFRelease(line);
@@ -895,88 +949,42 @@ typedef struct {
     entry.v1 = (float)(_shelfY + pxH) / (float)ATLAS_SIZE;
     entry.logicalW = logicalW;
     entry.logicalH = logicalH;
+    entry.page = _activePage;
 
     _shelfX += pxW + 2;
     if (pxH > _shelfH) _shelfH = pxH;
-    _textCache[key] = entry;
+    _textCache[_activePage][key] = entry;
     return entry;
 }
 
 - (void)renderIntoTexture:(id<MTLTexture>)target logicalW:(float)w logicalH:(float)h dpr:(float)dpr {
-    if (!target || !_quadPipe || !_glyphPipe) return;
+    [self renderIntoTexture:target drawable:nil logicalW:w logicalH:h dpr:dpr];
+}
+
+- (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr {
+    if (!target || !_uberPipe) return;
     @autoreleasepool {
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = target;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        double bgR = ((g_bg_color >> 24) & 0xFF) / 255.0;
-        double bgG = ((g_bg_color >> 16) & 0xFF) / 255.0;
-        double bgB = ((g_bg_color >> 8)  & 0xFF) / 255.0;
-        double bgA = (g_bg_color & 0xFF) / 255.0;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(bgR, bgG, bgB, bgA);
-
-        id<MTLCommandBuffer> cmd = [_queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
-        UniformsCPU uni = { { w, h }, dpr, 0.0f };
-        [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
-        [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
-        [enc setFragmentSamplerState:_sampler atIndex:0];
-
         int32_t fi = 0, ii = 0;
-        __block int32_t qLen = 0;
-        __block int32_t gLen = 0;
-        __block id<MTLRenderPipelineState> boundPipe = nil;
-        __block id<MTLTexture> boundTex = nil;
-
-        void (^flushQuads)(void) = ^{
-            if (qLen <= 0) return;
-            if (boundPipe != _quadPipe) {
-                [enc setRenderPipelineState:_quadPipe];
-                boundPipe = _quadPipe;
-            }
-            id<MTLBuffer> buf = [_device newBufferWithBytes:_qBatch length:(NSUInteger)qLen * sizeof(QuadInstCPU) options:MTLResourceStorageModeShared];
-            [enc setVertexBuffer:buf offset:0 atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)qLen];
-            qLen = 0;
-        };
-
-        void (^flushGlyphs)(void) = ^{
-            if (gLen <= 0) return;
-            if (boundPipe != _glyphPipe) {
-                [enc setRenderPipelineState:_glyphPipe];
-                boundPipe = _glyphPipe;
-            }
-            if (boundTex != _atlasTex) {
-                [enc setFragmentTexture:_atlasTex atIndex:0];
-                boundTex = _atlasTex;
-            }
-            id<MTLBuffer> buf = [_device newBufferWithBytes:_gBatch length:(NSUInteger)gLen * sizeof(GlyphInstCPU) options:MTLResourceStorageModeShared];
-            [enc setVertexBuffer:buf offset:0 atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)gLen];
-            gLen = 0;
-        };
+        int32_t instCount = 0;
+        int32_t batchCount = 0;
+        int32_t curBatchImgIdx = -1;
+        NSMutableArray<id<MTLTexture>> *frameImgTexs = nil;
 
         for (int32_t oi = 0; oi < g_op_count; oi++) {
             int32_t op = g_ops[oi];
             if (op == 1 && fi + 22 <= g_f32_count) {
-                flushGlyphs();
-                if (qLen >= _qCap) {
-                    _qCap *= 2;
-                    _qBatch = (QuadInstCPU *)realloc(_qBatch, (size_t)_qCap * sizeof(QuadInstCPU));
-                }
-                QuadInstCPU q;
+                UberInstCPU q;
                 memset(&q, 0, sizeof(q));
                 memcpy(q.bounds,      &g_f32s[fi + 0],  16);
                 memcpy(q.fill,        &g_f32s[fi + 4],  16);
                 memcpy(q.borderColor, &g_f32s[fi + 8],  16);
                 memcpy(q.borders,     &g_f32s[fi + 12], 16);
                 q.extra[0] = g_f32s[fi + 16];
-                q.extra[1] = g_f32s[fi + 17];
+                q.extra[1] = 0.0f;
                 memcpy(q.clip,        &g_f32s[fi + 18], 16);
-                _qBatch[qLen++] = q;
+                carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &q, -1);
                 fi += 22;
             } else if (op == 2 && fi + 12 <= g_f32_count && ii + 3 <= g_i32_count) {
-                flushQuads();
                 float tx = g_f32s[fi + 0], ty = g_f32s[fi + 1], sz = g_f32s[fi + 3];
                 float r  = g_f32s[fi + 4], g = g_f32s[fi + 5], b = g_f32s[fi + 6], a = g_f32s[fi + 7];
                 float cx = g_f32s[fi + 8], cy = g_f32s[fi + 9], cw = g_f32s[fi + 10], ch = g_f32s[fi + 11];
@@ -988,36 +996,30 @@ typedef struct {
                                                          familyId:fid sizePx:sz weight:wt
                                                                 r:r g:g b:b a:a dpr:dpr];
                     if (e) {
-                        if (gLen >= _gCap) {
-                            _gCap *= 2;
-                            _gBatch = (GlyphInstCPU *)realloc(_gBatch, (size_t)_gCap * sizeof(GlyphInstCPU));
-                        }
-                        GlyphInstCPU gi;
-                        gi.dst[0] = tx; gi.dst[1] = ty; gi.dst[2] = e.logicalW; gi.dst[3] = e.logicalH;
-                        gi.uv[0]  = e.u0; gi.uv[1] = e.v0; gi.uv[2] = e.u1; gi.uv[3] = e.v1;
-                        gi.extra[0] = 0.0f; gi.extra[1] = 0.0f; gi.extra[2] = 0.0f; gi.extra[3] = 0.0f;
-                        gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
-                        _gBatch[gLen++] = gi;
+                        UberInstCPU gi;
+                        memset(&gi, 0, sizeof(gi));
+                        gi.bounds[0] = tx; gi.bounds[1] = ty; gi.bounds[2] = e.logicalW; gi.bounds[3] = e.logicalH;
+                        gi.fill[0]   = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
+                        gi.extra[0]  = 0.0f;
+                        gi.extra[1]  = (float)(1 + e.page);
+                        gi.clip[0]   = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
+                        carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &gi, -1);
                     }
                 }
             } else if (op == 3 && fi + 13 <= g_f32_count) {
-                flushGlyphs();
                 float x1 = g_f32s[fi + 0], y1 = g_f32s[fi + 1];
                 float x2 = g_f32s[fi + 2], y2 = g_f32s[fi + 3];
                 float thick = g_f32s[fi + 4];
-                if (qLen >= _qCap) {
-                    _qCap *= 2;
-                    _qBatch = (QuadInstCPU *)realloc(_qBatch, (size_t)_qCap * sizeof(QuadInstCPU));
-                }
-                QuadInstCPU q;
+                UberInstCPU q;
                 memset(&q, 0, sizeof(q));
                 q.bounds[0] = fminf(x1, x2);
                 q.bounds[1] = fminf(y1, y2) - thick * 0.5f;
                 q.bounds[2] = fmaxf(fabsf(x2 - x1), thick);
                 q.bounds[3] = fmaxf(fabsf(y2 - y1), thick);
                 memcpy(q.fill, &g_f32s[fi + 5], 16);
+                q.extra[1] = 0.0f;
                 memcpy(q.clip, &g_f32s[fi + 9], 16);
-                _qBatch[qLen++] = q;
+                carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &q, -1);
                 fi += 13;
             } else if (op == 4 && fi + 9 <= g_f32_count && ii + 2 <= g_i32_count) {
                 float ix = g_f32s[fi + 0], iy = g_f32s[fi + 1], iw = g_f32s[fi + 2], ih = g_f32s[fi + 3];
@@ -1029,13 +1031,11 @@ typedef struct {
                 if (uid >= 0 && uid < (int32_t)g_strs.count) {
                     CarafeImgEntry *ie = [self imageEntryForUrl:g_strs[(NSUInteger)uid]];
                     if (ie && ie.tex && ie.width > 0.0f && ie.height > 0.0f) {
-                        flushQuads();
-                        flushGlyphs();
                         float dx = ix, dy = iy, dw = iw, dh = ih;
                         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
                         float srcAsp = ie.width / ie.height;
                         float dstAsp = (ih > 0.0f) ? (iw / ih) : 1.0f;
-                        if (fit == 0) { // Contain
+                        if (fit == 0) {
                             if (srcAsp > dstAsp) {
                                 dh = iw / srcAsp;
                                 dy = iy + (ih - dh) * 0.5f;
@@ -1043,7 +1043,7 @@ typedef struct {
                                 dw = ih * srcAsp;
                                 dx = ix + (iw - dw) * 0.5f;
                             }
-                        } else if (fit == 1) { // Cover
+                        } else if (fit == 1) {
                             if (srcAsp > dstAsp) {
                                 float keep = dstAsp / srcAsp;
                                 u0 = (1.0f - keep) * 0.5f; u1 = 1.0f - u0;
@@ -1052,31 +1052,113 @@ typedef struct {
                                 v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0;
                             }
                         }
-                        GlyphInstCPU imgInst;
-                        imgInst.dst[0] = dx; imgInst.dst[1] = dy; imgInst.dst[2] = dw; imgInst.dst[3] = dh;
-                        imgInst.uv[0]  = u0; imgInst.uv[1]  = v0; imgInst.uv[2]  = u1; imgInst.uv[3]  = v1;
-                        imgInst.extra[0] = rad; imgInst.extra[1] = 0.0f; imgInst.extra[2] = 0.0f; imgInst.extra[3] = 0.0f;
-                        imgInst.clip[0] = cx; imgInst.clip[1] = cy; imgInst.clip[2] = cw; imgInst.clip[3] = ch;
-                        if (boundPipe != _glyphPipe) {
-                            [enc setRenderPipelineState:_glyphPipe];
-                            boundPipe = _glyphPipe;
+                        if (!frameImgTexs) frameImgTexs = [NSMutableArray arrayWithCapacity:4];
+                        int32_t imgIdx = -1;
+                        for (NSUInteger ti = 0; ti < frameImgTexs.count; ti++) {
+                            if (frameImgTexs[ti] == ie.tex) { imgIdx = (int32_t)ti; break; }
                         }
-                        if (boundTex != ie.tex) {
-                            [enc setFragmentTexture:ie.tex atIndex:0];
-                            boundTex = ie.tex;
+                        if (imgIdx < 0) {
+                            imgIdx = (int32_t)frameImgTexs.count;
+                            [frameImgTexs addObject:ie.tex];
                         }
-                        [enc setVertexBytes:&imgInst length:sizeof(imgInst) atIndex:1];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:1];
+                        UberInstCPU imgInst;
+                        memset(&imgInst, 0, sizeof(imgInst));
+                        imgInst.bounds[0] = dx; imgInst.bounds[1] = dy; imgInst.bounds[2] = dw; imgInst.bounds[3] = dh;
+                        imgInst.fill[0]   = u0; imgInst.fill[1] = v0; imgInst.fill[2] = u1; imgInst.fill[3] = v1;
+                        imgInst.extra[0]  = rad;
+                        imgInst.extra[1]  = 3.0f;
+                        imgInst.clip[0]   = cx; imgInst.clip[1] = cy; imgInst.clip[2] = cw; imgInst.clip[3] = ch;
+                        carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &imgInst, imgIdx);
                     }
                 }
             }
         }
-        flushQuads();
-        flushGlyphs();
 
+        dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+        int slot = _ringSlot;
+        _ringSlot = (_ringSlot + 1) % CARAFE_MAX_IN_FLIGHT;
+
+        id<MTLBuffer> ringBuf = nil;
+        if (instCount > 0) {
+            size_t needBytes = (size_t)instCount * sizeof(UberInstCPU);
+            if (!_ringBufs[slot] || _ringCaps[slot] < needBytes) {
+                size_t allocBytes = needBytes < 65536u ? 65536u : needBytes * 2u;
+                _ringBufs[slot] = [_device newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
+                _ringCaps[slot] = _ringBufs[slot] ? allocBytes : 0;
+            }
+            ringBuf = _ringBufs[slot];
+            if (ringBuf) {
+                memcpy([ringBuf contents], _instBuf, needBytes);
+            }
+        }
+
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        double bgR = ((g_bg_color >> 24) & 0xFF) / 255.0;
+        double bgG = ((g_bg_color >> 16) & 0xFF) / 255.0;
+        double bgB = ((g_bg_color >> 8)  & 0xFF) / 255.0;
+        double bgA = (g_bg_color & 0xFF) / 255.0;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(bgR, bgG, bgB, bgA);
+
+        id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+        if (!cmd) {
+            dispatch_semaphore_signal(_inFlightSem);
+            return;
+        }
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        if (instCount > 0 && ringBuf) {
+            UniformsCPU uni = { { w, h }, dpr, 0.0f };
+            [enc setRenderPipelineState:_uberPipe];
+            [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
+            [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
+            [enc setFragmentSamplerState:_sampler atIndex:0];
+            [enc setFragmentTexture:_atlasTex[0] atIndex:0];
+            [enc setFragmentTexture:(_atlasTex[1] ?: _dummyTex) atIndex:1];
+            [enc setFragmentTexture:_dummyTex atIndex:2];
+            [enc setVertexBuffer:ringBuf offset:0 atIndex:1];
+
+            id<MTLTexture> boundImg = _dummyTex;
+            for (int32_t bi = 0; bi < batchCount; bi++) {
+                UberBatchCPU b = _batches[bi];
+                if (b.count <= 0) continue;
+                id<MTLTexture> wantImg = (b.imgIdx >= 0 && frameImgTexs) ? frameImgTexs[(NSUInteger)b.imgIdx] : _dummyTex;
+                if (wantImg != boundImg) {
+                    [enc setFragmentTexture:wantImg atIndex:2];
+                    boundImg = wantImg;
+                }
+                if (bi > 0) {
+                    [enc setVertexBufferOffset:(NSUInteger)b.start * sizeof(UberInstCPU) atIndex:1];
+                }
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)b.count];
+            }
+        }
         [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
+
+#if !CARAFE_IOS
+        if (!drawable && target.storageMode == MTLStorageModeManaged) {
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit synchronizeResource:target];
+            [blit endEncoding];
+        }
+#endif
+
+        dispatch_semaphore_t sem = _inFlightSem;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            dispatch_semaphore_signal(sem);
+        }];
+
+        if (drawable) {
+            [cmd presentDrawable:drawable];
+            _lastCmd = cmd;
+            [cmd commit];
+        } else {
+            _lastCmd = nil;
+            [cmd commit];
+            [cmd waitUntilCompleted];
+        }
     }
 }
 @end

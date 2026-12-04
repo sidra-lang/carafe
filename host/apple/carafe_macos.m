@@ -179,8 +179,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
     if (!drawable) return;
-    [_renderer renderIntoTexture:drawable.texture logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
-    [drawable present];
+    [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
 }
 
 - (void)setFrameSize:(NSSize)newSize {
@@ -195,7 +194,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)mouseMoved:(NSEvent *)ev {
     NSPoint p = [self localPt:ev];
     carafe_pointer_move(p.x, p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)mouseDown:(NSEvent *)ev {
@@ -208,7 +207,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)mouseDragged:(NSEvent *)ev {
     NSPoint p = [self localPt:ev];
     carafe_pointer_drag(p.x, p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)mouseUp:(NSEvent *)ev {
@@ -222,7 +221,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     double dy = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaY : -ev.scrollingDeltaY * 14.0;
     double dx = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaX : -ev.scrollingDeltaX * 14.0;
     carafe_scroll_wheel(p.x, p.y, dx, dy, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)keyDown:(NSEvent *)ev {

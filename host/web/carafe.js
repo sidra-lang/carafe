@@ -221,7 +221,7 @@ function cssFont(familyId, sizePx, weight) {
   return `${w} ${sizePx}px ${fam}`;
 }
 
-class CarafeWebGLRenderer {
+export class CarafeWebGLRenderer {
   constructor(canvas, onImageLoaded, opts) {
     this.canvas = canvas;
     this.onImageLoaded = onImageLoaded;
@@ -250,6 +250,10 @@ class CarafeWebGLRenderer {
     this.vbo = gl.createBuffer();
     this.vboCapFloats = 22 * 2048;
     this.buf = new Float32Array(this.vboCapFloats);
+    this.bufI32 = new Int32Array(this.buf.buffer);
+    this.batches = [];
+    this.vboAttrOffset = 0;
+    this.nextTexId = 1;
     this.lastCount = 0;
     this.lastBgColor = 0;
     this.lastW = 0;
@@ -314,6 +318,106 @@ class CarafeWebGLRenderer {
     const next = new Float32Array(cap);
     next.set(this.buf);
     this.buf = next;
+    this.bufI32 = new Int32Array(this.buf.buffer);
+  }
+
+  setAttrBase(baseInst) {
+    if (this.vboAttrOffset === baseInst) return;
+    this.vboAttrOffset = baseInst;
+    const gl = this.gl;
+    const stride = 22 * 4;
+    const baseBytes = baseInst * stride;
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, stride, baseBytes + 0);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, baseBytes + 16);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, baseBytes + 32);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, baseBytes + 48);
+    gl.vertexAttribPointer(4, 2, gl.FLOAT, false, stride, baseBytes + 64);
+    gl.vertexAttribPointer(5, 4, gl.FLOAT, false, stride, baseBytes + 72);
+  }
+
+  drawBatches() {
+    const gl = this.gl;
+    const batches = this.batches;
+    if (batches.length === 0) return;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.pages[1] ? this.pages[1].tex : this.dummyTex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+
+    let boundImg = this.dummyTex;
+    for (let bi = 0; bi < batches.length; bi++) {
+      const bt = batches[bi];
+      if (bt.count <= 0) continue;
+      const wantImg = bt.imgTex || this.dummyTex;
+      if (wantImg !== boundImg) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, wantImg);
+        boundImg = wantImg;
+      }
+      this.setAttrBase(bt.start);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, bt.count);
+    }
+  }
+
+  // Fast 32-bit FNV-1a content-space hash for a single native UIScrollView tile band `[tileY, tileY + sliceH]`.
+  // Normalizes Y by `vboScrollY` and ignores the scrollbar thumb so typing outside the scroll container
+  // and overlapping tiles across scroll refills skip redundant WebGL redraws + `getImageData` stalls.
+  computeTileHash(clipX, clipY, clipW, clipH, vboScrollY, tileY, sliceH, bgColor, dpr) {
+    let h = 2166136261;
+    const mix = (v) => {
+      h ^= (v | 0);
+      h = Math.imul(h, 16777619);
+    };
+    mix(bgColor >>> 0);
+    mix(Math.round(dpr * 100));
+    mix(Math.round(clipX * 2));
+    mix(Math.round(clipY * 2));
+    mix(Math.round(clipW * 2));
+    mix(Math.round(clipH * 2));
+    mix(Math.round(tileY * 2));
+    mix(Math.round(sliceH * 2));
+
+    const b = this.buf;
+    const i32 = this.bufI32;
+    const scR = clipX + clipW;
+    const scB = clipY + clipH;
+    const bandTop = clipY + tileY - 2.0;
+    const bandBot = clipY + tileY + sliceH + 2.0;
+    const batches = this.batches;
+    for (let bi = 0; bi < batches.length; bi++) {
+      const bt = batches[bi];
+      const endInst = bt.start + bt.count;
+      const imgId = bt.imgTexId | 0;
+      for (let inst = bt.start; inst < endInst; inst++) {
+        const off = inst * 22;
+        const cx = b[off + 18], cy = b[off + 19], cw = b[off + 20], ch = b[off + 21];
+        if (cw <= 0 || ch <= 0) continue;
+        if (cx < clipX - 0.5 || cy < clipY - 0.5 || cx + cw > scR + 0.5 || cy + ch > scB + 0.5) continue;
+        const mode = b[off + 17];
+        const bx = b[off + 0], by = b[off + 1], bw = b[off + 2], bh = b[off + 3];
+        if (mode < 0.5 && bw <= 5.0 && bx >= scR - 9.0 && bh >= 20.0) continue;
+        const contentY = by + vboScrollY;
+        if (contentY + bh < bandTop || contentY > bandBot) continue;
+        mix(Math.round(bx * 2));
+        mix(Math.round(contentY * 2));
+        mix(Math.round(bw * 2));
+        mix(Math.round(bh * 2));
+        mix(i32[off + 4]); mix(i32[off + 5]); mix(i32[off + 6]); mix(i32[off + 7]);
+        mix(i32[off + 8]); mix(i32[off + 9]); mix(i32[off + 10]); mix(i32[off + 11]);
+        mix(i32[off + 12]); mix(i32[off + 13]); mix(i32[off + 14]); mix(i32[off + 15]);
+        mix(i32[off + 16]); mix(i32[off + 17]);
+        if (mode >= 2.5) mix(imgId);
+        if (cy > clipY + 0.5 || (cy + ch) < scB - 0.5) {
+          mix(Math.round((cy + vboScrollY) * 2));
+          mix(Math.round(ch * 2));
+        }
+      }
+    }
+    return h >>> 0;
   }
 
   makeAtlasPage() {
@@ -382,6 +486,7 @@ class CarafeWebGLRenderer {
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
       entry.tex = tex;
+      entry.texId = this.nextTexId++;
       entry.width = img.naturalWidth || img.width;
       entry.height = img.naturalHeight || img.height;
       entry.loading = false;
@@ -475,28 +580,23 @@ class CarafeWebGLRenderer {
     gl.uniform4f(this.uScrollClip, 0.0, 0.0, 0.0, 0.0);
     gl.uniform2f(this.uScrollShift, 0.0, 0.0);
     gl.uniform1f(this.uDpr, dpr);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[1] ? this.pages[1].tex : this.dummyTex);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
 
     let len = 0;
-    let boundImgTex = this.dummyTex;
-    let hadFlush = false;
-
-    const flush = () => {
-      if (len === 0) return;
-      if (len > this.vboCapFloats) {
-        this.vboCapFloats = this.buf.length;
-        gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.DYNAMIC_DRAW);
+    const batches = [];
+    let curBatch = null;
+    let hasAnyImage = false;
+    const pushBatchInst = (imgTex, imgTexId) => {
+      const instIdx = len / 22;
+      if (!curBatch || (imgTex && curBatch.imgTex && curBatch.imgTex !== imgTex)) {
+        curBatch = { start: instIdx, count: 1, imgTex: imgTex || null, imgTexId: imgTexId || 0 };
+        batches.push(curBatch);
+      } else {
+        if (imgTex && !curBatch.imgTex) {
+          curBatch.imgTex = imgTex;
+          curBatch.imgTexId = imgTexId || 0;
+        }
+        curBatch.count += 1;
       }
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.buf.subarray(0, len));
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, len / 22);
-      len = 0;
     };
 
     let fi = 0, ii = 0;
@@ -507,6 +607,7 @@ class CarafeWebGLRenderer {
         const b = this.buf;
         for (let k = 0; k < 22; k++) b[len + k] = f32s[fi + k];
         b[len + 17] = 0.0; // mode 0 = quad
+        pushBatchInst(null, 0);
         len += 22;
         fi += 22;
       } else if (op === 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
@@ -528,6 +629,7 @@ class CarafeWebGLRenderer {
             b[len + 16] = 0.0;
             b[len + 17] = e.page === 0 ? 1.0 : 2.0; // mode 1 = atlas0, mode 2 = atlas1
             b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
+            pushBatchInst(null, 0);
             len += 22;
           }
         }
@@ -541,6 +643,7 @@ class CarafeWebGLRenderer {
         b[len + 4] = f32s[fi + 5]; b[len + 5] = f32s[fi + 6]; b[len + 6] = f32s[fi + 7]; b[len + 7] = f32s[fi + 8];
         for (let z = 8; z < 18; z++) b[len + z] = 0;
         b[len + 18] = f32s[fi + 9]; b[len + 19] = f32s[fi + 10]; b[len + 20] = f32s[fi + 11]; b[len + 21] = f32s[fi + 12];
+        pushBatchInst(null, 0);
         len += 22;
         fi += 13;
       } else if (op === 4 && fi + 9 <= f32Count && ii + 2 <= i32Count) {
@@ -552,13 +655,7 @@ class CarafeWebGLRenderer {
         if (uid >= 0 && uid < strCount) {
           const ie = this.getImageEntry(strs[uid]);
           if (ie && ie.tex && ie.width > 0 && ie.height > 0) {
-            if (boundImgTex !== ie.tex) {
-              if (len > 0) hadFlush = true;
-              flush();
-              gl.activeTexture(gl.TEXTURE2);
-              gl.bindTexture(gl.TEXTURE_2D, ie.tex);
-              boundImgTex = ie.tex;
-            }
+            hasAnyImage = true;
             let dx = ix, dy = iy, dw = iw, dh = ih;
             let u0 = 0, v0 = 0, u1 = 1, v1 = 1;
             const srcAsp = ie.width / ie.height;
@@ -578,28 +675,40 @@ class CarafeWebGLRenderer {
             b[len + 16] = rad;
             b[len + 17] = 3.0; // mode 3 = OP_IMAGE
             b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
+            pushBatchInst(ie.tex, ie.texId || 0);
             len += 22;
           }
         }
       }
     }
-    this.lastHadImages = hadFlush || boundImgTex !== this.dummyTex;
-    this.lastCount = this.lastHadImages ? 0 : (len / 22);
+
+    this.lastHadImages = hasAnyImage;
+    this.lastCount = len / 22;
+    this.batches = batches;
     this.lastBgColor = bgColor;
     this.lastW = w;
     this.lastH = h;
     this.lastDpr = dpr;
-    flush();
+
+    if (len > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      if (len > this.vboCapFloats) {
+        this.vboCapFloats = this.buf.length;
+        gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.buf.subarray(0, len));
+      this.drawBatches();
+    }
   }
 
   canCompScroll() {
-    return !this.lastHadImages && this.lastCount > 0;
+    return this.lastCount > 0 && this.batches.length > 0;
   }
 
-  // Zero-Wasm, Zero-Copy, Zero-BufferUpload GPU vertex-shader uniform scroll frame!
+  // Zero-Wasm, Zero-Copy, Zero-BufferUpload GPU vertex-shader uniform scroll frame (multi-batch `OP_IMAGE` safe)!
   presentCompScroll(clipX, clipY, clipW, clipH, deltaY, curScrollY, maxScrollY, innerY, innerH, contentH, hideThumb = false) {
     const count = this.lastCount;
-    if (count <= 0) return false;
+    if (count <= 0 || this.batches.length === 0) return false;
     const gl = this.gl;
     const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
     gl.viewport(0, 0, Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr)));
@@ -623,14 +732,7 @@ class CarafeWebGLRenderer {
     gl.uniform4f(this.uScrollClip, clipX, clipY, clipW, clipH);
     gl.uniform2f(this.uScrollShift, deltaY, thumbY);
     gl.uniform1f(this.uDpr, dpr);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[1] ? this.pages[1].tex : this.dummyTex);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
-    gl.bindVertexArray(this.vao);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+    this.drawBatches();
     return true;
   }
 }
@@ -740,6 +842,16 @@ export function openSseStream(url, handlers, fetchImpl) {
 }
 
 export async function mountCarafe(canvas, glueUrl, opts) {
+  const cleanups = [];
+  const addEvt = (target, type, fn, evOpts) => {
+    if (!target || typeof target.addEventListener !== "function") return;
+    target.addEventListener(type, fn, evOpts);
+    cleanups.push(() => {
+      try { target.removeEventListener(type, fn, evOpts); } catch (_) {}
+    });
+  };
+  let disposed = false;
+
   // Prevent native browser DOM selection / iOS callout on the canvas itself
   Object.assign(canvas.style, {
     userSelect: "none",
@@ -747,12 +859,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     webkitTouchCallout: "none",
     touchAction: "none",
   });
-  canvas.addEventListener("selectstart", (ev) => ev.preventDefault());
-  canvas.addEventListener("mousedown", (ev) => ev.preventDefault());
-  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  addEvt(canvas, "selectstart", (ev) => ev.preventDefault());
+  addEvt(canvas, "mousedown", (ev) => ev.preventDefault());
+  addEvt(canvas, "contextmenu", (ev) => ev.preventDefault());
 
   let api = null;
   let rafScheduled = false;
+  let rafId = 0;
   let rectLeft = 0;
   let rectTop = 0;
   let curW = canvas.clientWidth || window.innerWidth;
@@ -840,7 +953,15 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         willChange: "transform",
       });
       nsSizer.appendChild(tc);
-      nsTiles.push({ el: tc, ctx: tc.getContext("2d", { alpha: false }) });
+      nsTiles.push({
+        el: tc,
+        ctx: tc.getContext("2d", { alpha: false }),
+        tileIdx: -1,
+        hash: 0,
+        srcW: 0,
+        srcH: 0,
+        tileY: -1,
+      });
     }
     nsDiv.appendChild(nsSizer);
     document.body.appendChild(nsDiv);
@@ -961,6 +1082,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     });
   };
 
+  const invalidateNativeTiles = () => {
+    for (let i = 0; i < nsTiles.length; i++) {
+      nsTiles[i].tileIdx = -1;
+      nsTiles[i].hash = 0;
+    }
+  };
+
   const hideNativeScroller = () => {
     if (!nsDiv) return;
     if (ns.idleSyncTimer) {
@@ -969,6 +1097,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
     ns.active = false;
     ns.touchActive = false;
+    invalidateNativeTiles();
     nsDiv.style.visibility = "hidden";
     nsDiv.style.pointerEvents = "none";
   };
@@ -1007,53 +1136,101 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const srcY = Math.max(0, Math.round(ns.clipY * dpr));
     const srcW = Math.max(1, Math.min(canvas.width - srcX, Math.round(ns.clipW * dpr)));
 
-    let pMin = Infinity;
-    let pMax = -Infinity;
-    let used = 0;
-
-    for (let i = 0; i < want.length && used < nsTiles.length; i++) {
+    const wantTiles = [];
+    for (let i = 0; i < want.length && wantTiles.length < nsTiles.length; i++) {
       const idx = want[i];
       const tileY = idx * tileH;
       const sliceH = Math.min(tileH, Math.max(0, totalH - tileY));
       if (sliceH <= 0.5) continue;
       // Only blit tiles 100% covered by the current overscanned GPU VBO
       if (tileY < vboMinY || tileY + sliceH > vboMaxY) continue;
+      const srcH = Math.max(1, Math.min(canvas.height - srcY, Math.round(sliceH * dpr)));
+      const hash = renderer.computeTileHash(
+        ns.clipX, ns.clipY, ns.clipW, ns.clipH,
+        vboScrollY, tileY, sliceH, renderer.lastBgColor, dpr
+      );
+      wantTiles.push({ idx, tileY, sliceH, srcH, hash, slotIdx: -1 });
+    }
 
-      const deltaY = -(tileY - vboScrollY);
+    const slotUsed = new Array(nsTiles.length).fill(false);
+    // Pass 1: reuse already-painted tiles whose `(tileIdx, contentHash, srcW, srcH)` still match!
+    for (let ti = 0; ti < wantTiles.length; ti++) {
+      const wt = wantTiles[ti];
+      for (let si = 0; si < nsTiles.length; si++) {
+        if (slotUsed[si]) continue;
+        const slot = nsTiles[si];
+        if (slot.tileIdx === wt.idx && slot.hash === wt.hash && slot.srcW === srcW && slot.srcH === wt.srcH && slot.el.style.display === "block") {
+          slotUsed[si] = true;
+          wt.slotIdx = si;
+          if (slot.tileY !== wt.tileY) {
+            slot.tileY = wt.tileY;
+            slot.el.style.transform = `translate3d(0, ${wt.tileY}px, 0)`;
+          }
+          break;
+        }
+      }
+    }
+
+    // Pass 2: render only missing or changed tiles into remaining slots
+    let pMin = Infinity;
+    let pMax = -Infinity;
+    let redrewAny = false;
+    for (let ti = 0; ti < wantTiles.length; ti++) {
+      const wt = wantTiles[ti];
+      if (wt.tileY < pMin) pMin = wt.tileY;
+      if (wt.tileY + wt.sliceH > pMax) pMax = wt.tileY + wt.sliceH;
+      if (wt.slotIdx >= 0) continue;
+
+      let si = -1;
+      for (let k = 0; k < nsTiles.length; k++) {
+        if (!slotUsed[k]) { si = k; break; }
+      }
+      if (si < 0) break;
+      slotUsed[si] = true;
+      wt.slotIdx = si;
+
+      const deltaY = -(wt.tileY - vboScrollY);
       renderer.presentCompScroll(
         ns.clipX, ns.clipY, ns.clipW, ns.clipH,
-        deltaY, Math.min(ns.maxScrollY, tileY), ns.maxScrollY,
+        deltaY, Math.min(ns.maxScrollY, wt.tileY), ns.maxScrollY,
         ns.innerY, ns.innerH, ns.contentH, true
       );
       renderer.gl.flush();
-      const srcH = Math.max(1, Math.min(canvas.height - srcY, Math.round(sliceH * dpr)));
-      const slot = nsTiles[used++];
+      const slot = nsTiles[si];
       if (slot.el.width !== srcW) slot.el.width = srcW;
-      if (slot.el.height !== srcH) slot.el.height = srcH;
+      if (slot.el.height !== wt.srcH) slot.el.height = wt.srcH;
       slot.el.style.width = `${srcW / dpr}px`;
-      slot.el.style.height = `${srcH / dpr}px`;
-      slot.el.style.transform = `translate3d(0, ${tileY}px, 0)`;
+      slot.el.style.height = `${wt.srcH / dpr}px`;
+      slot.el.style.transform = `translate3d(0, ${wt.tileY}px, 0)`;
       slot.el.style.display = "block";
-      slot.ctx.drawImage(canvas, srcX, srcY, srcW, srcH, 0, 0, srcW, srcH);
+      slot.ctx.drawImage(canvas, srcX, srcY, srcW, wt.srcH, 0, 0, srcW, wt.srcH);
       // Force WebKit's deferred 2D display list to snapshot the WebGL framebuffer before the next tile/restore overwrites it
       slot.ctx.getImageData(0, 0, 1, 1);
-
-      if (tileY < pMin) pMin = tileY;
-      if (tileY + sliceH > pMax) pMax = tileY + sliceH;
+      slot.tileIdx = wt.idx;
+      slot.hash = wt.hash;
+      slot.srcW = srcW;
+      slot.srcH = wt.srcH;
+      slot.tileY = wt.tileY;
+      redrewAny = true;
     }
 
-    for (let j = used; j < nsTiles.length; j++) {
-      nsTiles[j].el.style.display = "none";
+    for (let si = 0; si < nsTiles.length; si++) {
+      if (!slotUsed[si]) {
+        nsTiles[si].el.style.display = "none";
+        nsTiles[si].tileIdx = -1;
+      }
     }
 
-    // Restore main WebGL canvas cleanly
-    renderer.presentCompScroll(
-      ns.clipX, ns.clipY, ns.clipW, ns.clipH,
-      0, vboScrollY, ns.maxScrollY,
-      ns.innerY, ns.innerH, ns.contentH, false
-    );
+    // Restore main WebGL canvas only if at least one tile actually rendered into it
+    if (redrewAny) {
+      renderer.presentCompScroll(
+        ns.clipX, ns.clipY, ns.clipW, ns.clipH,
+        0, vboScrollY, ns.maxScrollY,
+        ns.innerY, ns.innerH, ns.contentH, false
+      );
+    }
 
-    if (used === 0) return false;
+    if (wantTiles.length === 0) return false;
     ns.paintedMinY = pMin;
     ns.paintedMaxY = pMax;
     return true;
@@ -1088,6 +1265,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
 
     const switchedNode = nodeId !== ns.nodeId;
+    if (switchedNode) invalidateNativeTiles();
     const wasmJumped = Math.abs(scrollY - ns.wasmScrollY) > 1.5;
     ns.nodeId = nodeId;
     ns.clipX = clipX;
@@ -1283,11 +1461,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
 
   const scheduleRedraw = () => {
-    if (rafScheduled || !api) return;
+    if (disposed || rafScheduled || !api) return;
     rafScheduled = true;
-    requestAnimationFrame(() => {
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
       rafScheduled = false;
-      redraw();
+      if (!disposed) redraw();
     });
   };
 
@@ -1528,7 +1707,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   const localXY = (clientX, clientY) => [clientX - rectLeft, clientY - rectTop];
 
   // Desktop pointer handlers (dirty-driven: clean hover moves wake zero rAFs)
-  canvas.addEventListener("pointermove", (ev) => {
+  addEvt(canvas, "pointermove", (ev) => {
     if (ev.pointerType === "touch") return;
     const [x, y] = localXY(ev.clientX, ev.clientY);
     if (pointerDown) {
@@ -1538,7 +1717,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       api.carafe_pointer_move(x, y);
     }
   });
-  canvas.addEventListener("pointerdown", (ev) => {
+  addEvt(canvas, "pointerdown", (ev) => {
     if (ev.pointerType === "touch") return;
     syncNativeScrollToWasm();
     refreshMetrics();
@@ -1548,14 +1727,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     api.carafe_pointer_down(x, y);
     scheduleRedraw();
   });
-  window.addEventListener("pointerup", (ev) => {
+  addEvt(window, "pointerup", (ev) => {
     if (ev.pointerType === "touch") return;
     pointerDown = false;
     const [x, y] = localXY(ev.clientX, ev.clientY);
     api.carafe_pointer_up(x, y);
     scheduleRedraw();
   });
-  canvas.addEventListener("dblclick", (ev) => {
+  addEvt(canvas, "dblclick", (ev) => {
     const [x, y] = localXY(ev.clientX, ev.clientY);
     if (typeof api.carafe_touch_double_tap === "function") {
       api.carafe_touch_double_tap(x, y);
@@ -1698,7 +1877,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     scrollRaf = requestAnimationFrame(stepScroll);
   };
 
-  canvas.addEventListener("touchstart", (ev) => {
+  addEvt(canvas, "touchstart", (ev) => {
     syncNativeScrollToWasm();
     stopMomentum(true);
     cancelLongPress();
@@ -1784,7 +1963,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }, 380);
   }, { passive: true });
 
-  canvas.addEventListener("touchmove", (ev) => {
+  addEvt(canvas, "touchmove", (ev) => {
     if (ev.touches.length !== 1) return;
     ev.preventDefault();
     const t = ev.touches[0];
@@ -1822,7 +2001,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   }, { passive: false });
 
-  canvas.addEventListener("touchend", (ev) => {
+  addEvt(canvas, "touchend", (ev) => {
     cancelLongPress();
     const t = ev.changedTouches[0];
     if (!t) return;
@@ -1939,14 +2118,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   });
 
-  canvas.addEventListener("touchcancel", () => {
+  addEvt(canvas, "touchcancel", () => {
     cancelLongPress();
     stopMomentum(false);
     pendingTouch = null;
     longPressFired = false;
   });
 
-  canvas.addEventListener("wheel", (ev) => {
+  addEvt(canvas, "wheel", (ev) => {
     ev.preventDefault();
     if (comp) stopMomentum(false);
     const [x, y] = localXY(ev.clientX, ev.clientY);
@@ -1955,19 +2134,19 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }, { passive: false });
 
   // CJK IME & iOS software keyboard handling
-  imeInput.addEventListener("compositionstart", () => { composing = true; });
-  imeInput.addEventListener("compositionupdate", (ev) => {
+  addEvt(imeInput, "compositionstart", () => { composing = true; });
+  addEvt(imeInput, "compositionupdate", (ev) => {
     api.carafe_ime_preedit(ev.data || "");
     scheduleRedraw();
   });
-  imeInput.addEventListener("compositionend", (ev) => {
+  addEvt(imeInput, "compositionend", (ev) => {
     composing = false;
     api.carafe_ime_commit(ev.data || "");
     if (isTouchFocused) resetTouchSentinel();
     else imeInput.value = "";
     scheduleRedraw();
   });
-  imeInput.addEventListener("beforeinput", (ev) => {
+  addEvt(imeInput, "beforeinput", (ev) => {
     if (composing) return;
     if (ev.inputType === "deleteContentBackward") {
       ev.preventDefault();
@@ -1981,7 +2160,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       scheduleRedraw();
     }
   });
-  imeInput.addEventListener("input", () => {
+  addEvt(imeInput, "input", () => {
     if (composing || resettingSentinel) return;
     const val = imeInput.value;
     if (isTouchFocused) {
@@ -2009,7 +2188,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
 
   // iOS keyboard spacebar-trackpad cursor sliding via sentinel selectionchange
-  document.addEventListener("selectionchange", () => {
+  addEvt(document, "selectionchange", () => {
     if (!isTouchFocused || composing || resettingSentinel || document.activeElement !== imeInput) return;
     if (imeInput.value !== "  ") return;
     const pos = imeInput.selectionStart;
@@ -2024,7 +2203,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   });
 
-  window.addEventListener("paste", (ev) => {
+  addEvt(window, "paste", (ev) => {
     const txt = ev.clipboardData && ev.clipboardData.getData("text");
     if (txt) {
       ev.preventDefault();
@@ -2033,7 +2212,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   });
 
-  window.addEventListener("keydown", (ev) => {
+  addEvt(window, "keydown", (ev) => {
     if (composing) return;
     const cmd = ev.metaKey || ev.ctrlKey;
     const cmdKey = cmd && CMD_KEYS.has(ev.key);
@@ -2055,15 +2234,17 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
     scheduleRedraw();
   };
+  let resizeObserver = null;
   if (typeof ResizeObserver === "function") {
-    new ResizeObserver(onViewportResize).observe(canvas);
+    resizeObserver = new ResizeObserver(onViewportResize);
+    resizeObserver.observe(canvas);
   }
-  window.addEventListener("resize", onViewportResize);
+  addEvt(window, "resize", onViewportResize);
   if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", onViewportResize);
-    window.visualViewport.addEventListener("scroll", onViewportResize);
+    addEvt(window.visualViewport, "resize", onViewportResize);
+    addEvt(window.visualViewport, "scroll", onViewportResize);
   }
-  window.addEventListener("blur", () => { api.carafe_blur(); scheduleRedraw(); });
+  addEvt(window, "blur", () => { if (api) { api.carafe_blur(); scheduleRedraw(); } });
 
   // ============================================================================
   // Stateful Hot Module Replacement (Zero-Flash WasmGC Swap + Flat Error Overlay)
@@ -2202,7 +2383,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
   };
 
-  window.addEventListener("keydown", (ev) => {
+  addEvt(window, "keydown", (ev) => {
     if (ev.key === "Escape" && hmrOverlayEl) {
       hideHmrOverlay();
     }
@@ -2330,17 +2511,64 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     connectHmr();
   }
 
+  const disconnectHmr = () => {
+    hmrClosed = true;
+    if (hmrReconnectTimer) { clearTimeout(hmrReconnectTimer); hmrReconnectTimer = null; }
+    if (hmrStream) { try { hmrStream.close(); } catch (_) {} hmrStream = null; }
+    if (hmrPillTimer) { clearTimeout(hmrPillTimer); hmrPillTimer = null; }
+    hideHmrOverlay();
+    if (hmrPillEl && hmrPillEl.parentNode) {
+      hmrPillEl.parentNode.removeChild(hmrPillEl);
+    }
+    hmrPillEl = null;
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    instanceGen += 1;
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    rafScheduled = false;
+    cancelLongPress();
+    stopScrollLoop();
+    if (momentumRaf) { cancelAnimationFrame(momentumRaf); momentumRaf = 0; }
+    comp = null;
+    carriedVbo = null;
+    pendingTouch = null;
+    hideNativeScroller();
+    disconnectHmr();
+    clearAsyncResources();
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch (_) {}
+      resizeObserver = null;
+    }
+    for (let i = 0; i < cleanups.length; i++) {
+      cleanups[i]();
+    }
+    cleanups.length = 0;
+    const prevApi = api;
+    api = null;
+    if (prevApi && typeof prevApi.carafe_hmr_dispose === "function") {
+      try { prevApi.carafe_hmr_dispose(); } catch (_) {}
+    }
+    if (imeInput && imeInput.parentNode) {
+      imeInput.parentNode.removeChild(imeInput);
+    }
+    if (nsDiv && nsDiv.parentNode) {
+      nsDiv.parentNode.removeChild(nsDiv);
+    }
+    nsDiv = null;
+    nsSizer = null;
+    nsTiles.length = 0;
+  };
+
   return {
     get api() { return api; },
     redraw,
     saveState,
     hotReload,
     get hmrCount() { return hmrCount; },
-    disconnectHmr() {
-      hmrClosed = true;
-      if (hmrReconnectTimer) { clearTimeout(hmrReconnectTimer); hmrReconnectTimer = null; }
-      if (hmrStream) { try { hmrStream.close(); } catch (_) {} hmrStream = null; }
-      hideHmrOverlay();
-    },
+    disconnectHmr,
+    dispose,
   };
 }

@@ -16,8 +16,8 @@ use std.str.{intToStr, strContains}
 use carafe.{
     signal, memo, get, peek, getMemo, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
-    scrollController, scrollToTop, scrollToBottom, scrollOffsetY,
-    col, row, scrollBox, text, image, when, switchView, each, virtualList,
+    scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
+    col, row, emptyBox, scrollBox, text, image, when, switchView, each, virtualList,
     fill, fillW, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom,
     bg, border, radius, size, ink, wrap, onClick, testId,
     theme, setDarkTheme,
@@ -27,7 +27,7 @@ use carafe.{
     checkbox, toggle, card,
     Choice, Form, tabs, form,
     httpGet, sseSubscribe, setTimeout, setInterval,
-    runtimeScrollInfo,
+    runtimeStepFrame, runtimeScrollInfo,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
     testerSaveHmr, testerHotReload,
     testerClickAt, testerClickTag, testerDrag, testerTouchDrag,
@@ -810,6 +810,159 @@ def testPerfAndLifecycleInvariants(): Void = {
     printLn("[PASS] perf & lifecycle invariants (when/switchView disposal, coalesced redraws, O(N) rich wrap, line culling, zero-repaint plain hover)")
 }
 
+def testArchOverhaulInvariants(): Void = {
+    // 1. virtualList overlapping-row reuse + bounded generational UiTree slot recycling
+    let rows1: Vec String = vecNew();
+    let i = cell 0;
+    while (@i < 500) {
+        vecPush(rows1, "RowA #" + intToStr(@i));
+        i <- @i + 1
+    };
+    let rowsSig = signal(rows1);
+    let rowMounts = cell 0;
+    let vScroll = scrollController();
+
+    let tv = testerNew(420.0, 280.0, () -> {
+        let _ = virtualList(rowsSig, 36.0, (idx, label) -> {
+            rowMounts <- @rowMounts + 1;
+            let _ = row(() -> {
+                let _ = text(label);
+                let _ = text("#" + intToStr(idx));
+                ()
+            }) |> height(32.0);
+            ()
+        }) |> bindScroll(vScroll) |> testId("vlist");
+        ()
+    });
+    let _ = testerStep(tv);
+    let initMounts = @rowMounts;
+    assert(initMounts > 0 && initMounts <= 22);
+    // virtualList must NOT advertise native ±1400px tile overscan
+    assert(runtimeScrollInfo(tv.rt, 100) == 0.0);
+
+    // Scroll 60 steps of 36px (1 row per step): overlapping rows must be reused, and arena size stays bounded!
+    let step = cell 1;
+    while (@step <= 60) {
+        scrollToY(vScroll, intToFloat(@step) * 36.0);
+        let _ = testerStep(tv);
+        step <- @step + 1
+    };
+    assert(testerHasDrawnText(tv, "RowA #62"));
+    // Without overlapping-row reuse, 60 steps would mount ~15*60 = 900+ rows; with reuse it mounts ~init + 60!
+    assert(@rowMounts <= initMounts + 75);
+    // Without generational slot recycling, 60 steps would allocate >1,000 arena slots; with recycling <140!
+    assert(vecLen(tv.rt.tree.nodes) < 140);
+
+    // 2. Same-length data replacement must remount visible window with fresh content
+    let rows2: Vec String = vecNew();
+    let j = cell 0;
+    while (@j < 500) {
+        vecPush(rows2, "RowB #" + intToStr(@j));
+        j <- @j + 1
+    };
+    rowsSig := rows2;
+    let _ = testerStep(tv);
+    assert(testerHasDrawnText(tv, "RowB #62"));
+    assert(!testerHasDrawnText(tv, "RowA #62"));
+
+    // 3. Viewport height resize must immediately expand virtualList visible window on the same frame
+    scrollToTop(vScroll);
+    let _ = testerStep(tv);
+    assert(!testerHasDrawnText(tv, "RowB #18"));
+    let _ = runtimeStepFrame(tv.rt, 420.0, 760.0);
+    // Verify row #18 is now mounted & drawn in the taller viewport without needing a second scroll event
+    let fbTall = match @(tv.rt.lastFrame) {
+        Some(f) -> f,
+        None -> carafe.paint.painterFinish(carafe.paint.painterNew(420.0, 760.0, 0xFFFFFFFF)),
+    };
+    let foundRow18 = cell false;
+    let si = cell 0;
+    while (@si < fbTall.strCount) {
+        if (arrayGet(fbTall.strs, @si) == "RowB #18") {
+            foundRow18 <- true
+        };
+        si <- @si + 1
+    };
+    assert(@foundRow18);
+
+    // 4. Generational slot guard on stale ScrollController after dispose + slot reuse
+    let showFirst = signal(true);
+    let showSecond = signal(false);
+    let scStale = scrollController();
+    let scFresh = scrollController();
+    let tg = testerNew(300.0, 120.0, () -> {
+        let _ = col(() -> {
+            let _ = when(showFirst, () -> {
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> height(400.0);
+                    ()
+                }) |> height(100.0) |> bindScroll(scStale);
+                ()
+            });
+            let _ = when(showSecond, () -> {
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> height(400.0);
+                    ()
+                }) |> height(100.0) |> bindScroll(scFresh);
+                ()
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(tg);
+    let slotsBefore = vecLen(tg.rt.tree.nodes);
+    showFirst := false;
+    let _ = testerStep(tg);
+    showSecond := true;
+    let _ = testerStep(tg);
+    // Recycled disposed slots instead of growing arena unboundedly
+    assert(vecLen(tg.rt.tree.nodes) <= slotsBefore + 2);
+    // Calling stale ScrollController must NOT scroll the recycled new scrollBox
+    scrollToY(scStale, 150.0);
+    let _ = testerStep(tg);
+    assert(scrollOffsetY(scFresh) == 0.0);
+    assert(scrollOffsetY(scStale) == 0.0);
+
+    // 5. Subtree dirty layout correctness (dirty sibling resize shifts clean sibling accurately)
+    let hdrH = signal(30.0);
+    let leafTxt = signal("Alpha");
+    let ts = testerNew(360.0, 260.0, () -> {
+        let _ = col(() -> {
+            let _ = col(() -> {
+                let _ = text(leafTxt) |> testId("dirty-leaf");
+                ()
+            }) |> fillW |> height(hdrH) |> testId("dirty-hdr");
+            let _ = col(() -> {
+                let _ = text("Clean Sibling Card") |> testId("clean-card-text");
+                ()
+            }) |> fillW |> height(60.0) |> pad(8.0) |> testId("clean-sibling");
+            ()
+        }) |> fill |> gap(10.0);
+        ()
+    });
+    let _ = testerStep(ts);
+    let sibBefore = testerBounds(ts, "clean-sibling");
+    let sibTextBefore = testerBounds(ts, "clean-card-text");
+    assert(sibBefore.y == 40.0);
+    assert(sibTextBefore.y == 48.0);
+
+    // Mutate only leaf text (header height unchanged -> clean sibling skipped in O(1))
+    leafTxt := "Beta Updated";
+    let _ = testerStep(ts);
+    assert(testerHasDrawnText(ts, "Beta Updated"));
+    assert((testerBounds(ts, "clean-sibling")).y == 40.0);
+    assert((testerBounds(ts, "clean-card-text")).y == 48.0);
+
+    // Grow header height by +20px -> clean sibling + its descendant text translate accurately by +20px
+    hdrH := 50.0;
+    let _ = testerStep(ts);
+    assert((testerBounds(ts, "clean-sibling")).y == 60.0);
+    assert((testerBounds(ts, "clean-card-text")).y == 68.0);
+
+    printLn("[PASS] arch overhaul invariants (virtualList reuse, generational slot recycling, viewport resize, subtree dirty layout)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -822,5 +975,6 @@ def main(): Void = {
     testTouchSelectionHandlesAndCaretDrag();
     testHmrStateScrollFocusAndDisposal();
     testPerfAndLifecycleInvariants();
+    testArchOverhaulInvariants();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
