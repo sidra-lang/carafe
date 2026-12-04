@@ -11,8 +11,9 @@ Pure-Sidra, fine-grained **Signals + Retained-Mode Node Tree** cross-platform GP
   - **Zero-macro `std.generic` UI deriving**: `data Tab : Eq, Choice { ... }` → `tabs(active)`; `data Prefs : Eq, Form { ... }` → `form(prefs)` with compile-time `KnownLabel` field & constructor names.
 - **4-Primitive Flat GPU Pipeline**:
   - `OP_QUAD` (SDF rounded rects + independent 4-side crisp borders), `OP_TEXT` (native GPU Glyph Atlas with dual-page eviction on Web), `OP_LINE`, and `OP_IMAGE` (async GPU image textures with rounded SDF clip & aspect fit modes), packed into flat `MutArray Float32`/`Int32`/`String` for 1-shot submission.
-- **General-Purpose & Real-App Controls**:
+- **General-Purpose Controls & Native GPU Charts (`carafe.kit`, `carafe.chart`)**:
   - Multi-line `textArea` (`\n`, `ArrowUp`/`ArrowDown`, `submitOnEnter` / `Shift+Enter`, `Cmd+Z` Undo/Redo, mouse drag selection, `Cmd+C/X/V` clipboard, CJK IME), read-only `selectableText`, inline `richParagraph` (bold, inline `code`, clickable links), `codeBlock` (horizontal scroll + Copy), `disclosure`, draggable `splitPane`, floating `modal`/`popover` overlay root, `ScrollController` (`stickToBottom`, scrollbar thumb drag, touch pan scroll), and O(visible) `virtualList`.
+  - Custom GPU `canvas` / `onPaint` + local `onPointerMove` primitives powering zero-dependency native GPU charts (`sparkline`, `barChart`, `hbarChart`, `lineChart`, `areaChart`, `donutChart`, `scatterChart`) with hover/tap inspection tooltips across WebGL2, macOS Metal, and iOS Metal.
 - **Platform Async & System Bridge (`carafe.async`)**:
   - Async HTTP (`httpRequest`/`httpGet`/`httpPostJson`), SSE event streaming (`sseSubscribe`), timers (`setTimeout`/`setInterval`), clipboard (`copyText`/`pasteText`), `openUrl`, and background redraw wake-up—100% deterministically mockable in `carafe.tester`.
 - **Stateful Hot Module Replacement (`carafe.hmr` + `host/web/carafe.js`)**:
