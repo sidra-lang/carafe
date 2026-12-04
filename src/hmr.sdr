@@ -1,0 +1,397 @@
+// Carafe Layer 0.5 (`carafe.hmr`):
+// Zero-dependency Hot Module Replacement (HMR) state snapshot & restoration registry.
+//
+// Enables stateful hot-swapping across Web WasmGC + WebGL2 (and native hot-reload) without
+// resetting user input, active tabs, scroll offsets, or reactive Signals:
+//   1. Before swapping out the old module instance, the host calls `carafe_hmr_save()`
+//      (delegating to `runtimeSaveHmr`), serializing registered `hmr*` signals and
+//      automatic framework UI state (`__carafe.dark`, `__carafe.scroll.*`, `__carafe.focus`)
+//      into a compact UTF-8 JSON object string.
+//   2. After instantiating the new module on the SAME live WebGL2/Metal host, the host calls
+//      `carafe_hmr_restore(snapshot)` before `carafe_init(w, h)`.
+//   3. During `build()`, `hmrInt` / `hmrFloat` / `hmrBool` / `hmrString` / `hmrChoice` /
+//      `hmrSignal` hydrate transparently from the snapshot, falling back safely to their
+//      default `init` value whenever a key is new or its schema changed.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapClear, mapEntries}
+use std.str.{intToStr, floatToStr, parseInt, parseFloat}
+use carafe.signal.{Signal, signal, peek}
+
+data HmrEntry {
+    key: String,
+    save: () -> String,
+}
+
+// Render-thread HMR registries (single-threaded on UI thread / Wasm).
+def hmrPending: Map String String = mapNew()
+def hmrEntries: Vec HmrEntry = vecNew()
+def hmrPendingLoaded: Cell Bool = cell false
+
+/// Clear all registered HMR entries and any pending restored snapshot.
+pub def hmrReset(): Void = {
+    mapClear(hmrPending);
+    vecClear(hmrEntries);
+    hmrPendingLoaded <- false
+}
+
+/// Clear only registered live savers while preserving a pending snapshot waiting for `runtimeCreate`.
+pub def hmrClearEntries(): Void = {
+    vecClear(hmrEntries)
+}
+
+/// Whether a snapshot has been loaded via `hmrLoadSnapshot` and is awaiting/serving hydration.
+pub def hmrHasPending(): Bool = @hmrPendingLoaded
+
+/// Number of currently registered live HMR state entries.
+pub def hmrEntryCount(): Int = vecLen(hmrEntries)
+
+/// Read a raw restored value by `key` from the pending HMR snapshot (if present).
+pub def hmrPendingGet(key: String): Option String = mapGet(hmrPending, key)
+
+/// Read all pending restored `(key, value)` pairs.
+pub def hmrPendingEntries(): Vec (String, String) = mapEntries(hmrPending)
+
+// ============================================================================
+// Pure-Sidra Zero-Dep JSON Flat String-Map Codec (`{"k":"v",...}`)
+// ============================================================================
+
+def hexDigitByte(v: Int): Int =
+    if (v < 10) 48 + v else 87 + v
+
+def pushJsonEscapedStr(b: Bytes, s: String): Void = {
+    bytesPushByte(b, 34); // '"'
+    let n = strLen(s);
+    let i = cell 0;
+    while (@i < n) {
+        let idx = @i;
+        let c = strByteAt(s, idx) & 255;
+        if (c == 34) {
+            bytesPushStr(b, "\\\"")
+        } else if (c == 92) {
+            bytesPushStr(b, "\\\\")
+        } else if (c == 10) {
+            bytesPushStr(b, "\\n")
+        } else if (c == 13) {
+            bytesPushStr(b, "\\r")
+        } else if (c == 9) {
+            bytesPushStr(b, "\\t")
+        } else if (c == 8) {
+            bytesPushStr(b, "\\b")
+        } else if (c == 12) {
+            bytesPushStr(b, "\\f")
+        } else if (c < 32) {
+            bytesPushStr(b, "\\u00");
+            bytesPushByte(b, hexDigitByte((c >>> 4) & 15));
+            bytesPushByte(b, hexDigitByte(c & 15))
+        } else {
+            bytesPushByte(b, c)
+        };
+        i <- idx + 1
+    };
+    bytesPushByte(b, 34) // '"'
+}
+
+def skipJsonWs(s: String, n: Int, pos: Cell Int): Void = {
+    let cont = cell true;
+    while (@pos < n && @cont) {
+        let c = strByteAt(s, @pos) & 255;
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            pos <- @pos + 1
+        } else {
+            cont <- false
+        }
+    }
+}
+
+def hexVal(c: Int): Int =
+    if (c >= 48 && c <= 57) c - 48
+    else if (c >= 97 && c <= 102) c - 87
+    else if (c >= 65 && c <= 70) c - 55
+    else -1
+
+def pushUtf8Codepoint(b: Bytes, cp: Int): Void =
+    if (cp <= 0x7F) {
+        bytesPushByte(b, cp)
+    } else if (cp <= 0x7FF) {
+        bytesPushByte(b, 0xC0 | ((cp >>> 6) & 0x1F));
+        bytesPushByte(b, 0x80 | (cp & 0x3F))
+    } else if (cp <= 0xFFFF) {
+        bytesPushByte(b, 0xE0 | ((cp >>> 12) & 0x0F));
+        bytesPushByte(b, 0x80 | ((cp >>> 6) & 0x3F));
+        bytesPushByte(b, 0x80 | (cp & 0x3F))
+    } else {
+        bytesPushByte(b, 0xF0 | ((cp >>> 18) & 0x07));
+        bytesPushByte(b, 0x80 | ((cp >>> 12) & 0x3F));
+        bytesPushByte(b, 0x80 | ((cp >>> 6) & 0x3F));
+        bytesPushByte(b, 0x80 | (cp & 0x3F))
+    }
+
+def parseJsonHex4(s: String, n: Int, start: Int): Option Int =
+    if (start + 4 > n) None
+    else {
+        let h0 = hexVal(strByteAt(s, start) & 255);
+        let h1 = hexVal(strByteAt(s, start + 1) & 255);
+        let h2 = hexVal(strByteAt(s, start + 2) & 255);
+        let h3 = hexVal(strByteAt(s, start + 3) & 255);
+        if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) None
+        else Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+    }
+
+def parseJsonString(s: String, n: Int, pos: Cell Int): Option String =
+    if (@pos >= n || (strByteAt(s, @pos) & 255) != 34) {
+        None
+    } else {
+        pos <- @pos + 1;
+        let out = bytesNew();
+        let done = cell false;
+        let failed = cell false;
+        while (@pos < n && !(@done) && !(@failed)) {
+            let c = strByteAt(s, @pos) & 255;
+            pos <- @pos + 1;
+            if (c == 34) {
+                done <- true
+            } else if (c == 92) {
+                if (@pos >= n) {
+                    failed <- true
+                } else {
+                    let esc = strByteAt(s, @pos) & 255;
+                    pos <- @pos + 1;
+                    if (esc == 34) bytesPushByte(out, 34)
+                    else if (esc == 92) bytesPushByte(out, 92)
+                    else if (esc == 47) bytesPushByte(out, 47)
+                    else if (esc == 110) bytesPushByte(out, 10)
+                    else if (esc == 114) bytesPushByte(out, 13)
+                    else if (esc == 116) bytesPushByte(out, 9)
+                    else if (esc == 98) bytesPushByte(out, 8)
+                    else if (esc == 102) bytesPushByte(out, 12)
+                    else if (esc == 117) {
+                        match parseJsonHex4(s, n, @pos) {
+                            None -> failed <- true,
+                            Some(cp1) -> {
+                                pos <- @pos + 4;
+                                // Handle UTF-16 surrogate pairs
+                                if (cp1 >= 0xD800 && cp1 <= 0xDBFF && @pos + 6 <= n
+                                    && (strByteAt(s, @pos) & 255) == 92
+                                    && (strByteAt(s, @pos + 1) & 255) == 117) {
+                                    match parseJsonHex4(s, n, @pos + 2) {
+                                        Some(cp2) if (cp2 >= 0xDC00 && cp2 <= 0xDFFF) -> {
+                                            pos <- @pos + 6;
+                                            let fullCp = 0x10000 + (((cp1 - 0xD800) << 10) | (cp2 - 0xDC00));
+                                            pushUtf8Codepoint(out, fullCp)
+                                        },
+                                        _ -> pushUtf8Codepoint(out, cp1),
+                                    }
+                                } else {
+                                    pushUtf8Codepoint(out, cp1)
+                                }
+                            },
+                        }
+                    } else {
+                        failed <- true
+                    }
+                }
+            } else {
+                bytesPushByte(out, c)
+            }
+        };
+        if (@done && !(@failed)) Some(bytesToString(out)) else None
+    }
+
+/// Encode a flat `(key, value)` vector as a compact UTF-8 JSON object string.
+pub def hmrEncodeJsonMap(pairs: Vec (String, String)): String = {
+    let b = bytesNew();
+    bytesPushByte(b, 123); // '{'
+    let n = vecLen(pairs);
+    let i = cell 0;
+    let first = cell true;
+    while (@i < n) {
+        match vecGet(pairs, @i) {
+            Some((k, v)) -> {
+                if (!(@first)) { bytesPushByte(b, 44) };
+                first <- false;
+                pushJsonEscapedStr(b, k);
+                bytesPushByte(b, 58); // ':'
+                pushJsonEscapedStr(b, v)
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    bytesPushByte(b, 125); // '}'
+    bytesToString(b)
+}
+
+/// Decode a flat JSON object string (`{"k":"v",...}`) into a `Map String String`.
+pub def hmrDecodeJsonMap(raw: String): Option (Map String String) = {
+    let n = strLen(raw);
+    let pos = cell 0;
+    skipJsonWs(raw, n, pos);
+    if (@pos >= n || (strByteAt(raw, @pos) & 255) != 123) {
+        None
+    } else {
+        pos <- @pos + 1;
+        let out: Map String String = mapNew();
+        let done = cell false;
+        let failed = cell false;
+        skipJsonWs(raw, n, pos);
+        if (@pos < n && (strByteAt(raw, @pos) & 255) == 125) {
+            pos <- @pos + 1;
+            done <- true
+        };
+        while (!(@done) && !(@failed)) {
+            skipJsonWs(raw, n, pos);
+            match parseJsonString(raw, n, pos) {
+                None -> failed <- true,
+                Some(key) -> {
+                    skipJsonWs(raw, n, pos);
+                    if (@pos >= n || (strByteAt(raw, @pos) & 255) != 58) {
+                        failed <- true
+                    } else {
+                        pos <- @pos + 1;
+                        skipJsonWs(raw, n, pos);
+                        match parseJsonString(raw, n, pos) {
+                            None -> failed <- true,
+                            Some(val) -> {
+                                mapInsert(out, key, val);
+                                skipJsonWs(raw, n, pos);
+                                if (@pos >= n) {
+                                    failed <- true
+                                } else {
+                                    let sep = strByteAt(raw, @pos) & 255;
+                                    if (sep == 44) {
+                                        pos <- @pos + 1
+                                    } else if (sep == 125) {
+                                        pos <- @pos + 1;
+                                        done <- true
+                                    } else {
+                                        failed <- true
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        };
+        skipJsonWs(raw, n, pos);
+        if (@done && !(@failed) && @pos == n) Some(out) else None
+    }
+}
+
+// ============================================================================
+// Snapshot Load / Save & Ergonomic HMR Signal Constructors
+// ============================================================================
+
+/// Load a serialized HMR snapshot string into the pending hydration table.
+/// Returns `true` if the snapshot parsed cleanly; invalid or empty strings are ignored safely.
+pub def hmrLoadSnapshot(snapshot: String): Bool = {
+    mapClear(hmrPending);
+    if (strLen(snapshot) == 0) {
+        hmrPendingLoaded <- false;
+        false
+    } else match hmrDecodeJsonMap(snapshot) {
+        None -> {
+            hmrPendingLoaded <- false;
+            false
+        },
+        Some(m) -> {
+            let entries = mapEntries(m);
+            let n = vecLen(entries);
+            let i = cell 0;
+            while (@i < n) {
+                match vecGet(entries, @i) {
+                    Some((k, v)) -> mapInsert(hmrPending, k, v),
+                    None -> (),
+                };
+                i <- @i + 1
+            };
+            hmrPendingLoaded <- true;
+            true
+        },
+    }
+}
+
+/// Collect all registered live HMR entries into a `Map String String` (latest key wins).
+pub def hmrCollectMap(): Map String String = {
+    let out: Map String String = mapNew();
+    let n = vecLen(hmrEntries);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(hmrEntries, @i) {
+            Some(e) -> mapInsert(out, e.key, (e.save)()),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    out
+}
+
+/// Serialize all registered live HMR entries into a compact JSON snapshot string.
+pub def hmrSaveSnapshot(): String =
+    hmrEncodeJsonMap(mapEntries(hmrCollectMap()))
+
+/// Register a custom state saver under `key` and return its previously saved value (if any).
+pub def hmrRegister(key: String, save: () -> String): Option String = {
+    vecPush(hmrEntries, HmrEntry { key: key, save: save });
+    mapGet(hmrPending, key)
+}
+
+/// Create a HMR-persisted reactive `Signal a` with custom `encode`/`decode` codecs.
+/// Hydrates from the pending snapshot if `key` exists and `decode` succeeds; otherwise uses `init`.
+pub def hmrSignal(
+    key: String,
+    init: a,
+    encode: a -> String,
+    decode: String -> Option a
+): Signal a = {
+    let hydrated = match mapGet(hmrPending, key) {
+        Some(raw) -> match decode(raw) {
+            Some(v) -> v,
+            None -> init,
+        },
+        None -> init,
+    };
+    let sig = signal(hydrated);
+    vecPush(hmrEntries, HmrEntry {
+        key: key,
+        save: () -> encode(peek(sig)),
+    });
+    sig
+}
+
+/// Create a HMR-persisted `Signal Int`.
+pub def hmrInt(key: String, init: Int): Signal Int =
+    hmrSignal(
+        key,
+        init,
+        v -> intToStr(v),
+        s -> match parseInt(s) { Ok(v) -> Some(v), Err(_) -> None }
+    )
+
+/// Create a HMR-persisted `Signal Float`.
+pub def hmrFloat(key: String, init: Float): Signal Float =
+    hmrSignal(
+        key,
+        init,
+        v -> floatToStr(v),
+        s -> match parseFloat(s) { Ok(v) -> Some(v), Err(_) -> None }
+    )
+
+/// Create a HMR-persisted `Signal Bool`.
+pub def hmrBool(key: String, init: Bool): Signal Bool =
+    hmrSignal(
+        key,
+        init,
+        v -> if (v) "1" else "0",
+        s -> if (s == "1" || s == "true") Some(true)
+             else if (s == "0" || s == "false") Some(false)
+             else None
+    )
+
+/// Create a HMR-persisted `Signal String`.
+pub def hmrString(key: String, init: String): Signal String =
+    hmrSignal(key, init, s -> s, s -> Some(s))

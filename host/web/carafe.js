@@ -918,17 +918,58 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   const sseMap = new Map();
   const timerMap = new Map();
+  let instanceGen = 0;
+  let reloadSeq = 0;
 
-  const env = {
+  const baseHref = (typeof window !== "undefined" && window.location && window.location.href)
+    ? window.location.href
+    : "http://localhost/";
+  const resolveUrl = (u) => {
+    try { return new URL(u, baseHref).href; } catch (_) { return u; }
+  };
+  const deriveWasmUrl = (gUrl) => {
+    if (opts && opts.wasmUrl) return resolveUrl(opts.wasmUrl);
+    const abs = resolveUrl(gUrl);
+    const q = abs.indexOf("?");
+    const base = q === -1 ? abs : abs.slice(0, q);
+    if (base.endsWith(".mjs")) return base.slice(0, -4) + ".wasm";
+    if (base.endsWith(".js")) return base.slice(0, -3) + ".wasm";
+    return base + ".wasm";
+  };
+  const withCacheBust = (url, token) => {
+    try {
+      const u = new URL(url, baseHref);
+      u.searchParams.set("hmr", token);
+      return u.href;
+    } catch (_) {
+      return url + (url.includes("?") ? "&" : "?") + "hmr=" + encodeURIComponent(token);
+    }
+  };
+  const clearAsyncResources = () => {
+    for (const stream of sseMap.values()) {
+      try { stream.close(); } catch (_) {}
+    }
+    sseMap.clear();
+    for (const t of timerMap.values()) {
+      if (t.repeat) clearInterval(t.handle);
+      else clearTimeout(t.handle);
+    }
+    timerMap.clear();
+  };
+
+  const makeEnv = (gen) => ({
     carafe_host_measure_text: (text, fid, sizePx, weight) =>
       Math.fround(renderer.measureText(text, fid, sizePx, weight)),
     carafe_host_present: (ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor) => {
+      if (gen !== instanceGen) return;
       renderer.present(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, curW, curH, curDpr);
     },
     carafe_host_set_cursor: (cursor) => {
+      if (gen !== instanceGen) return;
       canvas.style.cursor = cursor || "default";
     },
     carafe_host_focus_ime: (_id, _text, x, y, w, h) => {
+      if (gen !== instanceGen) return;
       refreshMetrics();
       const clampedX = Math.max(0, Math.min(curW - 20, x));
       const clampedY = Math.max(0, Math.min(curH - 20, y));
@@ -941,10 +982,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       imeInput.focus({ preventScroll: true });
     },
     carafe_host_blur_ime: () => {
+      if (gen !== instanceGen) return;
       isTouchFocused = false;
       if (document.activeElement === imeInput) imeInput.blur();
     },
     carafe_host_http_send: (reqId, method, url, headersJson, body) => {
+      if (gen !== instanceGen) return;
       let headers = {};
       try { if (headersJson) headers = JSON.parse(headersJson); } catch (_) {}
       const init = { method: method || "GET", headers, cache: "no-store" };
@@ -952,23 +995,28 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       fetch(url, init)
         .then(async (res) => {
           const text = await res.text();
+          if (gen !== instanceGen || !api) return;
           api.carafe_on_http_response(reqId, res.status | 0, text);
           scheduleRedraw();
         })
         .catch((err) => {
+          if (gen !== instanceGen || !api) return;
           api.carafe_on_http_response(reqId, 0, String(err || "network error"));
           scheduleRedraw();
         });
     },
     carafe_host_sse_open: (subId, url) => {
+      if (gen !== instanceGen) return;
       const prev = sseMap.get(subId);
       if (prev) prev.close();
       const stream = openSseStream(url, {
         onEvent: (evType, payload) => {
+          if (gen !== instanceGen || !api) return;
           api.carafe_on_sse_event(subId, evType, payload);
           scheduleRedraw();
         },
         onError: (errMsg) => {
+          if (gen !== instanceGen || !api) return;
           sseMap.delete(subId);
           api.carafe_on_sse_error(subId, errMsg);
           scheduleRedraw();
@@ -977,17 +1025,29 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       sseMap.set(subId, stream);
     },
     carafe_host_sse_close: (subId) => {
+      if (gen !== instanceGen) return;
       const stream = sseMap.get(subId);
       if (stream) { stream.close(); sseMap.delete(subId); }
     },
     carafe_host_timer_start: (timerId, delayMs, repeat) => {
+      if (gen !== instanceGen) return;
       const ms = Math.max(1, delayMs | 0);
       const handle = repeat
-        ? setInterval(() => { api.carafe_on_timer(timerId); scheduleRedraw(); }, ms)
-        : setTimeout(() => { timerMap.delete(timerId); api.carafe_on_timer(timerId); scheduleRedraw(); }, ms);
+        ? setInterval(() => {
+            if (gen !== instanceGen || !api) return;
+            api.carafe_on_timer(timerId);
+            scheduleRedraw();
+          }, ms)
+        : setTimeout(() => {
+            timerMap.delete(timerId);
+            if (gen !== instanceGen || !api) return;
+            api.carafe_on_timer(timerId);
+            scheduleRedraw();
+          }, ms);
       timerMap.set(timerId, { handle, repeat: !!repeat });
     },
     carafe_host_timer_stop: (timerId) => {
+      if (gen !== instanceGen) return;
       const t = timerMap.get(timerId);
       if (t) {
         if (t.repeat) clearInterval(t.handle);
@@ -996,6 +1056,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
     },
     carafe_host_clipboard_write: (text) => {
+      if (gen !== instanceGen) return;
       const str = text || "";
       const fallbackCopy = () => {
         try {
@@ -1022,22 +1083,26 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
     },
     carafe_host_clipboard_read: () => {
+      if (gen !== instanceGen) return;
       if (navigator.clipboard && navigator.clipboard.readText) {
         navigator.clipboard.readText().then((txt) => {
+          if (gen !== instanceGen || !api) return;
           api.carafe_on_clipboard(txt || "");
           scheduleRedraw();
         }).catch(() => {});
       }
     },
     carafe_host_open_url: (url) => {
+      if (gen !== instanceGen) return;
       if (url) window.open(url, "_blank", "noopener,noreferrer");
     },
     carafe_host_request_redraw: () => {
+      if (gen !== instanceGen) return;
       scheduleRedraw();
     },
-  };
+  });
 
-  await glue.instantiate(null, { env });
+  await glue.instantiate(null, { env: makeEnv(instanceGen) });
   api = glue;
 
   api.carafe_init(curW, curH);
@@ -1551,5 +1616,282 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }
   window.addEventListener("blur", () => { api.carafe_blur(); scheduleRedraw(); });
 
-  return { api, redraw };
+  // ============================================================================
+  // Stateful Hot Module Replacement (Zero-Flash WasmGC Swap + Flat Error Overlay)
+  // ============================================================================
+  let hmrOverlayEl = null;
+  let hmrPillEl = null;
+  let hmrPillTimer = null;
+  let hmrStream = null;
+  let hmrReconnectTimer = null;
+  let hmrClosed = false;
+  let hmrInFlight = false;
+  let hmrPendingReload = null;
+  let hmrCount = 0;
+
+  const hideHmrOverlay = () => {
+    if (hmrOverlayEl && hmrOverlayEl.parentNode) {
+      hmrOverlayEl.parentNode.removeChild(hmrOverlayEl);
+    }
+    hmrOverlayEl = null;
+  };
+
+  const showHmrOverlay = (title, message) => {
+    hideHmrOverlay();
+    const wrap = document.createElement("div");
+    wrap.id = "carafe-hmr-overlay";
+    Object.assign(wrap.style, {
+      position: "fixed",
+      inset: "0",
+      zIndex: "2147483646",
+      background: "rgba(17, 18, 20, 0.84)",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: "24px",
+      boxSizing: "border-box",
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    });
+
+    const box = document.createElement("div");
+    Object.assign(box.style, {
+      width: "min(780px, 100%)",
+      maxHeight: "82vh",
+      display: "flex",
+      flexDirection: "column",
+      background: "#18191C",
+      color: "#F4F4F5",
+      border: "1px solid #DC2626",
+      borderRadius: "4px",
+      overflow: "hidden",
+    });
+
+    const hdr = document.createElement("div");
+    Object.assign(hdr.style, {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      padding: "10px 14px",
+      background: "#221518",
+      borderBottom: "1px solid #DC2626",
+      fontSize: "13px",
+      fontWeight: "600",
+      color: "#FCA5A5",
+    });
+    const hdrTitle = document.createElement("span");
+    hdrTitle.textContent = title || "Carafe HMR Build Error";
+    const dismissBtn = document.createElement("button");
+    dismissBtn.textContent = "Dismiss (Esc)";
+    Object.assign(dismissBtn.style, {
+      background: "#18191C",
+      color: "#F4F4F5",
+      border: "1px solid #4E5360",
+      borderRadius: "3px",
+      padding: "4px 10px",
+      fontSize: "12px",
+      cursor: "pointer",
+      fontFamily: "inherit",
+    });
+    dismissBtn.addEventListener("click", hideHmrOverlay);
+    hdr.appendChild(hdrTitle);
+    hdr.appendChild(dismissBtn);
+
+    const pre = document.createElement("pre");
+    pre.textContent = String(message || "Unknown build failure");
+    Object.assign(pre.style, {
+      margin: "0",
+      padding: "14px",
+      overflow: "auto",
+      fontSize: "12.5px",
+      lineHeight: "1.55",
+      whiteSpace: "pre-wrap",
+      wordBreak: "break-word",
+      color: "#F4F4F5",
+      background: "#18191C",
+      userSelect: "text",
+      webkitUserSelect: "text",
+    });
+
+    box.appendChild(hdr);
+    box.appendChild(pre);
+    wrap.appendChild(box);
+    document.body.appendChild(wrap);
+    hmrOverlayEl = wrap;
+  };
+
+  const showHmrPill = (text, tone) => {
+    if (hmrPillTimer) { clearTimeout(hmrPillTimer); hmrPillTimer = null; }
+    if (!hmrPillEl) {
+      const el = document.createElement("div");
+      el.id = "carafe-hmr-pill";
+      Object.assign(el.style, {
+        position: "fixed",
+        right: "14px",
+        bottom: "14px",
+        zIndex: "2147483645",
+        padding: "5px 10px",
+        borderRadius: "3px",
+        fontSize: "12px",
+        fontWeight: "600",
+        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+        pointerEvents: "none",
+      });
+      document.body.appendChild(el);
+      hmrPillEl = el;
+    }
+    const isBuilding = tone === "building";
+    const isErr = tone === "error";
+    hmrPillEl.textContent = text;
+    hmrPillEl.style.background = isErr ? "#221518" : (isBuilding ? "#18191C" : "#0F291A");
+    hmrPillEl.style.color = isErr ? "#FCA5A5" : (isBuilding ? "#E4E4E7" : "#86EFAC");
+    hmrPillEl.style.border = `1px solid ${isErr ? "#DC2626" : (isBuilding ? "#4E5360" : "#15803D")}`;
+    hmrPillEl.style.display = "block";
+    if (!isBuilding) {
+      hmrPillTimer = setTimeout(() => {
+        if (hmrPillEl) hmrPillEl.style.display = "none";
+      }, 1800);
+    }
+  };
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && hmrOverlayEl) {
+      hideHmrOverlay();
+    }
+  });
+
+  const saveState = () => {
+    if (!api || typeof api.carafe_hmr_save !== "function") return "";
+    try { return String(api.carafe_hmr_save() || ""); } catch (_) { return ""; }
+  };
+
+  const hotReload = async (nextGlueUrl) => {
+    if (hmrInFlight) {
+      hmrPendingReload = nextGlueUrl || glueUrl;
+      return false;
+    }
+    hmrInFlight = true;
+    const t0 = performance.now();
+    try {
+      const targetGlue = nextGlueUrl || glueUrl;
+      const bust = `${Date.now()}-${++reloadSeq}`;
+      const glueBustUrl = withCacheBust(resolveUrl(targetGlue), bust);
+      const wasmBustUrl = withCacheBust(deriveWasmUrl(targetGlue), bust);
+
+      // Step 1: Fetch & compile fresh WasmGC module while old app stays live & interactive
+      const [wasmRes, freshGlue] = await Promise.all([
+        fetch(wasmBustUrl, { cache: "no-store" }),
+        import(glueBustUrl),
+      ]);
+      if (!wasmRes.ok) {
+        throw new Error(`Failed to fetch updated Wasm module (${wasmRes.status}): ${wasmBustUrl}`);
+      }
+      const wasmBytes = await wasmRes.arrayBuffer();
+      const compiledMod = await WebAssembly.compile(wasmBytes);
+
+      // Step 2: Atomic swap (< 3ms) on the SAME live WebGL2 context + 4K Glyph Atlas + Image cache
+      flushCompScroll(false);
+      const snapshot = saveState();
+      const prevApi = api;
+      instanceGen += 1;
+      const nextGen = instanceGen;
+      clearAsyncResources();
+      if (prevApi && typeof prevApi.carafe_hmr_dispose === "function") {
+        try { prevApi.carafe_hmr_dispose(); } catch (_) {}
+      }
+
+      await freshGlue.instantiate(compiledMod, { env: makeEnv(nextGen) });
+      api = freshGlue;
+      if (snapshot && typeof api.carafe_hmr_restore === "function") {
+        try { api.carafe_hmr_restore(snapshot); } catch (_) {}
+      }
+      refreshMetrics();
+      api.carafe_init(curW, curH);
+      redraw();
+
+      hideHmrOverlay();
+      hmrCount += 1;
+      const elapsed = Math.max(1, Math.round(performance.now() - t0));
+      showHmrPill(`HMR #${hmrCount} · ${elapsed}ms`, "ok");
+      return true;
+    } catch (err) {
+      showHmrOverlay("Carafe HMR Swap Error", String(err && err.stack ? err.stack : err));
+      showHmrPill("HMR swap failed", "error");
+      return false;
+    } finally {
+      hmrInFlight = false;
+      if (hmrPendingReload !== null) {
+        const queued = hmrPendingReload;
+        hmrPendingReload = null;
+        hotReload(queued);
+      }
+    }
+  };
+
+  // Resolve HMR endpoint: explicit opts.hmr OR <meta name="carafe-hmr" content="/__hmr">
+  let hmrEndpoint = null;
+  if (opts && opts.hmr === false) {
+    hmrEndpoint = null;
+  } else if (opts && typeof opts.hmr === "string" && opts.hmr.length > 0) {
+    hmrEndpoint = opts.hmr;
+  } else if (opts && opts.hmr === true) {
+    hmrEndpoint = "/__hmr";
+  } else if (typeof document !== "undefined" && document.querySelector) {
+    const meta = document.querySelector('meta[name="carafe-hmr"]');
+    if (meta && meta.getAttribute("content")) {
+      hmrEndpoint = meta.getAttribute("content");
+    }
+  }
+
+  const connectHmr = () => {
+    if (!hmrEndpoint || hmrClosed) return;
+    if (hmrStream) { try { hmrStream.close(); } catch (_) {} }
+    hmrStream = openSseStream(hmrEndpoint, {
+      onEvent: (evType, payload) => {
+        let info = {};
+        try { if (payload) info = JSON.parse(payload); } catch (_) {}
+        if (evType === "connected") {
+          if (info.status === "error" && info.error) {
+            showHmrOverlay("Sidra Compile Error", info.error);
+          } else {
+            hideHmrOverlay();
+          }
+        } else if (evType === "building") {
+          showHmrPill("HMR · rebuilding…", "building");
+        } else if (evType === "reload") {
+          hotReload(info.glueUrl || glueUrl);
+        } else if (evType === "full-reload") {
+          window.location.reload();
+        } else if (evType === "error") {
+          showHmrOverlay(
+            info.durationMs ? `Sidra Compile Error (${info.durationMs}ms)` : "Sidra Compile Error",
+            info.message || info.error || payload
+          );
+          showHmrPill("HMR · build error", "error");
+        }
+      },
+      onError: () => {
+        if (hmrClosed) return;
+        if (hmrReconnectTimer) clearTimeout(hmrReconnectTimer);
+        hmrReconnectTimer = setTimeout(connectHmr, 1200);
+      },
+    });
+  };
+
+  if (hmrEndpoint) {
+    connectHmr();
+  }
+
+  return {
+    get api() { return api; },
+    redraw,
+    saveState,
+    hotReload,
+    get hmrCount() { return hmrCount; },
+    disconnectHmr() {
+      hmrClosed = true;
+      if (hmrReconnectTimer) { clearTimeout(hmrReconnectTimer); hmrReconnectTimer = null; }
+      if (hmrStream) { try { hmrStream.close(); } catch (_) {} hmrStream = null; }
+      hideHmrOverlay();
+    },
+  };
 }

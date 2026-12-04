@@ -15,6 +15,9 @@ Pure-Sidra, fine-grained **Signals + Retained-Mode Node Tree** cross-platform GP
   - Multi-line `textArea` (`\n`, `ArrowUp`/`ArrowDown`, `submitOnEnter` / `Shift+Enter`, `Cmd+Z` Undo/Redo, mouse drag selection, `Cmd+C/X/V` clipboard, CJK IME), read-only `selectableText`, inline `richParagraph` (bold, inline `code`, clickable links), `codeBlock` (horizontal scroll + Copy), `disclosure`, draggable `splitPane`, floating `modal`/`popover` overlay root, `ScrollController` (`stickToBottom`, scrollbar thumb drag, touch pan scroll), and O(visible) `virtualList`.
 - **Platform Async & System Bridge (`carafe.async`)**:
   - Async HTTP (`httpRequest`/`httpGet`/`httpPostJson`), SSE event streaming (`sseSubscribe`), timers (`setTimeout`/`setInterval`), clipboard (`copyText`/`pasteText`), `openUrl`, and background redraw wake-up—100% deterministically mockable in `carafe.tester`.
+- **Stateful Hot Module Replacement (`carafe.hmr` + `host/web/carafe.js`)**:
+  - Zero-dependency persisted signals (`hmrInt`, `hmrFloat`, `hmrBool`, `hmrString`, `hmrChoice`, `hmrSignal`) plus automatic preservation of Light/Dark theme, `scrollBox` offsets, and tagged input focus/caret across hot reloads (`carafe_hmr_save` / `carafe_hmr_restore` / `carafe_hmr_dispose`).
+  - Web host performs atomic zero-flash WasmGC hot-swaps on the same live WebGL2 context + 4K Glyph Atlas + image texture cache, with automatic `/__hmr` SSE client (auto-activated via `<meta name="carafe-hmr">`, zero overhead in production) and a flat compile-error overlay. Pair with `web.sdr`'s `web.hmr` for a 100% pure-Sidra, zero-Node/Vite HMR dev server.
 - **3 Cross-Platform GPU Hosts**:
   - **macOS (`host/apple/carafe_macos.m` + `carafe_apple_core.h`)**: Metal + CoreText + AppKit + `NSTextInputClient` + `NSURLSession` + Retina `--shot`.
   - **iOS (`host/apple/carafe_ios.m` + `carafe_apple_core.h`)**: Metal + CoreText + UIKit + `UIKeyInput` + touch scrolling + `NSURLSession`.
