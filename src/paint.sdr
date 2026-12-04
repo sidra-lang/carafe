@@ -8,19 +8,22 @@
 //                   bTop, bRight, bBottom, bLeft,  radius, flags,
 //                   clipX, clipY, clipW, clipH]
 //   2 = OP_TEXT  : 12 Float32s in `f32s`, 3 Int32s in `i32s`
-//                  f32s: [x, y, maxW, sizePx,  r, g, b, a,  clipX, clipY, clipW, clipH]
+//                  f32s: [x, y, textScale, sizePx,  r, g, b, a,  clipX, clipY, clipW, clipH]
 //                  i32s: [strIdx, fontFamilyId, weight]
 //   3 = OP_LINE  : 13 Float32s in `f32s`
 //                  [x1, y1, x2, y2, thickness,  r, g, b, a,  clipX, clipY, clipW, clipH]
-//   4 = OP_IMAGE : 9 Float32s in `f32s`, 2 Int32s in `i32s`
-//                  f32s: [x, y, w, h, radius,  clipX, clipY, clipW, clipH]
+//   4 = OP_IMAGE : 10 Float32s in `f32s`, 2 Int32s in `i32s`
+//                  f32s: [x, y, w, h, radius, alpha,  clipX, clipY, clipW, clipH]
 //                  i32s: [urlStrIdx, fitMode]  (0 = Contain, 1 = Cover, 2 = Fill)
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGet, vecGetOr, vecPop}
 use std.map.{Interner, internerNew, intern, internerResolve, internerCount}
-use carafe.geom.{Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero}
-use carafe.color.{Color, colorA, colorR32, colorG32, colorB32, colorA32}
+use carafe.geom.{
+    Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero, edgesTRBL,
+    maxFloat, clampFloat
+}
+use carafe.color.{Color, colorA, colorR32, colorG32, colorB32, colorA32, scaleAlpha, transparent}
 use carafe.text.{FontSpec, fontFamilyId}
 
 pub def opQuad(): Int32 = 1i32
@@ -42,6 +45,17 @@ pub verified def imageFitCode(f: ImageFit): Int = match f {
     FitFill -> 2,
 }
 
+/// Accumulated 2D paint-only compositing transform (`x' = x * scale + tx`, `y' = y * scale + ty`).
+pub data PaintTransform : Eq {
+    tx: Float,
+    ty: Float,
+    scale: Float,
+}
+
+/// Identity paint transform (`tx = 0`, `ty = 0`, `scale = 1`).
+pub verified def paintTransformIdentity(): PaintTransform =
+    PaintTransform { tx: 0.0, ty: 0.0, scale: 1.0 }
+
 /// Recorded GPU frame command buffers ready for 1-shot host submission or `Tester` inspection.
 pub data FrameBuffers {
     ops: MutArray Int32,
@@ -59,13 +73,15 @@ pub data FrameBuffers {
     imageCount: Int,
 }
 
-/// Mutable painter recording a single frame's clipped draw commands.
+/// Mutable painter recording a single frame's clipped, transformed, opacity-modulated draw commands.
 pub opaque data Painter {
     ops: Vec Int32,
     f32s: Vec Float32,
     i32s: Vec Int32,
     strings: Interner,
     clipStack: Vec Rect,
+    opacityStack: Vec Float,
+    xformStack: Vec PaintTransform,
     cullMarginY: Cell Float,
     viewport: Rect,
     bgColor: Color,
@@ -80,12 +96,18 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
     let vp = rect(0.0, 0.0, w, h);
     let clips = vecWithCap(16);
     vecPush(clips, vp);
+    let opsStack = vecWithCap(16);
+    vecPush(opsStack, 1.0);
+    let xforms = vecWithCap(16);
+    vecPush(xforms, paintTransformIdentity());
     Painter {
         ops: vecWithCap(64),
         f32s: vecWithCap(512),
         i32s: vecWithCap(64),
         strings: internerNew(),
         clipStack: clips,
+        opacityStack: opsStack,
+        xformStack: xforms,
         cullMarginY: cell 0.0,
         viewport: vp,
         bgColor: bg,
@@ -104,7 +126,72 @@ pub def setCullMarginY(p: Painter, m: Float): Void = {
     p.cullMarginY <- if (m > 0.0) m else 0.0
 }
 
-/// Current active clip rectangle.
+/// Current accumulated opacity in `[0.0, 1.0]`.
+pub def currentOpacity(p: Painter): Float = {
+    let n = vecLen(p.opacityStack);
+    if (n <= 0) 1.0
+    else match vecGet(p.opacityStack, n - 1) {
+        Some(a) -> a,
+        None -> 1.0,
+    }
+}
+
+/// Push a multiplicative opacity factor onto the stack.
+pub def pushOpacity(p: Painter, alpha: Float): Void = {
+    let next = currentOpacity(p) * clampFloat(0.0, 1.0, alpha);
+    vecPush(p.opacityStack, next)
+}
+
+/// Pop the top opacity factor (never pops root `1.0`).
+pub def popOpacity(p: Painter): Void = {
+    if (vecLen(p.opacityStack) > 1) {
+        let _ = vecPop(p.opacityStack);
+        ()
+    }
+}
+
+/// Current accumulated 2D paint transform.
+pub def currentTransform(p: Painter): PaintTransform = {
+    let n = vecLen(p.xformStack);
+    if (n <= 0) paintTransformIdentity()
+    else match vecGet(p.xformStack, n - 1) {
+        Some(xf) -> xf,
+        None -> paintTransformIdentity(),
+    }
+}
+
+/// Push a local paint-only offset `(ox, oy)` and uniform `sc` anchored around `(anchorX, anchorY)`.
+pub def pushTransform(p: Painter, ox: Float, oy: Float, sc: Float, anchorX: Float, anchorY: Float): Void = {
+    let pt = currentTransform(p);
+    let ls = maxFloat(0.001, sc);
+    let next = PaintTransform {
+        tx: pt.tx + pt.scale * (anchorX * (1.0 - ls) + ox),
+        ty: pt.ty + pt.scale * (anchorY * (1.0 - ls) + oy),
+        scale: pt.scale * ls,
+    };
+    vecPush(p.xformStack, next)
+}
+
+/// Pop the top paint transform (never pops root identity).
+pub def popTransform(p: Painter): Void = {
+    if (vecLen(p.xformStack) > 1) {
+        let _ = vecPop(p.xformStack);
+        ()
+    }
+}
+
+/// Map a local-space rectangle into screen space using `p`'s current paint transform.
+pub def transformRect(p: Painter, r: Rect): Rect = {
+    let t = currentTransform(p);
+    if (t.scale == 1.0 && t.tx == 0.0 && t.ty == 0.0) r
+    else rect(r.x * t.scale + t.tx, r.y * t.scale + t.ty, r.w * t.scale, r.h * t.scale)
+}
+
+def transformEdges(t: PaintTransform, e: Edges): Edges =
+    if (t.scale == 1.0) e
+    else edgesTRBL(e.top * t.scale, e.right * t.scale, e.bottom * t.scale, e.left * t.scale)
+
+/// Current active screen-space clip rectangle.
 pub def currentClip(p: Painter): Rect = {
     let n = vecLen(p.clipStack);
     if (n <= 0) p.viewport
@@ -114,9 +201,10 @@ pub def currentClip(p: Painter): Rect = {
     }
 }
 
-/// Push a clip rectangle intersected with the current clip.
+/// Push a local-space clip rectangle (transformed to screen space and intersected with current clip).
 pub def pushClip(p: Painter, r: Rect): Void = {
-    let next = rectIntersect(currentClip(p), r);
+    let sr = transformRect(p, r);
+    let next = rectIntersect(currentClip(p), sr);
     vecPush(p.clipStack, next)
 }
 
@@ -124,9 +212,10 @@ pub def pushClip(p: Painter, r: Rect): Void = {
 /// Used for non-scrollable `.clip()` cards inside an overscanned vertical scroll container so
 /// off-screen overscanned cards keep non-empty clips and never pop in late during GPU/native scroll.
 pub def pushHorizontalClip(p: Painter, r: Rect): Void = {
+    let sr = transformRect(p, r);
     let cur = currentClip(p);
-    let x0 = if (r.x > cur.x) r.x else cur.x;
-    let x1 = if (r.x + r.w < cur.x + cur.w) r.x + r.w else cur.x + cur.w;
+    let x0 = if (sr.x > cur.x) sr.x else cur.x;
+    let x1 = if (sr.x + sr.w < cur.x + cur.w) sr.x + sr.w else cur.x + cur.w;
     let next = if (x1 <= x0 || cur.h <= 0.0) rect(x0, cur.y, 0.0, 0.0)
                else rect(x0, cur.y, x1 - x0, cur.h);
     vecPush(p.clipStack, next)
@@ -158,38 +247,46 @@ pub def drawQuad(
     borders: Edges,
     radius: Float
 ): Void = {
-    let hasFill = colorA(fill) > 0;
-    let hasBorder = colorA(borderColor) > 0
-        && (borders.top > 0.0 || borders.right > 0.0 || borders.bottom > 0.0 || borders.left > 0.0);
-    if (hasFill || hasBorder) {
-        let clip = currentClip(p);
-        if (!rectIsEmpty(clip)) {
-            let margin = @p.cullMarginY;
-            let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
-            let vis = rectIntersect(bounds, cullClip);
-            if (!rectIsEmpty(vis)) {
-                vecPush(p.ops, opQuad());
-                let f = p.f32s;
-                pushF(f, bounds.x);
-                pushF(f, bounds.y);
-                pushF(f, bounds.w);
-                pushF(f, bounds.h);
-                vecPush(f, colorR32(fill));
-                vecPush(f, colorG32(fill));
-                vecPush(f, colorB32(fill));
-                vecPush(f, colorA32(fill));
-                vecPush(f, colorR32(borderColor));
-                vecPush(f, colorG32(borderColor));
-                vecPush(f, colorB32(borderColor));
-                vecPush(f, colorA32(borderColor));
-                pushF(f, borders.top);
-                pushF(f, borders.right);
-                pushF(f, borders.bottom);
-                pushF(f, borders.left);
-                pushF(f, radius);
-                vecPush(f, 0.0f32);
-                pushClipFloats(f, clip);
-                p.quadCount <- @p.quadCount + 1
+    let op = currentOpacity(p);
+    if (op > 0.001) {
+        let effFill = scaleAlpha(fill, op);
+        let effBorder = scaleAlpha(borderColor, op);
+        let hasFill = colorA(effFill) > 0;
+        let hasBorder = colorA(effBorder) > 0
+            && (borders.top > 0.0 || borders.right > 0.0 || borders.bottom > 0.0 || borders.left > 0.0);
+        if (hasFill || hasBorder) {
+            let clip = currentClip(p);
+            if (!rectIsEmpty(clip)) {
+                let xf = currentTransform(p);
+                let sb = transformRect(p, bounds);
+                let margin = @p.cullMarginY;
+                let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
+                let vis = rectIntersect(sb, cullClip);
+                if (!rectIsEmpty(vis)) {
+                    let sBorders = transformEdges(xf, borders);
+                    vecPush(p.ops, opQuad());
+                    let f = p.f32s;
+                    pushF(f, sb.x);
+                    pushF(f, sb.y);
+                    pushF(f, sb.w);
+                    pushF(f, sb.h);
+                    vecPush(f, colorR32(effFill));
+                    vecPush(f, colorG32(effFill));
+                    vecPush(f, colorB32(effFill));
+                    vecPush(f, colorA32(effFill));
+                    vecPush(f, colorR32(effBorder));
+                    vecPush(f, colorG32(effBorder));
+                    vecPush(f, colorB32(effBorder));
+                    vecPush(f, colorA32(effBorder));
+                    pushF(f, sBorders.top);
+                    pushF(f, sBorders.right);
+                    pushF(f, sBorders.bottom);
+                    pushF(f, sBorders.left);
+                    pushF(f, radius * xf.scale);
+                    vecPush(f, 0.0f32);
+                    pushClipFloats(f, clip);
+                    p.quadCount <- @p.quadCount + 1
+                }
             }
         }
     }
@@ -197,36 +294,43 @@ pub def drawQuad(
 
 /// Emit a simple flat solid filled rectangle.
 pub def drawFillRect(p: Painter, bounds: Rect, fill: Color): Void =
-    drawQuad(p, bounds, fill, 0, edgesZero(), 0.0)
+    drawQuad(p, bounds, fill, transparent(), edgesZero(), 0.0)
 
 /// Emit a positioned, clipped text run (host shapes & batches glyphs in GPU atlas).
 pub def drawTextRun(
     p: Painter,
     x: Float,
     y: Float,
-    maxW: Float,
+    _maxW: Float,
     font: FontSpec,
     color: Color,
     text: String
 ): Void = {
-    let clip = currentClip(p);
-    if (!rectIsEmpty(clip) && strLen(text) > 0 && colorA(color) > 0) {
-        let sid = intern(p.strings, text);
-        vecPush(p.ops, opText());
-        let f = p.f32s;
-        pushF(f, x);
-        pushF(f, y);
-        pushF(f, maxW);
-        pushF(f, font.size);
-        vecPush(f, colorR32(color));
-        vecPush(f, colorG32(color));
-        vecPush(f, colorB32(color));
-        vecPush(f, colorA32(color));
-        pushClipFloats(f, clip);
-        vecPush(p.i32s, intToI32(sid));
-        vecPush(p.i32s, intToI32(fontFamilyId(font.family)));
-        vecPush(p.i32s, intToI32(font.weight));
-        p.textCount <- @p.textCount + 1
+    let op = currentOpacity(p);
+    if (op > 0.001) {
+        let effColor = scaleAlpha(color, op);
+        let clip = currentClip(p);
+        if (!rectIsEmpty(clip) && strLen(text) > 0 && colorA(effColor) > 0) {
+            let xf = currentTransform(p);
+            let sx = x * xf.scale + xf.tx;
+            let sy = y * xf.scale + xf.ty;
+            let sid = intern(p.strings, text);
+            vecPush(p.ops, opText());
+            let f = p.f32s;
+            pushF(f, sx);
+            pushF(f, sy);
+            pushF(f, xf.scale);
+            pushF(f, font.size);
+            vecPush(f, colorR32(effColor));
+            vecPush(f, colorG32(effColor));
+            vecPush(f, colorB32(effColor));
+            vecPush(f, colorA32(effColor));
+            pushClipFloats(f, clip);
+            vecPush(p.i32s, intToI32(sid));
+            vecPush(p.i32s, intToI32(fontFamilyId(font.family)));
+            vecPush(p.i32s, intToI32(font.weight));
+            p.textCount <- @p.textCount + 1
+        }
     }
 }
 
@@ -240,21 +344,26 @@ pub def drawLine(
     thickness: Float,
     color: Color
 ): Void = {
-    let clip = currentClip(p);
-    if (!rectIsEmpty(clip) && thickness > 0.0 && colorA(color) > 0) {
-        vecPush(p.ops, opLine());
-        let f = p.f32s;
-        pushF(f, x1);
-        pushF(f, y1);
-        pushF(f, x2);
-        pushF(f, y2);
-        pushF(f, thickness);
-        vecPush(f, colorR32(color));
-        vecPush(f, colorG32(color));
-        vecPush(f, colorB32(color));
-        vecPush(f, colorA32(color));
-        pushClipFloats(f, clip);
-        p.lineCount <- @p.lineCount + 1
+    let op = currentOpacity(p);
+    if (op > 0.001) {
+        let effColor = scaleAlpha(color, op);
+        let clip = currentClip(p);
+        if (!rectIsEmpty(clip) && thickness > 0.0 && colorA(effColor) > 0) {
+            let xf = currentTransform(p);
+            vecPush(p.ops, opLine());
+            let f = p.f32s;
+            pushF(f, x1 * xf.scale + xf.tx);
+            pushF(f, y1 * xf.scale + xf.ty);
+            pushF(f, x2 * xf.scale + xf.tx);
+            pushF(f, y2 * xf.scale + xf.ty);
+            pushF(f, thickness * xf.scale);
+            vecPush(f, colorR32(effColor));
+            vecPush(f, colorG32(effColor));
+            vecPush(f, colorB32(effColor));
+            vecPush(f, colorA32(effColor));
+            pushClipFloats(f, clip);
+            p.lineCount <- @p.lineCount + 1
+        }
     }
 }
 
@@ -266,23 +375,29 @@ pub def drawImage(
     radius: Float,
     fitMode: Int
 ): Void = {
-    let clip = currentClip(p);
-    let margin = @p.cullMarginY;
-    let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
-    let vis = rectIntersect(bounds, cullClip);
-    if (!rectIsEmpty(clip) && !rectIsEmpty(vis) && strLen(url) > 0) {
-        let sid = intern(p.strings, url);
-        vecPush(p.ops, opImage());
-        let f = p.f32s;
-        pushF(f, bounds.x);
-        pushF(f, bounds.y);
-        pushF(f, bounds.w);
-        pushF(f, bounds.h);
-        pushF(f, radius);
-        pushClipFloats(f, clip);
-        vecPush(p.i32s, intToI32(sid));
-        vecPush(p.i32s, intToI32(fitMode));
-        p.imageCount <- @p.imageCount + 1
+    let op = currentOpacity(p);
+    if (op > 0.001) {
+        let clip = currentClip(p);
+        let xf = currentTransform(p);
+        let sb = transformRect(p, bounds);
+        let margin = @p.cullMarginY;
+        let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
+        let vis = rectIntersect(sb, cullClip);
+        if (!rectIsEmpty(clip) && !rectIsEmpty(vis) && strLen(url) > 0) {
+            let sid = intern(p.strings, url);
+            vecPush(p.ops, opImage());
+            let f = p.f32s;
+            pushF(f, sb.x);
+            pushF(f, sb.y);
+            pushF(f, sb.w);
+            pushF(f, sb.h);
+            pushF(f, radius * xf.scale);
+            pushF(f, op);
+            pushClipFloats(f, clip);
+            vecPush(p.i32s, intToI32(sid));
+            vecPush(p.i32s, intToI32(fitMode));
+            p.imageCount <- @p.imageCount + 1
+        }
     }
 }
 

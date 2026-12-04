@@ -1,0 +1,848 @@
+// Carafe Layer 1 (`carafe.anim`):
+// Pure-Sidra, 0%-idle reactive & physics animation engine.
+//
+// Design:
+//   - Closed ADTs (`Ease`, `Motion`, `LoopMode`) describe motion as immutable values.
+//   - Unboxed 4-channel `Anim4` + open `concept Animatable a` drive zero-allocation
+//     Tween & Spring interpolation across `Float`, `Int`, `Vec2`, `Color`, `Rect`, `Edges`.
+//   - `pub opaque data Anim a` implements `Live (Anim a) a`, plugging directly into
+//     every existing Carafe `|>` pipe modifier (`bg`, `ink`, `opacity`, `offsetX`, `scale`, ...).
+//   - Central `AnimClock` ticks inside `batch(...)`, respects `Owner` disposal via `onCleanup`,
+//     honors system `reducedMotion`, and detaches immediately when all animations settle (0% idle).
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use carafe.geom.{
+    Vec2, Rect, Edges, vec2, rect, edgesTRBL,
+    minFloat, maxFloat, clampFloat, absFloat, roundInt
+}
+use carafe.color.{Color, rgba, colorR, colorG, colorB, colorA}
+use carafe.signal.{
+    Signal, signal, get, peek, set, batch, untracked, notifyDirty, onCleanup,
+    Live, liveRead, bindLive
+}
+
+// ============================================================================
+// Closed Motion & Easing Value Types
+// ============================================================================
+
+/// Easing curve for `Tween` and `animLoop` animations.
+pub data Ease : Eq {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    CubicOut,
+    CubicInOut,
+    BackOut,
+    CubicBezier(Float, Float, Float, Float),
+}
+
+/// Immutable description of how a value transitions from its current state to a target.
+pub data Motion : Eq {
+    Instant,
+    Tween { durationMs: Float, ease: Ease, delayMs: Float },
+    Spring { stiffness: Float, damping: Float, mass: Float, precision: Float, delayMs: Float },
+}
+
+/// Playback mode for `animLoop`.
+pub data LoopMode : Eq {
+    LoopRepeat,
+    LoopPingPong,
+}
+
+/// Unboxed 4-channel floating-point animation state (32B, zero GC allocation per frame).
+pub data Anim4 : Eq {
+    c0: Float,
+    c1: Float,
+    c2: Float,
+    c3: Float,
+}
+
+// ============================================================================
+// Motion Smart Constructors & Presets
+// ============================================================================
+
+/// Timed tween with explicit duration (ms) and easing curve.
+pub verified def tween(durationMs: Float, ease: Ease): Motion =
+    Tween { durationMs: maxFloat(0.0, durationMs), ease: ease, delayMs: 0.0 }
+
+/// Everyday crisp ease-out tween (`CubicOut`).
+pub verified def easeOut(durationMs: Float): Motion = tween(durationMs, CubicOut)
+
+/// Symmetric ease-in-out tween (`CubicInOut`).
+pub verified def easeInOut(durationMs: Float): Motion = tween(durationMs, CubicInOut)
+
+/// Linear timed tween.
+pub verified def linear(durationMs: Float): Motion = tween(durationMs, Linear)
+
+/// Add a start delay (ms) to any `Motion`.
+pub verified def delay(ms: Float, m: Motion): Motion = {
+    let d = maxFloat(0.0, ms);
+    match m {
+        Instant -> Instant,
+        Tween { durationMs, ease, delayMs } ->
+            Tween { durationMs: durationMs, ease: ease, delayMs: delayMs + d },
+        Spring { stiffness, damping, mass, precision, delayMs } ->
+            Spring { stiffness: stiffness, damping: damping, mass: mass, precision: precision, delayMs: delayMs + d },
+    }
+}
+
+/// Damped spring with custom `stiffness` and `damping` (`mass = 1.0`).
+pub verified def spring(stiffness: Float, damping: Float): Motion =
+    Spring {
+        stiffness: maxFloat(1.0, stiffness),
+        damping: maxFloat(1.0, damping),
+        mass: 1.0,
+        precision: 0.001,
+        delayMs: 0.0,
+    }
+
+/// Crisp, responsive spring for toggles, drawers, tabs, and micro-interactions (~180ms feel).
+pub verified def springSnappy(): Motion = spring(420.0, 32.0)
+
+/// Smooth, restrained spring for modals, popovers, and disclosures (~260ms feel).
+pub verified def springGentle(): Motion = spring(260.0, 28.0)
+
+/// Playful underdamped spring with noticeable bounce.
+pub verified def springBouncy(): Motion = spring(360.0, 19.0)
+
+// ============================================================================
+// Pure Easing & 4-Channel Vector Math (SMT-Verified)
+// ============================================================================
+
+/// Zero 4-channel vector.
+pub verified def anim4Zero(): Anim4 = Anim4 { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+
+/// Linearly interpolate between two `Anim4` values by `t` (unclamped to support BackOut / spring overshoot).
+pub verified def anim4Lerp(a: Anim4, b: Anim4, t: Float): Anim4 = Anim4 {
+    c0: a.c0 + (b.c0 - a.c0) * t,
+    c1: a.c1 + (b.c1 - a.c1) * t,
+    c2: a.c2 + (b.c2 - a.c2) * t,
+    c3: a.c3 + (b.c3 - a.c3) * t,
+}
+
+/// Chebyshev (L-infinity) distance between two `Anim4` values.
+pub verified def anim4MaxDiff(a: Anim4, b: Anim4): Float = {
+    let d0 = absFloat(a.c0 - b.c0);
+    let d1 = absFloat(a.c1 - b.c1);
+    let d2 = absFloat(a.c2 - b.c2);
+    let d3 = absFloat(a.c3 - b.c3);
+    maxFloat(maxFloat(d0, d1), maxFloat(d2, d3))
+}
+
+/// Chebyshev (L-infinity) norm of an `Anim4` vector.
+pub verified def anim4MaxAbs(v: Anim4): Float =
+    maxFloat(maxFloat(absFloat(v.c0), absFloat(v.c1)), maxFloat(absFloat(v.c2), absFloat(v.c3)))
+
+def cubicEval(a: Float, b: Float, c: Float, u: Float): Float = ((a * u + b) * u + c) * u
+
+def cubicDeriv(a: Float, b: Float, c: Float, u: Float): Float = (3.0 * a * u + 2.0 * b) * u + c
+
+/// Evaluate cubic-bezier(x1, y1, x2, y2) at normalized progress `t` in `[0.0, 1.0]`.
+def evalCubicBezier(x1Raw: Float, y1: Float, x2Raw: Float, y2: Float, t: Float): Float = {
+    let u0 = clampFloat(0.0, 1.0, t);
+    if (u0 <= 0.0) 0.0
+    else if (u0 >= 1.0) 1.0
+    else {
+        let x1 = clampFloat(0.0, 1.0, x1Raw);
+        let x2 = clampFloat(0.0, 1.0, x2Raw);
+        let cx = 3.0 * x1;
+        let bx = 3.0 * (x2 - x1) - cx;
+        let ax = 1.0 - cx - bx;
+        let cy = 3.0 * y1;
+        let by = 3.0 * (y2 - y1) - cy;
+        let ay = 1.0 - cy - by;
+
+        let lo = cell 0.0;
+        let hi = cell 1.0;
+        let guess = cell u0;
+        let iter = cell 0;
+        while (@iter < 10) {
+            let g = @guess;
+            let err = cubicEval(ax, bx, cx, g) - u0;
+            if (absFloat(err) < 0.00001) {
+                iter <- 10
+            } else {
+                if (err < 0.0) { lo <- g } else { hi <- g };
+                let d = cubicDeriv(ax, bx, cx, g);
+                let next = if (absFloat(d) > 0.0001) g - err / d else (@lo + @hi) * 0.5;
+                if (next <= @lo || next >= @hi) {
+                    guess <- (@lo + @hi) * 0.5
+                } else {
+                    guess <- next
+                };
+                iter <- @iter + 1
+            }
+        };
+        cubicEval(ay, by, cy, @guess)
+    }
+}
+
+/// Evaluate an `Ease` curve at normalized time `t` in `[0.0, 1.0]`.
+pub def evalEase(e: Ease, t: Float): Float = {
+    let u = clampFloat(0.0, 1.0, t);
+    match e {
+        Linear -> u,
+        EaseIn -> u * u,
+        EaseOut -> {
+            let inv = 1.0 - u;
+            1.0 - inv * inv
+        },
+        EaseInOut ->
+            if (u < 0.5) 2.0 * u * u
+            else {
+                let inv = 1.0 - u;
+                1.0 - 2.0 * inv * inv
+            },
+        CubicOut -> {
+            let inv = 1.0 - u;
+            1.0 - inv * inv * inv
+        },
+        CubicInOut ->
+            if (u < 0.5) 4.0 * u * u * u
+            else {
+                let inv = -2.0 * u + 2.0;
+                1.0 - inv * inv * inv * 0.5
+            },
+        BackOut -> {
+            let c1 = 1.70158;
+            let c3 = c1 + 1.0;
+            let x = u - 1.0;
+            1.0 + c3 * x * x * x + c1 * x * x
+        },
+        CubicBezier(x1, y1, x2, y2) -> evalCubicBezier(x1, y1, x2, y2, u),
+    }
+}
+
+// ============================================================================
+// Open `Animatable` Concept (Zero-Allocation 4-Channel Representation)
+// ============================================================================
+
+/// Open interpolation protocol mapping values to/from an unboxed 4-channel `Anim4`.
+pub concept Animatable a {
+    def toAnim(x: a): Anim4,
+    def fromAnim(v: Anim4): a,
+}
+
+instance Animatable Float {
+    def toAnim(x: Float): Anim4 = Anim4 { c0: x, c1: 0.0, c2: 0.0, c3: 0.0 }
+    def fromAnim(v: Anim4): Float = v.c0
+}
+
+instance Animatable Int {
+    def toAnim(n: Int): Anim4 = Anim4 { c0: intToFloat(n), c1: 0.0, c2: 0.0, c3: 0.0 }
+    def fromAnim(v: Anim4): Int = roundInt(v.c0)
+}
+
+instance Animatable Vec2 {
+    def toAnim(p: Vec2): Anim4 = Anim4 { c0: p.x, c1: p.y, c2: 0.0, c3: 0.0 }
+    def fromAnim(v: Anim4): Vec2 = vec2(v.c0, v.c1)
+}
+
+instance Animatable Rect {
+    def toAnim(r: Rect): Anim4 = Anim4 { c0: r.x, c1: r.y, c2: r.w, c3: r.h }
+    def fromAnim(v: Anim4): Rect = rect(v.c0, v.c1, v.c2, v.c3)
+}
+
+instance Animatable Edges {
+    def toAnim(e: Edges): Anim4 = Anim4 { c0: e.top, c1: e.right, c2: e.bottom, c3: e.left }
+    def fromAnim(v: Anim4): Edges = edgesTRBL(v.c0, v.c1, v.c2, v.c3)
+}
+
+/// Premultiplied RGBA color interpolation (prevents muddy gray halos fading from `transparent()`).
+instance Animatable Color {
+    def toAnim(c: Color): Anim4 = {
+        let a = intToFloat(colorA(c)) / 255.0;
+        Anim4 {
+            c0: (intToFloat(colorR(c)) / 255.0) * a,
+            c1: (intToFloat(colorG(c)) / 255.0) * a,
+            c2: (intToFloat(colorB(c)) / 255.0) * a,
+            c3: a,
+        }
+    }
+    def fromAnim(v: Anim4): Color = {
+        let a = clampFloat(0.0, 1.0, v.c3);
+        if (a <= 0.0005) {
+            rgba(0, 0, 0, 0)
+        } else {
+            let r = roundInt(clampFloat(0.0, 1.0, v.c0 / a) * 255.0);
+            let g = roundInt(clampFloat(0.0, 1.0, v.c1 / a) * 255.0);
+            let b = roundInt(clampFloat(0.0, 1.0, v.c2 / a) * 255.0);
+            let ai = roundInt(a * 255.0);
+            rgba(r, g, b, ai)
+        }
+    }
+}
+
+// ============================================================================
+// System Reduced Motion & Central 0%-Idle `AnimClock`
+// ============================================================================
+
+data AnimDriver {
+    id: Int,
+    alive: Cell Bool,
+    active: Cell Bool,
+    tick: Float -> Bool,
+}
+
+def rtReducedMotion: Cell Bool = cell false
+def rtClockNowFn: Cell (() -> Float) = cell (() -> 0.0)
+def rtClockLastMs: Cell Float = cell (-1.0)
+def rtActiveDrivers: Cell (Vec AnimDriver) = cell vecNew()
+def rtNextDriverId: Cell Int = cell 1
+
+def freshDriverId(): Int = {
+    let id = @rtNextDriverId;
+    rtNextDriverId <- id + 1;
+    id
+}
+
+/// Whether system/app reduced-motion mode is active (causes motions to snap cleanly).
+pub def reducedMotion(): Bool = @rtReducedMotion
+
+/// Enable or disable reduced-motion mode.
+pub def setReducedMotion(enabled: Bool): Void = {
+    rtReducedMotion <- enabled;
+    if (enabled && animHasActive()) {
+        notifyDirty()
+    }
+}
+
+/// Install monotonic millisecond clock function for `AnimClock` and clear stale drivers (called by `runtimeCreate`).
+pub def animInstallClock(nowFn: () -> Float): Void = {
+    rtClockNowFn <- nowFn;
+    rtClockLastMs <- -1.0;
+    rtActiveDrivers <- vecNew()
+}
+
+/// Clear all active animation drivers (called by `runtimeDispose`).
+pub def animDisposeClock(): Void = {
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(ds, @i) {
+            Some(d) -> {
+                d.alive <- false;
+                d.active <- false
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    rtActiveDrivers <- vecNew();
+    rtClockLastMs <- -1.0
+}
+
+/// Number of currently live, actively ticking animations.
+pub def animActiveCount(): Int = {
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let count = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(ds, @i) {
+            Some(d) if (@d.alive && @d.active) -> count <- @count + 1,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @count
+}
+
+/// Whether at least one animation is currently active and needs future vsync frames.
+pub def animHasActive(): Bool = animActiveCount() > 0
+
+def wakeDriver(d: AnimDriver): Void = {
+    if (@d.alive && !(@d.active)) {
+        if (!animHasActive()) {
+            rtClockLastMs <- (@rtClockNowFn)()
+        };
+        d.active <- true;
+        vecPush(@rtActiveDrivers, d);
+        notifyDirty()
+    }
+}
+
+/// Advance all active animations to monotonic timestamp `nowMs` inside a single signal `batch(...)`.
+/// Returns `true` if any animations remain active and another vsync frame should be scheduled.
+pub def animTick(nowMs: Float): Bool = {
+    if (!animHasActive()) {
+        rtClockLastMs <- -1.0;
+        false
+    } else {
+        let dtMs = if (@rtClockLastMs < 0.0) {
+            rtClockLastMs <- nowMs;
+            0.0
+        } else {
+            let raw = nowMs - @rtClockLastMs;
+            rtClockLastMs <- nowMs;
+            clampFloat(0.0, 50.0, raw)
+        };
+        let snap = @rtActiveDrivers;
+        rtActiveDrivers <- vecNew();
+        let n = vecLen(snap);
+        batch(() -> {
+            let i = cell 0;
+            while (@i < n) {
+                match vecGet(snap, @i) {
+                    Some(d) if (@d.alive && @d.active) -> {
+                        let keep = (d.tick)(dtMs);
+                        if (keep && @d.alive && @d.active) {
+                            vecPush(@rtActiveDrivers, d)
+                        } else if (!keep) {
+                            // Note: if onSettle re-woke `d`, wakeDriver already pushed it into `@rtActiveDrivers`
+                            // after setting `d.active <- true`. When `!keep` and `d` wasn't re-woken, ensure inactive.
+                            ()
+                        }
+                    },
+                    _ -> (),
+                };
+                i <- @i + 1
+            }
+        });
+        let stillActive = animHasActive();
+        if (!stillActive) {
+            rtClockLastMs <- -1.0
+        };
+        stillActive
+    }
+}
+
+// ============================================================================
+// Substepped Semi-Implicit Symplectic Spring Integrator (4 Channels)
+// ============================================================================
+
+def stepSpring4(
+    pos: Anim4,
+    vel: Anim4,
+    target: Anim4,
+    stiffness: Float,
+    damping: Float,
+    mass: Float,
+    dtSec: Float
+): (Anim4, Anim4) = {
+    let m = maxFloat(0.01, mass);
+    let k = maxFloat(0.01, stiffness);
+    let c = maxFloat(0.0, damping);
+    let maxStep = 0.004; // 250Hz substeps for unconditional stability even on stiff springs
+    let rem = cell dtSec;
+    let p0 = cell pos.c0; let p1 = cell pos.c1; let p2 = cell pos.c2; let p3 = cell pos.c3;
+    let v0 = cell vel.c0; let v1 = cell vel.c1; let v2 = cell vel.c2; let v3 = cell vel.c3;
+    while (@rem > 0.000001) {
+        let h = minFloat(@rem, maxStep);
+        rem <- @rem - h;
+
+        let a0 = (-k * (@p0 - target.c0) - c * @v0) / m;
+        let a1 = (-k * (@p1 - target.c1) - c * @v1) / m;
+        let a2 = (-k * (@p2 - target.c2) - c * @v2) / m;
+        let a3 = (-k * (@p3 - target.c3) - c * @v3) / m;
+
+        v0 <- @v0 + a0 * h;
+        v1 <- @v1 + a1 * h;
+        v2 <- @v2 + a2 * h;
+        v3 <- @v3 + a3 * h;
+
+        p0 <- @p0 + @v0 * h;
+        p1 <- @p1 + @v1 * h;
+        p2 <- @p2 + @v2 * h;
+        p3 <- @p3 + @v3 * h
+    };
+    (
+        Anim4 { c0: @p0, c1: @p1, c2: @p2, c3: @p3 },
+        Anim4 { c0: @v0, c1: @v1, c2: @v2, c3: @v3 }
+    )
+}
+
+// ============================================================================
+// Opaque `Anim a` Handle (`Live (Anim a) a`)
+// ============================================================================
+
+/// Reactive animated value implementing `Live (Anim a) a`.
+/// Automatically detaches from `AnimClock` when settled or when its owning `Owner` disposes.
+pub opaque data Anim a {
+    sig: Signal a,
+    driver: AnimDriver,
+    toTarget: (a, Motion, Option (() -> Void)) -> Void,
+    snapTo: a -> Void,
+    setVel: Anim4 -> Void,
+}
+
+instance Live (Anim a) a {
+    def liveIsDyn(_: Anim a): Bool = true
+    def liveRead(a: Anim a): a = get(a.sig)
+}
+
+/// Read current animated value reactively (subscribes enclosing `effect` or `memo`).
+pub def getAnim(a: Anim a): a = get(a.sig)
+
+/// Read current animated value without registering a reactive dependency.
+pub def peekAnim(a: Anim a): a = peek(a.sig)
+
+/// Whether `a` is currently in flight.
+pub def isAnimating(a: Anim a): Bool = @(a.driver.alive) && @(a.driver.active)
+
+/// Animate `a` toward `target` using `motion` (interruptible; preserves velocity on springs).
+pub def animTo(a: Anim a, target: a, motion: Motion): Void =
+    (a.toTarget)(target, motion, None)
+
+/// Animate `a` toward `target` using `motion`, invoking `onDone` if this run settles uninterrupted.
+pub def animToThen(a: Anim a, target: a, motion: Motion, onDone: () -> Void): Void =
+    (a.toTarget)(target, motion, Some(onDone))
+
+/// Immediately jump `a` to `value`, cancelling any in-flight motion and zeroing velocity.
+pub def animSnap(a: Anim a, value: a): Void =
+    (a.snapTo)(value)
+
+/// Set initial velocity on an `Anim a` (useful for gesture-driven spring flings).
+pub def animSetVelocity(a: Anim a, vel: Anim4): Void =
+    (a.setVel)(vel)
+
+/// Convenience fling helper for scalar `Anim Float` with release velocity in units/sec.
+pub def animFling(a: Anim Float, target: Float, velPerSec: Float, motion: Motion): Void = {
+    animSetVelocity(a, Anim4 { c0: velPerSec, c1: 0.0, c2: 0.0, c3: 0.0 });
+    animTo(a, target, motion)
+}
+
+/// Create an imperative / gesture-driven `Anim a` starting at `initial`.
+/// Automatically cleaned up when the enclosing `Owner` disposes.
+pub def (Animatable a) => animValue(initial: a): Anim a = {
+    let init4 = toAnim(initial);
+    let sig = signal(initial);
+    let pos = cell init4;
+    let vel = cell anim4Zero();
+    let start = cell init4;
+    let target4 = cell init4;
+    let targetVal = cell initial;
+    let span = cell 0.0;
+    let elapsedMs = cell 0.0;
+    let curMotion: Cell Motion = cell Instant;
+    let onDoneCell: Cell (Option (() -> Void)) = cell None;
+    let driverRef: Cell (Option AnimDriver) = cell None;
+
+    let finishRun = () -> {
+        let tv = @targetVal;
+        pos <- @target4;
+        vel <- anim4Zero();
+        match @driverRef {
+            Some(d) -> d.active <- false,
+            None -> (),
+        };
+        set(sig, tv);
+        let cbOpt = @onDoneCell;
+        onDoneCell <- None;
+        match cbOpt {
+            Some(cb) -> cb(),
+            None -> (),
+        }
+    };
+
+    let tickFn = (dtMs: Float) -> {
+        if (@rtReducedMotion) {
+            finishRun();
+            false
+        } else {
+            let nextElapsed = @elapsedMs + dtMs;
+            elapsedMs <- nextElapsed;
+            match @curMotion {
+                Instant -> {
+                    finishRun();
+                    false
+                },
+                Tween { durationMs, ease, delayMs } -> {
+                    if (nextElapsed < delayMs) {
+                        true
+                    } else if (durationMs <= 0.0) {
+                        finishRun();
+                        false
+                    } else if (dtMs <= 0.0) {
+                        true
+                    } else {
+                        let activeMs = nextElapsed - delayMs;
+                        let u = clampFloat(0.0, 1.0, activeMs / durationMs);
+                        if (u >= 1.0) {
+                            finishRun();
+                            false
+                        } else {
+                            let e = evalEase(ease, u);
+                            let cur4 = anim4Lerp(@start, @target4, e);
+                            pos <- cur4;
+                            set(sig, fromAnim(cur4));
+                            true
+                        }
+                    }
+                },
+                Spring { stiffness, damping, mass, precision, delayMs } -> {
+                    if (nextElapsed < delayMs) {
+                        true
+                    } else {
+                        let prevElapsed = nextElapsed - dtMs;
+                        let activeDtMs = if (prevElapsed < delayMs) nextElapsed - delayMs else dtMs;
+                        if (activeDtMs > 0.0) {
+                            let (nextPos, nextVel) = stepSpring4(
+                                @pos, @vel, @target4, stiffness, damping, mass, activeDtMs / 1000.0
+                            );
+                            pos <- nextPos;
+                            vel <- nextVel;
+                            let posTol = maxFloat(0.0005, precision * maxFloat(1.0, @span * 0.05));
+                            let velTol = posTol * 20.0;
+                            if (anim4MaxDiff(nextPos, @target4) <= posTol && anim4MaxAbs(nextVel) <= velTol) {
+                                finishRun();
+                                false
+                            } else {
+                                set(sig, fromAnim(nextPos));
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                },
+            }
+        }
+    };
+
+    let drv = AnimDriver {
+        id: freshDriverId(),
+        alive: cell true,
+        active: cell false,
+        tick: tickFn,
+    };
+    driverRef <- Some(drv);
+    onCleanup(() -> {
+        drv.alive <- false;
+        drv.active <- false;
+        onDoneCell <- None
+    });
+
+    let snapTo = (v: a) -> {
+        let v4 = toAnim(v);
+        pos <- v4;
+        vel <- anim4Zero();
+        start <- v4;
+        target4 <- v4;
+        targetVal <- v;
+        span <- 0.0;
+        elapsedMs <- 0.0;
+        curMotion <- Instant;
+        onDoneCell <- None;
+        drv.active <- false;
+        set(sig, v)
+    };
+
+    let toTarget = (nextTarget: a, m: Motion, cbOpt: Option (() -> Void)) -> {
+        let next4 = toAnim(nextTarget);
+        let isInstant = @rtReducedMotion || match m { Instant -> true, _ -> false };
+        if (isInstant) {
+            pos <- next4;
+            vel <- anim4Zero();
+            start <- next4;
+            target4 <- next4;
+            targetVal <- nextTarget;
+            span <- 0.0;
+            elapsedMs <- 0.0;
+            curMotion <- Instant;
+            onDoneCell <- None;
+            drv.active <- false;
+            set(sig, nextTarget);
+            match cbOpt {
+                Some(cb) -> cb(),
+                None -> (),
+            }
+        } else {
+            let cur4 = @pos;
+            let dist = anim4MaxDiff(cur4, next4);
+            let curVelAbs = anim4MaxAbs(@vel);
+            if (dist <= 0.0001 && curVelAbs <= 0.001) {
+                pos <- next4;
+                vel <- anim4Zero();
+                target4 <- next4;
+                targetVal <- nextTarget;
+                onDoneCell <- None;
+                drv.active <- false;
+                set(sig, nextTarget);
+                match cbOpt {
+                    Some(cb) -> cb(),
+                    None -> (),
+                }
+            } else {
+                start <- cur4;
+                target4 <- next4;
+                targetVal <- nextTarget;
+                span <- maxFloat(@span, dist);
+                elapsedMs <- 0.0;
+                curMotion <- m;
+                onDoneCell <- cbOpt;
+                match m {
+                    Tween { durationMs: _, ease: _, delayMs: _ } -> vel <- anim4Zero(),
+                    _ -> (),
+                };
+                wakeDriver(drv)
+            }
+        }
+    };
+
+    Anim {
+        sig: sig,
+        driver: drv,
+        toTarget: toTarget,
+        snapTo: snapTo,
+        setVel: v -> vel <- v,
+    }
+}
+
+/// Reactive animated value: tracks `src` (`Signal`, `Memo`, or `() -> a`) and smoothly animates
+/// every change using `motion`. Returns `Anim a` which implements `Live (Anim a) a`.
+pub def (Live s a, Animatable a) => animate(src: s, motion: Motion): Anim a = {
+    let initVal = untracked(() -> liveRead(src));
+    let anim = animValue(initVal);
+    let first = cell true;
+    bindLive(src, nextVal -> {
+        if (@first) {
+            first <- false
+        } else {
+            animTo(anim, nextVal, motion)
+        }
+    });
+    anim
+}
+
+/// Reactive animated value with a custom pure interpolator `(from, to, t) -> a`.
+/// Escape hatch for arbitrary domain types without needing an `Animatable` instance.
+pub def (Live s a) => animateWith(src: s, motion: Motion, interp: (a, a, Float) -> a): Anim a = {
+    let initVal = untracked(() -> liveRead(src));
+    let sig = signal(initVal);
+    let fromVal = cell initVal;
+    let toVal = cell initVal;
+    let curVal = cell initVal;
+    let prog = animValue(1.0);
+    let first = cell true;
+
+    let setGoal = (nextTarget: a, m: Motion, cbOpt: Option (() -> Void)) -> {
+        fromVal <- @curVal;
+        toVal <- nextTarget;
+        animSnap(prog, 0.0);
+        let done = () -> {
+            curVal <- @toVal;
+            set(sig, @toVal);
+            match cbOpt {
+                Some(cb) -> cb(),
+                None -> (),
+            }
+        };
+        animToThen(prog, 1.0, m, done)
+    };
+
+    bindLive(prog, p -> {
+        if (isAnimating(prog)) {
+            let v = interp(@fromVal, @toVal, p);
+            curVal <- v;
+            set(sig, v)
+        }
+    });
+
+    bindLive(src, nextVal -> {
+        if (@first) {
+            first <- false
+        } else {
+            setGoal(nextVal, motion, None)
+        }
+    });
+
+    Anim {
+        sig: sig,
+        driver: prog.driver,
+        toTarget: setGoal,
+        snapTo: v -> {
+            fromVal <- v;
+            toVal <- v;
+            curVal <- v;
+            animSnap(prog, 1.0);
+            set(sig, v)
+        },
+        setVel: _ -> (),
+    }
+}
+
+/// Continuous looping animation in `[0.0, 1.0]` that ONLY ticks while `active` is `true`.
+/// Detaches cleanly from `AnimClock` when `active` becomes `false` or its `Owner` disposes (0% idle).
+pub def (Live s Bool) => animLoop(
+    active: s,
+    periodMs: Float,
+    mode: LoopMode,
+    ease: Ease
+): Anim Float = {
+    let period = maxFloat(16.0, periodMs);
+    let sig = signal(0.0);
+    let elapsed = cell 0.0;
+    let running = cell false;
+
+    let drvRef: Cell (Option AnimDriver) = cell None;
+    let tickFn = (dtMs: Float) -> {
+        if (!(@running)) {
+            match @drvRef { Some(d) -> d.active <- false, None -> () };
+            false
+        } else if (@rtReducedMotion) {
+            set(sig, 1.0);
+            match @drvRef { Some(d) -> d.active <- false, None -> () };
+            false
+        } else {
+            let next = @elapsed + dtMs;
+            let cycle = match mode {
+                LoopRepeat -> period,
+                LoopPingPong -> period * 2.0,
+            };
+            let wrapped = if (next >= cycle) next - intToFloat(floatToInt(next / cycle)) * cycle else next;
+            elapsed <- wrapped;
+            let rawT = match mode {
+                LoopRepeat -> clampFloat(0.0, 1.0, wrapped / period),
+                LoopPingPong ->
+                    if (wrapped <= period) clampFloat(0.0, 1.0, wrapped / period)
+                    else clampFloat(0.0, 1.0, 1.0 - (wrapped - period) / period),
+            };
+            set(sig, evalEase(ease, rawT));
+            true
+        }
+    };
+
+    let drv = AnimDriver {
+        id: freshDriverId(),
+        alive: cell true,
+        active: cell false,
+        tick: tickFn,
+    };
+    drvRef <- Some(drv);
+    onCleanup(() -> {
+        running <- false;
+        drv.alive <- false;
+        drv.active <- false
+    });
+
+    bindLive(active, isOn -> {
+        running <- isOn;
+        if (isOn) {
+            if (@rtReducedMotion) {
+                drv.active <- false;
+                set(sig, 1.0)
+            } else {
+                wakeDriver(drv)
+            }
+        } else {
+            drv.active <- false;
+            elapsed <- 0.0;
+            set(sig, 0.0)
+        }
+    });
+
+    Anim {
+        sig: sig,
+        driver: drv,
+        toTarget: (_, _, _) -> (),
+        snapTo: v -> {
+            elapsed <- 0.0;
+            set(sig, clampFloat(0.0, 1.0, v))
+        },
+        setVel: _ -> (),
+    }
+}

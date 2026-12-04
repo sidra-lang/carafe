@@ -182,6 +182,8 @@ void main() {
   vec4 c = (v_mode < 1.5) ? texture(u_atlas0, v_uv)
          : (v_mode < 2.5) ? texture(u_atlas1, v_uv)
          : texture(u_image, v_uv);
+  c *= v_borderColor.a;
+  if (c.a <= 0.001) discard;
 
   if (v_radius > 0.001) {
     float aa = 0.65 / max(1.0, u_dpr);
@@ -611,20 +613,23 @@ export class CarafeWebGLRenderer {
         len += 22;
         fi += 22;
       } else if (op === 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
-        const tx = f32s[fi + 0], ty = f32s[fi + 1], sz = f32s[fi + 3];
+        const tx = f32s[fi + 0], ty = f32s[fi + 1];
+        const tScale = f32s[fi + 2] > 0.001 ? f32s[fi + 2] : 1.0;
+        const sz = f32s[fi + 3];
         const r = f32s[fi + 4], g = f32s[fi + 5], bl = f32s[fi + 6], a = f32s[fi + 7];
         const cx = f32s[fi + 8], cy = f32s[fi + 9], cw = f32s[fi + 10], ch = f32s[fi + 11];
         const sid = i32s[ii + 0], fid = i32s[ii + 1], wt = i32s[ii + 2];
         fi += 12;
         ii += 3;
-        if (sid >= 0 && sid < strCount) {
-          const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, a, dpr);
+        if (sid >= 0 && sid < strCount && a > 0.001) {
+          // Rasterize opaque glyphs once in atlas and modulate alpha on GPU (zero atlas churn during fades).
+          const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, 1.0, dpr);
           if (e) {
             this.ensureCapacity(len + 22);
             const b = this.buf;
-            b[len + 0] = tx; b[len + 1] = ty; b[len + 2] = e.logicalW; b[len + 3] = e.logicalH;
+            b[len + 0] = tx; b[len + 1] = ty; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
             b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
-            b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = 0;
+            b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = a;
             b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
             b[len + 16] = 0.0;
             b[len + 17] = e.page === 0 ? 1.0 : 2.0; // mode 1 = atlas0, mode 2 = atlas1
@@ -646,13 +651,14 @@ export class CarafeWebGLRenderer {
         pushBatchInst(null, 0);
         len += 22;
         fi += 13;
-      } else if (op === 4 && fi + 9 <= f32Count && ii + 2 <= i32Count) {
-        const ix = f32s[fi + 0], iy = f32s[fi + 1], iw = f32s[fi + 2], ih = f32s[fi + 3], rad = f32s[fi + 4];
-        const cx = f32s[fi + 5], cy = f32s[fi + 6], cw = f32s[fi + 7], ch = f32s[fi + 8];
+      } else if (op === 4 && fi + 10 <= f32Count && ii + 2 <= i32Count) {
+        const ix = f32s[fi + 0], iy = f32s[fi + 1], iw = f32s[fi + 2], ih = f32s[fi + 3];
+        const rad = f32s[fi + 4], alpha = f32s[fi + 5];
+        const cx = f32s[fi + 6], cy = f32s[fi + 7], cw = f32s[fi + 8], ch = f32s[fi + 9];
         const uid = i32s[ii + 0], fit = i32s[ii + 1];
-        fi += 9;
+        fi += 10;
         ii += 2;
-        if (uid >= 0 && uid < strCount) {
+        if (uid >= 0 && uid < strCount && alpha > 0.001) {
           const ie = this.getImageEntry(strs[uid]);
           if (ie && ie.tex && ie.width > 0 && ie.height > 0) {
             hasAnyImage = true;
@@ -672,6 +678,7 @@ export class CarafeWebGLRenderer {
             b[len + 0] = dx; b[len + 1] = dy; b[len + 2] = dw; b[len + 3] = dh;
             b[len + 4] = u0; b[len + 5] = v0; b[len + 6] = u1; b[len + 7] = v1;
             for (let z = 8; z < 16; z++) b[len + z] = 0;
+            b[len + 11] = alpha;
             b[len + 16] = rad;
             b[len + 17] = 3.0; // mode 3 = OP_IMAGE
             b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
@@ -1696,7 +1703,27 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (gen !== instanceGen) return;
       scheduleRedraw();
     },
+    carafe_host_reduced_motion: () => {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : 0;
+      }
+      return 0;
+    },
   });
+
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const rmq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onRmChange = (ev) => {
+      if (api && typeof api.carafe_set_reduced_motion === "function") {
+        api.carafe_set_reduced_motion(!!ev.matches);
+        scheduleRedraw();
+      }
+    };
+    if (typeof rmq.addEventListener === "function") {
+      rmq.addEventListener("change", onRmChange);
+      cleanups.push(() => rmq.removeEventListener("change", onRmChange));
+    }
+  }
 
   await glue.instantiate(null, { env: makeEnv(instanceGen) });
   api = glue;

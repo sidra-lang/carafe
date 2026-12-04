@@ -5,13 +5,15 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
-use carafe.geom.{Rect, rectZero}
+use carafe.geom.{Rect, rectZero, minInt}
 use carafe.paint.FrameBuffers
 use carafe.text.fallbackMeasure
 use carafe.flex.{Node, auditScrollFaults}
+use carafe.anim.{animHasActive, animActiveCount}
 use carafe.async.{AsyncHost}
 use carafe.app.{
     HostBridge, Runtime, runtimeCreate, runtimeStepFrame, runtimeForceFrame,
+    runtimeSetReducedMotion, runtimeIsAnimating,
     runtimeSaveHmr, runtimeRestoreHmr, runtimeDispose,
     runtimePointerMove, runtimePointerDrag, runtimePointerDown, runtimePointerUp,
     runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd,
@@ -99,6 +101,8 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
         focusIme: (_, _, _, _, _, _) -> (),
         blurIme: () -> (),
         asyncHost: aHost,
+        nowMs: () -> intToFloat(@clockMs),
+        reducedMotion: () -> false,
     };
 
     let rt = runtimeCreate(w, h, host, build);
@@ -262,10 +266,7 @@ pub def testerPushSse(t: Tester, subId: Int, eventType: String, payload: String)
     ()
 }
 
-/// Advance the virtual clock by `deltaMs`, firing all due `setTimeout`/`setInterval` timers cleanly.
-pub def testerAdvanceMs(t: Tester, deltaMs: Int): Void = {
-    let target = @t.clockMs + deltaMs;
-    t.clockMs <- target;
+def fireDueTimers(t: Tester, target: Int): Void = {
     let n = vecLen(t.timers);
     let i = cell 0;
     while (@i < n) {
@@ -284,7 +285,50 @@ pub def testerAdvanceMs(t: Tester, deltaMs: Int): Void = {
             _ -> (),
         };
         i <- @i + 1
+    }
+}
+
+/// Advance the virtual clock by `deltaMs`, stepping active animations in deterministic 16ms
+/// frames (matching 60Hz vsync) and firing all due `setTimeout`/`setInterval` timers cleanly.
+pub def testerAdvanceMs(t: Tester, deltaMs: Int): Void = {
+    let target = @t.clockMs + (if (deltaMs > 0) deltaMs else 0);
+    if (@t.clockMs >= target) {
+        fireDueTimers(t, target);
+        let _ = runtimeStepFrame(t.rt, t.w, t.h);
+        ()
+    } else {
+        while (@t.clockMs < target) {
+            let rem = target - @t.clockMs;
+            let step = if (animHasActive()) minInt(16, rem) else rem;
+            let nextMs = @t.clockMs + step;
+            t.clockMs <- nextMs;
+            fireDueTimers(t, nextMs);
+            let _ = runtimeStepFrame(t.rt, t.w, t.h);
+            ()
+        }
+    }
+}
+
+/// Advance the virtual clock in 16ms frames until all active animations settle (capped at 5000ms).
+/// Returns total virtual milliseconds elapsed.
+pub def testerSettleAnims(t: Tester): Int = {
+    let elapsed = cell 0;
+    while (animHasActive() && @elapsed < 5000) {
+        testerAdvanceMs(t, 16);
+        elapsed <- @elapsed + 16
     };
+    @elapsed
+}
+
+/// Whether the runtime currently has active in-flight animations.
+pub def testerIsAnimating(t: Tester): Bool = runtimeIsAnimating(t.rt)
+
+/// Exact count of live, actively ticking animation drivers.
+pub def testerActiveAnimCount(_t: Tester): Int = animActiveCount()
+
+/// Toggle reduced-motion mode deterministically inside headless `Tester`.
+pub def testerSetReducedMotion(t: Tester, enabled: Bool): Void = {
+    runtimeSetReducedMotion(t.rt, enabled);
     let _ = runtimeStepFrame(t.rt, t.w, t.h);
     ()
 }

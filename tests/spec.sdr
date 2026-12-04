@@ -16,9 +16,18 @@ use std.str.{intToStr, strContains}
 use carafe.{
     signal, memo, get, peek, getMemo, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
+    Color, rgba, hex, transparent, colorRaw, colorFromRaw,
+    Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
+    Motion, Instant, LoopRepeat, LoopPingPong,
+    tween, easeOut, easeInOut, linear, delay, spring, springSnappy, springGentle, springBouncy,
+    evalEase, reducedMotion, setReducedMotion,
+    animValue, animate, animateWith, animLoop,
+    getAnim, peekAnim, isAnimating, animTo, animToThen, animSnap, animFling,
     scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     col, row, emptyBox, scrollBox, text, image, when, switchView, each, virtualList,
+    present, presentOverlay,
     fill, fillW, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom,
+    opacity, offset, offsetX, offsetY, scale, pointerEvents,
     bg, border, radius, size, ink, wrap, onClick, testId,
     theme, setDarkTheme,
     spanPlain, spanBold, spanCode, spanLink,
@@ -33,7 +42,8 @@ use carafe.{
     testerClickAt, testerClickTag, testerDrag, testerTouchDrag,
     testerTouchLongPress, testerTouchDoubleTap, testerScrollAt,
     testerKey, testerType, testerImePreedit, testerImeCommit,
-    testerResolveHttp, testerPushSse, testerAdvanceMs,
+    testerResolveHttp, testerPushSse, testerAdvanceMs, testerSettleAnims,
+    testerIsAnimating, testerActiveAnimCount, testerSetReducedMotion,
     testerClipboard, testerSetClipboard, testerOpenedUrls, testerHttpQueue, testerSseSubs,
     testerScrollFaults, testerHasDrawnText, testerImageCount
 }
@@ -323,10 +333,12 @@ def testM2ControlsOverlaysRichTextSplitAndVirtual(): Void = {
     let _ = testerStep(t);
     assert(testerHasDrawnText(t, "VRow-1999"));
 
-    // Disclosure toggles open
+    // Disclosure toggles open (animated present)
     assert(!testerHasDrawnText(t, "SECRET_DETAIL_BODY"));
     assert(testerClickTag(t, "disclosure:Details"));
+    let _ = testerSettleAnims(t);
     assert(testerHasDrawnText(t, "SECRET_DETAIL_BODY"));
+    assert(!testerIsAnimating(t));
 
     // CodeBlock Copy button copies code to clipboard
     assert(testerClickTag(t, "code-copy"));
@@ -342,12 +354,18 @@ def testM2ControlsOverlaysRichTextSplitAndVirtual(): Void = {
     testerClickAt(t, rl.x + 65.0, rl.y + 8.0);
     assert(vecLen(testerOpenedUrls(t)) >= 1);
 
-    // Modal opens on overlayRootId & dismisses via Escape
+    // Modal opens on overlayRootId with enter/exit presence transition & dismisses via Escape
     assert(!testerHasDrawnText(t, "MODAL_INNER_TEXT"));
     assert(testerClickTag(t, "open-m"));
+    let _ = testerSettleAnims(t);
     assert(testerHasDrawnText(t, "MODAL_INNER_TEXT"));
+    assert(!testerIsAnimating(t));
     testerKey(t, "Escape", false, false);
+    assert(testerIsAnimating(t));
+    let _ = testerSettleAnims(t);
+    assert(!testerIsAnimating(t));
     assert(!testerHasDrawnText(t, "MODAL_INNER_TEXT"));
+    assert(!testerStep(t));
     assert(vecLen(testerScrollFaults(t)) == 0);
     printLn("[PASS] OP_IMAGE, virtualList(2000), disclosure, codeBlock copy, splitPane drag, richLink, modal/Escape")
 }
@@ -873,7 +891,7 @@ def testArchOverhaulInvariants(): Void = {
     // Verify row #18 is now mounted & drawn in the taller viewport without needing a second scroll event
     let fbTall = match @(tv.rt.lastFrame) {
         Some(f) -> f,
-        None -> carafe.paint.painterFinish(carafe.paint.painterNew(420.0, 760.0, 0xFFFFFFFF)),
+        None -> carafe.paint.painterFinish(carafe.paint.painterNew(420.0, 760.0, carafe.color.hex(0xFFFFFF))),
     };
     let foundRow18 = cell false;
     let si = cell 0;
@@ -977,6 +995,237 @@ def testCjkLineBreakPunctuation(): Void = {
     printLn("[PASS] CJK line breaking keeps closing/opening punctuation attached")
 }
 
+def testAnimationSystem(): Void = {
+    // 1. Easing math sanity
+    assert(evalEase(Linear, 0.5) == 0.5);
+    assert(evalEase(CubicOut, 0.0) == 0.0);
+    assert(evalEase(CubicOut, 1.0) == 1.0);
+    assert(evalEase(CubicOut, 0.5) > 0.8);
+    assert(evalEase(BackOut, 0.5) > 1.0);
+    let cbMid = evalEase(CubicBezier(0.25, 0.1, 0.25, 1.0), 0.5);
+    assert(cbMid > 0.7 && cbMid < 0.9);
+
+    // 2. Reactive `animate` (Tween + Spring + Color premultiplied + Delay + 0%-idle settle + Interruptibility)
+    let xTarget = signal(0.0);
+    let springTarget = signal(0.0);
+    let colorTarget = signal(transparent());
+    let pulseOn = signal(false);
+    let showBranch = signal(true);
+    let presentOpen = signal(false);
+    let drawerOpen = signal(false);
+    let shiftedClickCount = signal(0);
+    let presentClickCount = signal(0);
+    let hiddenClickCount = signal(0);
+
+    let xAnimRef: Cell (Option (carafe.anim.Anim Float)) = cell None;
+    let spAnimRef: Cell (Option (carafe.anim.Anim Float)) = cell None;
+    let colAnimRef: Cell (Option (carafe.anim.Anim Color)) = cell None;
+    let pulseAnimRef: Cell (Option (carafe.anim.Anim Float)) = cell None;
+
+    let t = testerNew(640.0, 480.0, () -> {
+        let xa = animate(xTarget, linear(160.0));
+        let sa = animate(springTarget, springSnappy());
+        let ca = animate(colorTarget, linear(160.0));
+        xAnimRef <- Some(xa);
+        spAnimRef <- Some(sa);
+        colAnimRef <- Some(ca);
+
+        let _ = col(() -> {
+            // Paint-only offset + hitTest parity button
+            let _ = button("Shifted", () -> shiftedClickCount += 1)
+                |> width(100.0) |> height(36.0)
+                |> offsetX(xa)
+                |> bg(ca)
+                |> testId("shifted-btn");
+
+            // Opacity 0.0 blocks painting and hit-testing
+            let _ = button("GhostHidden", () -> hiddenClickCount += 1)
+                |> width(100.0) |> height(36.0)
+                |> opacity(0.0)
+                |> testId("hidden-btn");
+
+            // Image with dynamic opacity (verifies 10-float OP_IMAGE payload)
+            let _ = image("https://example.com/icon.png")
+                |> width(24.0) |> height(24.0)
+                |> opacity(0.5);
+
+            // Owner-scoped animLoop inside removable `when` branch
+            let _ = when(showBranch, () -> {
+                let pa = animLoop(pulseOn, 200.0, LoopPingPong, Linear);
+                pulseAnimRef <- Some(pa);
+                let _ = emptyBox() |> width(12.0) |> height(12.0) |> opacity(pa);
+                ()
+            });
+
+            // Interruptible `present`
+            let _ = present(presentOpen, linear(160.0), linear(160.0), p -> {
+                let _ = button("PRESENT_CARD", () -> presentClickCount += 1)
+                    |> width(140.0) |> height(36.0)
+                    |> opacity(p)
+                    |> scale(() -> 0.9 + 0.1 * getAnim(p))
+                    |> testId("present-btn");
+                ()
+            });
+
+            // Interruptible `presentOverlay`
+            let _ = presentOverlay(drawerOpen, () -> drawerOpen := false, linear(160.0), linear(160.0), p -> {
+                let _ = col(() -> {
+                    let _ = text("DRAWER_BODY");
+                    ()
+                })
+                    |> width(200.0) |> height(200.0)
+                    |> opacity(p)
+                    |> offsetX(() -> (getAnim(p) - 1.0) * 200.0);
+                ()
+            });
+            ()
+        }) |> fill |> pad(20.0) |> gap(10.0);
+        ()
+    });
+
+    // Strict 0%-idle at rest on initial mount
+    assert(!testerIsAnimating(t));
+    assert(testerActiveAnimCount(t) == 0);
+    assert(!testerStep(t));
+
+    // Opacity 0.0 skips drawing and ignores clicks
+    assert(!testerHasDrawnText(t, "GhostHidden"));
+    let hb = testerBounds(t, "hidden-btn");
+    testerClickAt(t, hb.x + 10.0, hb.y + 10.0);
+    assert(get(hiddenClickCount) == 0);
+
+    // OP_IMAGE emits 10 floats with alpha = 0.5
+    assert(testerImageCount(t) == 1);
+
+    // Start linear tween + spring + premultiplied color fade (transparent -> white)
+    xTarget := 160.0;
+    springTarget := 100.0;
+    colorTarget := hex(0xFFFFFF);
+    let _ = testerStep(t);
+    assert(testerIsAnimating(t));
+
+    // Advance 80ms (halfway through 160ms linear tween)
+    testerAdvanceMs(t, 80);
+    match @xAnimRef {
+        Some(xa) -> {
+            let curX = peekAnim(xa);
+            assert(curX > 70.0 && curX < 90.0)
+        },
+        None -> assert(false),
+    };
+    match @colAnimRef {
+        Some(ca) -> {
+            let midC = peekAnim(ca);
+            // Premultiplied transparent -> white preserves pure white RGB=255 at ~50% alpha
+            assert(carafe.color.colorR(midC) >= 253);
+            assert(carafe.color.colorG(midC) >= 253);
+            assert(carafe.color.colorB(midC) >= 253);
+            assert(carafe.color.colorA(midC) > 100 && carafe.color.colorA(midC) < 155)
+        },
+        None -> assert(false),
+    };
+
+    // Interrupt spring mid-flight: reverse target back to 0.0 without teleporting
+    let midSpring = match @spAnimRef { Some(sa) -> peekAnim(sa), None -> 0.0 };
+    assert(midSpring > 15.0);
+    springTarget := 0.0;
+    let _ = testerStep(t);
+    let afterFlip = match @spAnimRef { Some(sa) -> peekAnim(sa), None -> -1.0 };
+    assert(afterFlip > 15.0); // no instant jump to 0
+
+    // Settle all animations -> 0% idle restored
+    let elapsedSettle = testerSettleAnims(t);
+    assert(elapsedSettle > 0 && elapsedSettle < 2000);
+    assert(!testerIsAnimating(t));
+    assert(testerActiveAnimCount(t) == 0);
+    assert(!testerStep(t));
+
+    // Verify shifted button settled at offsetX = 160.0 and hitTest tracks offset!
+    let sb = testerBounds(t, "shifted-btn");
+    testerClickAt(t, sb.x + 20.0, sb.y + 18.0); // original unshifted rect -> must MISS
+    assert(get(shiftedClickCount) == 0);
+    testerClickAt(t, sb.x + 160.0 + 20.0, sb.y + 18.0); // offset screen rect -> must HIT
+    assert(get(shiftedClickCount) == 1);
+
+    // 3. `animLoop`: ticks only while active, detaches cleanly on off & Owner unmount
+    pulseOn := true;
+    let _ = testerStep(t);
+    assert(testerIsAnimating(t));
+    testerAdvanceMs(t, 96);
+    let pMid = match @pulseAnimRef { Some(pa) -> peekAnim(pa), None -> 0.0 };
+    assert(pMid > 0.3 && pMid < 0.7);
+    // Unmount `when` branch while loop is running -> Owner cleanup detaches driver immediately!
+    showBranch := false;
+    let _ = testerStep(t);
+    assert(!testerIsAnimating(t));
+    assert(testerActiveAnimCount(t) == 0);
+    assert(!testerStep(t));
+
+    // 4. `present`: enter -> mid-exit pointerEvents disabled -> interruptible reopen -> full exit disposal
+    assert(!testerHasDrawnText(t, "PRESENT_CARD"));
+    presentOpen := true;
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 80);
+    assert(testerHasDrawnText(t, "PRESENT_CARD"));
+    let _ = testerSettleAnims(t);
+    assert(!testerIsAnimating(t));
+
+    // Close -> starts exiting (still drawn mid-exit, but clicks are ignored!)
+    presentOpen := false;
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 64);
+    assert(testerIsAnimating(t));
+    assert(testerHasDrawnText(t, "PRESENT_CARD"));
+    let pb = testerBounds(t, "present-btn");
+    testerClickAt(t, pb.x + 20.0, pb.y + 18.0);
+    assert(get(presentClickCount) == 0);
+
+    // Re-open mid-exit -> reverses cleanly without unmounting!
+    presentOpen := true;
+    let _ = testerSettleAnims(t);
+    assert(testerHasDrawnText(t, "PRESENT_CARD"));
+    testerClickAt(t, pb.x + 20.0, pb.y + 18.0);
+    assert(get(presentClickCount) == 1);
+
+    // Close completely -> disposes subtree & returns to 0% idle
+    presentOpen := false;
+    let _ = testerSettleAnims(t);
+    assert(!testerHasDrawnText(t, "PRESENT_CARD"));
+    assert(!testerIsAnimating(t));
+    assert(!testerStep(t));
+
+    // 5. `presentOverlay` open & Escape dismiss with exit animation
+    drawerOpen := true;
+    let _ = testerSettleAnims(t);
+    assert(testerHasDrawnText(t, "DRAWER_BODY"));
+    testerKey(t, "Escape", false, false);
+    assert(testerIsAnimating(t));
+    let _ = testerSettleAnims(t);
+    assert(!testerHasDrawnText(t, "DRAWER_BODY"));
+    assert(!testerIsAnimating(t));
+
+    // 6. System `reducedMotion` snaps all animations instantaneously
+    testerSetReducedMotion(t, true);
+    xTarget := 0.0;
+    let _ = testerStep(t);
+    assert(!testerIsAnimating(t));
+    match @xAnimRef {
+        Some(xa) -> assert(peekAnim(xa) == 0.0),
+        None -> assert(false),
+    };
+    drawerOpen := true;
+    let _ = testerStep(t);
+    assert(!testerIsAnimating(t));
+    assert(testerHasDrawnText(t, "DRAWER_BODY"));
+    drawerOpen := false;
+    let _ = testerStep(t);
+    assert(!testerIsAnimating(t));
+    assert(!testerHasDrawnText(t, "DRAWER_BODY"));
+    testerSetReducedMotion(t, false);
+
+    printLn("[PASS] animation engine (Ease, Tween, Spring interrupt, premultiplied Color, animLoop, present/overlay, offset hitTest, reducedMotion, 0%-idle)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -991,5 +1240,6 @@ def main(): Void = {
     testPerfAndLifecycleInvariants();
     testArchOverhaulInvariants();
     testCjkLineBreakPunctuation();
+    testAnimationSystem();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

@@ -10,6 +10,7 @@ use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use carafe.geom.{CursorKind, cursorName, minFloat, maxFloat, clampFloat}
 use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
+use carafe.anim.{animInstallClock, animDisposeClock, animHasActive, animTick, setReducedMotion}
 use carafe.hmr.{
     hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
     hmrCollectMap, hmrEncodeJsonMap
@@ -39,6 +40,8 @@ pub data HostBridge {
     focusIme: (Int, String, Float, Float, Float, Float) -> Void,
     blurIme: () -> Void,
     asyncHost: AsyncHost,
+    nowMs: () -> Float,
+    reducedMotion: () -> Bool,
 }
 
 /// Live application runtime instance.
@@ -57,6 +60,8 @@ pub def headlessHost(): HostBridge = HostBridge {
     focusIme: (_, _, _, _, _, _) -> (),
     blurIme: () -> (),
     asyncHost: noopAsyncHost(),
+    nowMs: () -> 0.0,
+    reducedMotion: () -> false,
 }
 
 def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
@@ -178,6 +183,8 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     cachedPrimaryScrollId <- -1;
     hmrClearEntries();
     installAsyncHost(host.asyncHost);
+    animInstallClock(host.nowMs);
+    setReducedMotion((host.reducedMotion)());
     setDirtyHook(Some(() -> {
         let wasDirty = @dirty;
         dirty <- true;
@@ -265,6 +272,7 @@ pub def runtimeRestoreHmr(snapshot: String): Bool = {
 pub def runtimeDispose(rt: Runtime): Void = {
     cachedPrimaryScrollId <- -1;
     setDirtyHook(None);
+    animDisposeClock();
     disposeAsyncHost();
     treeClearChildren(rt.tree, rt.tree.rootId);
     treeClearChildren(rt.tree, rt.tree.overlayRootId);
@@ -275,12 +283,29 @@ pub def runtimeDispose(rt: Runtime): Void = {
     hmrClearEntries()
 }
 
-/// Advance one frame: performs layout + GPU command emission ONLY when dirty or resized.
-/// Returns `true` if a new frame was presented (`0%` idle work when clean).
+/// Update system/app reduced-motion preference dynamically on a running `Runtime`.
+pub def runtimeSetReducedMotion(rt: Runtime, enabled: Bool): Void = {
+    setReducedMotion(enabled);
+    if (enabled && animHasActive()) {
+        rt.dirty <- true;
+        (rt.host.asyncHost.requestRedraw)()
+    }
+}
+
+/// Whether the runtime currently has active in-flight animations requiring vsync frames.
+pub def runtimeIsAnimating(_rt: Runtime): Bool = animHasActive()
+
+/// Advance one frame: ticks active animations via `host.nowMs`, then performs layout + GPU
+/// command emission ONLY when dirty or resized. Requests the next vsync frame ONLY while
+/// animations remain active (`0%` idle work once settled).
 pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
+    let stillAnimating = if (animHasActive()) animTick((rt.host.nowMs)()) else false;
     let t = rt.tree;
     let resized = @t.viewportW != w || @t.viewportH != h;
     if (!(@rt.dirty) && !(@t.layoutDirty) && !(@t.paintDirty) && !resized) {
+        if (stillAnimating || animHasActive()) {
+            (rt.host.asyncHost.requestRedraw)()
+        };
         false
     } else {
         cachedPrimaryScrollId <- -1;
@@ -291,6 +316,9 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
         rt.lastFrame <- Some(fb);
         rt.dirty <- false;
         (rt.host.present)(fb);
+        if (stillAnimating || animHasActive()) {
+            (rt.host.asyncHost.requestRedraw)()
+        };
         true
     }
 }
