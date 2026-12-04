@@ -161,8 +161,10 @@ void main() {
     vec4 col = v_fill;
     float bT = v_borders.x, bR = v_borders.y, bB = v_borders.z, bL = v_borders.w;
     if (v_borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {
-      vec2 innerMin = vec2(bL, bT);
-      vec2 innerMax = v_size - vec2(bR, bB);
+      // Zero-width sides push the inner box past the outer edge so the AA ramp
+      // does not paint a faint half-pixel border line on sides that have none.
+      vec2 innerMin = vec2(bL > 0.0 ? bL : -2.0, bT > 0.0 ? bT : -2.0);
+      vec2 innerMax = v_size - vec2(bR > 0.0 ? bR : -2.0, bB > 0.0 ? bB : -2.0);
       vec2 innerSz = max(vec2(0.0), innerMax - innerMin);
       vec2 innerHalf = innerSz * 0.5;
       vec2 innerCenter = innerMin + innerHalf;
