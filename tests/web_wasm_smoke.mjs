@@ -382,4 +382,471 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   }
 }
 
-console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE compositor scroll & tile-hash smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
+// 9. Regression: Hidden IME `<input>` event chain in `mountCarafe` for third-party / mobile IMEs
+//    (e.g. juxu / Sogou / WeType / Gboard / Safari WebKit): typing a single letter then pressing
+//    Backspace must NEVER leave the letter in the input box across all IME event sequences.
+{
+  const { mountCarafe } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
+  const mkTarget = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = map.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      dispatch(type, ev = {}) {
+        const e = Object.assign({
+          type,
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() {},
+        }, ev);
+        for (const fn of (map.get(type) || []).slice()) fn(e);
+        return e;
+      },
+    };
+  };
+
+  let nowMs = 1000;
+  const origPerfNow = performance.now.bind(performance);
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+
+  const mockGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, STREAM_DRAW: 6, FLOAT: 7, TEXTURE_2D: 8,
+    TEXTURE_MIN_FILTER: 9, TEXTURE_MAG_FILTER: 10, TEXTURE_WRAP_S: 11, TEXTURE_WRAP_T: 12,
+    NEAREST: 13, LINEAR: 14, CLAMP_TO_EDGE: 15, RGBA: 16, UNSIGNED_BYTE: 17,
+    MAX_TEXTURE_SIZE: 18, BLEND: 19, ONE: 20, ONE_MINUS_SRC_ALPHA: 21, COLOR_BUFFER_BIT: 22,
+    TEXTURE0: 100, TEXTURE1: 101, TEXTURE2: 102, TRIANGLES: 23, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 24,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {}, getShaderParameter: () => true,
+    createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {}, getProgramParameter: () => true,
+    getUniformLocation: () => 0, createVertexArray: () => ({}), createBuffer: () => ({}),
+    bindVertexArray: () => {}, bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {},
+    enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {},
+    createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
+    texParameteri: () => {}, texImage2D: () => {}, texSubImage2D: () => {}, pixelStorei: () => {},
+    getParameter: () => 4096, useProgram: () => {}, uniform1i: () => {}, uniform1f: () => {},
+    uniform2f: () => {}, uniform4f: () => {}, viewport: () => {}, enable: () => {}, blendFunc: () => {},
+    clearColor: () => {}, clear: () => {}, drawArraysInstanced: () => {},
+  };
+
+  let createdImeInput = null;
+  let createdFileInput = null;
+  let createdTriggerFileInput = null;
+  let injectedShellStyle = null;
+  const mockWin = Object.assign(mkTarget(), {
+    innerWidth: 800,
+    innerHeight: 600,
+    devicePixelRatio: 2,
+    location: { href: "http://localhost/" },
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+  });
+  const mockDoc = Object.assign(mkTarget(), {
+    activeElement: null,
+    head: {
+      appendChild(el) {
+        el.parentNode = this;
+        if (el.tagName === "STYLE") injectedShellStyle = el;
+      },
+      removeChild(el) { el.parentNode = null; },
+    },
+    getElementById: () => null,
+    body: {
+      appendChild(el) {
+        el.parentNode = this;
+        if (el.tagName === "INPUT" && el.type === "file") {
+          if (el.className === "carafe-file-trigger") createdTriggerFileInput = el;
+          else createdFileInput = el;
+        } else if (el.tagName === "INPUT") createdImeInput = el;
+      },
+      removeChild(el) { el.parentNode = null; },
+    },
+    createElement(tag) {
+      if (tag === "canvas") {
+        return {
+          tagName: "CANVAS",
+          width: 0,
+          height: 0,
+          style: {},
+          getContext: () => ({
+            setTransform: () => {},
+            clearRect: () => {},
+            scale: () => {},
+            fillText: () => {},
+            measureText: (s) => ({ width: (s || "").length * 8 }),
+          }),
+        };
+      }
+      const attrs = new Map();
+      const el = Object.assign(mkTarget(), {
+        tagName: tag.toUpperCase(),
+        style: {},
+        value: "",
+        selectionStart: 0,
+        selectionEnd: 0,
+        clicked: 0,
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        hasAttribute(k) { return attrs.has(k); },
+        removeAttribute(k) { attrs.delete(k); },
+        click() { this.clicked += 1; },
+        setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
+        focus() { mockDoc.activeElement = this; },
+        blur() { if (mockDoc.activeElement === this) mockDoc.activeElement = null; },
+      });
+      return el;
+    },
+  });
+  const mockCanvas = Object.assign(mkTarget(), {
+    width: 800,
+    height: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    style: {},
+    parentElement: mockDoc.body,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    getContext: () => mockGl,
+  });
+
+  // In-memory Wasm-side editor state module loaded via data: ESM URL
+  globalThis.__carafeImeHarnessState = {
+    text: "", preedit: "", enterCount: 0, hint: "enter",
+    edgePhase: 0, edgeEnded: 0, edgeLastVx: 0,
+    dropActive: false, dropped: [], picked: [],
+    triggerVisible: true, nodePicked: [],
+  };
+  const fakeGlueSrc = `
+    let envRef = null;
+    const st = globalThis.__carafeImeHarnessState;
+    export async function instantiate(_m, imports) { envRef = imports.env; }
+    export function carafe_init() {}
+    export function carafe_step_frame() { return true; }
+    export function carafe_file_picker_info(field) {
+      if (!st.triggerVisible) return 0;
+      if (field === 0) return 1;
+      if (field === 1) return 18;
+      if (field === 2) return 524;
+      if (field === 3) return 32;
+      if (field === 4) return 32;
+      if (field === 5) return 42;
+      if (field === 6) return 1;
+      if (field === 7) return 1024 * 1024;
+      return 0;
+    }
+    export function carafe_file_picker_accept() { return "image/*,.pdf"; }
+    export function carafe_on_node_file_picked(nid, name, mime, size, b64, err) {
+      st.nodePicked.push({ nid, name, mime, size, b64, err });
+    }
+    export function carafe_pointer_down() { envRef.carafe_host_focus_ime(1, st.text, 10, 10, 200, 40, st.hint); }
+    export function carafe_pointer_move() {}
+    export function carafe_pointer_drag() {}
+    export function carafe_pointer_up() {}
+    export function carafe_touch_start() {}
+    export function carafe_touch_move() {}
+    export function carafe_touch_end() { envRef.carafe_host_focus_ime(1, st.text, 10, 10, 200, 40, st.hint); }
+    export function carafe_scroll_wheel() {}
+    export function carafe_blur() { st.preedit = ""; }
+    export function carafe_ime_preedit(p) { st.preedit = p || ""; }
+    export function carafe_ime_commit(c) {
+      st.preedit = "";
+      if (c && c.length > 0) st.text += c;
+      envRef.carafe_host_focus_ime(1, st.text, 10, 10, 200, 40, st.hint);
+    }
+    export function carafe_text_input(t) {
+      st.preedit = "";
+      if (t && t.length > 0) st.text += t;
+      envRef.carafe_host_focus_ime(1, st.text, 10, 10, 200, 40, st.hint);
+    }
+    export function carafe_key_down(key) {
+      if (key === "Backspace") {
+        if (st.preedit.length > 0) {
+          st.preedit = "";
+        } else if (st.text.length > 0) {
+          st.text = st.text.slice(0, -1);
+        }
+        envRef.carafe_host_focus_ime(1, st.text, 10, 10, 200, 40, st.hint);
+      } else if (key === "Enter") {
+        st.enterCount += 1;
+      }
+    }
+    export function carafe_edge_swipe_start(x, _y) {
+      st.edgePhase = x <= 56 ? 1 : 0;
+      return st.edgePhase;
+    }
+    export function carafe_edge_swipe_move(x, _y) {
+      if (st.edgePhase === 1 && x >= 30) st.edgePhase = 2;
+      return st.edgePhase;
+    }
+    export function carafe_edge_swipe_end(vx, cancelled) {
+      const wasLocked = st.edgePhase === 2;
+      st.edgePhase = 0;
+      if (wasLocked && !cancelled) { st.edgeEnded += 1; st.edgeLastVx = vx; }
+      return wasLocked;
+    }
+    export function carafe_trigger_pick() { envRef.carafe_host_pick_files(7, "image/*", 1, 1024 * 1024); }
+    export function carafe_on_file_picked(reqId, name, mime, size, b64, err) {
+      st.picked.push({ reqId, name, mime, size, b64, err });
+    }
+    export function carafe_on_file_drop_state(active) { st.dropActive = !!active; }
+    export function carafe_on_file_dropped(name, mime, size, b64, err) {
+      st.dropped.push({ name, mime, size, b64, err });
+    }
+  `;
+  const fakeGlueUrl = "data:text/javascript;base64," + Buffer.from(fakeGlueSrc).toString("base64");
+
+  globalThis.window = mockWin;
+  globalThis.document = mockDoc;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  performance.now = () => nowMs;
+  try {
+    const mounted = await mountCarafe(mockCanvas, fakeGlueUrl, { hmr: false });
+    const st = globalThis.__carafeImeHarnessState;
+    assert(createdImeInput, "mountCarafe must create hidden imeInput");
+
+    // Focus via desktop pointerdown -> sentinel initialized to "  " (caret at 1)
+    mockCanvas.dispatch("pointerdown", { pointerType: "mouse", clientX: 20, clientY: 20 });
+    assert.equal(mockDoc.activeElement, createdImeInput);
+    assert.equal(createdImeInput.value, "  ");
+    assert.equal(createdImeInput.selectionStart, 1);
+
+    // Case A: Desktop third-party IME types "a" then Backspace sends key="Process", code="Backspace"
+    nowMs += 100;
+    createdImeInput.value = " a ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "a" });
+    assert.equal(st.text, "a");
+    assert.equal(createdImeInput.value, "  ");
+    nowMs += 100;
+    mockWin.dispatch("keydown", { key: "Process", code: "Backspace", keyCode: 229, isComposing: false });
+    assert.equal(st.text, "", "desktop Process+Backspace keydown must delete single char 'a'");
+    // Duplicate beforeinput within 16ms must NOT double-delete
+    st.text = "keep";
+    nowMs += 4;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: false });
+    assert.equal(st.text, "keep", "same-keystroke beforeinput after keydown must not double-delete");
+    st.text = "";
+
+    // Case B: Third-party / mobile IME with NO keydown("Backspace"), only beforeinput("deleteContentBackward" / "deleteWordBackward")
+    nowMs += 100;
+    createdImeInput.value = "a"; // third-party keyboard stripped sentinel spaces!
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "a" });
+    assert.equal(st.text, "a", "sentinel-stripped single letter 'a' must insert 'a', NOT trigger backspace");
+    nowMs += 100;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: false });
+    assert.equal(st.text, "", "beforeinput deleteContentBackward must delete single letter 'a'");
+    nowMs += 100;
+    createdImeInput.value = " b ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "b" });
+    assert.equal(st.text, "b");
+    nowMs += 100;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteWordBackward", isComposing: false });
+    assert.equal(st.text, "", "beforeinput deleteWordBackward must delete single letter 'b'");
+
+    // Case C: Fallback input-only Backspace (no keydown, no beforeinput, sentinel shrinks "  " -> " ")
+    nowMs += 100;
+    createdImeInput.value = " c ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "c" });
+    assert.equal(st.text, "c");
+    nowMs += 100;
+    createdImeInput.value = " ";
+    createdImeInput.dispatch("input", { inputType: "" });
+    assert.equal(st.text, "", "input-only sentinel shrink must delete single letter 'c'");
+
+    // Case D: IME composition 1-char "a" + Backspace via deleteContentBackward/input WITHOUT compositionupdate("") or compositionend!
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "a" });
+    createdImeInput.value = " a ";
+    createdImeInput.dispatch("input", { inputType: "insertCompositionText", data: "a", isComposing: true });
+    assert.equal(st.preedit, "a");
+    nowMs += 100;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: true });
+    createdImeInput.value = "  ";
+    createdImeInput.dispatch("input", { inputType: "deleteContentBackward", isComposing: true });
+    assert.equal(st.preedit, "", "backspace during composition must clear preedit even without compositionend");
+    assert.equal(st.text, "");
+
+    // Case E: Safari / third-party IME emits compositionend with STALE ev.data="a" after Backspace emptied imeInput
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "a" });
+    createdImeInput.value = " a ";
+    nowMs += 50;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.value = "  ";
+    createdImeInput.dispatch("compositionend", { data: "a" });
+    assert.equal(st.preedit, "");
+    assert.equal(st.text, "", "stale compositionend('a') after deleteCompositionText must NOT commit 'a'");
+
+    // Case F: IME commits "a" on compositionend FIRST, then browser immediately fires beforeinput("deleteContentBackward")
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "a" });
+    createdImeInput.value = " a ";
+    nowMs += 50;
+    createdImeInput.dispatch("compositionend", { data: "a" });
+    assert.equal(st.text, "a");
+    assert.equal(createdImeInput.value, "  ", "sentinel must remain non-empty after compositionend so follow-up deleteContentBackward fires");
+    nowMs += 20;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: false });
+    assert.equal(st.text, "", "follow-up deleteContentBackward after compositionend must delete 'a'");
+
+    // Case G: Stuck composing self-heal with existing committed text ("hi" + stale preedit "a") must NOT double-delete "i"
+    nowMs += 100;
+    st.text = "hi";
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "a" });
+    createdImeInput.value = " a ";
+    nowMs += 100;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: false });
+    assert.equal(st.preedit, "", "self-heal beforeinput must clear stale preedit 'a'");
+    assert.equal(st.text, "hi", "self-heal beforeinput must NOT also delete committed 'i'");
+    nowMs += 100;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: false });
+    assert.equal(st.text, "h", "next Backspace after self-heal must delete committed 'i'");
+
+    // Case H: Literal space typing & insertParagraph Enter handling
+    st.text = "";
+    nowMs += 100;
+    createdImeInput.value = "   ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: " " });
+    assert.equal(st.text, " ", "typing a literal space inside '  ' sentinel must insert ' '");
+    nowMs += 100;
+    createdImeInput.dispatch("beforeinput", { inputType: "insertParagraph", isComposing: false });
+    assert.equal(st.enterCount, 1, "insertParagraph beforeinput must dispatch Enter once");
+
+    // Case I: Safari / iOS WebKit IME commit (`deleteCompositionText` -> `insertFromComposition` -> `compositionend`)
+    // Regression for double-input bug ("上上面面", "现在输入法现在输入法") where `deleteCompositionText`
+    // prematurely cleared `composing = false`, causing both `insertFromComposition` AND `compositionend` to commit.
+    st.text = "";
+    const runSafariCommit = (preedit, committed, insertIsComposing = true) => {
+      nowMs += 100;
+      createdImeInput.dispatch("compositionstart", {});
+      createdImeInput.dispatch("compositionupdate", { data: preedit });
+      createdImeInput.value = ` ${preedit} `;
+      createdImeInput.dispatch("beforeinput", { inputType: "insertCompositionText", data: preedit, isComposing: true });
+      createdImeInput.dispatch("input", { inputType: "insertCompositionText", data: preedit, isComposing: true });
+      nowMs += 30;
+      createdImeInput.dispatch("beforeinput", { inputType: "deleteCompositionText", isComposing: true });
+      createdImeInput.value = "  ";
+      createdImeInput.dispatch("input", { inputType: "deleteCompositionText", isComposing: true });
+      createdImeInput.dispatch("beforeinput", { inputType: "insertFromComposition", data: committed, isComposing: insertIsComposing });
+      createdImeInput.value = ` ${committed} `;
+      createdImeInput.dispatch("input", { inputType: "insertFromComposition", data: committed, isComposing: insertIsComposing });
+      createdImeInput.dispatch("compositionend", { data: committed });
+    };
+    runSafariCommit("hh", "上", true);
+    runSafariCommit("dmjd", "面", true);
+    runSafariCommit("xianzai", "现在输入法", true);
+    assert.equal(st.text, "上面现在输入法", "Safari deleteCompositionText -> insertFromComposition -> compositionend must commit each phrase once");
+    assert.equal(st.preedit, "");
+
+    // Case J: Safari / WebKit `insertFromComposition` emitting `isComposing: false` right before `compositionend`
+    st.text = "";
+    runSafariCommit("yigezi", "一个字", false);
+    assert.equal(st.text, "一个字", "insertFromComposition(isComposing:false) + compositionend must commit once");
+
+    // Case K: Alternate WebKit order: `deleteCompositionText` -> `compositionend` -> trailing `input(insertFromComposition)`
+    st.text = "";
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "shuru" });
+    createdImeInput.value = " shuru ";
+    createdImeInput.dispatch("input", { inputType: "insertCompositionText", data: "shuru", isComposing: true });
+    nowMs += 20;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.value = "  ";
+    createdImeInput.dispatch("input", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.dispatch("compositionend", { data: "输入" });
+    createdImeInput.value = " 输入 ";
+    createdImeInput.dispatch("input", { inputType: "insertFromComposition", data: "输入", isComposing: false });
+    assert.equal(st.text, "输入", "compositionend followed by insertFromComposition must NOT double-commit");
+
+    // Case K2: Alternate WebKit order when committing raw preedit text ("a" -> "a")
+    st.text = "";
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "a" });
+    createdImeInput.value = " a ";
+    nowMs += 20;
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.value = "  ";
+    createdImeInput.dispatch("input", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.dispatch("compositionend", { data: "a" });
+    createdImeInput.value = " a ";
+    createdImeInput.dispatch("input", { inputType: "insertFromComposition", data: "a", isComposing: false });
+    assert.equal(st.text, "a", "committing raw 'a' via deleteCompositionText -> compositionend -> insertFromComposition must commit once");
+
+    // Case L: `compositionend` immediately followed by trailing `input(insertText)` (juxu / third-party / mobile IMEs)
+    st.text = "";
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "liangci" });
+    createdImeInput.value = " 两次 ";
+    createdImeInput.dispatch("compositionend", { data: "两次" });
+    nowMs += 2;
+    createdImeInput.value = " 两次 ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "两次", isComposing: false });
+    assert.equal(st.text, "两次", "compositionend followed by duplicate insertText input must NOT double-commit");
+
+    // Case M: Inverted third-party IME order: `beforeinput(insertText, isComposing:false)` -> `input(insertText)` -> `compositionend`
+    st.text = "";
+    nowMs += 100;
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "b" });
+    createdImeInput.value = " b ";
+    nowMs += 20;
+    createdImeInput.dispatch("beforeinput", { inputType: "insertText", data: "了", isComposing: false });
+    createdImeInput.value = " 了 ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "了", isComposing: false });
+    nowMs += 2;
+    createdImeInput.dispatch("compositionend", { data: "了" });
+    assert.equal(st.text, "了", "insertText(isComposing:false) followed by compositionend must NOT double-commit");
+
+    // Case N: Two consecutive intentional IME commits of the exact same character ("了了")
+    st.text = "";
+    runSafariCommit("b", "了", true);
+    nowMs += 5; // even very fast consecutive compositionstart clears dedup state
+    createdImeInput.dispatch("compositionstart", {});
+    createdImeInput.dispatch("compositionupdate", { data: "b" });
+    createdImeInput.value = " b ";
+    createdImeInput.dispatch("beforeinput", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.value = "  ";
+    createdImeInput.dispatch("input", { inputType: "deleteCompositionText", isComposing: true });
+    createdImeInput.dispatch("beforeinput", { inputType: "insertFromComposition", data: "了", isComposing: true });
+    createdImeInput.value = " 了 ";
+    createdImeInput.dispatch("input", { inputType: "insertFromComposition", data: "了", isComposing: true });
+    createdImeInput.dispatch("compositionend", { data: "了" });
+    assert.equal(st.text, "了了", "two distinct IME commits of identical character must both commit");
+
+    // Case O: Rapid non-composition English double letter ("aa")
+    st.text = "";
+    nowMs += 100;
+    createdImeInput.value = " a ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "a", isComposing: false });
+    nowMs += 10;
+    createdImeInput.value = " a ";
+    createdImeInput.dispatch("input", { inputType: "insertText", data: "a", isComposing: false });
+    assert.equal(st.text, "aa", "rapid non-composition English double-letter must keep both chars");
+
+    mounted.dispose();
+  } finally {
+    delete globalThis.__carafeImeHarnessState;
+    performance.now = origPerfNow;
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+  }
+}
+
+console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE compositor scroll & tile-hash + IME/Backspace host smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);

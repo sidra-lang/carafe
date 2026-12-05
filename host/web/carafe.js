@@ -1126,6 +1126,23 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let curH = canvas.clientHeight || window.innerHeight;
   let curDpr = window.devicePixelRatio || 1;
   let composing = false;
+  let lastPreedit = "";
+  let lastNonEmptyPreedit = "";
+  let compositionClearedByDelete = false;
+  let lastCompCommitText = "";
+  let lastCompCommitTs = -1e9;
+  let lastInputCommitText = "";
+  let lastInputCommitTs = -1e9;
+  let lastKeydownBackspaceTs = -1e9;
+  let lastBeforeInputBackspaceTs = -1e9;
+  let lastKeydownDeleteTs = -1e9;
+  let lastBeforeInputDeleteTs = -1e9;
+  let lastKeydownEnterTs = -1e9;
+  let lastComposingBackspaceTs = -1e9;
+  let lastSentinelResetTs = -1e9;
+  let lastTouchEventTs = -1e9;
+  let pointerDown = false;
+  let pendingTouch = null;
   let pointerDown = false;
   let pendingTouch = null;
   let isTouchFocused = false;
@@ -1255,6 +1272,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (ev.touches.length !== 1) return;
       ns.touchActive = true;
       isTouchFocused = true;
+      lastTouchEventTs = performance.now();
       const t = ev.touches[0];
       const [x, y] = nsLocalXY(t.clientX, t.clientY);
       ntStartX = x;
@@ -1783,13 +1801,39 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
   document.body.appendChild(imeInput);
 
-  // 2-space sentinel on touch lets iOS virtual keyboard Backspace & spacebar-trackpad left/right work cleanly
-  const resetTouchSentinel = () => {
+  // 2-space sentinel ("  ", caret at 1) keeps a character before & after the caret so
+  // mobile/third-party IMEs (e.g. juxu/Sogou/WeType/Gboard/iOS/macOS NSTextInputClient)
+  // always fire `beforeinput`/`input` on Backspace & Delete, and iOS spacebar-trackpad works cleanly.
+  const DELETE_BACKWARD_TYPES = new Set([
+    "deleteContentBackward",
+    "deleteCompositionText",
+    "deleteByComposition",
+    "deleteWordBackward",
+    "deleteSoftLineBackward",
+    "deleteHardLineBackward",
+  ]);
+  const stripSentinel = (val) => {
+    if (!val) return "";
+    if (val.length >= 2 && val.startsWith(" ") && val.endsWith(" ")) return val.slice(1, -1);
+    if (val.startsWith("  ")) return val.slice(2);
+    if (val.endsWith("  ")) return val.slice(0, -2);
+    if (val.startsWith(" ")) return val.slice(1);
+    if (val.endsWith(" ")) return val.slice(0, -1);
+    return val;
+  };
+  const resetSentinel = () => {
     resettingSentinel = true;
+    lastSentinelResetTs = performance.now();
     imeInput.value = "  ";
     try { imeInput.setSelectionRange(1, 1); } catch (_) {}
     resettingSentinel = false;
   };
+  const resetTouchSentinel = resetSentinel;
+
+  const sseMap = new Map();
+  const timerMap = new Map();
+  let instanceGen = 0;
+  let reloadSeq = 0;
 
   const sseMap = new Map();
   const timerMap = new Map();
@@ -1846,18 +1890,35 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_focus_ime: (_id, _text, x, y, w, h) => {
       if (gen !== instanceGen) return;
       refreshMetrics();
+      if (isCoarseTouch && performance.now() - lastTouchEventTs < 2000) {
+        isTouchFocused = true;
+      }
       const clampedX = Math.max(0, Math.min(curW - 20, x));
       const clampedY = Math.max(0, Math.min(curH - 20, y));
       imeInput.style.left = `${rectLeft + clampedX}px`;
       imeInput.style.top = `${rectTop + clampedY}px`;
       imeInput.style.width = `${Math.max(20, Math.min(curW, w))}px`;
       imeInput.style.height = `${Math.max(20, Math.min(curH, h))}px`;
-      if (isTouchFocused) resetTouchSentinel();
-      else imeInput.value = "";
-      imeInput.focus({ preventScroll: true });
+      if (document.activeElement !== imeInput) {
+        imeInput.focus({ preventScroll: true });
+      }
+      if (!composing) {
+        resetSentinel();
+      }
     },
     carafe_host_blur_ime: () => {
       if (gen !== instanceGen) return;
+      if (composing || lastPreedit.length > 0) {
+        composing = false;
+        lastPreedit = "";
+        lastNonEmptyPreedit = "";
+        compositionClearedByDelete = false;
+        if (api && typeof api.carafe_ime_preedit === "function") {
+          api.carafe_ime_preedit("");
+        }
+      }
+      lastCompCommitText = "";
+      lastInputCommitText = "";
       isTouchFocused = false;
       if (document.activeElement === imeInput) imeInput.blur();
     },
@@ -2437,64 +2498,262 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     scheduleRedraw();
   }, { passive: false });
 
-  // CJK IME & iOS software keyboard handling
-  addEvt(imeInput, "compositionstart", () => { composing = true; });
+  // CJK / third-party IME & mobile software keyboard handling
+  addEvt(imeInput, "compositionstart", () => {
+    composing = true;
+    lastPreedit = "";
+    lastNonEmptyPreedit = "";
+    compositionClearedByDelete = false;
+    lastCompCommitText = "";
+    lastInputCommitText = "";
+  });
   addEvt(imeInput, "compositionupdate", (ev) => {
-    api.carafe_ime_preedit(ev.data || "");
+    composing = true;
+    const data = (ev && ev.data) || "";
+    lastPreedit = data;
+    if (data.length > 0) {
+      lastNonEmptyPreedit = data;
+      compositionClearedByDelete = false;
+    } else {
+      compositionClearedByDelete = true;
+    }
+    api.carafe_ime_preedit(data);
     scheduleRedraw();
   });
   addEvt(imeInput, "compositionend", (ev) => {
+    const wasCleared = compositionClearedByDelete;
+    const prevPreedit = lastPreedit || lastNonEmptyPreedit;
     composing = false;
-    api.carafe_ime_commit(ev.data || "");
-    if (isTouchFocused) resetTouchSentinel();
-    else imeInput.value = "";
+    compositionClearedByDelete = false;
+    lastPreedit = "";
+    lastNonEmptyPreedit = "";
+    const now = performance.now();
+    const evData = (ev && ev.data) || "";
+    const domText = stripSentinel(imeInput.value);
+    const recentCompBackspace = (now - lastComposingBackspaceTs) < 80;
+
+    // Guard 1: If a preceding `input` (`insertText` / `insertFromComposition`) with `isComposing=false`
+    // already committed this exact text right before `compositionend`, never commit a second copy.
+    if (evData.length > 0 && domText.length === 0 && evData === lastInputCommitText && (now - lastInputCommitTs) < 80) {
+      lastInputCommitText = "";
+      lastCompCommitText = "";
+      api.carafe_ime_commit("");
+      resetSentinel();
+      scheduleRedraw();
+      return;
+    }
+
+    // Guard 2: Guard against third-party / WebKit IMEs that emit `compositionend` with stale `ev.data`
+    // (e.g. single letter "a") right after Backspace already emptied the hidden `<input>`.
+    // In Safari's `deleteCompositionText` -> `compositionend("上")` -> `insertFromComposition("上")` order,
+    // `domText` is empty during `compositionend` while `evData` ("上") differs from `prevPreedit` ("hh"),
+    // so only suppress when `evData` is empty or matches `prevPreedit`.
+    let committed = evData;
+    if (domText.length === 0 && (
+      (wasCleared && (evData.length === 0 || evData === prevPreedit))
+      || (recentCompBackspace && evData.length > 0 && evData === prevPreedit)
+    )) {
+      committed = "";
+    }
+    if (committed.length > 0) {
+      lastCompCommitText = committed;
+      lastCompCommitTs = now;
+    } else {
+      lastCompCommitText = "";
+    }
+    api.carafe_ime_commit(committed);
+    resetSentinel();
     scheduleRedraw();
   });
-  addEvt(imeInput, "beforeinput", (ev) => {
-    if (composing) return;
-    if (ev.inputType === "deleteContentBackward") {
-      ev.preventDefault();
-      api.carafe_key_down("Backspace", false, false);
-      if (isTouchFocused) resetTouchSentinel();
-      scheduleRedraw();
-    } else if (ev.inputType === "insertLineBreak") {
-      ev.preventDefault();
-      api.carafe_key_down("Enter", false, false);
-      if (isTouchFocused) resetTouchSentinel();
-      scheduleRedraw();
-    }
-  });
-  addEvt(imeInput, "input", () => {
-    if (composing || resettingSentinel) return;
-    const val = imeInput.value;
-    if (isTouchFocused) {
-      if (val.length < 2) {
-        // Fallback backspace detection on iOS versions that skip beforeinput
-        api.carafe_key_down("Backspace", false, false);
-        resetTouchSentinel();
+  addEvt(imeInput, "blur", () => {
+    if (composing || lastPreedit.length > 0) {
+      composing = false;
+      lastPreedit = "";
+      lastNonEmptyPreedit = "";
+      compositionClearedByDelete = false;
+      if (api && typeof api.carafe_ime_preedit === "function") {
+        api.carafe_ime_preedit("");
         scheduleRedraw();
+      }
+    }
+    lastCompCommitText = "";
+    lastInputCommitText = "";
+  });
+  addEvt(imeInput, "beforeinput", (ev) => {
+    const itype = (ev && ev.inputType) || "";
+    const isDeleteBack = DELETE_BACKWARD_TYPES.has(itype);
+    const isDeleteFwd = itype === "deleteContentForward" || itype === "deleteWordForward";
+    const isEmptyCompInsert = itype === "insertCompositionText" && (!ev.data || ev.data.length === 0);
+    const isCompEvent = itype.includes("Composition");
+    const domText = stripSentinel(imeInput.value);
+
+    // Self-heal stuck `composing` state when browser signals composition ended or buffer + preedit are both empty
+    if (composing && ((ev && ev.isComposing === false && !isCompEvent)
+      || (isDeleteBack && !isCompEvent && lastPreedit.length === 0 && domText.length === 0))) {
+      const hadPreedit = lastPreedit.length > 0;
+      composing = false;
+      compositionClearedByDelete = false;
+      if (hadPreedit) {
+        lastPreedit = "";
+        lastNonEmptyPreedit = "";
+        api.carafe_ime_preedit("");
+        scheduleRedraw();
+        if (isDeleteBack) {
+          ev.preventDefault();
+          lastBeforeInputBackspaceTs = performance.now();
+          resetSentinel();
+          return;
+        }
+      }
+    }
+
+    if (composing) {
+      if (itype === "insertFromComposition") {
+        compositionClearedByDelete = false;
         return;
       }
-      // Strip leading & trailing sentinel spaces around newly inserted text
-      let inserted = val;
-      if (inserted.startsWith(" ")) inserted = inserted.slice(1);
-      if (inserted.endsWith(" ")) inserted = inserted.slice(0, -1);
-      if (inserted.length > 0) {
-        api.carafe_text_input(inserted);
+      if (isDeleteBack || isEmptyCompInsert) {
+        lastComposingBackspaceTs = performance.now();
+        if (isEmptyCompInsert || itype === "deleteCompositionText" || itype === "deleteByComposition" || lastPreedit.length <= 1) {
+          compositionClearedByDelete = true;
+        }
+      }
+      return;
+    }
+
+    const now = performance.now();
+    if (isDeleteBack) {
+      ev.preventDefault();
+      if (now - lastKeydownBackspaceTs > 16) {
+        lastBeforeInputBackspaceTs = now;
+        api.carafe_key_down("Backspace", false, false);
         scheduleRedraw();
       }
-      resetTouchSentinel();
-    } else if (val) {
-      api.carafe_text_input(val);
-      imeInput.value = "";
+      resetSentinel();
+    } else if (isDeleteFwd) {
+      ev.preventDefault();
+      if (now - lastKeydownDeleteTs > 16) {
+        lastBeforeInputDeleteTs = now;
+        api.carafe_key_down("Delete", false, false);
+        scheduleRedraw();
+      }
+      resetSentinel();
+    } else if (itype === "insertLineBreak" || itype === "insertParagraph") {
+      ev.preventDefault();
+      if (now - lastKeydownEnterTs > 50) {
+        api.carafe_key_down("Enter", false, false);
+        scheduleRedraw();
+      }
+      resetSentinel();
+    }
+  });
+  addEvt(imeInput, "input", (ev) => {
+    if (resettingSentinel) return;
+    const itype = (ev && ev.inputType) || "";
+    const val = imeInput.value;
+    const domText = stripSentinel(val);
+    const now = performance.now();
+
+    if (!composing && ev && ev.isComposing === true && itype === "insertCompositionText") {
+      composing = true;
+    }
+
+    if (composing) {
+      // Safari / iOS WebKit emits `insertFromComposition` as part of an active composition commit
+      // right before `compositionend`. Keep `composing = true` so `compositionend` commits once.
+      if (itype === "insertFromComposition") {
+        compositionClearedByDelete = false;
+        return;
+      }
+      // Third-party / mobile IMEs often delete the final composing letter via `input`
+      // without emitting `compositionupdate("")` or `compositionend`; sync preedit to DOM.
+      const isDel = DELETE_BACKWARD_TYPES.has(itype)
+        || (itype === "insertCompositionText" && (!ev.data || ev.data.length === 0));
+      if (domText.length === 0 && (isDel || lastPreedit.length > 0 || (ev && ev.isComposing === false))) {
+        compositionClearedByDelete = true;
+        if (lastPreedit.length > 0) {
+          lastPreedit = "";
+          api.carafe_ime_preedit("");
+          scheduleRedraw();
+        }
+        // NEVER clear `composing` on `deleteCompositionText` / `deleteByComposition` — Safari/WebKit
+        // emits `deleteCompositionText` as step 1 of EVERY IME commit (followed by `insertFromComposition`
+        // + `compositionend`). Clearing `composing` here caused double commits!
+        if ((ev && ev.isComposing === false && !itype.includes("Composition"))
+          || itype === "deleteContentBackward") {
+          composing = false;
+          compositionClearedByDelete = false;
+          lastNonEmptyPreedit = "";
+          if (imeInput.value !== "  ") resetSentinel();
+        }
+      } else if (domText.length > 0 && domText !== lastPreedit && (isDel || itype === "insertCompositionText")) {
+        lastPreedit = domText;
+        lastNonEmptyPreedit = domText;
+        compositionClearedByDelete = false;
+        api.carafe_ime_preedit(domText);
+        scheduleRedraw();
+      }
+      return;
+    }
+
+    // Ignore Safari's / third-party IME's trailing `insertFromComposition` or duplicate `insertText`
+    // immediately after `compositionend` already committed the exact same text.
+    if (itype === "insertFromComposition") {
+      if (domText.length === 0 || (domText === lastCompCommitText && (now - lastCompCommitTs) < 80)) {
+        lastCompCommitText = "";
+        resetSentinel();
+        return;
+      }
+    }
+    if ((itype === "insertText" || itype === "") && domText.length > 0
+      && domText === lastCompCommitText && (now - lastCompCommitTs) < 80) {
+      lastCompCommitText = "";
+      resetSentinel();
+      return;
+    }
+
+    if (DELETE_BACKWARD_TYPES.has(itype)) {
+      if (now - lastKeydownBackspaceTs > 16 && now - lastBeforeInputBackspaceTs > 16) {
+        api.carafe_key_down("Backspace", false, false);
+        scheduleRedraw();
+      }
+      resetSentinel();
+      return;
+    }
+    if (itype === "deleteContentForward" || itype === "deleteWordForward") {
+      if (now - lastKeydownDeleteTs > 16 && now - lastBeforeInputDeleteTs > 16) {
+        api.carafe_key_down("Delete", false, false);
+        scheduleRedraw();
+      }
+      resetSentinel();
+      return;
+    }
+
+    if (val.length < 2 && domText.length === 0) {
+      // Fallback backspace detection on IMEs/browsers that mutate the sentinel without `beforeinput`
+      if (now - lastKeydownBackspaceTs > 16 && now - lastBeforeInputBackspaceTs > 16) {
+        api.carafe_key_down("Backspace", false, false);
+        scheduleRedraw();
+      }
+      resetSentinel();
+      return;
+    }
+
+    if (domText.length > 0) {
+      lastInputCommitText = domText;
+      lastInputCommitTs = now;
+      api.carafe_text_input(domText);
       scheduleRedraw();
     }
+    resetSentinel();
   });
 
   // iOS keyboard spacebar-trackpad cursor sliding via sentinel selectionchange
   addEvt(document, "selectionchange", () => {
     if (!isTouchFocused || composing || resettingSentinel || document.activeElement !== imeInput) return;
+    if (performance.now() - lastSentinelResetTs < 80) return;
     if (imeInput.value !== "  ") return;
+    if (imeInput.selectionStart !== imeInput.selectionEnd) return;
     const pos = imeInput.selectionStart;
     if (pos === 0) {
       api.carafe_key_down("ArrowLeft", false, false);
@@ -2517,12 +2776,54 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
 
   addEvt(window, "keydown", (ev) => {
-    if (composing) return;
+    const isImeiUnknownKey = ev.key === "Process" || ev.key === "Unidentified" || ev.keyCode === 229;
+    const isPhysicalBackspace = ev.key === "Backspace" || ev.code === "Backspace" || ev.keyCode === 8;
+    const isPhysicalDelete = ev.key === "Delete" || ev.code === "Delete" || ev.keyCode === 46;
+
+    if (composing) {
+      // Self-heal stuck `composing` flag if browser explicitly reports `isComposing === false`
+      if (ev.isComposing === false && !isImeiUnknownKey) {
+        const hadPreedit = lastPreedit.length > 0;
+        composing = false;
+        compositionClearedByDelete = false;
+        if (hadPreedit) {
+          lastPreedit = "";
+          api.carafe_ime_preedit("");
+          scheduleRedraw();
+          if (isPhysicalBackspace && stripSentinel(imeInput.value).length === 0) {
+            ev.preventDefault();
+            lastKeydownBackspaceTs = performance.now();
+            resetSentinel();
+            return;
+          }
+        }
+      } else {
+        if (isPhysicalBackspace) {
+          lastComposingBackspaceTs = performance.now();
+        }
+        return;
+      }
+    }
+
+    if (!isImeiUnknownKey && ev.key && ev.key.length === 1) {
+      lastCompCommitText = "";
+    }
     const cmd = ev.metaKey || ev.ctrlKey;
     const cmdKey = cmd && CMD_KEYS.has(ev.key);
-    if (SPECIAL_KEYS.has(ev.key) || cmdKey) {
-      if (!(cmd && (ev.key === "v" || ev.key === "V"))) ev.preventDefault();
-      api.carafe_key_down(ev.key, ev.shiftKey, cmd);
+    let resolvedKey = ev.key;
+    // Handle desktop third-party IMEs that report Backspace/Delete with `key: "Process"`/`"Unidentified"`
+    // when not composing (note: mobile soft keyboards leave `ev.code === ""` and go via `beforeinput`/`input`).
+    if (isImeiUnknownKey && !ev.isComposing) {
+      if (ev.code === "Backspace" || ev.keyCode === 8) resolvedKey = "Backspace";
+      else if (ev.code === "Delete" || ev.keyCode === 46) resolvedKey = "Delete";
+    }
+    if (SPECIAL_KEYS.has(resolvedKey) || cmdKey) {
+      if (!(cmd && (resolvedKey === "v" || resolvedKey === "V"))) ev.preventDefault();
+      const now = performance.now();
+      if (resolvedKey === "Backspace") lastKeydownBackspaceTs = now;
+      else if (resolvedKey === "Delete") lastKeydownDeleteTs = now;
+      else if (resolvedKey === "Enter") lastKeydownEnterTs = now;
+      api.carafe_key_down(resolvedKey, ev.shiftKey, cmd);
       scheduleRedraw();
     } else if (ev.key.length === 1 && !cmd && !ev.altKey && document.activeElement !== imeInput) {
       api.carafe_text_input(ev.key);
@@ -2548,7 +2849,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     addEvt(window.visualViewport, "resize", onViewportResize);
     addEvt(window.visualViewport, "scroll", onViewportResize);
   }
-  addEvt(window, "blur", () => { if (api) { api.carafe_blur(); scheduleRedraw(); } });
+  addEvt(window, "blur", () => {
+    composing = false;
+    lastPreedit = "";
+    lastNonEmptyPreedit = "";
+    compositionClearedByDelete = false;
+    lastCompCommitText = "";
+    lastInputCommitText = "";
+    if (api) { api.carafe_blur(); scheduleRedraw(); }
+  });
+
 
   // ============================================================================
   // Stateful Hot Module Replacement (Zero-Flash WasmGC Swap + Flat Error Overlay)
