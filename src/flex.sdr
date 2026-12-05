@@ -28,7 +28,8 @@ use carafe.paint.{
     Painter, drawQuad, drawFillRect, drawTextRun, drawLine, drawImage,
     pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
     currentOpacity, pushOpacity, popOpacity,
-    currentTransform, pushTransform, popTransform, transformRect
+    currentTransform, pushTransform, popTransform, transformRect,
+    painterBeginLayeredBase, painterCommitBase, painterRewindToBase, painterHasBase
 }
 
 /// Cached laid-out inline rich text run relative to a node's `innerRect` origin.
@@ -53,6 +54,7 @@ pub data Node {
     id: Int,
     gen: Cell Int,
     alive: Cell Bool,
+    inOverlay: Cell Bool,
     parent: Cell Int,
     children: Cell (Vec Int),
     owner: Owner,
@@ -186,6 +188,8 @@ pub data UiTree {
     layoutFullDirty: Cell Bool,
     layoutGen: Cell Int,
     paintDirty: Cell Bool,
+    rootPaintDirty: Cell Bool,
+    overlayPaintDirty: Cell Bool,
     hoveredId: Cell Int,
     pressedId: Cell Int,
     focusedId: Cell Int,
@@ -223,6 +227,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     id: id,
     gen: cell initGen,
     alive: cell true,
+    inOverlay: cell false,
     parent: cell parentId,
     children: cell vecNew(),
     owner: owner,
@@ -343,6 +348,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
     vecPush(nodes, root);
 
     let overlay = makeNode(1, -1, ownerNew(), 1);
+    overlay.inOverlay <- true;
     overlay.dir <- DirStack;
     overlay.width <- SizeFixed(w);
     overlay.height <- SizeFixed(h);
@@ -362,6 +368,8 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         layoutFullDirty: cell true,
         layoutGen: cell 0,
         paintDirty: cell true,
+        rootPaintDirty: cell true,
+        overlayPaintDirty: cell true,
         hoveredId: cell (-1),
         pressedId: cell (-1),
         focusedId: cell (-1),
@@ -408,11 +416,17 @@ pub def markLayoutDirty(tree: UiTree): Void = {
     tree.layoutDirty <- true;
     tree.layoutFullDirty <- true;
     tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
     notifyDirty()
 }
 
 /// Mark a single node and its ancestor chain layout-dirty so clean sibling subtrees are skipped in O(1).
 pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
+    let isOv = match treeGet(tree, id) {
+        Some(n) -> @n.inOverlay,
+        None -> false,
+    };
     let cur = cell id;
     while (@cur >= 0) {
         match treeGet(tree, @cur) {
@@ -427,17 +441,60 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
     };
     tree.layoutDirty <- true;
     tree.paintDirty <- true;
+    if (isOv) {
+        tree.overlayPaintDirty <- true
+    } else {
+        tree.rootPaintDirty <- true
+    };
     notifyDirty()
 }
 
-/// Mark tree paint dirty only (no re-layout needed).
+/// Mark tree paint dirty across both root and overlay layers (no re-layout needed).
 pub def markPaintDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
     notifyDirty()
+}
+
+/// Mark only the owning layer (`root` or `overlay`) of `id` paint-dirty so overlay animations skip base repaints.
+pub def markNodePaintDirty(tree: UiTree, id: Int): Void = {
+    tree.paintDirty <- true;
+    match treeGet(tree, id) {
+        Some(n) if (@n.inOverlay) -> tree.overlayPaintDirty <- true,
+        _ -> tree.rootPaintDirty <- true,
+    };
+    notifyDirty()
+}
+
+/// Whether `overlayRootId` currently has at least one alive, visible floating overlay child.
+pub def hasVisibleOverlay(tree: UiTree): Bool = match treeGet(tree, tree.overlayRootId) {
+    Some(ov) -> {
+        let chs = @ov.children;
+        let len = vecLen(chs);
+        let i = cell 0;
+        let found = cell false;
+        while (@i < len && !(@found)) {
+            match vecGet(chs, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (@cn.alive && @cn.visible) -> found <- true,
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    },
+    None -> false,
 }
 
 /// Allocate a new retained child node under `parentId` with its own `Owner`, recycling disposed slots via generational freelist.
 pub def treeAddChild(tree: UiTree, parentId: Int, owner: Owner): Int = {
+    let parentInOv = match treeGet(tree, parentId) {
+        Some(p) -> @p.inOverlay,
+        None -> false,
+    };
     let id = match vecPop(tree.freeIds) {
         Some(recycledId) -> {
             let nextGen = match treeGet(tree, recycledId) {
@@ -445,12 +502,14 @@ pub def treeAddChild(tree: UiTree, parentId: Int, owner: Owner): Int = {
                 None -> 1,
             };
             let node = makeNode(recycledId, parentId, owner, nextGen);
+            node.inOverlay <- parentInOv;
             vecSet(tree.nodes, recycledId, node);
             recycledId
         },
         None -> {
             let newId = vecLen(tree.nodes);
             let node = makeNode(newId, parentId, owner, 1);
+            node.inOverlay <- parentInOv;
             vecPush(tree.nodes, node);
             newId
         },
@@ -1438,7 +1497,9 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
         tree.viewportH <- h;
         tree.layoutDirty <- true;
         tree.layoutFullDirty <- true;
-        tree.paintDirty <- true
+        tree.paintDirty <- true;
+        tree.rootPaintDirty <- true;
+        tree.overlayPaintDirty <- true
     };
     let pass = cell 0;
     while (@tree.layoutDirty && @pass < 2) {
@@ -2341,10 +2402,35 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
 /// Paint the full retained tree (main root + floating overlay layer + active selection handles/toolbar) into `p`.
 pub def paintTree(tree: UiTree, p: Painter): Void = {
     paintNode(tree, p, tree.rootId);
-    match treeGet(tree, tree.overlayRootId) {
-        Some(ov) if (vecLen(@ov.children) > 0) -> paintNode(tree, p, tree.overlayRootId),
-        _ -> (),
+    if (hasVisibleOverlay(tree)) {
+        paintNode(tree, p, tree.overlayRootId)
     };
     paintSelectionOverlay(tree, p);
-    tree.paintDirty <- false
+    tree.paintDirty <- false;
+    tree.rootPaintDirty <- false;
+    tree.overlayPaintDirty <- false
+}
+
+/// Two-layer incremental paint into reusable `Painter`:
+/// When `rootId` is clean and `p` holds a committed base snapshot, rewinds in O(1) and paints
+/// ONLY the overlay + selection layers, emitting `OP_LAYER_META` so the GPU host skips re-uploading the base VBO.
+/// Returns `true` if the base layer was repainted, `false` if the base layer was reused in O(1).
+pub def paintTreeLayered(tree: UiTree, p: Painter, w: Float, h: Float, forceBase: Bool): Bool = {
+    let repaintedBase = if (!forceBase && !(@tree.rootPaintDirty) && @tree.overlayPaintDirty && painterHasBase(p)) {
+        painterRewindToBase(p);
+        false
+    } else {
+        let _ = painterBeginLayeredBase(p, w, h, @tree.bgColor);
+        paintNode(tree, p, tree.rootId);
+        painterCommitBase(p);
+        true
+    };
+    if (hasVisibleOverlay(tree)) {
+        paintNode(tree, p, tree.overlayRootId)
+    };
+    paintSelectionOverlay(tree, p);
+    tree.paintDirty <- false;
+    tree.rootPaintDirty <- false;
+    tree.overlayPaintDirty <- false;
+    repaintedBase
 }

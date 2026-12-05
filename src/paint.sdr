@@ -2,23 +2,29 @@
 // Unified 4-primitive GPU DisplayList packed into flat `MutArray Float32` / `MutArray Int32` / `MutArray String`
 // for 1-shot submission across Native (macOS/iOS Metal, D3D11, GLES3) and Web (`wasm-gc` + WebGL2).
 //
+// Zero-allocation reusable `Painter` with in-place two-layer (`root` + `overlay`) watermark rewind:
+// when only the floating overlay layer animates (e.g. mobile drawer, modal, popover, toast),
+// the base layer's ops/floats/ints/strings remain untouched in place and are skipped in O(1)
+// across WasmGC, JS, and WebGL2 VBOs via `OP_LAYER_META`.
+//
 // Opcode stream (`ops: MutArray Int32`):
-//   1 = OP_QUAD  : 22 Float32s in `f32s`
-//                  [x, y, w, h,  r, g, b, a,  br, bg, bb, ba,
-//                   bTop, bRight, bBottom, bLeft,  radius, flags,
-//                   clipX, clipY, clipW, clipH]
-//   2 = OP_TEXT  : 12 Float32s in `f32s`, 3 Int32s in `i32s`
-//                  f32s: [x, y, textScale, sizePx,  r, g, b, a,  clipX, clipY, clipW, clipH]
-//                  i32s: [strIdx, fontFamilyId, weight]
-//   3 = OP_LINE  : 13 Float32s in `f32s`
-//                  [x1, y1, x2, y2, thickness,  r, g, b, a,  clipX, clipY, clipW, clipH]
-//   4 = OP_IMAGE : 10 Float32s in `f32s`, 2 Int32s in `i32s`
-//                  f32s: [x, y, w, h, radius, alpha,  clipX, clipY, clipW, clipH]
-//                  i32s: [urlStrIdx, fitMode]  (0 = Contain, 1 = Cover, 2 = Fill)
+//   1 = OP_QUAD       : 22 Float32s in `f32s`
+//                       [x, y, w, h,  r, g, b, a,  br, bg, bb, ba,
+//                        bTop, bRight, bBottom, bLeft,  radius, flags,
+//                        clipX, clipY, clipW, clipH]
+//   2 = OP_TEXT       : 12 Float32s in `f32s`, 3 Int32s in `i32s`
+//                       f32s: [x, y, textScale, sizePx,  r, g, b, a,  clipX, clipY, clipW, clipH]
+//                       i32s: [strIdx, fontFamilyId, weight]
+//   3 = OP_LINE       : 13 Float32s in `f32s`
+//                       [x1, y1, x2, y2, thickness,  r, g, b, a,  clipX, clipY, clipW, clipH]
+//   4 = OP_IMAGE      : 10 Float32s in `f32s`, 2 Int32s in `i32s`
+//                       f32s: [x, y, w, h, radius, alpha,  clipX, clipY, clipW, clipH]
+//                       i32s: [urlStrIdx, fitMode]  (0 = Contain, 1 = Cover, 2 = Fill)
+//   5 = OP_LAYER_META : 0 Float32s, 4 Int32s in `i32s`
+//                       i32s: [baseGen, baseOpEnd, baseF32End, baseI32End]
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGet, vecGetOr, vecPop}
-use std.map.{Interner, internerNew, intern, internerResolve, internerCount}
+use std.map.{Map, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear}
 use carafe.geom.{
     Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero, edgesTRBL,
     maxFloat, clampFloat
@@ -30,6 +36,7 @@ pub def opQuad(): Int32 = 1i32
 pub def opText(): Int32 = 2i32
 pub def opLine(): Int32 = 3i32
 pub def opImage(): Int32 = 4i32
+pub def opLayerMeta(): Int32 = 5i32
 
 /// Image aspect scaling mode for `OP_IMAGE`.
 pub data ImageFit : Eq {
@@ -73,49 +80,278 @@ pub data FrameBuffers {
     imageCount: Int,
 }
 
-/// Mutable painter recording a single frame's clipped, transformed, opacity-modulated draw commands.
+/// Reusable zero-allocation painter recording clipped, transformed, opacity-modulated draw commands.
 pub opaque data Painter {
-    ops: Vec Int32,
-    f32s: Vec Float32,
-    i32s: Vec Int32,
-    strings: Interner,
-    clipStack: Vec Rect,
-    opacityStack: Vec Float,
-    xformStack: Vec PaintTransform,
+    opsBuf: Cell (MutArray Int32),
+    opCount: Cell Int,
+    f32Buf: Cell (MutArray Float32),
+    f32Count: Cell Int,
+    i32Buf: Cell (MutArray Int32),
+    i32Count: Cell Int,
+    strBuf: Cell (MutArray String),
+    strCount: Cell Int,
+    strMap: Map String Int,
+
+    clipBuf: Cell (MutArray Rect),
+    clipLen: Cell Int,
+    opStackBuf: Cell (MutArray Float),
+    opStackLen: Cell Int,
+    xfBuf: Cell (MutArray PaintTransform),
+    xfLen: Cell Int,
+
     cullMarginY: Cell Float,
-    viewport: Rect,
-    bgColor: Color,
+    viewport: Cell Rect,
+    bgColor: Cell Color,
     quadCount: Cell Int,
     textCount: Cell Int,
     lineCount: Cell Int,
     imageCount: Cell Int,
+
+    // Retained base-layer (`rootId`) watermark for O(1) overlay-only repaints
+    baseValid: Cell Bool,
+    baseGen: Cell Int,
+    baseOpCount: Cell Int,
+    baseF32Count: Cell Int,
+    baseI32Count: Cell Int,
+    baseStrCount: Cell Int,
+    baseQuadCount: Cell Int,
+    baseTextCount: Cell Int,
+    baseLineCount: Cell Int,
+    baseImageCount: Cell Int,
 }
 
 /// Create a new `Painter` covering `viewport` with background clear color `bg`.
 pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
     let vp = rect(0.0, 0.0, w, h);
-    let clips = vecWithCap(16);
-    vecPush(clips, vp);
-    let opsStack = vecWithCap(16);
-    vecPush(opsStack, 1.0);
-    let xforms = vecWithCap(16);
-    vecPush(xforms, paintTransformIdentity());
+    let clips = arrayNew(16, vp);
+    let opsSt = arrayNew(16, 1.0);
+    let xfs = arrayNew(16, paintTransformIdentity());
     Painter {
-        ops: vecWithCap(64),
-        f32s: vecWithCap(512),
-        i32s: vecWithCap(64),
-        strings: internerNew(),
-        clipStack: clips,
-        opacityStack: opsStack,
-        xformStack: xforms,
+        opsBuf: cell arrayNew(256, 0i32),
+        opCount: cell 0,
+        f32Buf: cell arrayNew(4096, 0.0f32),
+        f32Count: cell 0,
+        i32Buf: cell arrayNew(512, 0i32),
+        i32Count: cell 0,
+        strBuf: cell arrayNew(256, ""),
+        strCount: cell 0,
+        strMap: mapWithCapacity(256),
+
+        clipBuf: cell clips,
+        clipLen: cell 1,
+        opStackBuf: cell opsSt,
+        opStackLen: cell 1,
+        xfBuf: cell xfs,
+        xfLen: cell 1,
+
         cullMarginY: cell 0.0,
-        viewport: vp,
-        bgColor: bg,
+        viewport: cell vp,
+        bgColor: cell bg,
         quadCount: cell 0,
         textCount: cell 0,
         lineCount: cell 0,
         imageCount: cell 0,
+
+        baseValid: cell false,
+        baseGen: cell 0,
+        baseOpCount: cell 0,
+        baseF32Count: cell 0,
+        baseI32Count: cell 0,
+        baseStrCount: cell 0,
+        baseQuadCount: cell 0,
+        baseTextCount: cell 0,
+        baseLineCount: cell 0,
+        baseImageCount: cell 0,
     }
+}
+
+def resetStacks(p: Painter, vp: Rect): Void = {
+    arraySet(@p.clipBuf, 0, vp);
+    p.clipLen <- 1;
+    arraySet(@p.opStackBuf, 0, 1.0);
+    p.opStackLen <- 1;
+    arraySet(@p.xfBuf, 0, paintTransformIdentity());
+    p.xfLen <- 1;
+    p.cullMarginY <- 0.0
+}
+
+/// Reset all buffers in-place for a fresh full-tree frame (zero heap allocations once warmed).
+pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
+    let vp = rect(0.0, 0.0, w, h);
+    p.viewport <- vp;
+    p.bgColor <- bg;
+    p.opCount <- 0;
+    p.f32Count <- 0;
+    p.i32Count <- 0;
+    p.strCount <- 0;
+    mapClear(p.strMap);
+    p.quadCount <- 0;
+    p.textCount <- 0;
+    p.lineCount <- 0;
+    p.imageCount <- 0;
+    p.baseValid <- false;
+    resetStacks(p, vp)
+}
+
+/// Invalidate retained base-layer cache (e.g. on theme or layout change).
+pub def painterInvalidateBase(p: Painter): Void = {
+    p.baseValid <- false
+}
+
+/// Whether `p` holds a valid retained base-layer (`rootId`) snapshot ready for overlay-only rewind.
+pub def painterHasBase(p: Painter): Bool = @p.baseValid
+
+/// Current base-layer generation counter (monotonically incremented on each base repaint).
+pub def painterBaseGen(p: Painter): Int = @p.baseGen
+
+def ensureOps(p: Painter, extra: Int): Void = {
+    let n = @p.opCount;
+    let buf = @p.opsBuf;
+    let cap = arrayLen(buf);
+    if (n + extra > cap) {
+        let newCap = cell (if (cap > 0) cap * 2 else 256);
+        while (@newCap < n + extra) { newCap <- @newCap * 2 };
+        let next = arrayNew(@newCap, 0i32);
+        let i = cell 0;
+        while (@i < n) {
+            arraySet(next, @i, arrayGet(buf, @i));
+            i <- @i + 1
+        };
+        p.opsBuf <- next
+    }
+}
+
+def ensureF32(p: Painter, extra: Int): Void = {
+    let n = @p.f32Count;
+    let buf = @p.f32Buf;
+    let cap = arrayLen(buf);
+    if (n + extra > cap) {
+        let newCap = cell (if (cap > 0) cap * 2 else 4096);
+        while (@newCap < n + extra) { newCap <- @newCap * 2 };
+        let next = arrayNew(@newCap, 0.0f32);
+        let i = cell 0;
+        while (@i < n) {
+            arraySet(next, @i, arrayGet(buf, @i));
+            i <- @i + 1
+        };
+        p.f32Buf <- next
+    }
+}
+
+def ensureI32(p: Painter, extra: Int): Void = {
+    let n = @p.i32Count;
+    let buf = @p.i32Buf;
+    let cap = arrayLen(buf);
+    if (n + extra > cap) {
+        let newCap = cell (if (cap > 0) cap * 2 else 512);
+        while (@newCap < n + extra) { newCap <- @newCap * 2 };
+        let next = arrayNew(@newCap, 0i32);
+        let i = cell 0;
+        while (@i < n) {
+            arraySet(next, @i, arrayGet(buf, @i));
+            i <- @i + 1
+        };
+        p.i32Buf <- next
+    }
+}
+
+def internStr(p: Painter, s: String): Int = match mapGet(p.strMap, s) {
+    Some(id) -> id,
+    None -> {
+        let id = @p.strCount;
+        let buf = @p.strBuf;
+        let cap = arrayLen(buf);
+        if (id >= cap) {
+            let newCap = if (cap > 0) cap * 2 else 256;
+            let next = arrayNew(newCap, "");
+            let i = cell 0;
+            while (@i < id) {
+                arraySet(next, @i, arrayGet(buf, @i));
+                i <- @i + 1
+            };
+            arraySet(next, id, s);
+            p.strBuf <- next
+        } else {
+            arraySet(buf, id, s)
+        };
+        p.strCount <- id + 1;
+        mapInsert(p.strMap, s, id);
+        id
+    },
+}
+
+def pushOp(p: Painter, op: Int32): Void = {
+    ensureOps(p, 1);
+    let n = @p.opCount;
+    arraySet(@p.opsBuf, n, op);
+    p.opCount <- n + 1
+}
+
+def pushI32(p: Painter, v: Int32): Void = {
+    ensureI32(p, 1);
+    let n = @p.i32Count;
+    arraySet(@p.i32Buf, n, v);
+    p.i32Count <- n + 1
+}
+
+/// Emit the leading `OP_LAYER_META` placeholder at `ops[0]` before painting `rootId`.
+pub def painterBeginLayeredBase(p: Painter, w: Float, h: Float, bg: Color): Int = {
+    painterReset(p, w, h, bg);
+    let nextGen = @p.baseGen + 1;
+    p.baseGen <- nextGen;
+    pushOp(p, opLayerMeta());
+    ensureI32(p, 4);
+    let ib = @p.i32Buf;
+    arraySet(ib, 0, intToI32(nextGen));
+    arraySet(ib, 1, 1i32);
+    arraySet(ib, 2, 0i32);
+    arraySet(ib, 3, 4i32);
+    p.i32Count <- 4;
+    nextGen
+}
+
+/// Seal the base layer (`rootId`) watermark in-place inside `OP_LAYER_META` so subsequent
+/// overlay-only frames can rewind in O(1) without touching base data.
+pub def painterCommitBase(p: Painter): Void = {
+    let opEnd = @p.opCount;
+    let f32End = @p.f32Count;
+    let i32End = @p.i32Count;
+    if (opEnd >= 1 && i32End >= 4 && arrayGet(@p.opsBuf, 0) == opLayerMeta()) {
+        let ib = @p.i32Buf;
+        arraySet(ib, 1, intToI32(opEnd));
+        arraySet(ib, 2, intToI32(f32End));
+        arraySet(ib, 3, intToI32(i32End))
+    };
+    p.baseOpCount <- opEnd;
+    p.baseF32Count <- f32End;
+    p.baseI32Count <- i32End;
+    p.baseStrCount <- @p.strCount;
+    p.baseQuadCount <- @p.quadCount;
+    p.baseTextCount <- @p.textCount;
+    p.baseLineCount <- @p.lineCount;
+    p.baseImageCount <- @p.imageCount;
+    p.baseValid <- true
+}
+
+/// Rewind `p` in-place to the committed base-layer watermark (O(1) base preservation + cleans only overlay strings).
+pub def painterRewindToBase(p: Painter): Void = {
+    let baseS = @p.baseStrCount;
+    let curS = @p.strCount;
+    let sb = @p.strBuf;
+    let si = cell baseS;
+    while (@si < curS) {
+        let _ = mapRemove(p.strMap, arrayGet(sb, @si));
+        si <- @si + 1
+    };
+    p.opCount <- @p.baseOpCount;
+    p.f32Count <- @p.baseF32Count;
+    p.i32Count <- @p.baseI32Count;
+    p.strCount <- baseS;
+    p.quadCount <- @p.baseQuadCount;
+    p.textCount <- @p.baseTextCount;
+    p.lineCount <- @p.baseLineCount;
+    p.imageCount <- @p.baseImageCount;
+    resetStacks(p, @p.viewport)
 }
 
 /// Get current vertical overscan cull margin (GPU clip remains exact; only CPU culling expands).
@@ -128,36 +364,37 @@ pub def setCullMarginY(p: Painter, m: Float): Void = {
 
 /// Current accumulated opacity in `[0.0, 1.0]`.
 pub def currentOpacity(p: Painter): Float = {
-    let n = vecLen(p.opacityStack);
-    if (n <= 0) 1.0
-    else match vecGet(p.opacityStack, n - 1) {
-        Some(a) -> a,
-        None -> 1.0,
-    }
+    let n = @p.opStackLen;
+    if (n <= 0) 1.0 else arrayGet(@p.opStackBuf, n - 1)
 }
 
 /// Push a multiplicative opacity factor onto the stack.
 pub def pushOpacity(p: Painter, alpha: Float): Void = {
     let next = currentOpacity(p) * clampFloat(0.0, 1.0, alpha);
-    vecPush(p.opacityStack, next)
+    let n = @p.opStackLen;
+    let buf = @p.opStackBuf;
+    if (n >= arrayLen(buf)) {
+        let nb = arrayNew(arrayLen(buf) * 2, 1.0);
+        let i = cell 0;
+        while (@i < n) { arraySet(nb, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        arraySet(nb, n, next);
+        p.opStackBuf <- nb
+    } else {
+        arraySet(buf, n, next)
+    };
+    p.opStackLen <- n + 1
 }
 
 /// Pop the top opacity factor (never pops root `1.0`).
 pub def popOpacity(p: Painter): Void = {
-    if (vecLen(p.opacityStack) > 1) {
-        let _ = vecPop(p.opacityStack);
-        ()
-    }
+    let n = @p.opStackLen;
+    if (n > 1) { p.opStackLen <- n - 1 }
 }
 
 /// Current accumulated 2D paint transform.
 pub def currentTransform(p: Painter): PaintTransform = {
-    let n = vecLen(p.xformStack);
-    if (n <= 0) paintTransformIdentity()
-    else match vecGet(p.xformStack, n - 1) {
-        Some(xf) -> xf,
-        None -> paintTransformIdentity(),
-    }
+    let n = @p.xfLen;
+    if (n <= 0) paintTransformIdentity() else arrayGet(@p.xfBuf, n - 1)
 }
 
 /// Push a local paint-only offset `(ox, oy)` and uniform `sc` anchored around `(anchorX, anchorY)`.
@@ -169,15 +406,24 @@ pub def pushTransform(p: Painter, ox: Float, oy: Float, sc: Float, anchorX: Floa
         ty: pt.ty + pt.scale * (anchorY * (1.0 - ls) + oy),
         scale: pt.scale * ls,
     };
-    vecPush(p.xformStack, next)
+    let n = @p.xfLen;
+    let buf = @p.xfBuf;
+    if (n >= arrayLen(buf)) {
+        let nb = arrayNew(arrayLen(buf) * 2, paintTransformIdentity());
+        let i = cell 0;
+        while (@i < n) { arraySet(nb, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        arraySet(nb, n, next);
+        p.xfBuf <- nb
+    } else {
+        arraySet(buf, n, next)
+    };
+    p.xfLen <- n + 1
 }
 
 /// Pop the top paint transform (never pops root identity).
 pub def popTransform(p: Painter): Void = {
-    if (vecLen(p.xformStack) > 1) {
-        let _ = vecPop(p.xformStack);
-        ()
-    }
+    let n = @p.xfLen;
+    if (n > 1) { p.xfLen <- n - 1 }
 }
 
 /// Map a local-space rectangle into screen space using `p`'s current paint transform.
@@ -193,19 +439,30 @@ def transformEdges(t: PaintTransform, e: Edges): Edges =
 
 /// Current active screen-space clip rectangle.
 pub def currentClip(p: Painter): Rect = {
-    let n = vecLen(p.clipStack);
-    if (n <= 0) p.viewport
-    else match vecGet(p.clipStack, n - 1) {
-        Some(r) -> r,
-        None -> p.viewport,
-    }
+    let n = @p.clipLen;
+    if (n <= 0) @p.viewport else arrayGet(@p.clipBuf, n - 1)
+}
+
+def pushClipRect(p: Painter, next: Rect): Void = {
+    let n = @p.clipLen;
+    let buf = @p.clipBuf;
+    if (n >= arrayLen(buf)) {
+        let nb = arrayNew(arrayLen(buf) * 2, @p.viewport);
+        let i = cell 0;
+        while (@i < n) { arraySet(nb, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        arraySet(nb, n, next);
+        p.clipBuf <- nb
+    } else {
+        arraySet(buf, n, next)
+    };
+    p.clipLen <- n + 1
 }
 
 /// Push a local-space clip rectangle (transformed to screen space and intersected with current clip).
 pub def pushClip(p: Painter, r: Rect): Void = {
     let sr = transformRect(p, r);
     let next = rectIntersect(currentClip(p), sr);
-    vecPush(p.clipStack, next)
+    pushClipRect(p, next)
 }
 
 /// Push a horizontal-only clip intersected with the current clip (preserving vertical scroll clip).
@@ -218,24 +475,13 @@ pub def pushHorizontalClip(p: Painter, r: Rect): Void = {
     let x1 = if (sr.x + sr.w < cur.x + cur.w) sr.x + sr.w else cur.x + cur.w;
     let next = if (x1 <= x0 || cur.h <= 0.0) rect(x0, cur.y, 0.0, 0.0)
                else rect(x0, cur.y, x1 - x0, cur.h);
-    vecPush(p.clipStack, next)
+    pushClipRect(p, next)
 }
 
 /// Pop the top clip rectangle (never pops the root viewport).
 pub def popClip(p: Painter): Void = {
-    if (vecLen(p.clipStack) > 1) {
-        let _ = vecPop(p.clipStack);
-        ()
-    }
-}
-
-def pushF(v: Vec Float32, x: Float): Void = vecPush(v, floatToF32(x))
-
-def pushClipFloats(v: Vec Float32, c: Rect): Void = {
-    pushF(v, c.x);
-    pushF(v, c.y);
-    pushF(v, c.w);
-    pushF(v, c.h)
+    let n = @p.clipLen;
+    if (n > 1) { p.clipLen <- n - 1 }
 }
 
 /// Emit an SDF rounded quad with solid fill and independent 4-side crisp borders.
@@ -264,27 +510,33 @@ pub def drawQuad(
                 let vis = rectIntersect(sb, cullClip);
                 if (!rectIsEmpty(vis)) {
                     let sBorders = transformEdges(xf, borders);
-                    vecPush(p.ops, opQuad());
-                    let f = p.f32s;
-                    pushF(f, sb.x);
-                    pushF(f, sb.y);
-                    pushF(f, sb.w);
-                    pushF(f, sb.h);
-                    vecPush(f, colorR32(effFill));
-                    vecPush(f, colorG32(effFill));
-                    vecPush(f, colorB32(effFill));
-                    vecPush(f, colorA32(effFill));
-                    vecPush(f, colorR32(effBorder));
-                    vecPush(f, colorG32(effBorder));
-                    vecPush(f, colorB32(effBorder));
-                    vecPush(f, colorA32(effBorder));
-                    pushF(f, sBorders.top);
-                    pushF(f, sBorders.right);
-                    pushF(f, sBorders.bottom);
-                    pushF(f, sBorders.left);
-                    pushF(f, radius * xf.scale);
-                    vecPush(f, 0.0f32);
-                    pushClipFloats(f, clip);
+                    pushOp(p, opQuad());
+                    ensureF32(p, 22);
+                    let f = @p.f32Buf;
+                    let o = @p.f32Count;
+                    arraySet(f, o + 0, floatToF32(sb.x));
+                    arraySet(f, o + 1, floatToF32(sb.y));
+                    arraySet(f, o + 2, floatToF32(sb.w));
+                    arraySet(f, o + 3, floatToF32(sb.h));
+                    arraySet(f, o + 4, colorR32(effFill));
+                    arraySet(f, o + 5, colorG32(effFill));
+                    arraySet(f, o + 6, colorB32(effFill));
+                    arraySet(f, o + 7, colorA32(effFill));
+                    arraySet(f, o + 8, colorR32(effBorder));
+                    arraySet(f, o + 9, colorG32(effBorder));
+                    arraySet(f, o + 10, colorB32(effBorder));
+                    arraySet(f, o + 11, colorA32(effBorder));
+                    arraySet(f, o + 12, floatToF32(sBorders.top));
+                    arraySet(f, o + 13, floatToF32(sBorders.right));
+                    arraySet(f, o + 14, floatToF32(sBorders.bottom));
+                    arraySet(f, o + 15, floatToF32(sBorders.left));
+                    arraySet(f, o + 16, floatToF32(radius * xf.scale));
+                    arraySet(f, o + 17, 0.0f32);
+                    arraySet(f, o + 18, floatToF32(clip.x));
+                    arraySet(f, o + 19, floatToF32(clip.y));
+                    arraySet(f, o + 20, floatToF32(clip.w));
+                    arraySet(f, o + 21, floatToF32(clip.h));
+                    p.f32Count <- o + 22;
                     p.quadCount <- @p.quadCount + 1
                 }
             }
@@ -314,21 +566,31 @@ pub def drawTextRun(
             let xf = currentTransform(p);
             let sx = x * xf.scale + xf.tx;
             let sy = y * xf.scale + xf.ty;
-            let sid = intern(p.strings, text);
-            vecPush(p.ops, opText());
-            let f = p.f32s;
-            pushF(f, sx);
-            pushF(f, sy);
-            pushF(f, xf.scale);
-            pushF(f, font.size);
-            vecPush(f, colorR32(effColor));
-            vecPush(f, colorG32(effColor));
-            vecPush(f, colorB32(effColor));
-            vecPush(f, colorA32(effColor));
-            pushClipFloats(f, clip);
-            vecPush(p.i32s, intToI32(sid));
-            vecPush(p.i32s, intToI32(fontFamilyId(font.family)));
-            vecPush(p.i32s, intToI32(font.weight));
+            let sid = internStr(p, text);
+            pushOp(p, opText());
+            ensureF32(p, 12);
+            let f = @p.f32Buf;
+            let o = @p.f32Count;
+            arraySet(f, o + 0, floatToF32(sx));
+            arraySet(f, o + 1, floatToF32(sy));
+            arraySet(f, o + 2, floatToF32(xf.scale));
+            arraySet(f, o + 3, floatToF32(font.size));
+            arraySet(f, o + 4, colorR32(effColor));
+            arraySet(f, o + 5, colorG32(effColor));
+            arraySet(f, o + 6, colorB32(effColor));
+            arraySet(f, o + 7, colorA32(effColor));
+            arraySet(f, o + 8, floatToF32(clip.x));
+            arraySet(f, o + 9, floatToF32(clip.y));
+            arraySet(f, o + 10, floatToF32(clip.w));
+            arraySet(f, o + 11, floatToF32(clip.h));
+            p.f32Count <- o + 12;
+            ensureI32(p, 3);
+            let ib = @p.i32Buf;
+            let io = @p.i32Count;
+            arraySet(ib, io + 0, intToI32(sid));
+            arraySet(ib, io + 1, intToI32(fontFamilyId(font.family)));
+            arraySet(ib, io + 2, intToI32(font.weight));
+            p.i32Count <- io + 3;
             p.textCount <- @p.textCount + 1
         }
     }
@@ -348,26 +610,32 @@ pub def drawLine(
     if (op > 0.001) {
         let effColor = scaleAlpha(color, op);
         let clip = currentClip(p);
-        if (!rectIsEmpty(clip) && thickness > 0.0 && colorA(effColor) > 0) {
+        if (!rectIsEmpty(clip) && colorA(effColor) > 0 && thickness > 0.0) {
             let xf = currentTransform(p);
-            vecPush(p.ops, opLine());
-            let f = p.f32s;
-            pushF(f, x1 * xf.scale + xf.tx);
-            pushF(f, y1 * xf.scale + xf.ty);
-            pushF(f, x2 * xf.scale + xf.tx);
-            pushF(f, y2 * xf.scale + xf.ty);
-            pushF(f, thickness * xf.scale);
-            vecPush(f, colorR32(effColor));
-            vecPush(f, colorG32(effColor));
-            vecPush(f, colorB32(effColor));
-            vecPush(f, colorA32(effColor));
-            pushClipFloats(f, clip);
+            pushOp(p, opLine());
+            ensureF32(p, 13);
+            let f = @p.f32Buf;
+            let o = @p.f32Count;
+            arraySet(f, o + 0, floatToF32(x1 * xf.scale + xf.tx));
+            arraySet(f, o + 1, floatToF32(y1 * xf.scale + xf.ty));
+            arraySet(f, o + 2, floatToF32(x2 * xf.scale + xf.tx));
+            arraySet(f, o + 3, floatToF32(y2 * xf.scale + xf.ty));
+            arraySet(f, o + 4, floatToF32(thickness * xf.scale));
+            arraySet(f, o + 5, colorR32(effColor));
+            arraySet(f, o + 6, colorG32(effColor));
+            arraySet(f, o + 7, colorB32(effColor));
+            arraySet(f, o + 8, colorA32(effColor));
+            arraySet(f, o + 9, floatToF32(clip.x));
+            arraySet(f, o + 10, floatToF32(clip.y));
+            arraySet(f, o + 11, floatToF32(clip.w));
+            arraySet(f, o + 12, floatToF32(clip.h));
+            p.f32Count <- o + 13;
             p.lineCount <- @p.lineCount + 1
         }
     }
 }
 
-/// Emit a GPU-textured image quad (`OP_IMAGE`) backed by host async URL / local file cache.
+/// Emit an async-loaded GPU image quad (`OP_IMAGE`) with rounded SDF corner clip and fit mode.
 pub def drawImage(
     p: Painter,
     bounds: Rect,
@@ -384,70 +652,46 @@ pub def drawImage(
         let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
         let vis = rectIntersect(sb, cullClip);
         if (!rectIsEmpty(clip) && !rectIsEmpty(vis) && strLen(url) > 0) {
-            let sid = intern(p.strings, url);
-            vecPush(p.ops, opImage());
-            let f = p.f32s;
-            pushF(f, sb.x);
-            pushF(f, sb.y);
-            pushF(f, sb.w);
-            pushF(f, sb.h);
-            pushF(f, radius * xf.scale);
-            pushF(f, op);
-            pushClipFloats(f, clip);
-            vecPush(p.i32s, intToI32(sid));
-            vecPush(p.i32s, intToI32(fitMode));
+            let sid = internStr(p, url);
+            pushOp(p, opImage());
+            ensureF32(p, 10);
+            let f = @p.f32Buf;
+            let o = @p.f32Count;
+            arraySet(f, o + 0, floatToF32(sb.x));
+            arraySet(f, o + 1, floatToF32(sb.y));
+            arraySet(f, o + 2, floatToF32(sb.w));
+            arraySet(f, o + 3, floatToF32(sb.h));
+            arraySet(f, o + 4, floatToF32(radius * xf.scale));
+            arraySet(f, o + 5, floatToF32(op));
+            arraySet(f, o + 6, floatToF32(clip.x));
+            arraySet(f, o + 7, floatToF32(clip.y));
+            arraySet(f, o + 8, floatToF32(clip.w));
+            arraySet(f, o + 9, floatToF32(clip.h));
+            p.f32Count <- o + 10;
+            ensureI32(p, 2);
+            let ib = @p.i32Buf;
+            let io = @p.i32Count;
+            arraySet(ib, io + 0, intToI32(sid));
+            arraySet(ib, io + 1, intToI32(fitMode));
+            p.i32Count <- io + 2;
             p.imageCount <- @p.imageCount + 1
         }
     }
 }
 
-/// Materialize flat `MutArray` command buffers for 1-shot GPU submission.
-pub def painterFinish(p: Painter): FrameBuffers = {
-    let nOps = vecLen(p.ops);
-    let opsArr = arrayNew(if (nOps > 0) nOps else 1, 0i32);
-    let i = cell 0;
-    while (@i < nOps) {
-        arraySet(opsArr, @i, vecGetOr(p.ops, @i, 0i32));
-        i <- @i + 1
-    };
-
-    let nF = vecLen(p.f32s);
-    let fArr = arrayNew(if (nF > 0) nF else 1, 0.0f32);
-    let fi = cell 0;
-    while (@fi < nF) {
-        arraySet(fArr, @fi, vecGetOr(p.f32s, @fi, 0.0f32));
-        fi <- @fi + 1
-    };
-
-    let nI = vecLen(p.i32s);
-    let iArr = arrayNew(if (nI > 0) nI else 1, 0i32);
-    let ii = cell 0;
-    while (@ii < nI) {
-        arraySet(iArr, @ii, vecGetOr(p.i32s, @ii, 0i32));
-        ii <- @ii + 1
-    };
-
-    let nS = internerCount(p.strings);
-    let sArr = arrayNew(if (nS > 0) nS else 1, "");
-    let si = cell 0;
-    while (@si < nS) {
-        arraySet(sArr, @si, internerResolve(p.strings, @si));
-        si <- @si + 1
-    };
-
-    FrameBuffers {
-        ops: opsArr,
-        opCount: nOps,
-        f32s: fArr,
-        f32Count: nF,
-        i32s: iArr,
-        i32Count: nI,
-        strs: sArr,
-        strCount: nS,
-        bgColor: p.bgColor,
-        quadCount: @p.quadCount,
-        textCount: @p.textCount,
-        lineCount: @p.lineCount,
-        imageCount: @p.imageCount,
-    }
+/// Zero-copy O(1) view of the recorded GPU command buffers for 1-shot submission.
+pub def painterFinish(p: Painter): FrameBuffers = FrameBuffers {
+    ops: @p.opsBuf,
+    opCount: @p.opCount,
+    f32s: @p.f32Buf,
+    f32Count: @p.f32Count,
+    i32s: @p.i32Buf,
+    i32Count: @p.i32Count,
+    strs: @p.strBuf,
+    strCount: @p.strCount,
+    bgColor: @p.bgColor,
+    quadCount: @p.quadCount,
+    textCount: @p.textCount,
+    lineCount: @p.lineCount,
+    imageCount: @p.imageCount,
 }

@@ -1029,6 +1029,8 @@ static inline void carafe_push_uber(
                 memcpy(q.clip, &g_f32s[fi + 9], 16);
                 carafe_push_uber(&_instBuf, &instCount, &_instCap, &_batches, &batchCount, &_batchCap, &curBatchImgIdx, &q, -1);
                 fi += 13;
+            } else if (op == 5 && ii + 4 <= g_i32_count) {
+                ii += 4;
             } else if (op == 4 && fi + 10 <= g_f32_count && ii + 2 <= g_i32_count) {
                 float ix = g_f32s[fi + 0], iy = g_f32s[fi + 1], iw = g_f32s[fi + 2], ih = g_f32s[fi + 3];
                 float rad = g_f32s[fi + 4], alpha = g_f32s[fi + 5];

@@ -182,7 +182,11 @@ void main() {
   vec4 c = (v_mode < 1.5) ? texture(u_atlas0, v_uv)
          : (v_mode < 2.5) ? texture(u_atlas1, v_uv)
          : texture(u_image, v_uv);
-  c *= v_borderColor.a;
+  if (v_mode < 2.5) {
+    c *= vec4(v_borderColor.rgb * v_borderColor.a, v_borderColor.a);
+  } else {
+    c *= v_borderColor.a;
+  }
   if (c.a <= 0.001) discard;
 
   if (v_radius > 0.001) {
@@ -223,6 +227,14 @@ function cssFont(familyId, sizePx, weight) {
   return `${w} ${sizePx}px ${fam}`;
 }
 
+function hasSurrogatePair(str) {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDFFF) return true;
+  }
+  return false;
+}
+
 export class CarafeWebGLRenderer {
   constructor(canvas, onImageLoaded, opts) {
     this.canvas = canvas;
@@ -248,37 +260,75 @@ export class CarafeWebGLRenderer {
     this.uAtlas1 = gl.getUniformLocation(this.uberProg, "u_atlas1");
     this.uImage = gl.getUniformLocation(this.uberProg, "u_image");
 
-    this.vao = gl.createVertexArray();
-    this.vbo = gl.createBuffer();
-    this.vboCapFloats = 22 * 2048;
-    this.buf = new Float32Array(this.vboCapFloats);
+    const makeLayerVbo = (initFloats, usage) => {
+      const vao = gl.createVertexArray();
+      const vbo = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, initFloats * 4, usage);
+      const stride = 22 * 4;
+      const setAttr = (loc, size, offFloats) => {
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offFloats * 4);
+        gl.vertexAttribDivisor(loc, 1);
+      };
+      setAttr(0, 4, 0);
+      setAttr(1, 4, 4);
+      setAttr(2, 4, 8);
+      setAttr(3, 4, 12);
+      setAttr(4, 2, 16);
+      setAttr(5, 4, 18);
+      gl.bindVertexArray(null);
+      return { vao, vbo, capFloats: initFloats, attrOffset: 0 };
+    };
+
+    // Static base-layer VBO (`rootId`, retained across overlay animations with O(1) OP_LAYER_META skip)
+    this.baseSlot = makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW);
+    this.vao = this.baseSlot.vao;
+    this.vbo = this.baseSlot.vbo;
+    this.vboCapFloats = this.baseSlot.capFloats;
+    this.buf = new Float32Array(this.baseSlot.capFloats);
     this.bufI32 = new Int32Array(this.buf.buffer);
     this.batches = [];
-    this.vboAttrOffset = 0;
-    this.nextTexId = 1;
     this.lastCount = 0;
+    this.cachedBaseGen = -1;
+    this.cachedBaseAtlasGen = -1;
+
+    // Triple-buffered overlay-layer VBO ring (zero GPU-CPU buffer contention during 60/120Hz animations)
+    this.ovRing = [
+      makeLayerVbo(22 * 256, gl.STREAM_DRAW),
+      makeLayerVbo(22 * 256, gl.STREAM_DRAW),
+      makeLayerVbo(22 * 256, gl.STREAM_DRAW),
+    ];
+    this.ovRingIdx = 0;
+    this.ovBuf = new Float32Array(22 * 256);
+    this.ovBatches = [];
+    this.ovCount = 0;
+
+    this.nextTexId = 1;
     this.lastBgColor = 0;
     this.lastW = 0;
     this.lastH = 0;
     this.lastDpr = 1;
     this.lastHadImages = false;
 
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.DYNAMIC_DRAW);
-    const stride = 22 * 4;
-    const setAttr = (loc, size, offFloats) => {
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offFloats * 4);
-      gl.vertexAttribDivisor(loc, 1);
-    };
-    setAttr(0, 4, 0);
-    setAttr(1, 4, 4);
-    setAttr(2, 4, 8);
-    setAttr(3, 4, 12);
-    setAttr(4, 2, 16);
-    setAttr(5, 4, 18);
-    gl.bindVertexArray(null);
+    // Dirty-tracked WebGL state to eliminate redundant per-frame driver calls
+    this.glViewportW = -1;
+    this.glViewportH = -1;
+    this.glUniformW = -1;
+    this.glUniformH = -1;
+    this.glUniformDpr = -1;
+    this.glClearBg = -1;
+    this.glScrollActive = true;
+    this.boundAtlas0 = null;
+    this.boundAtlas1 = null;
+    this.boundImg = null;
+
+    // Perf telemetry counters (useful for benchmarks & diagnostics)
+    this.baseCacheHits = 0;
+    this.baseUploads = 0;
+    this.ovUploads = 0;
+    this.atlasRasterizations = 0;
 
     // 1x1 dummy texture for unbound image slot (avoids WebGL2 sampler completeness warnings)
     this.dummyTex = gl.createTexture();
@@ -292,6 +342,7 @@ export class CarafeWebGLRenderer {
     this.atlasSize = Math.min(4096, maxTex);
     this.pages = [this.makeAtlasPage(), null];
     this.activePage = 0;
+    this.atlasGen = 1;
 
     this.scratchCanvas = document.createElement("canvas");
     // Pre-allocate CPU-backed scratch canvas (`willReadFrequently: true`) to avoid WebKit
@@ -302,11 +353,15 @@ export class CarafeWebGLRenderer {
     this.measureCtx = document.createElement("canvas").getContext("2d");
     this.lastMeasureFont = "";
 
-    this.textCache = new Map();
+    // Two-level integer-keyed glyph caches: zero per-frame string allocations!
+    this.monoStyleCache = new Map();
+    this.emojiStyleCache = new Map();
     this.imgCache = new Map();
     this.cachedDpr = 0;
 
-    // Bind static texture unit uniforms once
+    // One-time static WebGL pipeline state
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.uberProg);
     gl.uniform1i(this.uAtlas0, 0);
     gl.uniform1i(this.uAtlas1, 1);
@@ -323,9 +378,18 @@ export class CarafeWebGLRenderer {
     this.bufI32 = new Int32Array(this.buf.buffer);
   }
 
-  setAttrBase(baseInst) {
-    if (this.vboAttrOffset === baseInst) return;
-    this.vboAttrOffset = baseInst;
+  ensureOvCapacity(needed) {
+    if (needed <= this.ovBuf.length) return;
+    let cap = this.ovBuf.length;
+    while (cap < needed) cap *= 2;
+    const next = new Float32Array(cap);
+    next.set(this.ovBuf);
+    this.ovBuf = next;
+  }
+
+  setSlotAttrBase(slot, baseInst) {
+    if (slot.attrOffset === baseInst) return;
+    slot.attrOffset = baseInst;
     const gl = this.gl;
     const stride = 22 * 4;
     const baseBytes = baseInst * stride;
@@ -337,32 +401,50 @@ export class CarafeWebGLRenderer {
     gl.vertexAttribPointer(5, 4, gl.FLOAT, false, stride, baseBytes + 72);
   }
 
-  drawBatches() {
+  bindAtlasTextures() {
     const gl = this.gl;
-    const batches = this.batches;
-    if (batches.length === 0) return;
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[0].tex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.pages[1] ? this.pages[1].tex : this.dummyTex);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    const tex0 = this.pages[0].tex;
+    const tex1 = this.pages[1] ? this.pages[1].tex : this.dummyTex;
+    if (this.boundAtlas0 !== tex0) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex0);
+      this.boundAtlas0 = tex0;
+    }
+    if (this.boundAtlas1 !== tex1) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, tex1);
+      this.boundAtlas1 = tex1;
+    }
+    if (this.boundImg === null) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+      this.boundImg = this.dummyTex;
+    }
+  }
 
-    let boundImg = this.dummyTex;
+  drawLayerBatches(slot, batches) {
+    if (batches.length === 0) return;
+    const gl = this.gl;
+    gl.bindVertexArray(slot.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, slot.vbo);
+
     for (let bi = 0; bi < batches.length; bi++) {
       const bt = batches[bi];
       if (bt.count <= 0) continue;
       const wantImg = bt.imgTex || this.dummyTex;
-      if (wantImg !== boundImg) {
+      if (wantImg !== this.boundImg) {
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, wantImg);
-        boundImg = wantImg;
+        this.boundImg = wantImg;
       }
-      this.setAttrBase(bt.start);
+      this.setSlotAttrBase(slot, bt.start);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, bt.count);
     }
+  }
+
+  drawBatches() {
+    this.bindAtlasTextures();
+    this.drawLayerBatches(this.baseSlot, this.batches);
   }
 
   // Fast 32-bit FNV-1a content-space hash for a single native UIScrollView tile band `[tileY, tileY + sliceH]`.
@@ -440,7 +522,10 @@ export class CarafeWebGLRenderer {
     }
     this.activePage = 0;
     this.cachedDpr = dpr;
-    this.textCache.clear();
+    this.monoStyleCache.clear();
+    this.emojiStyleCache.clear();
+    this.atlasGen += 1;
+    this.cachedBaseGen = -1;
   }
 
   rotatePage() {
@@ -448,13 +533,23 @@ export class CarafeWebGLRenderer {
     if (!this.pages[nextIdx]) {
       this.gl.activeTexture(this.gl.TEXTURE0 + nextIdx);
       this.pages[nextIdx] = this.makeAtlasPage();
+      if (nextIdx === 0) this.boundAtlas0 = this.pages[0].tex;
+      else this.boundAtlas1 = this.pages[1].tex;
     }
     const p = this.pages[nextIdx];
     p.shelfX = 2; p.shelfY = 2; p.shelfH = 0;
-    for (const [k, v] of this.textCache.entries()) {
-      if (v.page === nextIdx) this.textCache.delete(k);
-    }
+    const evictFrom = (outer) => {
+      for (const sub of outer.values()) {
+        for (const [k, v] of sub.entries()) {
+          if (v.page === nextIdx) sub.delete(k);
+        }
+      }
+    };
+    evictFrom(this.monoStyleCache);
+    evictFrom(this.emojiStyleCache);
     this.activePage = nextIdx;
+    this.atlasGen += 1;
+    this.cachedBaseGen = -1;
     return p;
   }
 
@@ -499,12 +594,31 @@ export class CarafeWebGLRenderer {
     return entry;
   }
 
-  getAtlasEntry(str, fid, sizePx, weight, r, g, b, a, dpr) {
+  getAtlasEntry(str, fid, sizePx, weight, r, g, b, dpr) {
     if (!str) return null;
     if (Math.abs(dpr - this.cachedDpr) > 0.01) this.resetAllPages(dpr);
-    const ri = Math.round(r * 255), gi = Math.round(g * 255), bi = Math.round(b * 255), ai = Math.round(a * 255);
-    const key = `${fid}:${sizePx.toFixed(1)}:${weight}:${ri},${gi},${bi},${ai}:${str}`;
-    const hit = this.textCache.get(key);
+    const isColorEmoji = hasSurrogatePair(str);
+    const styleKey = ((fid & 7) << 21) | ((weight & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
+    let sub;
+    let lookupKey;
+    if (!isColorEmoji) {
+      sub = this.monoStyleCache.get(styleKey);
+      if (!sub) {
+        sub = new Map();
+        this.monoStyleCache.set(styleKey, sub);
+      }
+      lookupKey = str;
+    } else {
+      const ri = Math.round(r * 255), gi = Math.round(g * 255), bi = Math.round(b * 255);
+      const colorStyleKey = `${styleKey}:${ri},${gi},${bi}`;
+      sub = this.emojiStyleCache.get(colorStyleKey);
+      if (!sub) {
+        sub = new Map();
+        this.emojiStyleCache.set(colorStyleKey, sub);
+      }
+      lookupKey = str;
+    }
+    const hit = sub.get(lookupKey);
     if (hit) return hit;
 
     const font = cssFont(fid, sizePx, weight);
@@ -537,7 +651,12 @@ export class CarafeWebGLRenderer {
     ctx.clearRect(0, 0, pxW, pxH);
     ctx.scale(dpr, dpr);
     ctx.font = font;
-    ctx.fillStyle = `rgba(${ri},${gi},${bi},${(ai / 255).toFixed(3)})`;
+    if (!isColorEmoji) {
+      ctx.fillStyle = "#FFFFFF";
+    } else {
+      const ri = Math.round(r * 255), gi = Math.round(g * 255), bi = Math.round(b * 255);
+      ctx.fillStyle = `rgb(${ri},${gi},${bi})`;
+    }
     ctx.textBaseline = "middle";
     ctx.fillText(str, 0.5, logicalH * 0.5);
 
@@ -545,8 +664,11 @@ export class CarafeWebGLRenderer {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0 + this.activePage);
     gl.bindTexture(gl.TEXTURE_2D, p.tex);
+    if (this.activePage === 0) this.boundAtlas0 = p.tex;
+    else this.boundAtlas1 = p.tex;
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, p.shelfX, p.shelfY, pxW, pxH, gl.RGBA, gl.UNSIGNED_BYTE, sc);
+    this.atlasRasterizations += 1;
 
     const entry = {
       page: this.activePage,
@@ -556,32 +678,19 @@ export class CarafeWebGLRenderer {
       v1: (p.shelfY + pxH) / this.atlasSize,
       logicalW,
       logicalH,
+      tinted: !isColorEmoji,
     };
     p.shelfX += pxW + 2;
     if (pxH > p.shelfH) p.shelfH = pxH;
-    this.textCache.set(key, entry);
+    sub.set(lookupKey, entry);
     return entry;
   }
 
-  present(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, w, h, dpr) {
-    const gl = this.gl;
-    const pxW = Math.max(1, Math.round(w * dpr));
-    const pxH = Math.max(1, Math.round(h * dpr));
-    if (this.canvas.width !== pxW) this.canvas.width = pxW;
-    if (this.canvas.height !== pxH) this.canvas.height = pxH;
-    gl.viewport(0, 0, pxW, pxH);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-
-    const u = bgColor >>> 0;
-    gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
-    gl.useProgram(this.uberProg);
-    gl.uniform2f(this.uViewport, w, h);
-    gl.uniform4f(this.uScrollClip, 0.0, 0.0, 0.0, 0.0);
-    gl.uniform2f(this.uScrollShift, 0.0, 0.0);
-    gl.uniform1f(this.uDpr, dpr);
+  packOpRange(ops, startOi, endOi, f32s, f32Count, startFi, i32s, i32Count, startIi, strs, strCount, dpr, isOverlay) {
+    const maxOps = Math.max(0, endOi - startOi);
+    if (isOverlay) this.ensureOvCapacity(maxOps * 22);
+    else this.ensureCapacity(maxOps * 22);
+    let b = isOverlay ? this.ovBuf : this.buf;
 
     let len = 0;
     const batches = [];
@@ -601,14 +710,16 @@ export class CarafeWebGLRenderer {
       }
     };
 
-    let fi = 0, ii = 0;
-    for (let oi = 0; oi < opCount; oi++) {
+    let fi = startFi, ii = startIi;
+    for (let oi = startOi; oi < endOi; oi++) {
       const op = ops[oi];
       if (op === 1 && fi + 22 <= f32Count) {
-        this.ensureCapacity(len + 22);
-        const b = this.buf;
-        for (let k = 0; k < 22; k++) b[len + k] = f32s[fi + k];
-        b[len + 17] = 0.0; // mode 0 = quad
+        b[len + 0] = f32s[fi + 0];   b[len + 1] = f32s[fi + 1];   b[len + 2] = f32s[fi + 2];   b[len + 3] = f32s[fi + 3];
+        b[len + 4] = f32s[fi + 4];   b[len + 5] = f32s[fi + 5];   b[len + 6] = f32s[fi + 6];   b[len + 7] = f32s[fi + 7];
+        b[len + 8] = f32s[fi + 8];   b[len + 9] = f32s[fi + 9];   b[len + 10] = f32s[fi + 10]; b[len + 11] = f32s[fi + 11];
+        b[len + 12] = f32s[fi + 12]; b[len + 13] = f32s[fi + 13]; b[len + 14] = f32s[fi + 14]; b[len + 15] = f32s[fi + 15];
+        b[len + 16] = f32s[fi + 16]; b[len + 17] = 0.0;           b[len + 18] = f32s[fi + 18]; b[len + 19] = f32s[fi + 19];
+        b[len + 20] = f32s[fi + 20]; b[len + 21] = f32s[fi + 21];
         pushBatchInst(null, 0);
         len += 22;
         fi += 22;
@@ -622,14 +733,15 @@ export class CarafeWebGLRenderer {
         fi += 12;
         ii += 3;
         if (sid >= 0 && sid < strCount && a > 0.001) {
-          // Rasterize opaque glyphs once in atlas and modulate alpha on GPU (zero atlas churn during fades).
-          const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, 1.0, dpr);
+          const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, dpr);
           if (e) {
-            this.ensureCapacity(len + 22);
-            const b = this.buf;
             b[len + 0] = tx; b[len + 1] = ty; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
             b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
-            b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = a;
+            if (e.tinted) {
+              b[len + 8] = r; b[len + 9] = g; b[len + 10] = bl; b[len + 11] = a;
+            } else {
+              b[len + 8] = 1.0; b[len + 9] = 1.0; b[len + 10] = 1.0; b[len + 11] = a;
+            }
             b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
             b[len + 16] = 0.0;
             b[len + 17] = e.page === 0 ? 1.0 : 2.0; // mode 1 = atlas0, mode 2 = atlas1
@@ -642,11 +754,11 @@ export class CarafeWebGLRenderer {
         const x1 = f32s[fi + 0], y1 = f32s[fi + 1], x2 = f32s[fi + 2], y2 = f32s[fi + 3], th = f32s[fi + 4];
         const bx = Math.min(x1, x2), by = Math.min(y1, y2) - th * 0.5;
         const bw = Math.max(Math.abs(x2 - x1), th), bh = Math.max(Math.abs(y2 - y1), th);
-        this.ensureCapacity(len + 22);
-        const b = this.buf;
         b[len + 0] = bx; b[len + 1] = by; b[len + 2] = bw; b[len + 3] = bh;
         b[len + 4] = f32s[fi + 5]; b[len + 5] = f32s[fi + 6]; b[len + 6] = f32s[fi + 7]; b[len + 7] = f32s[fi + 8];
-        for (let z = 8; z < 18; z++) b[len + z] = 0;
+        b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = 0;
+        b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
+        b[len + 16] = 0; b[len + 17] = 0;
         b[len + 18] = f32s[fi + 9]; b[len + 19] = f32s[fi + 10]; b[len + 20] = f32s[fi + 11]; b[len + 21] = f32s[fi + 12];
         pushBatchInst(null, 0);
         len += 22;
@@ -673,12 +785,10 @@ export class CarafeWebGLRenderer {
               if (srcAsp > dstAsp) { const k = dstAsp / srcAsp; u0 = (1 - k) * 0.5; u1 = 1 - u0; }
               else { const k = srcAsp / dstAsp; v0 = (1 - k) * 0.5; v1 = 1 - v0; }
             }
-            this.ensureCapacity(len + 22);
-            const b = this.buf;
             b[len + 0] = dx; b[len + 1] = dy; b[len + 2] = dw; b[len + 3] = dh;
             b[len + 4] = u0; b[len + 5] = v0; b[len + 6] = u1; b[len + 7] = v1;
-            for (let z = 8; z < 16; z++) b[len + z] = 0;
-            b[len + 11] = alpha;
+            b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = alpha;
+            b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
             b[len + 16] = rad;
             b[len + 17] = 3.0; // mode 3 = OP_IMAGE
             b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
@@ -686,25 +796,140 @@ export class CarafeWebGLRenderer {
             len += 22;
           }
         }
+      } else if (op === 5 && ii + 4 <= i32Count) {
+        ii += 4;
       }
     }
+    return { len, batches, hasAnyImage, fi, ii };
+  }
 
-    this.lastHadImages = hasAnyImage;
-    this.lastCount = len / 22;
-    this.batches = batches;
+  uploadSlot(slot, srcBuf, len, usage) {
+    if (len <= 0) return;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, slot.vbo);
+    if (len > slot.capFloats) {
+      slot.capFloats = srcBuf.length;
+      gl.bufferData(gl.ARRAY_BUFFER, srcBuf.byteLength, usage);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, srcBuf.subarray(0, len));
+  }
+
+  present(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, w, h, dpr) {
+    const gl = this.gl;
+    const pxW = Math.max(1, Math.round(w * dpr));
+    const pxH = Math.max(1, Math.round(h * dpr));
+    if (this.canvas.width !== pxW) this.canvas.width = pxW;
+    if (this.canvas.height !== pxH) this.canvas.height = pxH;
+    if (this.glViewportW !== pxW || this.glViewportH !== pxH) {
+      gl.viewport(0, 0, pxW, pxH);
+      this.glViewportW = pxW;
+      this.glViewportH = pxH;
+    }
+
+    const u = bgColor >>> 0;
+    if (this.glClearBg !== u) {
+      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      this.glClearBg = u;
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    if (this.glUniformW !== w || this.glUniformH !== h) {
+      gl.uniform2f(this.uViewport, w, h);
+      this.glUniformW = w;
+      this.glUniformH = h;
+    }
+    if (this.glUniformDpr !== dpr) {
+      gl.uniform1f(this.uDpr, dpr);
+      this.glUniformDpr = dpr;
+    }
+    if (this.glScrollActive) {
+      gl.uniform4f(this.uScrollClip, 0.0, 0.0, 0.0, 0.0);
+      gl.uniform2f(this.uScrollShift, 0.0, 0.0);
+      this.glScrollActive = false;
+    }
+
+    const hasMeta = opCount > 0 && ops[0] === 5 && i32Count >= 4;
+    let startOi = 0, startFi = 0, startIi = 0;
+    let baseGen = 0, baseOpEnd = opCount, baseF32End = f32Count, baseI32End = i32Count;
+    if (hasMeta) {
+      baseGen = i32s[0];
+      baseOpEnd = Math.min(opCount, Math.max(1, i32s[1]));
+      baseF32End = Math.min(f32Count, Math.max(0, i32s[2]));
+      baseI32End = Math.min(i32Count, Math.max(4, i32s[3]));
+      startOi = 1;
+      startIi = 4;
+    }
+
+    const baseHit = hasMeta
+      && baseGen === this.cachedBaseGen
+      && this.atlasGen === this.cachedBaseAtlasGen
+      && w === this.lastW && h === this.lastH && dpr === this.lastDpr;
+
+    let ovStartOi, ovStartFi, ovStartIi;
+    if (baseHit) {
+      this.baseCacheHits += 1;
+      ovStartOi = baseOpEnd;
+      ovStartFi = baseF32End;
+      ovStartIi = baseI32End;
+    } else {
+      const baseRes = this.packOpRange(
+        ops, startOi, baseOpEnd, f32s, f32Count, startFi, i32s, i32Count, startIi, strs, strCount, dpr, false
+      );
+      this.lastHadImages = baseRes.hasAnyImage;
+      this.lastCount = baseRes.len / 22;
+      this.batches = baseRes.batches;
+      this.uploadSlot(this.baseSlot, this.buf, baseRes.len, gl.DYNAMIC_DRAW);
+      this.baseUploads += 1;
+      this.cachedBaseGen = hasMeta ? baseGen : -1;
+      this.cachedBaseAtlasGen = this.atlasGen;
+      ovStartOi = baseOpEnd;
+      ovStartFi = baseRes.fi;
+      ovStartIi = baseRes.ii;
+    }
+
+    let ovSlot = null;
+    if (ovStartOi < opCount) {
+      const preOvAtlasGen = this.atlasGen;
+      const ovRes = this.packOpRange(
+        ops, ovStartOi, opCount, f32s, f32Count, ovStartFi, i32s, i32Count, ovStartIi, strs, strCount, dpr, true
+      );
+      // If packing overlay glyphs triggered an atlas page rotation, refresh base layer immediately so UVs stay valid
+      if (this.atlasGen !== preOvAtlasGen && baseHit) {
+        const baseRes = this.packOpRange(
+          ops, startOi, baseOpEnd, f32s, f32Count, startFi, i32s, i32Count, startIi, strs, strCount, dpr, false
+        );
+        this.lastHadImages = baseRes.hasAnyImage;
+        this.lastCount = baseRes.len / 22;
+        this.batches = baseRes.batches;
+        this.uploadSlot(this.baseSlot, this.buf, baseRes.len, gl.DYNAMIC_DRAW);
+        this.baseUploads += 1;
+        this.cachedBaseGen = hasMeta ? baseGen : -1;
+        this.cachedBaseAtlasGen = this.atlasGen;
+      }
+      this.ovCount = ovRes.len / 22;
+      this.ovBatches = ovRes.batches;
+      if (ovRes.len > 0) {
+        this.ovRingIdx = (this.ovRingIdx + 1) % this.ovRing.length;
+        ovSlot = this.ovRing[this.ovRingIdx];
+        this.uploadSlot(ovSlot, this.ovBuf, ovRes.len, gl.STREAM_DRAW);
+        this.ovUploads += 1;
+      }
+    } else {
+      this.ovCount = 0;
+      this.ovBatches = [];
+    }
+
     this.lastBgColor = bgColor;
     this.lastW = w;
     this.lastH = h;
     this.lastDpr = dpr;
 
-    if (len > 0) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-      if (len > this.vboCapFloats) {
-        this.vboCapFloats = this.buf.length;
-        gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.DYNAMIC_DRAW);
-      }
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.buf.subarray(0, len));
-      this.drawBatches();
+    this.bindAtlasTextures();
+    if (this.lastCount > 0) {
+      this.drawLayerBatches(this.baseSlot, this.batches);
+    }
+    if (ovSlot && this.ovCount > 0) {
+      this.drawLayerBatches(ovSlot, this.ovBatches);
     }
   }
 
@@ -718,12 +943,19 @@ export class CarafeWebGLRenderer {
     if (count <= 0 || this.batches.length === 0) return false;
     const gl = this.gl;
     const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
-    gl.viewport(0, 0, Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr)));
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const pxW = Math.max(1, Math.round(w * dpr));
+    const pxH = Math.max(1, Math.round(h * dpr));
+    if (this.glViewportW !== pxW || this.glViewportH !== pxH) {
+      gl.viewport(0, 0, pxW, pxH);
+      this.glViewportW = pxW;
+      this.glViewportH = pxH;
+    }
 
     const u = this.lastBgColor >>> 0;
-    gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+    if (this.glClearBg !== u) {
+      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      this.glClearBg = u;
+    }
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     let thumbY = -9999.0;
@@ -734,11 +966,18 @@ export class CarafeWebGLRenderer {
       thumbY = innerY + frac * (innerH - thumbH);
     }
 
-    gl.useProgram(this.uberProg);
-    gl.uniform2f(this.uViewport, w, h);
+    if (this.glUniformW !== w || this.glUniformH !== h) {
+      gl.uniform2f(this.uViewport, w, h);
+      this.glUniformW = w;
+      this.glUniformH = h;
+    }
+    if (this.glUniformDpr !== dpr) {
+      gl.uniform1f(this.uDpr, dpr);
+      this.glUniformDpr = dpr;
+    }
     gl.uniform4f(this.uScrollClip, clipX, clipY, clipW, clipH);
     gl.uniform2f(this.uScrollShift, deltaY, thumbY);
-    gl.uniform1f(this.uDpr, dpr);
+    this.glScrollActive = true;
     this.drawBatches();
     return true;
   }
@@ -1488,7 +1727,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
     carriedVbo = null;
     const painted = !!api.carafe_step_frame(curW, curH);
-    if (painted) syncNativeScroller();
+    if (painted && (ns.active || renderer.ovCount === 0)) syncNativeScroller();
     return painted;
   };
 
@@ -2103,7 +2342,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       lastTapX = x;
       lastTapY = y;
       api.carafe_touch_end(x, y);
-      scheduleRedraw();
+      redraw();
       return;
     }
 
@@ -2621,6 +2860,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   return {
     get api() { return api; },
+    renderer,
     redraw,
     saveState,
     hotReload,
