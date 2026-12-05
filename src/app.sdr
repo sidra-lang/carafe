@@ -16,8 +16,8 @@ use carafe.hmr.{
     hmrCollectMap, hmrEncodeJsonMap
 }
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection}
-use carafe.paint.{FrameBuffers, painterNew, painterFinish}
-use carafe.flex.{UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, layoutTree, paintTree, markPaintDirty, hitTest, findScrollAncestor, findScrollAncestorY}
+use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish}
+use carafe.flex.{UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, hitTest, findScrollAncestor, findScrollAncestorY}
 use carafe.view.mountView
 use carafe.async.{
     AsyncHost, noopAsyncHost, installAsyncHost, disposeAsyncHost,
@@ -47,9 +47,12 @@ pub data HostBridge {
 /// Live application runtime instance.
 pub data Runtime {
     tree: UiTree,
+    painter: Painter,
     host: HostBridge,
     dirty: Cell Bool,
     lastFrame: Cell (Option FrameBuffers),
+    baseRepaintCount: Cell Int,
+    overlaySkipCount: Cell Int,
 }
 
 /// Zero-FFI deterministic host bridge for headless unit tests and CI.
@@ -168,7 +171,9 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
     };
     tree.layoutDirty <- true;
     tree.layoutFullDirty <- true;
-    tree.paintDirty <- true
+    tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true
 }
 
 def cachedPrimaryScrollId: Cell Int = cell (-1)
@@ -198,7 +203,9 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
             let th = theme();
             tree.bgColor <- th.canvas;
             tree.scrollBarColor <- th.scrollThumb;
-            tree.paintDirty <- true
+            tree.paintDirty <- true;
+            tree.rootPaintDirty <- true;
+            tree.overlayPaintDirty <- true
         });
         build()
     });
@@ -208,9 +215,12 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     dirty <- true;
     Runtime {
         tree: tree,
+        painter: painterNew(w, h, initBg),
         host: host,
         dirty: dirty,
         lastFrame: cell None,
+        baseRepaintCount: cell 0,
+        overlaySkipCount: cell 0,
     }
 }
 
@@ -310,9 +320,10 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
     } else {
         cachedPrimaryScrollId <- -1;
         layoutTree(t, w, h);
-        let p = painterNew(w, h, @t.bgColor);
-        paintTree(t, p);
-        let fb = painterFinish(p);
+        let didBase = paintTreeLayered(t, rt.painter, w, h, resized);
+        if (didBase) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 }
+        else { rt.overlaySkipCount <- @rt.overlaySkipCount + 1 };
+        let fb = painterFinish(rt.painter);
         rt.lastFrame <- Some(fb);
         rt.dirty <- false;
         (rt.host.present)(fb);
@@ -329,6 +340,8 @@ pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
     rt.tree.layoutDirty <- true;
     rt.tree.layoutFullDirty <- true;
     rt.tree.paintDirty <- true;
+    rt.tree.rootPaintDirty <- true;
+    rt.tree.overlayPaintDirty <- true;
     let _ = runtimeStepFrame(rt, w, h);
     match @rt.lastFrame {
         Some(fb) -> fb,
@@ -394,10 +407,7 @@ pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
     if (hasActiveOverlaySel) 0.0
     else if (field >= 100) {
         let f = field - 100;
-        let hasOverlay = match treeGet(t, t.overlayRootId) {
-            Some(ov) -> vecLen(@ov.children) > 0,
-            None -> false,
-        };
+        let hasOverlay = hasVisibleOverlay(t);
         if (hasOverlay) {
             cachedPrimaryScrollId <- -2;
             0.0

@@ -293,6 +293,42 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     r.present(ops, ops.length, mkFrame(120, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
     const hAfterRefill = r.computeTileHash(0, 60, 400, 400, 120, 0, 400, 0xFFFFFFFF, 2);
     assert.equal(hAfterRefill, h0, "overlapping tile hash must remain identical across scroll refill");
+
+    // 7. Verify OP_LAYER_META (opcode 5) O(1) base VBO cache hit + white-glyph GPU tinting (zero atlas churn on color changes)
+    const layerOps = [5, 1, 2, 1]; // [META, baseQuad, baseText, overlayQuad]
+    const layerI32s = [
+      42, 3, 34, 7, // META: baseGen=42, baseOpEnd=3, baseF32End=34, baseI32End=7
+      0, 0, 500,    // baseText: strIdx=0 ("Router"), fid=0, weight=500
+    ];
+    const mkLayerF32 = (ovX, txtR, txtG, txtB) => new Float32Array([
+      // baseQuad (22 floats)
+      0, 0, 400, 600, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 600,
+      // baseText (12 floats)
+      20, 20, 1, 14, txtR, txtG, txtB, 1, 0, 0, 400, 600,
+      // overlayQuad (22 floats)
+      ovX, 0, 288, 600, 0.95, 0.95, 0.96, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 600,
+    ]);
+    const layerStrs = ["Router"];
+
+    const uploadsBefore = r.baseUploads;
+    const hitsBefore = r.baseCacheHits;
+    r.present(layerOps, layerOps.length, mkLayerF32(-288, 0.1, 0.1, 0.1), 56, layerI32s, layerI32s.length, layerStrs, 1, 0xFFFFFFFF, 400, 600, 2);
+    assert.equal(r.baseUploads, uploadsBefore + 1, "first frame with baseGen=42 uploads base VBO");
+    const rastersAfterFirst = r.atlasRasterizations;
+    assert(rastersAfterFirst >= 1, "first monochrome text rasterizes once into white glyph atlas");
+
+    // Animate overlay across 5 frames with same baseGen=42 -> 5/5 base VBO cache hits, 0 base uploads!
+    for (let step = 1; step <= 5; step++) {
+      r.present(layerOps, layerOps.length, mkLayerF32(-288 + step * 50, 0.1, 0.1, 0.1), 56, layerI32s, layerI32s.length, layerStrs, 1, 0xFFFFFFFF, 400, 600, 2);
+    }
+    assert.equal(r.baseUploads, uploadsBefore + 1, "overlay animation must NOT re-upload base VBO");
+    assert.equal(r.baseCacheHits, hitsBefore + 5, "all 5 overlay frames must hit base VBO cache");
+    assert.equal(r.ovUploads >= 5, true, "overlay frames upload only lightweight overlay ring VBO");
+
+    // Theme/color switch (new baseGen=43, same text "Router" in bright white RGB) -> 0 new glyph rasterizations!
+    const layerI32sDark = [43, 3, 34, 7, 0, 0, 500];
+    r.present(layerOps, layerOps.length, mkLayerF32(0, 0.93, 0.93, 0.94), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0x18181BFF, 400, 600, 2);
+    assert.equal(r.atlasRasterizations, rastersAfterFirst, "GPU white-glyph tinting must cause 0 atlas rasterizations on color/theme change");
   } finally {
     globalThis.document = prevDoc;
   }
