@@ -10,7 +10,7 @@ use carafe.paint.FrameBuffers
 use carafe.text.fallbackMeasure
 use carafe.flex.{Node, auditScrollFaults}
 use carafe.anim.{animHasActive, animActiveCount}
-use carafe.async.{AsyncHost}
+use carafe.async.{AsyncHost, PickedFile}
 use carafe.app.{
     HostBridge, Runtime, runtimeCreate, runtimeStepFrame, runtimeForceFrame,
     runtimeSetReducedMotion, runtimeIsAnimating,
@@ -20,7 +20,17 @@ use carafe.app.{
     runtimeTouchLongPress, runtimeTouchDoubleTap, runtimeScrollWheel,
     runtimeKeyDown, runtimeTextInput, runtimeImePreedit, runtimeImeCommit, runtimeBlur,
     runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseError, runtimeOnTimer,
-    runtimeOnClipboard
+    runtimeOnClipboard,
+    runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd,
+    runtimeOnFilePicked, runtimeOnFileDropState, runtimeOnFileDropped
+}
+
+/// Captured file picker request in headless `Tester`.
+pub data MockFilePickReq : Eq {
+    id: Int,
+    accept: String,
+    multiple: Bool,
+    maxBytes: Int,
 }
 
 /// Captured outgoing HTTP request in headless `Tester`.
@@ -52,6 +62,10 @@ pub data Tester {
     sseSubs: Vec (Int, String),
     timers: Vec MockTimer,
     redrawRequests: Cell Int,
+    lastImeHint: Cell String,
+    pickRequests: Vec MockFilePickReq,
+    fileDropEnabled: Cell Bool,
+    fileDropMaxBytes: Cell Int,
 }
 
 /// Create a headless `Tester` at viewport `(w, h)` with virtual HTTP/SSE/Timer/Clipboard host.
@@ -63,6 +77,10 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
     let sseSubs: Vec (Int, String) = vecNew();
     let timers: Vec MockTimer = vecNew();
     let redrawRequests = cell 0;
+    let lastImeHint = cell "";
+    let pickRequests: Vec MockFilePickReq = vecNew();
+    let fileDropEnabled = cell false;
+    let fileDropMaxBytes = cell 0;
 
     let rtRef: Cell (Option Runtime) = cell None;
     let aHost = AsyncHost {
@@ -92,14 +110,21 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
         },
         openUrl: url -> vecPush(openedUrls, url),
         requestRedraw: () -> redrawRequests <- @redrawRequests + 1,
+        pickFiles: (id, accept, multiple, maxBytes) -> vecPush(pickRequests, MockFilePickReq {
+            id: id, accept: accept, multiple: multiple, maxBytes: maxBytes,
+        }),
+        setFileDrop: (enabled, maxBytes) -> {
+            fileDropEnabled <- enabled;
+            fileDropMaxBytes <- maxBytes
+        },
     };
 
     let host = HostBridge {
         measureText: fallbackMeasure,
         present: _ -> (),
         setCursor: _ -> (),
-        focusIme: (_, _, _, _, _, _) -> (),
-        blurIme: () -> (),
+        focusIme: (_, _, _, _, _, _, hint) -> lastImeHint <- hint,
+        blurIme: () -> lastImeHint <- "",
         asyncHost: aHost,
         nowMs: () -> intToFloat(@clockMs),
         reducedMotion: () -> false,
@@ -119,6 +144,10 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
         sseSubs: sseSubs,
         timers: timers,
         redrawRequests: redrawRequests,
+        lastImeHint: lastImeHint,
+        pickRequests: pickRequests,
+        fileDropEnabled: fileDropEnabled,
+        fileDropMaxBytes: fileDropMaxBytes,
     }
 }
 
@@ -374,4 +403,56 @@ pub def testerHasDrawnText(t: Tester, needle: String): Bool = match @t.rt.lastFr
 pub def testerImageCount(t: Tester): Int = match @t.rt.lastFrame {
     None -> 0,
     Some(fb) -> fb.imageCount,
+}
+
+/// Inspect the last `enterkeyhint` attribute string reported when focusing a text input.
+pub def testerImeHint(t: Tester): String = @t.lastImeHint
+
+/// Probe edge-swipe arbitration at `(x, y)` (returns `0`=yielded, `1`=open armed, `2`=close armed).
+pub def testerEdgeSwipeStart(t: Tester, x: Float, y: Float): Int =
+    runtimeEdgeSwipeStart(t.rt, x, y)
+
+/// Simulate a complete edge-swipe gesture from `(x1, y1)` to `(x2, y2)` with release velocity `vx` (px/ms).
+/// Returns `true` if the gesture locked and fired `SwipeEnd`.
+pub def testerEdgeSwipe(t: Tester, x1: Float, y1: Float, x2: Float, y2: Float, vx: Float): Bool = {
+    let armed = runtimeEdgeSwipeStart(t.rt, x1, y1);
+    if (armed == 0) {
+        false
+    } else {
+        let _ = runtimeEdgeSwipeMove(t.rt, (x1 + x2) * 0.5, (y1 + y2) * 0.5);
+        let _ = runtimeStepFrame(t.rt, t.w, t.h);
+        let _ = runtimeEdgeSwipeMove(t.rt, x2, y2);
+        let _ = runtimeStepFrame(t.rt, t.w, t.h);
+        let consumed = runtimeEdgeSwipeEnd(t.rt, vx, false);
+        let _ = runtimeStepFrame(t.rt, t.w, t.h);
+        consumed
+    }
+}
+
+/// Inspect captured `pickFiles` requests.
+pub def testerPickRequests(t: Tester): Vec MockFilePickReq = t.pickRequests
+
+/// Whether OS/browser file drag-and-drop is currently enabled via `onFileDrop`.
+pub def testerFileDropEnabled(t: Tester): Bool = @t.fileDropEnabled
+
+/// Deliver a mocked picked file for `reqId` and step a frame.
+pub def testerDeliverPickedFile(t: Tester, reqId: Int, f: PickedFile): Void = {
+    runtimeOnFilePicked(t.rt, reqId, f.name, f.mimeType, f.sizeBytes, f.contentBase64, f.error);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
+/// Simulate OS file drag-over state (`true` on dragenter, `false` on dragleave/drop) and step a frame.
+pub def testerSetFileDropActive(t: Tester, active: Bool): Void = {
+    runtimeOnFileDropState(t.rt, active);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
+}
+
+/// Simulate dropping a file onto the viewport and step a frame.
+pub def testerDropFile(t: Tester, f: PickedFile): Void = {
+    runtimeOnFileDropState(t.rt, false);
+    runtimeOnFileDropped(t.rt, f.name, f.mimeType, f.sizeBytes, f.contentBase64, f.error);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    ()
 }

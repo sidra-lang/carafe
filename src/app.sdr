@@ -7,7 +7,7 @@ use std.result.{Ok, Err}
 use std.vec.{vecLen, vecGet}
 use std.map.{mapInsert, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
-use carafe.geom.{CursorKind, cursorName, minFloat, maxFloat, clampFloat}
+use carafe.geom.{CursorKind, cursorName, enterKeyHintName, minFloat, maxFloat, clampFloat}
 use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
 use carafe.anim.{animInstallClock, animDisposeClock, animHasActive, animTick, setReducedMotion}
@@ -20,15 +20,17 @@ use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish}
 use carafe.flex.{UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, hitTest, findScrollAncestor, findScrollAncestorY}
 use carafe.view.mountView
 use carafe.async.{
-    AsyncHost, noopAsyncHost, installAsyncHost, disposeAsyncHost,
-    dispatchHttpResponse, dispatchSseEvent, dispatchSseError, dispatchTimer, dispatchClipboard
+    AsyncHost, PickedFile, noopAsyncHost, installAsyncHost, disposeAsyncHost,
+    dispatchHttpResponse, dispatchSseEvent, dispatchSseError, dispatchTimer, dispatchClipboard,
+    dispatchFilePicked, dispatchFileDropState, dispatchFileDropped
 }
 use carafe.headless.{
     HostEffect, EffNone, EffSetCursor, EffFocusIme, EffBlurIme,
     handlePointerMove, handlePointerDrag, handlePointerDown, handlePointerUp,
     handleTouchStart, handleTouchMove, handleTouchEnd,
     handleTouchLongPress, handleTouchDoubleTap, handleScrollWheel,
-    handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleBlur
+    handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleBlur,
+    handleEdgeSwipeBegin, handleEdgeSwipeMove, handleEdgeSwipeEnd
 }
 use carafe.theme.{themeSignal, theme, setDarkTheme}
 
@@ -37,7 +39,7 @@ pub data HostBridge {
     measureText: MeasureFn,
     present: FrameBuffers -> Void,
     setCursor: String -> Void,
-    focusIme: (Int, String, Float, Float, Float, Float) -> Void,
+    focusIme: (Int, String, Float, Float, Float, Float, String) -> Void,
     blurIme: () -> Void,
     asyncHost: AsyncHost,
     nowMs: () -> Float,
@@ -60,7 +62,7 @@ pub def headlessHost(): HostBridge = HostBridge {
     measureText: fallbackMeasure,
     present: _ -> (),
     setCursor: _ -> (),
-    focusIme: (_, _, _, _, _, _) -> (),
+    focusIme: (_, _, _, _, _, _, _) -> (),
     blurIme: () -> (),
     asyncHost: noopAsyncHost(),
     nowMs: () -> 0.0,
@@ -70,7 +72,8 @@ pub def headlessHost(): HostBridge = HostBridge {
 def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
     EffNone -> (),
     EffSetCursor(c) -> (rt.host.setCursor)(cursorName(c)),
-    EffFocusIme { inputId, text, x, y, w, h } -> (rt.host.focusIme)(inputId, text, x, y, w, h),
+    EffFocusIme { inputId, text, x, y, w, h, enterKeyHint } ->
+        (rt.host.focusIme)(inputId, text, x, y, w, h, enterKeyHintName(enterKeyHint)),
     EffBlurIme -> (rt.host.blurIme)(),
 }
 
@@ -543,4 +546,149 @@ pub def runtimeOnClipboard(rt: Runtime, text: String): Void = {
 pub def runtimeOnImageLoaded(rt: Runtime, _url: String, _w: Float, _h: Float): Void = {
     markPaintDirty(rt.tree);
     rt.dirty <- true
+}
+
+// Edge-swipe arbitration entry points (0=yielded/none, 1=armed/undecided, 2=locked/close)
+pub def runtimeEdgeSwipeStart(rt: Runtime, x: Float, y: Float): Int =
+    handleEdgeSwipeBegin(rt.tree, x, y)
+
+pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int =
+    handleEdgeSwipeMove(rt.tree, x, y)
+
+pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool =
+    handleEdgeSwipeEnd(rt.tree, vx, cancelled)
+
+// Native file picker & drag-and-drop delivery entry points
+pub def runtimeOnFilePicked(
+    _rt: Runtime,
+    reqId: Int,
+    name: String,
+    mimeType: String,
+    sizeBytes: Int,
+    contentBase64: String,
+    err: String
+): Void = dispatchFilePicked(reqId, PickedFile {
+    name: name,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+    contentBase64: contentBase64,
+    error: err,
+})
+
+pub def runtimeOnFileDropState(_rt: Runtime, active: Bool): Void =
+    dispatchFileDropState(active)
+
+pub def runtimeOnFileDropped(
+    _rt: Runtime,
+    name: String,
+    mimeType: String,
+    sizeBytes: Int,
+    contentBase64: String,
+    err: String
+): Void = dispatchFileDropped(PickedFile {
+    name: name,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+    contentBase64: contentBase64,
+    error: err,
+})
+
+def isDescendantOrSelf(tree: UiTree, nodeId: Int, ancestorId: Int): Bool = {
+    let cur = cell nodeId;
+    let found = cell false;
+    while (@cur >= 0 && !(@found)) {
+        if (@cur == ancestorId) {
+            found <- true
+        } else {
+            match treeGet(tree, @cur) {
+                Some(n) -> cur <- @n.parent,
+                None -> cur <- -1,
+            }
+        }
+    };
+    @found
+}
+
+def findActiveFilePickerNode(tree: UiTree): Int = {
+    let nCount = vecLen(tree.nodes);
+    let found = cell (-1);
+    let i = cell (nCount - 1);
+    while (@i >= 0 && @found < 0) {
+        match vecGet(tree.nodes, @i) {
+            Some(n) if (@n.alive && @n.visible && @n.filePickActive) -> {
+                let r = @n.layoutRect;
+                if (r.w >= 4.0 && r.h >= 4.0) {
+                    let cx = r.x + r.w * 0.5;
+                    let cy = r.y + r.h * 0.5;
+                    if (cx >= 0.0 && cx <= @tree.viewportW && cy >= 0.0 && cy <= @tree.viewportH) {
+                        let hit = hitTest(tree, cx, cy);
+                        if (hit >= 0 && isDescendantOrSelf(tree, hit, n.id)) {
+                            found <- n.id
+                        }
+                    }
+                }
+            },
+            _ -> (),
+        };
+        i <- @i - 1
+    };
+    @found
+}
+
+/// Query geometry & config of the active unobscured `onFilePick` trigger button for native `<input type="file">` overlay.
+/// Fields: 0=valid(1/0), 1=x, 2=y, 3=w, 4=h, 5=nodeId, 6=multiple(1/0), 7=maxBytes.
+pub def runtimeFilePickerInfo(rt: Runtime, field: Int): Float = {
+    let nid = findActiveFilePickerNode(rt.tree);
+    if (nid < 0) 0.0
+    else match treeGet(rt.tree, nid) {
+        Some(n) -> {
+            let r = @n.layoutRect;
+            if (field == 0) 1.0
+            else if (field == 1) r.x
+            else if (field == 2) r.y
+            else if (field == 3) r.w
+            else if (field == 4) r.h
+            else if (field == 5) intToFloat(n.id)
+            else if (field == 6) (if (@n.filePickMultiple) 1.0 else 0.0)
+            else if (field == 7) intToFloat(@n.filePickMaxBytes)
+            else 0.0
+        },
+        None -> 0.0,
+    }
+}
+
+/// Query `accept` filter string of the active unobscured `onFilePick` trigger button.
+pub def runtimeFilePickerAccept(rt: Runtime): String = {
+    let nid = findActiveFilePickerNode(rt.tree);
+    if (nid < 0) ""
+    else match treeGet(rt.tree, nid) {
+        Some(n) -> @n.filePickAccept,
+        None -> "",
+    }
+}
+
+/// Deliver a file chosen directly via an overlaid native `<input type="file">` for `nodeId`.
+pub def runtimeOnNodeFilePicked(
+    rt: Runtime,
+    nodeId: Int,
+    name: String,
+    mimeType: String,
+    sizeBytes: Int,
+    contentBase64: String,
+    err: String
+): Void = match treeGet(rt.tree, nodeId) {
+    Some(n) if (@n.alive && @n.filePickActive) -> match @n.onFilePick {
+        Some(cb) -> {
+            cb(PickedFile {
+                name: name,
+                mimeType: mimeType,
+                sizeBytes: sizeBytes,
+                contentBase64: contentBase64,
+                error: err,
+            });
+            rt.dirty <- true
+        },
+        None -> (),
+    },
+    _ -> (),
 }

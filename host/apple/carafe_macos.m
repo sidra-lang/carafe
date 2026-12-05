@@ -52,8 +52,8 @@ void carafe_host_set_cursor(const char *cursor) {
     else [[NSCursor arrowCursor] set];
 }
 
-void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h) {
-    (void)inputId; (void)text;
+void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
+    (void)inputId; (void)text; (void)enterKeyHint;
     g_ime_rect = NSMakeRect(x, y, w, h);
     g_ime_active = YES;
 }
@@ -86,6 +86,14 @@ void carafe_host_open_url(const char *url) {
         NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
         if (u) [[NSWorkspace sharedWorkspace] openURL:u];
     }
+}
+
+void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple, int32_t maxBytes) {
+    (void)reqId; (void)accept; (void)multiple; (void)maxBytes;
+}
+
+void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
+    (void)enabled; (void)maxBytes;
 }
 
 // ============================================================================

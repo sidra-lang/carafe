@@ -40,6 +40,8 @@ const env = {
   carafe_host_open_url: () => {},
   carafe_host_request_redraw: () => {},
   carafe_host_reduced_motion: () => 0,
+  carafe_host_pick_files: () => {},
+  carafe_host_set_file_drop: () => {},
 };
 
 await glue.instantiate(null, { env });
@@ -528,7 +530,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     let envRef = null;
     const st = globalThis.__carafeImeHarnessState;
     export async function instantiate(_m, imports) { envRef = imports.env; }
-    export function carafe_init() {}
+    export function carafe_init() { envRef.carafe_host_set_file_drop(1, 1024 * 1024); }
     export function carafe_step_frame() { return true; }
     export function carafe_file_picker_info(field) {
       if (!st.triggerVisible) return 0;
@@ -837,6 +839,82 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     createdImeInput.value = " a ";
     createdImeInput.dispatch("input", { inputType: "insertText", data: "a", isComposing: false });
     assert.equal(st.text, "aa", "rapid non-composition English double-letter must keep both chars");
+
+    // 10. Verify default shell styles, EnterKeyHint sync, conditional-preventDefault edge-swipe,
+    //     and native hidden `<input type="file">` + drag-and-drop host wiring.
+    assert(injectedShellStyle && injectedShellStyle.textContent.includes("100dvh"), "mountCarafe must inject 100dvh shell styles");
+    assert(injectedShellStyle.textContent.includes("overscroll-behavior-x: none"), "mountCarafe must inject overscroll-behavior-x: none");
+    assert.equal(mockCanvas.style.webkitTapHighlightColor, "transparent", "canvas must set transparent tap highlight");
+    assert.equal(mockCanvas.style.touchAction, "none", "canvas must set touch-action: none");
+
+    // EnterKeyHint attribute sync on focus
+    assert.equal(createdImeInput.getAttribute("enterkeyhint"), "enter", "initial focus must sync enterkeyhint='enter'");
+    st.hint = "search";
+    mockCanvas.dispatch("pointerdown", { pointerType: "mouse", clientX: 20, clientY: 20 });
+    assert.equal(createdImeInput.getAttribute("enterkeyhint"), "search", "focus must update enterkeyhint='search'");
+
+    // Edge-swipe arbitration: passive touchstart + conditional preventDefault only when locked
+    const tsEv = mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 16, clientY: 200 }] });
+    assert.equal(tsEv.defaultPrevented, false, "touchstart must remain passive (never preventDefault)");
+    nowMs += 16;
+    const tmSmall = mockWin.dispatch("touchmove", { target: mockCanvas, touches: [{ clientX: 22, clientY: 200 }] });
+    assert.equal(tmSmall.defaultPrevented, false, "undecided touchmove before lock must NOT preventDefault");
+    nowMs += 16;
+    const tmLock = mockWin.dispatch("touchmove", { target: mockCanvas, touches: [{ clientX: 60, clientY: 200 }] });
+    assert.equal(tmLock.defaultPrevented, true, "locked edge-swipe touchmove MUST preventDefault");
+    nowMs += 16;
+    const teEnd = mockWin.dispatch("touchend", { target: mockCanvas, changedTouches: [{ clientX: 140, clientY: 200 }] });
+    assert.equal(teEnd.defaultPrevented, true, "locked edge-swipe touchend must suppress tap");
+    assert.equal(st.edgeEnded, 1, "edge-swipe must invoke carafe_edge_swipe_end once");
+
+    // Native file picker (`carafe_host_pick_files`) & drag-and-drop (`carafe_host_set_file_drop`)
+    // Including iOS 26 Safari Liquid Glass WKFileUploadPanel fix: never `display:none`, anchor 32x32 at tap point, park on cancel/change
+    assert(createdFileInput, "mountCarafe must create hidden file input");
+    assert.notEqual(createdFileInput.style.display, "none", "file input must stay in render tree (never display:none)");
+    assert.equal(createdFileInput.style.position, "fixed");
+    assert.equal(createdFileInput.style.opacity, "0");
+    assert.equal(createdFileInput.style.pointerEvents, "none");
+    assert.equal(createdFileInput.style.borderRadius, "8px");
+    mockWin.dispatch("touchend", { changedTouches: [{ clientX: 44, clientY: 540 }] });
+    mounted.api.carafe_trigger_pick();
+    assert.equal(createdFileInput.clicked, 1, "pickFiles must click hidden file input");
+    assert.equal(createdFileInput.accept, "image/*");
+    assert.equal(createdFileInput.multiple, true);
+    assert.equal(createdFileInput.style.width, "32px", "file input must anchor as 32x32 over trigger button before .click()");
+    assert.equal(createdFileInput.style.height, "32px");
+    assert.equal(createdFileInput.style.left, "28px", "file input left must center on last tap X (44 - 16)");
+    assert.equal(createdFileInput.style.top, "524px", "file input top must center on last tap Y (540 - 16)");
+    createdFileInput.dispatch("cancel", {});
+    assert.equal(createdFileInput.style.left, "-9999px", "file input must park offscreen after cancel");
+    assert.equal(createdFileInput.style.width, "1px");
+
+    // Declarative `onFilePick` direct `<input type="file">` overlay (eliminates iOS 26 Liquid Glass white circle)
+    assert(createdTriggerFileInput, "mountCarafe must create triggerFileInput for onFilePick");
+    assert.equal(createdTriggerFileInput.style.pointerEvents, "auto", "visible unobscured onFilePick trigger must accept direct taps");
+    assert.equal(createdTriggerFileInput.style.left, "18px");
+    assert.equal(createdTriggerFileInput.style.top, "524px");
+    assert.equal(createdTriggerFileInput.style.width, "32px");
+    assert.equal(createdTriggerFileInput.style.height, "32px");
+    assert.equal(createdTriggerFileInput.accept, "image/*,.pdf");
+    assert.equal(createdTriggerFileInput.multiple, true);
+    // When obscured by an overlay (triggerVisible=false), overlay input must immediately hide & disable pointer-events
+    st.triggerVisible = false;
+    mounted.redraw();
+    assert.equal(createdTriggerFileInput.style.pointerEvents, "none", "obscured onFilePick trigger must disable pointer-events");
+    assert.equal(createdTriggerFileInput.style.left, "-9999px");
+
+    const dragEnterEv = mockWin.dispatch("dragenter", { dataTransfer: { types: ["Files"] } });
+    assert.equal(dragEnterEv.defaultPrevented, true);
+    assert.equal(st.dropActive, true, "dragenter with Files must set file drop state active");
+    mockWin.dispatch("dragleave", {});
+    assert.equal(st.dropActive, false, "dragleave back to depth 0 must clear file drop state");
+
+    // Oversized file drop must emit error immediately without FileReader
+    mockWin.dispatch("drop", {
+      dataTransfer: { types: ["Files"], files: [{ name: "huge.bin", type: "application/octet-stream", size: 5 * 1024 * 1024 }] },
+    });
+    assert.equal(st.dropped.length, 1);
+    assert(st.dropped[0].err.includes("too large"), "oversized file drop must report size limit error");
 
     mounted.dispose();
   } finally {

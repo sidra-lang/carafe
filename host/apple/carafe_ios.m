@@ -41,8 +41,8 @@ int32_t carafe_host_reduced_motion(void) {
 
 void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
 
-void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h) {
-    (void)inputId; (void)text; (void)x; (void)y; (void)w; (void)h;
+void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
+    (void)inputId; (void)text; (void)x; (void)y; (void)w; (void)h; (void)enterKeyHint;
     if (g_ios_view) [g_ios_view becomeFirstResponder];
 }
 
@@ -64,6 +64,14 @@ void carafe_host_open_url(const char *url) {
     if (!url || url[0] == '\0') return;
     NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
     if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+}
+
+void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple, int32_t maxBytes) {
+    (void)reqId; (void)accept; (void)multiple; (void)maxBytes;
+}
+
+void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
+    (void)enabled; (void)maxBytes;
 }
 
 @implementation CarafeIOSView

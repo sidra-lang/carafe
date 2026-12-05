@@ -9,6 +9,15 @@ use std.vec.{vecLen, vecGet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapClear, mapEntries}
 use carafe.signal.{onCleanup, notifyDirty, hasDirtyHook}
 
+/// Metadata and base64 payload of a file selected via `pickFiles` or dropped via `onFileDrop`.
+pub data PickedFile : Eq {
+    name: String,
+    mimeType: String,
+    sizeBytes: Int,
+    contentBase64: String,
+    error: String,
+}
+
 /// Pluggable async & system bridge provided by `carafe.app.HostBridge`.
 pub data AsyncHost {
     httpSend: (Int, String, String, String, String) -> Void,
@@ -20,6 +29,8 @@ pub data AsyncHost {
     clipboardRead: () -> Void,
     openUrl: String -> Void,
     requestRedraw: () -> Void,
+    pickFiles: (Int, String, Bool, Int) -> Void,
+    setFileDrop: (Bool, Int) -> Void,
 }
 
 data TimerEntry {
@@ -32,6 +43,12 @@ data SseEntry {
     onError: String -> Void,
 }
 
+data FileDropEntry {
+    maxBytes: Int,
+    onDragChange: Bool -> Void,
+    onFile: PickedFile -> Void,
+}
+
 // Render-thread callback registries
 def asyncNextId: Cell Int = cell 1
 def asyncHostCell: Cell AsyncHost = cell noopAsyncHost()
@@ -39,6 +56,8 @@ def httpCallbacks: Map Int ((Int, String) -> Void) = mapNew()
 def sseCallbacks: Map Int SseEntry = mapNew()
 def timerCallbacks: Map Int TimerEntry = mapNew()
 def pasteCallbacks: Cell (List (String -> Void)) = cell Nil
+def filePickCallbacks: Map Int (PickedFile -> Void) = mapNew()
+def fileDropCallbacks: Map Int FileDropEntry = mapNew()
 
 def nextAsyncId(): Int = {
     let id = @asyncNextId;
@@ -57,6 +76,8 @@ pub def noopAsyncHost(): AsyncHost = AsyncHost {
     clipboardRead: () -> (),
     openUrl: _ -> (),
     requestRedraw: () -> (),
+    pickFiles: (_, _, _, _) -> (),
+    setFileDrop: (_, _) -> (),
 }
 
 /// Install active `AsyncHost` and clear stale callback tables (called by `runtimeCreate`).
@@ -65,6 +86,8 @@ pub def installAsyncHost(h: AsyncHost): Void = {
     mapClear(httpCallbacks);
     mapClear(sseCallbacks);
     mapClear(timerCallbacks);
+    mapClear(filePickCallbacks);
+    mapClear(fileDropCallbacks);
     pasteCallbacks <- Nil
 }
 
@@ -94,6 +117,9 @@ pub def disposeAsyncHost(): Void = {
     mapClear(httpCallbacks);
     mapClear(sseCallbacks);
     mapClear(timerCallbacks);
+    mapClear(filePickCallbacks);
+    mapClear(fileDropCallbacks);
+    (h.setFileDrop)(false, 0);
     pasteCallbacks <- Nil;
     asyncHostCell <- noopAsyncHost()
 }
@@ -120,6 +146,61 @@ pub def pasteText(cb: String -> Void): Void = {
 /// Open an external URL in the system browser / new browser tab.
 pub def openUrl(url: String): Void =
     (@asyncHostCell).openUrl(url)
+
+/// Open the platform native file picker (`accept` e.g. `""` or `"image/*,.pdf"`,
+/// `multiple` for multi-selection, `maxBytes` <= 0 for host default 72 MiB).
+/// Invokes `onFile` once per selected file.
+pub def pickFiles(accept: String, multiple: Bool, maxBytes: Int, onFile: PickedFile -> Void): Int = {
+    let id = nextAsyncId();
+    mapInsert(filePickCallbacks, id, onFile);
+    (@asyncHostCell).pickFiles(id, accept, multiple, maxBytes);
+    id
+}
+
+def syncHostFileDrop(): Void = {
+    let entries = mapEntries(fileDropCallbacks);
+    let n = vecLen(entries);
+    if (n == 0) {
+        (@asyncHostCell).setFileDrop(false, 0)
+    } else {
+        let bestMax = cell 0;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(entries, @i) {
+                Some((_, e)) -> {
+                    if (e.maxBytes > @bestMax) { bestMax <- e.maxBytes }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        (@asyncHostCell).setFileDrop(true, @bestMax)
+    }
+}
+
+/// Subscribe to OS/browser file drag-and-drop onto the viewport.
+/// Automatically unsubscribes when the enclosing `Owner` disposes.
+pub def subscribeFileDrop(
+    maxBytes: Int,
+    onDragChange: Bool -> Void,
+    onFile: PickedFile -> Void
+): Int = {
+    let id = nextAsyncId();
+    mapInsert(fileDropCallbacks, id, FileDropEntry {
+        maxBytes: maxBytes,
+        onDragChange: onDragChange,
+        onFile: onFile,
+    });
+    syncHostFileDrop();
+    onCleanup(() -> unsubscribeFileDrop(id));
+    id
+}
+
+/// Unsubscribe a file drop subscription by ID.
+pub def unsubscribeFileDrop(id: Int): Void = {
+    let _ = mapRemove(fileDropCallbacks, id);
+    syncHostFileDrop()
+}
 
 /// Issue an asynchronous HTTP request (`method`, `url`, `headersJson`, `body`), calling `onDone(status, body)`.
 pub def httpRequest(
@@ -248,6 +329,46 @@ pub def dispatchClipboard(text: String): Void = {
             },
             Nil -> (),
         }
+    };
+    requestRedraw()
+}
+
+/// Deliver a file selected via `pickFiles` from the platform host.
+pub def dispatchFilePicked(reqId: Int, f: PickedFile): Void =
+    match mapGet(filePickCallbacks, reqId) {
+        Some(cb) -> {
+            cb(f);
+            requestRedraw()
+        },
+        None -> (),
+    }
+
+/// Deliver viewport file drag-over active state (`true` on dragenter, `false` on dragleave/drop).
+pub def dispatchFileDropState(active: Bool): Void = {
+    let entries = mapEntries(fileDropCallbacks);
+    let n = vecLen(entries);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(entries, @i) {
+            Some((_, entry)) -> (entry.onDragChange)(active),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    requestRedraw()
+}
+
+/// Deliver a file dropped onto the viewport via OS/browser drag-and-drop.
+pub def dispatchFileDropped(f: PickedFile): Void = {
+    let entries = mapEntries(fileDropCallbacks);
+    let n = vecLen(entries);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(entries, @i) {
+            Some((_, entry)) -> (entry.onFile)(f),
+            None -> (),
+        };
+        i <- @i + 1
     };
     requestRedraw()
 }

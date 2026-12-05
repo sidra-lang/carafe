@@ -1106,11 +1106,52 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
   let disposed = false;
 
-  // Prevent native browser DOM selection / iOS callout on the canvas itself
+  // Default viewport & touch shell styles (auto-injected unless `opts.injectShellStyles === false`)
+  let shellStyleEl = null;
+  if (!(opts && opts.injectShellStyles === false)) {
+    const isFullscreenBodyCanvas = canvas.parentElement === document.body;
+    if (isFullscreenBodyCanvas && document.head && typeof document.createElement === "function") {
+      const existing = typeof document.getElementById === "function"
+        ? document.getElementById("carafe-shell-styles")
+        : null;
+      if (!existing) {
+        const st = document.createElement("style");
+        st.id = "carafe-shell-styles";
+        st.textContent = [
+          "html, body {",
+          "  margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh;",
+          "  overflow: hidden; overscroll-behavior-x: none;",
+          "  user-select: none; -webkit-user-select: none;",
+          "  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;",
+          "}",
+          "input.carafe-file-trigger::-webkit-file-upload-button,",
+          "input.carafe-file-trigger::file-selector-button {",
+          "  width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer;",
+          "}",
+        ].join("\n");
+        document.head.appendChild(st);
+        shellStyleEl = st;
+      }
+    }
+    if (isFullscreenBodyCanvas) {
+      Object.assign(canvas.style, {
+        position: "fixed",
+        inset: "0",
+        display: "block",
+        width: "100%",
+        height: "100dvh",
+      });
+    } else {
+      canvas.style.display = canvas.style.display || "block";
+    }
+  }
+
+  // Prevent native browser DOM selection / iOS callout / tap flash on the canvas itself
   Object.assign(canvas.style, {
     userSelect: "none",
     webkitUserSelect: "none",
     webkitTouchCallout: "none",
+    webkitTapHighlightColor: "transparent",
     touchAction: "none",
   });
   addEvt(canvas, "selectstart", (ev) => ev.preventDefault());
@@ -1143,8 +1184,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let lastTouchEventTs = -1e9;
   let pointerDown = false;
   let pendingTouch = null;
-  let pointerDown = false;
-  let pendingTouch = null;
   let isTouchFocused = false;
   let resettingSentinel = false;
   let comp = null; // Active zero-upload GPU vertex-shader compositor scroll session
@@ -1162,6 +1201,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   let nsDiv = null;
   let nsSizer = null;
+  let cancelNativeTouch = () => {};
   const nsTiles = []; // Pool of 3 HiDPI <canvas> tiles
   const ns = {
     active: false,
@@ -1246,6 +1286,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         clearTimeout(ntLongTimer);
         ntLongTimer = null;
       }
+    };
+    cancelNativeTouch = () => {
+      cancelNtLong();
+      ns.touchActive = false;
+      ntMoved = true;
+      ntLongPressed = false;
+      ntHorizPan = false;
+      pendingTouch = null;
     };
     const nsLocalXY = (cx, cy) => [cx - rectLeft, cy - rectTop];
 
@@ -1754,6 +1802,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carriedVbo = null;
     const painted = !!api.carafe_step_frame(curW, curH);
     if (painted && (ns.active || renderer.ovCount === 0)) syncNativeScroller();
+    if (painted) syncNativeFilePicker();
     return painted;
   };
 
@@ -1835,10 +1884,290 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let instanceGen = 0;
   let reloadSeq = 0;
 
-  const sseMap = new Map();
-  const timerMap = new Map();
-  let instanceGen = 0;
-  let reloadSeq = 0;
+  // Built-in native file picker (`pickFiles`) & OS/browser drag-and-drop (`onFileDrop`)
+  const DEFAULT_MAX_FILE_BYTES = 72 * 1024 * 1024;
+  let lastPickX = NaN;
+  let lastPickY = NaN;
+  const recordPickPoint = (x, y) => {
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      lastPickX = x;
+      lastPickY = y;
+    }
+  };
+  addEvt(window, "touchstart", (ev) => {
+    if (ev.touches && ev.touches.length === 1) {
+      recordPickPoint(ev.touches[0].clientX, ev.touches[0].clientY);
+    }
+  }, { capture: true, passive: true });
+  addEvt(window, "touchend", (ev) => {
+    if (ev.changedTouches && ev.changedTouches.length >= 1) {
+      recordPickPoint(ev.changedTouches[0].clientX, ev.changedTouches[0].clientY);
+    }
+  }, { capture: true, passive: true });
+  addEvt(window, "pointerdown", (ev) => {
+    if (ev.isPrimary !== false) recordPickPoint(ev.clientX, ev.clientY);
+  }, { capture: true, passive: true });
+
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.tabIndex = -1;
+  if (typeof fileInput.setAttribute === "function") {
+    fileInput.setAttribute("aria-hidden", "true");
+  }
+  Object.assign(fileInput.style, {
+    position: "fixed",
+    left: "-9999px",
+    top: "-9999px",
+    width: "1px",
+    height: "1px",
+    margin: "0",
+    padding: "0",
+    border: "0",
+    outline: "0",
+    opacity: "0",
+    fontSize: "0",
+    overflow: "hidden",
+    background: "transparent",
+    webkitAppearance: "none",
+    appearance: "none",
+    borderRadius: "8px",
+    pointerEvents: "none",
+    zIndex: "1",
+  });
+  document.body.appendChild(fileInput);
+
+  let activeFilePickReqId = 0;
+  let activeFilePickMaxBytes = DEFAULT_MAX_FILE_BYTES;
+  let fileDropEnabled = false;
+  let fileDropMaxBytes = DEFAULT_MAX_FILE_BYTES;
+  let fileDragDepth = 0;
+
+  const parkFileInput = () => {
+    fileInput.style.left = "-9999px";
+    fileInput.style.top = "-9999px";
+    fileInput.style.width = "1px";
+    fileInput.style.height = "1px";
+  };
+
+  const readFileAsBase64 = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || "");
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error("failed to read file"));
+    reader.readAsDataURL(file);
+  });
+
+  const deliverBrowserFiles = async (fileList, maxBytes, expectedGen, deliverFn) => {
+    const limit = maxBytes > 0 ? maxBytes : DEFAULT_MAX_FILE_BYTES;
+    for (const file of Array.from(fileList || [])) {
+      if (disposed || expectedGen !== instanceGen || !api) return;
+      const fname = (file && file.name) || "";
+      const fmime = (file && file.type) || "";
+      const fsize = (file && Number.isFinite(file.size)) ? (file.size | 0) : 0;
+      if (file && file.size > limit) {
+        const mb = (file.size / (1024 * 1024)).toFixed(1);
+        const limMb = Math.max(1, Math.round(limit / (1024 * 1024)));
+        deliverFn(fname, fmime, fsize, "", `${fname} is too large (${mb} MB; max ${limMb} MB)`);
+        scheduleRedraw();
+        continue;
+      }
+      try {
+        const b64 = await readFileAsBase64(file);
+        if (disposed || expectedGen !== instanceGen || !api) return;
+        deliverFn(fname, fmime, fsize, b64, "");
+        scheduleRedraw();
+      } catch (err) {
+        if (disposed || expectedGen !== instanceGen || !api) return;
+        deliverFn(fname, fmime, fsize, "", String((err && err.message) || err || "failed to read file"));
+        scheduleRedraw();
+      }
+    }
+  };
+
+  addEvt(fileInput, "change", () => {
+    parkFileInput();
+    const files = fileInput.files;
+    const reqId = activeFilePickReqId;
+    const maxBytes = activeFilePickMaxBytes;
+    const gen = instanceGen;
+    if (files && files.length > 0 && api && typeof api.carafe_on_file_picked === "function") {
+      deliverBrowserFiles(files, maxBytes, gen, (name, mime, size, b64, err) => {
+        api.carafe_on_file_picked(reqId, name, mime, size, b64, err);
+      });
+    }
+  });
+  addEvt(fileInput, "cancel", parkFileInput);
+
+  // Declarative `onFilePick` native `<input type="file">` overlay:
+  // Keeps a real transparent `<input type="file">` aligned directly over the active unobscured
+  // trigger button (`pointer-events: auto`) so mobile taps hit the 32x32 input directly instead
+  // of the fullscreen `<canvas>`. On iOS 26 Safari (Liquid Glass), `WKFileUploadPanel` uses
+  // `_positionInformation.bounds` from the actual tapped DOM node; tapping the 32x32 input
+  // directly eliminates the giant center-screen white circle morph artifact completely.
+  const triggerFileInput = document.createElement("input");
+  triggerFileInput.type = "file";
+  triggerFileInput.className = "carafe-file-trigger";
+  triggerFileInput.tabIndex = -1;
+  if (typeof triggerFileInput.setAttribute === "function") {
+    triggerFileInput.setAttribute("aria-label", "Attach files");
+  }
+  Object.assign(triggerFileInput.style, {
+    position: "fixed",
+    left: "-9999px",
+    top: "-9999px",
+    width: "1px",
+    height: "1px",
+    margin: "0",
+    padding: "0",
+    border: "0",
+    outline: "0",
+    opacity: "0",
+    fontSize: "16px",
+    overflow: "hidden",
+    background: "transparent",
+    webkitAppearance: "none",
+    appearance: "none",
+    webkitTapHighlightColor: "transparent",
+    touchAction: "manipulation",
+    borderRadius: "8px",
+    cursor: "pointer",
+    pointerEvents: "none",
+    zIndex: "3",
+  });
+  document.body.appendChild(triggerFileInput);
+
+  let triggerFileNodeId = -1;
+  let triggerFileMaxBytes = DEFAULT_MAX_FILE_BYTES;
+  let triggerFileVisible = false;
+
+  const hideTriggerFileInput = () => {
+    if (!triggerFileVisible && triggerFileNodeId < 0) return;
+    triggerFileVisible = false;
+    triggerFileNodeId = -1;
+    triggerFileInput.style.pointerEvents = "none";
+    triggerFileInput.style.left = "-9999px";
+    triggerFileInput.style.top = "-9999px";
+    triggerFileInput.style.width = "1px";
+    triggerFileInput.style.height = "1px";
+  };
+
+  const syncNativeFilePicker = () => {
+    if (!api || typeof api.carafe_file_picker_info !== "function") {
+      hideTriggerFileInput();
+      return;
+    }
+    const valid = api.carafe_file_picker_info(0) > 0.5;
+    if (!valid) {
+      hideTriggerFileInput();
+      return;
+    }
+    const x = api.carafe_file_picker_info(1);
+    const y = api.carafe_file_picker_info(2);
+    const w = api.carafe_file_picker_info(3);
+    const h = api.carafe_file_picker_info(4);
+    const nid = Math.round(api.carafe_file_picker_info(5));
+    const mult = api.carafe_file_picker_info(6) > 0.5;
+    const maxB = Math.round(api.carafe_file_picker_info(7));
+    const acc = typeof api.carafe_file_picker_accept === "function"
+      ? String(api.carafe_file_picker_accept() || "")
+      : "";
+    if (w < 4 || h < 4) {
+      hideTriggerFileInput();
+      return;
+    }
+    triggerFileNodeId = nid;
+    triggerFileMaxBytes = maxB > 0 ? maxB : DEFAULT_MAX_FILE_BYTES;
+    if (triggerFileInput.accept !== acc) triggerFileInput.accept = acc;
+    if (triggerFileInput.multiple !== mult) triggerFileInput.multiple = mult;
+    triggerFileInput.style.left = `${rectLeft + x}px`;
+    triggerFileInput.style.top = `${rectTop + y}px`;
+    triggerFileInput.style.width = `${w}px`;
+    triggerFileInput.style.height = `${h}px`;
+    triggerFileInput.style.pointerEvents = "auto";
+    triggerFileVisible = true;
+  };
+
+  addEvt(triggerFileInput, "click", (ev) => {
+    ev.stopPropagation();
+    triggerFileInput.value = "";
+  });
+  addEvt(triggerFileInput, "pointerdown", (ev) => {
+    ev.stopPropagation();
+  });
+  addEvt(triggerFileInput, "touchstart", (ev) => {
+    ev.stopPropagation();
+  }, { passive: true });
+  addEvt(triggerFileInput, "touchend", (ev) => {
+    ev.stopPropagation();
+  }, { passive: true });
+  addEvt(triggerFileInput, "pointermove", (ev) => {
+    if (ev.pointerType === "touch" || !api) return;
+    const [lx, ly] = localXY(ev.clientX, ev.clientY);
+    api.carafe_pointer_move(lx, ly);
+    scheduleRedraw();
+  });
+  addEvt(triggerFileInput, "pointerleave", (ev) => {
+    if (ev.pointerType === "touch" || !api) return;
+    api.carafe_pointer_move(-1, -1);
+    scheduleRedraw();
+  });
+  addEvt(triggerFileInput, "change", () => {
+    const files = triggerFileInput.files ? Array.from(triggerFileInput.files) : [];
+    const nid = triggerFileNodeId;
+    const maxBytes = triggerFileMaxBytes;
+    const gen = instanceGen;
+    triggerFileInput.value = "";
+    if (files.length > 0 && nid >= 0 && api && typeof api.carafe_on_node_file_picked === "function") {
+      deliverBrowserFiles(files, maxBytes, gen, (name, mime, size, b64, err) => {
+        api.carafe_on_node_file_picked(nid, name, mime, size, b64, err);
+      });
+    }
+  });
+
+  const hasDragFiles = (ev) => !!(
+    ev && ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")
+  );
+  addEvt(window, "dragenter", (ev) => {
+    if (!fileDropEnabled || !hasDragFiles(ev)) return;
+    ev.preventDefault();
+    fileDragDepth += 1;
+    if (fileDragDepth === 1 && api && typeof api.carafe_on_file_drop_state === "function") {
+      api.carafe_on_file_drop_state(true);
+      scheduleRedraw();
+    }
+  });
+  addEvt(window, "dragover", (ev) => {
+    if (!fileDropEnabled || !hasDragFiles(ev)) return;
+    ev.preventDefault();
+  });
+  addEvt(window, "dragleave", () => {
+    if (!fileDropEnabled || fileDragDepth <= 0) return;
+    fileDragDepth = Math.max(0, fileDragDepth - 1);
+    if (fileDragDepth === 0 && api && typeof api.carafe_on_file_drop_state === "function") {
+      api.carafe_on_file_drop_state(false);
+      scheduleRedraw();
+    }
+  });
+  addEvt(window, "drop", (ev) => {
+    if (!fileDropEnabled) return;
+    ev.preventDefault();
+    const wasActive = fileDragDepth > 0;
+    fileDragDepth = 0;
+    if (wasActive && api && typeof api.carafe_on_file_drop_state === "function") {
+      api.carafe_on_file_drop_state(false);
+      scheduleRedraw();
+    }
+    const files = ev && ev.dataTransfer && ev.dataTransfer.files;
+    const gen = instanceGen;
+    if (files && files.length > 0 && api && typeof api.carafe_on_file_dropped === "function") {
+      deliverBrowserFiles(files, fileDropMaxBytes, gen, (name, mime, size, b64, err) => {
+        api.carafe_on_file_dropped(name, mime, size, b64, err);
+      });
+    }
+  });
 
   const baseHref = (typeof window !== "undefined" && window.location && window.location.href)
     ? window.location.href
@@ -1887,7 +2216,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (gen !== instanceGen) return;
       canvas.style.cursor = cursor || "default";
     },
-    carafe_host_focus_ime: (_id, _text, x, y, w, h) => {
+    carafe_host_focus_ime: (_id, _text, x, y, w, h, enterKeyHint) => {
       if (gen !== instanceGen) return;
       refreshMetrics();
       if (isCoarseTouch && performance.now() - lastTouchEventTs < 2000) {
@@ -1899,6 +2228,21 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       imeInput.style.top = `${rectTop + clampedY}px`;
       imeInput.style.width = `${Math.max(20, Math.min(curW, w))}px`;
       imeInput.style.height = `${Math.max(20, Math.min(curH, h))}px`;
+      const hint = typeof enterKeyHint === "string" ? enterKeyHint : "";
+      if (hint) {
+        if (typeof imeInput.setAttribute === "function") {
+          if (typeof imeInput.getAttribute !== "function" || imeInput.getAttribute("enterkeyhint") !== hint) {
+            imeInput.setAttribute("enterkeyhint", hint);
+          }
+        }
+        imeInput.enterKeyHint = hint;
+      } else {
+        if (typeof imeInput.removeAttribute === "function"
+          && (typeof imeInput.hasAttribute !== "function" || imeInput.hasAttribute("enterkeyhint"))) {
+          imeInput.removeAttribute("enterkeyhint");
+        }
+        imeInput.enterKeyHint = "";
+      }
       if (document.activeElement !== imeInput) {
         imeInput.focus({ preventScroll: true });
       }
@@ -2042,6 +2386,38 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
       return 0;
     },
+    carafe_host_pick_files: (reqId, accept, multiple, maxBytes) => {
+      if (gen !== instanceGen) return;
+      activeFilePickReqId = reqId | 0;
+      activeFilePickMaxBytes = (maxBytes | 0) > 0 ? (maxBytes | 0) : DEFAULT_MAX_FILE_BYTES;
+      fileInput.accept = accept || "";
+      fileInput.multiple = !!multiple;
+      // Anchor hidden `<input type="file">` (rendered in layout with opacity:0) directly over the
+      // tapped trigger button before `.click()` so iOS Safari's WKFileUploadPanel presents cleanly
+      // without falling back to a full-canvas center morph artifact.
+      const vv = window.visualViewport;
+      const vw = (vv && vv.width) || window.innerWidth || curW || 390;
+      const vh = (vv && vv.height) || window.innerHeight || curH || 844;
+      const vl = (vv && vv.offsetLeft) || 0;
+      const vt = (vv && vv.offsetTop) || 0;
+      const ax = Number.isFinite(lastPickX) ? lastPickX : (vl + 34);
+      const ay = Number.isFinite(lastPickY) ? lastPickY : (vt + Math.max(40, vh - 38));
+      const left = Math.max(vl + 4, Math.min(vl + vw - 36, Math.round(ax - 16)));
+      const top = Math.max(vt + 4, Math.min(vt + vh - 36, Math.round(ay - 16)));
+      fileInput.style.left = `${left}px`;
+      fileInput.style.top = `${top}px`;
+      fileInput.style.width = "32px";
+      fileInput.style.height = "32px";
+      void fileInput.offsetWidth;
+      fileInput.value = "";
+      if (typeof fileInput.click === "function") fileInput.click();
+    },
+    carafe_host_set_file_drop: (enabled, maxBytes) => {
+      if (gen !== instanceGen) return;
+      fileDropEnabled = !!enabled;
+      fileDropMaxBytes = (maxBytes | 0) > 0 ? (maxBytes | 0) : DEFAULT_MAX_FILE_BYTES;
+      if (!fileDropEnabled) fileDragDepth = 0;
+    },
   });
 
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -2063,6 +2439,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   api.carafe_init(curW, curH);
   redraw();
+  syncNativeFilePicker();
 
   const localXY = (clientX, clientY) => [clientX - rectLeft, clientY - rectTop];
 
@@ -2079,6 +2456,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
   addEvt(canvas, "pointerdown", (ev) => {
     if (ev.pointerType === "touch") return;
+    if (isCoarseTouch && performance.now() - lastTouchEventTs < 800) return;
     syncNativeScrollToWasm();
     refreshMetrics();
     isTouchFocused = false;
@@ -2244,6 +2622,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     pendingTouch = null;
     if (ev.touches.length !== 1) return;
     isTouchFocused = true;
+    lastTouchEventTs = performance.now();
     const t = ev.touches[0];
     const [x, y] = localXY(t.clientX, t.clientY);
     const now = performance.now();
@@ -2489,6 +2868,148 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     pendingTouch = null;
     longPressFired = false;
   });
+
+  // Declarative Edge-Swipe Gesture Arbitration (`onEdgeSwipe`):
+  // - `touchstart` stays `{ passive: true }` so native iOS back-swipe & 120Hz scrolling stay untouched.
+  // - Non-passive `touchmove` is ONLY attached while Sidra's arbiter arms an active edge-swipe,
+  //   and `preventDefault()` is called conditionally ONLY once horizontal direction locks!
+  let edgeSwipe = null;
+  let edgeSwipeRaf = 0;
+  let edgeSwipePending = null;
+  let edgeSwipeListenersAttached = false;
+
+  const cancelEdgeSwipeRaf = () => {
+    if (edgeSwipeRaf) {
+      cancelAnimationFrame(edgeSwipeRaf);
+      edgeSwipeRaf = 0;
+    }
+    edgeSwipePending = null;
+  };
+
+  const flushEdgeSwipeMove = () => {
+    edgeSwipeRaf = 0;
+    if (!edgeSwipePending || !edgeSwipe || !edgeSwipe.locked || !api) return;
+    const pt = edgeSwipePending;
+    edgeSwipePending = null;
+    api.carafe_edge_swipe_move(pt.x, pt.y);
+    redraw();
+  };
+
+  const onEdgeTouchMove = (ev) => {
+    if (!edgeSwipe || !api || typeof api.carafe_edge_swipe_move !== "function") return;
+    if (!ev.touches || ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const [lx, ly] = localXY(t.clientX, t.clientY);
+    const now = performance.now();
+
+    if (!edgeSwipe.locked) {
+      const state = api.carafe_edge_swipe_move(lx, ly) | 0;
+      if (state === 0) {
+        detachEdgeSwipeListeners();
+        edgeSwipe = null;
+        return;
+      }
+      if (state !== 2) {
+        return;
+      }
+      edgeSwipe.locked = true;
+      cancelLongPress();
+      stopMomentum(false);
+      cancelNativeTouch();
+      pendingTouch = null;
+      ev.preventDefault();
+      ev.stopPropagation();
+      edgeSwipe.lastX = lx;
+      edgeSwipe.lastY = ly;
+      edgeSwipe.samples.push({ x: lx, t: now });
+      redraw();
+      return;
+    }
+
+    ev.preventDefault();
+    ev.stopPropagation();
+    edgeSwipe.lastX = lx;
+    edgeSwipe.lastY = ly;
+    edgeSwipe.samples.push({ x: lx, t: now });
+    while (edgeSwipe.samples.length > 8 || (edgeSwipe.samples.length > 2 && now - edgeSwipe.samples[0].t > 90)) {
+      edgeSwipe.samples.shift();
+    }
+    edgeSwipePending = { x: lx, y: ly };
+    if (!edgeSwipeRaf) {
+      edgeSwipeRaf = requestAnimationFrame(flushEdgeSwipeMove);
+    }
+  };
+
+  const finishEdgeSwipe = (ev, cancelled) => {
+    const cur = edgeSwipe;
+    detachEdgeSwipeListeners();
+    edgeSwipe = null;
+    cancelEdgeSwipeRaf();
+    if (!cur || !api || typeof api.carafe_edge_swipe_end !== "function") return;
+    if (!cur.locked) {
+      api.carafe_edge_swipe_end(0, true);
+      return;
+    }
+    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+    if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+    let vx = 0;
+    if (!cancelled && cur.samples.length >= 2) {
+      const last = cur.samples[cur.samples.length - 1];
+      const first = cur.samples[0];
+      const dt = Math.max(8, last.t - first.t);
+      if (performance.now() - last.t < 100) {
+        vx = (last.x - first.x) / dt;
+      }
+    }
+    if (typeof api.carafe_edge_swipe_move === "function") {
+      api.carafe_edge_swipe_move(cur.lastX, cur.lastY);
+    }
+    api.carafe_edge_swipe_end(vx, !!cancelled);
+    redraw();
+  };
+
+  const onEdgeTouchEnd = (ev) => finishEdgeSwipe(ev, false);
+  const onEdgeTouchCancel = (ev) => finishEdgeSwipe(ev, true);
+
+  const attachEdgeSwipeListeners = () => {
+    if (edgeSwipeListenersAttached) return;
+    edgeSwipeListenersAttached = true;
+    window.addEventListener("touchmove", onEdgeTouchMove, { capture: true, passive: false });
+    window.addEventListener("touchend", onEdgeTouchEnd, { capture: true, passive: false });
+    window.addEventListener("touchcancel", onEdgeTouchCancel, { capture: true, passive: false });
+  };
+
+  const detachEdgeSwipeListeners = () => {
+    if (!edgeSwipeListenersAttached) return;
+    edgeSwipeListenersAttached = false;
+    try { window.removeEventListener("touchmove", onEdgeTouchMove, { capture: true, passive: false }); } catch (_) {}
+    try { window.removeEventListener("touchend", onEdgeTouchEnd, { capture: true, passive: false }); } catch (_) {}
+    try { window.removeEventListener("touchcancel", onEdgeTouchCancel, { capture: true, passive: false }); } catch (_) {}
+  };
+
+  addEvt(window, "touchstart", (ev) => {
+    if (!api || typeof api.carafe_edge_swipe_start !== "function") return;
+    if (!ev.touches || ev.touches.length !== 1) {
+      if (edgeSwipe) finishEdgeSwipe(null, true);
+      return;
+    }
+    const tgt = ev.target;
+    const isAppTarget = tgt === canvas || tgt === nsDiv || (nsDiv && typeof nsDiv.contains === "function" && nsDiv.contains(tgt));
+    if (!isAppTarget) return;
+    const t = ev.touches[0];
+    const [lx, ly] = localXY(t.clientX, t.clientY);
+    const mode = api.carafe_edge_swipe_start(lx, ly) | 0;
+    if (mode !== 1 && mode !== 2) return;
+    const now = performance.now();
+    edgeSwipe = {
+      mode,
+      locked: false,
+      lastX: lx,
+      lastY: ly,
+      samples: [{ x: lx, t: now }],
+    };
+    attachEdgeSwipeListeners();
+  }, { capture: true, passive: true });
 
   addEvt(canvas, "wheel", (ev) => {
     ev.preventDefault();
@@ -2837,6 +3358,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       nsDiv.style.left = `${rectLeft + ns.clipX}px`;
       nsDiv.style.top = `${rectTop + ns.clipY}px`;
     }
+    syncNativeFilePicker();
     scheduleRedraw();
   };
   let resizeObserver = null;
@@ -2858,7 +3380,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     lastInputCommitText = "";
     if (api) { api.carafe_blur(); scheduleRedraw(); }
   });
-
 
   // ============================================================================
   // Stateful Hot Module Replacement (Zero-Flash WasmGC Swap + Flat Error Overlay)
@@ -3058,6 +3579,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         }
       }
       redraw();
+      syncNativeFilePicker();
 
       hideHmrOverlay();
       hmrCount += 1;
@@ -3152,6 +3674,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     rafScheduled = false;
     cancelLongPress();
     stopScrollLoop();
+    cancelEdgeSwipeRaf();
+    detachEdgeSwipeListeners();
+    edgeSwipe = null;
     if (momentumRaf) { cancelAnimationFrame(momentumRaf); momentumRaf = 0; }
     comp = null;
     carriedVbo = null;
@@ -3175,6 +3700,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (imeInput && imeInput.parentNode) {
       imeInput.parentNode.removeChild(imeInput);
     }
+    if (fileInput && fileInput.parentNode) {
+      fileInput.parentNode.removeChild(fileInput);
+    }
+    if (triggerFileInput && triggerFileInput.parentNode) {
+      triggerFileInput.parentNode.removeChild(triggerFileInput);
+    }
+    if (shellStyleEl && shellStyleEl.parentNode) {
+      shellStyleEl.parentNode.removeChild(shellStyleEl);
+    }
+    shellStyleEl = null;
     if (nsDiv && nsDiv.parentNode) {
       nsDiv.parentNode.removeChild(nsDiv);
     }

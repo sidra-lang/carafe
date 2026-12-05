@@ -7,6 +7,7 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use carafe.geom.{
     Rect, CursorKind, CursorDefault, CursorPointer, CursorText,
+    EnterKeyHint, SwipeEdge, EdgeLeft, EdgeRight, EdgeSwipeEvent, SwipeMove, SwipeEnd,
     rectZero, rectContains, maxFloat, clampFloat, absFloat
 }
 use carafe.color.colorA
@@ -24,13 +25,13 @@ use carafe.flex.{
     UiTree, Node, treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
     richHitTestPoint, markNodeLayoutDirty, markPaintDirty
 }
-use carafe.async.{copyText, pasteText, openUrl}
+use carafe.async.{copyText, pasteText, openUrl, pickFiles}
 
 /// Side-effect request emitted by headless input handling for the platform host.
 pub data HostEffect : Eq {
     EffNone,
     EffSetCursor(CursorKind),
-    EffFocusIme { inputId: Int, text: String, x: Float, y: Float, w: Float, h: Float },
+    EffFocusIme { inputId: Int, text: String, x: Float, y: Float, w: Float, h: Float, enterKeyHint: EnterKeyHint },
     EffBlurIme,
 }
 
@@ -41,6 +42,7 @@ def findInteractiveAncestor(tree: UiTree, startId: Int): Int = {
         match treeGet(tree, @cur) {
             Some(n) -> {
                 let interactive = match @n.onClick { Some(_) -> true, None -> false }
+                    || @n.filePickActive
                     || match @n.onDrag { Some(_) -> true, None -> false }
                     || @n.isTextInput
                     || @n.selectable
@@ -103,6 +105,7 @@ pub def imeEffectForFocus(tree: UiTree): HostEffect = match treeGet(tree, @tree.
             y: r.y,
             w: r.w,
             h: r.h,
+            enterKeyHint: @n.enterKeyHint,
         }
     },
     _ -> EffBlurIme,
@@ -606,6 +609,15 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
                     match @n.onClick {
                         Some(cb) -> cb(),
                         None -> (),
+                    };
+                    if (@n.filePickActive) {
+                        match @n.onFilePick {
+                            Some(cb) -> {
+                                let _ = pickFiles(@n.filePickAccept, @n.filePickMultiple, @n.filePickMaxBytes, cb);
+                                ()
+                            },
+                            None -> (),
+                        }
                     }
                 },
                 None -> (),
@@ -1086,6 +1098,15 @@ pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEf
                         Some(cb) -> cb(),
                         None -> (),
                     };
+                    if (@n.filePickActive) {
+                        match @n.onFilePick {
+                            Some(cb) -> {
+                                let _ = pickFiles(@n.filePickAccept, @n.filePickMultiple, @n.filePickMaxBytes, cb);
+                                ()
+                            },
+                            None -> (),
+                        }
+                    };
                     EffNone
                 } else {
                     EffNone
@@ -1130,6 +1151,8 @@ pub def handleImeCommit(tree: UiTree, committed: String): HostEffect =
 pub def handleBlur(tree: UiTree): Void = {
     tree.dragMode <- 0;
     tree.dragNodeId <- -1;
+    tree.edgeSwipePhase <- 0;
+    tree.edgeSwipeNodeId <- -1;
     tree.caretToolbarVisible <- false;
     if (@tree.focusedId >= 0) {
         clearNodeSelection(tree, @tree.focusedId);
@@ -1144,5 +1167,223 @@ pub def handleBlur(tree: UiTree): Void = {
         };
         tree.focusedId <- -1;
         markPaintDirty(tree)
+    }
+}
+
+// ============================================================================
+// Declarative Edge-Swipe Gesture Arbitration (`onEdgeSwipe`)
+// Automatically yields to `TextInput`, overflowing `ScrollBoxX`, selection handles/toolbar,
+// and higher-layer overlays that cover the edge-swipe owner node.
+// ============================================================================
+
+def findEdgeSwipeOwner(tree: UiTree, startId: Int): Int = {
+    let cur = cell startId;
+    let found = cell (-1);
+    while (@cur >= 0 && @found < 0) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (@n.alive && @n.visible && @n.edgeSwipeActive) {
+                    found <- @cur
+                } else {
+                    cur <- @n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+def isInsideTextInput(tree: UiTree, startId: Int): Bool = {
+    let cur = cell startId;
+    let found = cell false;
+    while (@cur >= 0 && !(@found)) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (@n.isTextInput) { found <- true }
+                else { cur <- @n.parent }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+/// Arbitrate whether a touch start at `(x, y)` arms an `onEdgeSwipe` gesture.
+/// Returns `0` = not armed (yielded to TextInput / ScrollBoxX / overlay / out of edge zone),
+/// `1` = armed for open gesture, `2` = armed for close gesture.
+pub def handleEdgeSwipeBegin(tree: UiTree, x: Float, y: Float): Int = {
+    tree.edgeSwipePhase <- 0;
+    tree.edgeSwipeNodeId <- -1;
+    let overSel = pointInSelectionToolbar(tree, x, y)
+        || rectContains(@tree.selStartHandleRect, x, y)
+        || rectContains(@tree.selEndHandleRect, x, y)
+        || rectContains(@tree.caretHandleRect, x, y);
+    if (overSel) {
+        0
+    } else {
+        let rawHit = hitTest(tree, x, y);
+        if (rawHit < 0 || isInsideTextInput(tree, rawHit)) {
+            0
+        } else {
+            let scX = findScrollAncestorX(tree, rawHit);
+            let blocksHoriz = match treeGet(tree, scX) {
+                Some(sn) -> @sn.contentW > (@sn.innerRect).w + 1.0,
+                None -> false,
+            };
+            if (blocksHoriz) {
+                0
+            } else {
+                let ownerId = findEdgeSwipeOwner(tree, rawHit);
+                match treeGet(tree, ownerId) {
+                    Some(n) -> {
+                        let r = @n.layoutRect;
+                        let edge = @n.edgeSwipeEdge;
+                        let zone = @n.edgeSwipeZone;
+                        let isOpen = @n.edgeSwipeOpen;
+                        let inBand = if (isOpen) {
+                            rectContains(r, x, y)
+                        } else if (zone <= 0.0) {
+                            rectContains(r, x, y)
+                        } else match edge {
+                            EdgeLeft -> x >= r.x && x <= r.x + zone && y >= r.y && y <= r.y + r.h,
+                            EdgeRight -> x >= r.x + r.w - zone && x <= r.x + r.w && y >= r.y && y <= r.y + r.h,
+                        };
+                        if (inBand) {
+                            let travel = maxFloat(1.0, @n.edgeSwipeTravel);
+                            tree.edgeSwipePhase <- 1;
+                            tree.edgeSwipeNodeId <- ownerId;
+                            tree.edgeSwipeEdge <- edge;
+                            tree.edgeSwipeIsClose <- isOpen;
+                            tree.edgeSwipeTravel <- travel;
+                            tree.edgeSwipeStartX <- x;
+                            tree.edgeSwipeStartY <- y;
+                            tree.edgeSwipeLastDx <- 0.0;
+                            tree.edgeSwipeLastProgress <- if (isOpen) 1.0 else 0.0;
+                            if (isOpen) 2 else 1
+                        } else {
+                            0
+                        }
+                    },
+                    None -> 0,
+                }
+            }
+        }
+    }
+}
+
+/// Advance an armed or locked edge-swipe gesture at `(x, y)`.
+/// Returns `0` = yielded/cancelled (vertical scroll or opposite direction wins),
+/// `1` = still undecided within deadzone,
+/// `2` = locked and actively driving `onEdgeSwipe` 1:1 (host should `preventDefault()`).
+pub def handleEdgeSwipeMove(tree: UiTree, x: Float, y: Float): Int = {
+    let phase = @tree.edgeSwipePhase;
+    if (phase == 0) {
+        0
+    } else {
+        let dx = x - @tree.edgeSwipeStartX;
+        let dy = y - @tree.edgeSwipeStartY;
+        let isClose = @tree.edgeSwipeIsClose;
+        let edge = @tree.edgeSwipeEdge;
+        let signedDx = match edge {
+            EdgeLeft -> if (isClose) 0.0 - dx else dx,
+            EdgeRight -> if (isClose) dx else 0.0 - dx,
+        };
+        let lockDist = 10.0;
+        let dirRatio = 1.45;
+        if (phase == 1) {
+            if (absFloat(dy) >= lockDist && absFloat(dy) >= absFloat(dx)) {
+                tree.edgeSwipePhase <- 0;
+                tree.edgeSwipeNodeId <- -1;
+                0
+            } else if (signedDx <= 0.0 - lockDist) {
+                tree.edgeSwipePhase <- 0;
+                tree.edgeSwipeNodeId <- -1;
+                0
+            } else if (signedDx >= lockDist && signedDx > absFloat(dy) * dirRatio) {
+                tree.edgeSwipePhase <- 2;
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1;
+                tree.touchMoved <- true;
+                let travel = maxFloat(1.0, @tree.edgeSwipeTravel);
+                let rawProg = if (isClose) 1.0 - (signedDx - lockDist * 0.5) / travel
+                    else (signedDx - lockDist * 0.5) / travel;
+                let prog = clampFloat(0.0, 1.0, rawProg);
+                tree.edgeSwipeLastDx <- dx;
+                tree.edgeSwipeLastProgress <- prog;
+                match treeGet(tree, @tree.edgeSwipeNodeId) {
+                    Some(n) -> match @n.onEdgeSwipe {
+                        Some(cb) -> cb(SwipeMove { progress: prog, deltaX: dx }),
+                        None -> (),
+                    },
+                    None -> (),
+                };
+                2
+            } else {
+                1
+            }
+        } else {
+            let travel = maxFloat(1.0, @tree.edgeSwipeTravel);
+            let rawProg = if (isClose) 1.0 - (signedDx - lockDist * 0.5) / travel
+                else (signedDx - lockDist * 0.5) / travel;
+            let prog = clampFloat(0.0, 1.0, rawProg);
+            tree.edgeSwipeLastDx <- dx;
+            tree.edgeSwipeLastProgress <- prog;
+            match treeGet(tree, @tree.edgeSwipeNodeId) {
+                Some(n) -> match @n.onEdgeSwipe {
+                    Some(cb) -> cb(SwipeMove { progress: prog, deltaX: dx }),
+                    None -> (),
+                },
+                None -> (),
+            };
+            2
+        }
+    }
+}
+
+/// Complete or cancel an edge-swipe gesture with horizontal release velocity `vx` (logical px/ms).
+/// Returns `true` if the gesture had locked and was consumed (host should suppress tap/click).
+pub def handleEdgeSwipeEnd(tree: UiTree, vx: Float, cancelled: Bool): Bool = {
+    let phase = @tree.edgeSwipePhase;
+    let ownerId = @tree.edgeSwipeNodeId;
+    let isClose = @tree.edgeSwipeIsClose;
+    let edge = @tree.edgeSwipeEdge;
+    let lastDx = @tree.edgeSwipeLastDx;
+    let lastProg = @tree.edgeSwipeLastProgress;
+    tree.edgeSwipePhase <- 0;
+    tree.edgeSwipeNodeId <- -1;
+    if (phase != 2) {
+        false
+    } else {
+        let signedOpenVx = match edge {
+            EdgeLeft -> vx,
+            EdgeRight -> 0.0 - vx,
+        };
+        let signedOpenDx = match edge {
+            EdgeLeft -> lastDx,
+            EdgeRight -> 0.0 - lastDx,
+        };
+        let openThreshold = 0.28;
+        let closeThreshold = 0.72;
+        let flingVel = 0.35;
+        let shouldComplete = if (cancelled) {
+            isClose
+        } else if (!isClose) {
+            lastProg >= openThreshold || (signedOpenVx >= flingVel && signedOpenDx >= 24.0)
+        } else {
+            !(lastProg <= closeThreshold || (signedOpenVx <= (0.0 - flingVel) && signedOpenDx <= -24.0))
+        };
+        match treeGet(tree, ownerId) {
+            Some(n) -> match @n.onEdgeSwipe {
+                Some(cb) -> cb(SwipeEnd {
+                    progress: lastProg,
+                    shouldComplete: shouldComplete,
+                    cancelled: cancelled,
+                }),
+                None -> (),
+            },
+            None -> (),
+        };
+        true
     }
 }
