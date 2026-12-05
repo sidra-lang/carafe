@@ -1,22 +1,18 @@
 // Carafe Layer 4 (`carafe.markdown`):
-// Pure-Sidra CommonMark + GFM Markdown parser and minimalist flat renderer.
-// Supports headings, paragraphs, unordered/ordered/nested/task lists with true hanging indent,
-// blockquotes & GitHub-style Callouts (`> [!NOTE]`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`),
-// horizontal rules, aligned tables, fenced code blocks (``` / ~~~), inline formatting
-// (bold, italic, bold-italic, strikethrough, inline code, links, autolinks, backslash escapes),
-// reactive theme tokens (`MdStyle`), and host extension slots (`MdHooks`, e.g. math/mermaid/svg/viz).
+// Pure-Sidra minimalist flat Markdown renderer backed by `sidra-lang/markdown.sdr`.
+// Keeps zero parsing logic here: consumes `markdown`'s AST (`Document`, `Block`, `Inline`, `Options`)
+// and focuses strictly on reactive theme tokens (`MdStyle`), host extension slots (`MdHooks`),
+// `Inline -> TextSpan` lowering with safe URL policy, and Carafe layout/painting.
 
 use std.option.{Option, Some, None}
-use std.list.{listLen, listRev, listMap}
-use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.str.{strTrim, strStartsWith, strContains, strSplitChar, intToStr}
+use std.list.{listLen, listRev}
+use std.str.{strTrim, strStartsWith, intToStr}
 use std.control.{(|>)}
-use carafe.geom.{Rect, edgesZero}
+use carafe.geom.Rect
 use carafe.color.{Color, hex, transparent}
 use carafe.signal.{signal, get, bindLive, withOwner, (:=)}
 use carafe.text.{
-    TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike,
-    SpanCode, SpanMuted, SpanAccent, SpanLink,
+    TextSpan,
     spanPlain, spanBold, spanItalic, spanBoldItalic, spanStrike, spanCode, spanLink
 }
 use carafe.paint.{Painter, drawLine}
@@ -30,58 +26,55 @@ use carafe.view.{
     size, weight, mono, wrap, selectable, ink, onClick, onPaint, testId
 }
 use carafe.theme.{Theme, theme}
-use carafe.kit.{selectableText}
+use carafe.kit.selectableText
+
+// Re-export the standalone `markdown` library AST, options, parser, and text/traversal utilities.
+pub use markdown.ast.{
+    Align, AlignLeft, AlignCenter, AlignRight,
+    CalloutKind, CalloutNote, CalloutTip, CalloutImportant, CalloutWarning, CalloutCaution,
+    calloutDefaultTitle,
+    Inline, Text, Code, Emphasis, Strong, Strike, Link, Image, SoftBreak, HardBreak,
+    ListItem, Block, Heading, Paragraph, Rule, Quote, Callout, ListBlock, Table, CodeBlock, Custom,
+    Document, HeadingEntry, LinkEntry,
+    Options, clampMaxDepth, defaultOptions, commonMarkOptions,
+    withTables, withStrikethrough, withTaskLists, withCallouts, withDisplayMath, withMaxDepth, withCustomFence
+}
+pub use markdown.scan.{isSafeUrl, isWebUrl}
+pub use markdown.inline.{hasInlineSyntax, parseInline, parseInlineWith}
+pub use markdown.block.{parse, parseWith, parseBlocks, parseBlocksWith}
+pub use markdown.text.{
+    inlinesPlainText, blockPlainText, blocksPlainText, plainText,
+    walkInlines, walkBlocks, mapInlines, mapBlocks,
+    extractHeadings, extractLinks
+}
+
+/// Non-colliding alias for `markdown.Align` (distinct from `carafe.geom.Align`).
+pub type MdAlign = Align
+/// Alias for `markdown.CalloutKind`.
+pub type MdCalloutKind = CalloutKind
+/// Alias for `markdown.ListItem`.
+pub type MdListItem = ListItem
+/// Alias for `markdown.Block`.
+pub type MdBlock = Block
+/// Alias for `markdown.Inline`.
+pub type MdInline = Inline
+/// Alias for `markdown.Document`.
+pub type MdDocument = Document
+/// Alias for `markdown.Options`.
+pub type MdOptions = Options
+
+/// Convenience wrapper for `markdown.parseBlocks`.
+pub def parseMarkdown(raw: String): List Block = parseBlocks(raw)
+
+/// Convenience wrapper for `markdown.parseBlocksWith`.
+pub def parseMarkdownWith(raw: String, opts: Options): List Block = parseBlocksWith(raw, opts)
+
+/// Convenience wrapper for `markdown.hasInlineSyntax`.
+pub def hasInlineMarkdown(s: String): Bool = hasInlineSyntax(s)
 
 // ============================================================================
-// Public Markdown AST, Options, Theme Tokens & Extension Hooks
+// Theme Tokens (`MdStyle`) & Extension Slots (`MdHooks`)
 // ============================================================================
-
-/// Table column alignment parsed from separator row (`:---`, `:---:`, `---:`).
-pub data MdAlign : Eq {
-    MdAlignLeft,
-    MdAlignCenter,
-    MdAlignRight,
-}
-
-/// GitHub-style Callout variant (`> [!NOTE]`, `> [!TIP]`, etc.).
-pub data MdCalloutKind : Eq {
-    MdCalloutNote,
-    MdCalloutTip,
-    MdCalloutImportant,
-    MdCalloutWarning,
-    MdCalloutCaution,
-}
-
-/// Single list item with optional task-list checkbox and nested child blocks.
-pub data MdListItem : Eq {
-    checked: Option Bool,
-    blocks: List MdBlock,
-}
-
-/// Structured Markdown block AST.
-pub data MdBlock : Eq {
-    MdHeading(Int, String),
-    MdParagraph(String),
-    MdRule,
-    MdQuote(List MdBlock),
-    MdCallout(MdCalloutKind, String, List MdBlock),
-    MdList(Bool, Int, List MdListItem),
-    MdTable(List String, List MdAlign, List (List String)),
-    MdCode(String, String),
-    MdCustom(String, String),
-}
-
-/// Parser configuration for opt-in display math (`$$...$$`) and custom fenced block kinds.
-pub data MdParseOptions {
-    enableDisplayMath: Bool,
-    customFenceKind: String -> Option String,
-}
-
-/// Default standard CommonMark + GFM parse options (no custom fenced blocks, no display math).
-pub def defaultMdParseOptions(): MdParseOptions = MdParseOptions {
-    enableDisplayMath: false,
-    customFenceKind: (_: String) -> None,
-}
 
 /// Semantic flat styling tokens for Carafe's Markdown renderer.
 pub data MdStyle {
@@ -229,372 +222,8 @@ pub def defaultMdHooks(): MdHooks = MdHooks {
 }
 
 // ============================================================================
-// Internal String & ASCII Utilities
+// Inline AST -> Carafe `TextSpan` Lowering
 // ============================================================================
-
-def asciiLower(s: String): String = {
-    let n = strLen(s);
-    let b = bytesNew();
-    let i = cell 0;
-    while (@i < n) {
-        let ch = strByteAt(s, @i);
-        let out = if (ch >= 65 && ch <= 90) ch + 32 else ch;
-        let _ = bytesPushByte(b, out);
-        i <- @i + 1
-    };
-    bytesToString(b)
-}
-
-def asciiUpper(s: String): String = {
-    let n = strLen(s);
-    let b = bytesNew();
-    let i = cell 0;
-    while (@i < n) {
-        let ch = strByteAt(s, @i);
-        let out = if (ch >= 97 && ch <= 122) ch - 32 else ch;
-        let _ = bytesPushByte(b, out);
-        i <- @i + 1
-    };
-    bytesToString(b)
-}
-
-def stripTrailingCr(s: String): String = {
-    let n = strLen(s);
-    if (n > 0 && strByteAt(s, n - 1) == 13) strSlice(s, 0, n - 1) else s
-}
-
-def joinLines(xs: List String, sep: String): String = {
-    let b = bytesNew();
-    let cur = cell xs;
-    let first = cell true;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(h, r) -> {
-                if (!(@first)) { let _ = bytesPushStr(b, sep); () };
-                let _ = bytesPushStr(b, h);
-                first <- false;
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    bytesToString(b)
-}
-
-def isBlankLine(s: String): Bool = strLen(strTrim(s)) == 0
-
-def isAsciiDigit(b: Int): Bool = b >= 48 && b <= 57
-
-def isAsciiWordChar(b: Int): Bool =
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-
-def isSpaceOrTab(b: Int): Bool = b == 32 || b == 9
-
-/// Count visual indentation columns (`' '` = 1, `'\t'` = 4) and return `(cols, byteOffset)`.
-def leadingIndent(s: String): (Int, Int) = {
-    let n = strLen(s);
-    let i = cell 0;
-    let cols = cell 0;
-    while (@i < n && isSpaceOrTab(strByteAt(s, @i))) {
-        if (strByteAt(s, @i) == 9) { cols <- @cols + 4 } else { cols <- @cols + 1 };
-        i <- @i + 1
-    };
-    (@cols, @i)
-}
-
-/// Strip up to `targetCols` columns of leading indentation.
-def stripIndentCols(s: String, targetCols: Int): String = {
-    let n = strLen(s);
-    let i = cell 0;
-    let cols = cell 0;
-    while (@i < n && @cols < targetCols && isSpaceOrTab(strByteAt(s, @i))) {
-        let step = if (strByteAt(s, @i) == 9) 4 else 1;
-        cols <- @cols + step;
-        i <- @i + 1
-    };
-    strSlice(s, @i, n)
-}
-
-def isIdeographicSpaceAt(s: String, n: Int, pos: Int): Bool =
-    pos + 2 < n
-        && strByteAt(s, pos) == 0xE3
-        && strByteAt(s, pos + 1) == 0x80
-        && strByteAt(s, pos + 2) == 0x80
-
-def spaceSepLenAt(s: String, n: Int, pos: Int): Int =
-    if (pos >= n) 0
-    else if (isSpaceOrTab(strByteAt(s, pos))) 1
-    else if (isIdeographicSpaceAt(s, n, pos)) 3
-    else 0
-
-// ============================================================================
-// Inline Markdown Parser (`parseMarkdownInline`)
-// ============================================================================
-
-def isEscapablePunct(b: Int): Bool =
-    b == 92 || b == 42 || b == 95 || b == 96 || b == 91 || b == 93 || b == 40 || b == 41
-        || b == 126 || b == 60 || b == 62 || b == 124 || b == 35 || b == 45 || b == 43
-        || b == 33 || b == 46
-
-def containsByteInRange(s: String, from: Int, to: Int, target: Int): Bool = {
-    let i = cell from;
-    let found = cell false;
-    while (@i < to && !(@found)) {
-        if (strByteAt(s, @i) == target) { found <- true };
-        i <- @i + 1
-    };
-    @found
-}
-
-def containsDoubleCharInRange(s: String, from: Int, to: Int, ch: Int): Bool = {
-    let i = cell from;
-    let found = cell false;
-    while (@i + 1 < to && !(@found)) {
-        if (strByteAt(s, @i) == ch && strByteAt(s, @i + 1) == ch) { found <- true };
-        i <- @i + 1
-    };
-    @found
-}
-
-def isAllSpaces(s: String): Bool = {
-    let n = strLen(s);
-    let i = cell 0;
-    let all = cell true;
-    while (@i < n && @all) {
-        if (strByteAt(s, @i) != 32) { all <- false };
-        i <- @i + 1
-    };
-    @all
-}
-
-def cleanLinkLabel(rawLbl: String): String = {
-    let cur = cell strTrim(rawLbl);
-    let changed = cell true;
-    while (@changed) {
-        changed <- false;
-        let s = @cur;
-        let n = strLen(s);
-        if (n >= 5 && strByteAt(s, 0) == 42 && strByteAt(s, 1) == 42 && strByteAt(s, n - 2) == 42 && strByteAt(s, n - 1) == 42 && !containsDoubleCharInRange(s, 2, n - 2, 42)) {
-            let inner = strTrim(strSlice(s, 2, n - 2));
-            if (strLen(inner) > 0) {
-                cur <- inner;
-                changed <- true
-            }
-        } else if (n >= 3 && strByteAt(s, 0) == 96 && strByteAt(s, n - 1) == 96 && !containsByteInRange(s, 1, n - 1, 96)) {
-            let inner = strTrim(strSlice(s, 1, n - 1));
-            if (strLen(inner) > 0) {
-                cur <- inner;
-                changed <- true
-            }
-        }
-    };
-    @cur
-}
-
-def isSafeClickableUrl(href: String): Bool = {
-    let low = asciiLower(href);
-    strStartsWith(low, "http://")
-        || strStartsWith(low, "https://")
-        || strStartsWith(low, "mailto:")
-        || strStartsWith(href, "/api/")
-}
-
-def isUnsafeScheme(low: String): Bool =
-    strStartsWith(low, "javascript:")
-        || strStartsWith(low, "vbscript:")
-        || strStartsWith(low, "data:")
-
-def hasLinkTargetPunct(s: String): Bool = {
-    let n = strLen(s);
-    let i = cell 0;
-    let found = cell false;
-    while (@i < n && !(@found)) {
-        let b = strByteAt(s, @i);
-        if (b == 47 || b == 46 || b == 35 || b == 58) { found <- true };
-        i <- @i + 1
-    };
-    @found
-}
-
-def classifyLinkHref(rawHref: String, angleWrapped: Bool): Option String = {
-    let href = strTrim(rawHref);
-    let n = strLen(href);
-    if (n == 0) {
-        None
-    } else {
-        let low = asciiLower(href);
-        if (isUnsafeScheme(low)) {
-            None
-        } else if (isSafeClickableUrl(href)) {
-            Some(href)
-        } else if (
-            angleWrapped
-                || strStartsWith(low, "file://")
-                || strStartsWith(href, "/")
-                || strStartsWith(href, "./")
-                || strStartsWith(href, "../")
-                || strStartsWith(href, "~/")
-                || strStartsWith(href, "#")
-                || hasLinkTargetPunct(href)
-        ) {
-            Some("")
-        } else {
-            None
-        }
-    }
-}
-
-def scanOptionalLinkTitleClose(raw: String, n: Int, startPos: Int): Int = {
-    let k = cell startPos;
-    while (@k < n && isSpaceOrTab(strByteAt(raw, @k))) { k <- @k + 1 };
-    if (@k < n && strByteAt(raw, @k) == 41) {
-        @k
-    } else if (@k < n && (strByteAt(raw, @k) == 34 || strByteAt(raw, @k) == 39)) {
-        let q = strByteAt(raw, @k);
-        k <- @k + 1;
-        let closed = cell false;
-        while (@k < n && !(@closed)) {
-            let kb = strByteAt(raw, @k);
-            if (kb == 10) { k <- n }
-            else if (kb == 92 && @k + 1 < n) { k <- @k + 2 }
-            else if (kb == q) { closed <- true; k <- @k + 1 }
-            else { k <- @k + 1 }
-        };
-        if (@closed) {
-            while (@k < n && isSpaceOrTab(strByteAt(raw, @k))) { k <- @k + 1 };
-            if (@k < n && strByteAt(raw, @k) == 41) @k else -1
-        } else {
-            -1
-        }
-    } else {
-        -1
-    }
-}
-
-def parseMarkdownLinkTarget(raw: String, n: Int, openParenIdx: Int): Option (String, Bool, Int) = {
-    let k = cell (openParenIdx + 1);
-    while (@k < n && isSpaceOrTab(strByteAt(raw, @k))) { k <- @k + 1 };
-    if (@k >= n || strByteAt(raw, @k) == 10 || strByteAt(raw, @k) == 41) {
-        None
-    } else if (strByteAt(raw, @k) == 60) {
-        let urlStart = @k + 1;
-        let j = cell urlStart;
-        let gt = cell (-1);
-        while (@j < n && @gt < 0) {
-            let jb = strByteAt(raw, @j);
-            if (jb == 62) { gt <- @j }
-            else if (jb == 10 || jb == 60) { j <- n }
-            else { j <- @j + 1 }
-        };
-        if (@gt > urlStart) {
-            let rp = scanOptionalLinkTitleClose(raw, n, @gt + 1);
-            if (rp >= 0) Some((strSlice(raw, urlStart, @gt), true, rp)) else None
-        } else {
-            None
-        }
-    } else {
-        let urlStart = @k;
-        let j = cell urlStart;
-        let depth = cell 0;
-        let urlEnd = cell (-1);
-        let rp = cell (-1);
-        while (@j < n && @urlEnd < 0) {
-            let jb = strByteAt(raw, @j);
-            if (jb == 10) {
-                j <- n
-            } else if (jb == 40) {
-                depth <- @depth + 1;
-                j <- @j + 1
-            } else if (jb == 41) {
-                if (@depth > 0) {
-                    depth <- @depth - 1;
-                    j <- @j + 1
-                } else {
-                    urlEnd <- @j;
-                    rp <- @j
-                }
-            } else if (isSpaceOrTab(jb)) {
-                urlEnd <- @j;
-                rp <- scanOptionalLinkTitleClose(raw, n, @j)
-            } else {
-                j <- @j + 1
-            }
-        };
-        if (@urlEnd > urlStart && @rp >= @urlEnd) {
-            Some((strSlice(raw, urlStart, @urlEnd), false, @rp))
-        } else {
-            None
-        }
-    }
-}
-
-/// Skip over an inline backtick run starting at `pos`, returning the byte index immediately after closing backticks (or `openEnd`).
-def skipBacktickRun(raw: String, n: Int, pos: Int): Int = {
-    let openEnd = cell (pos + 1);
-    while (@openEnd < n && strByteAt(raw, @openEnd) == 96) {
-        openEnd <- @openEnd + 1
-    };
-    let tlen = @openEnd - pos;
-    let k = cell @openEnd;
-    let tclose = cell (-1);
-    while (@k < n && @tclose < 0) {
-        let kb = strByteAt(raw, @k);
-        if (kb == 10) {
-            k <- n
-        } else if (kb == 96) {
-            let re = cell (@k + 1);
-            while (@re < n && strByteAt(raw, @re) == 96) { re <- @re + 1 };
-            if (@re - @k == tlen) { tclose <- @re } else { k <- @re }
-        } else {
-            k <- @k + 1
-        }
-    };
-    if (@tclose > 0) @tclose else @openEnd
-}
-
-/// Find matching closing delimiter of length `delimLen` (`ch` repeated `delimLen` times) on the same line,
-/// skipping inline backtick code spans and backslash escapes.
-def findClosingDelim(raw: String, n: Int, from: Int, ch: Int, delimLen: Int, requireWordBoundary: Bool): Int = {
-    let j = cell from;
-    let close = cell (-1);
-    while (@j + delimLen <= n && @close < 0) {
-        let jb = strByteAt(raw, @j);
-        if (jb == 10) {
-            j <- n
-        } else if (jb == 92 && @j + 1 < n) {
-            j <- @j + 2
-        } else if (jb == 96) {
-            j <- skipBacktickRun(raw, n, @j)
-        } else if (jb == ch) {
-            let ok = cell true;
-            let d = cell 1;
-            while (@d < delimLen && @ok) {
-                if (strByteAt(raw, @j + @d) != ch) { ok <- false };
-                d <- @d + 1
-            };
-            let afterIdx = @j + delimLen;
-            // Avoid matching inside a longer run (e.g. matching `*` inside `**`)
-            let extraSame = afterIdx < n && strByteAt(raw, afterIdx) == ch;
-            let prevIsSpace = @j > from && isSpaceOrTab(strByteAt(raw, @j - 1));
-            let nextIsWord = requireWordBoundary && afterIdx < n && isAsciiWordChar(strByteAt(raw, afterIdx));
-            if (@ok && !extraSame && !prevIsSpace && !nextIsWord && @j > from) {
-                close <- @j
-            } else {
-                // Skip past entire contiguous run of `ch` when checking single delim to avoid matching inside `**`
-                if (delimLen == 1 && @j + 1 < n && strByteAt(raw, @j + 1) == ch) {
-                    let runEnd = cell (@j + 1);
-                    while (@runEnd < n && strByteAt(raw, @runEnd) == ch) { runEnd <- @runEnd + 1 };
-                    j <- @runEnd
-                } else {
-                    j <- @j + 1
-                }
-            }
-        } else {
-            j <- @j + 1
-        }
-    };
-    @close
-}
 
 def makeStyledSpan(seg: String, inBold: Bool, inItalic: Bool, inStrike: Bool): TextSpan =
     if (inStrike) spanStrike(seg)
@@ -603,900 +232,74 @@ def makeStyledSpan(seg: String, inBold: Bool, inItalic: Bool, inStrike: Bool): T
     else if (inItalic) spanItalic(seg)
     else spanPlain(seg)
 
-def parseInlineInto(raw: String, inBold: Bool, inItalic: Bool, inStrike: Bool, rev: Cell (List TextSpan)): Void = {
-    let n = strLen(raw);
-    let i = cell 0;
-    let start = cell 0;
-    let flushPlain = (endIdx: Int) -> {
-        if (endIdx > @start) {
-            let seg = strSlice(raw, @start, endIdx);
-            rev <- Cons(makeStyledSpan(seg, inBold, inItalic, inStrike), @rev)
-        }
-    };
-    while (@i < n) {
-        let b = strByteAt(raw, @i);
-        if (b == 92 && @i + 1 < n && isEscapablePunct(strByteAt(raw, @i + 1))) {
-            flushPlain(@i);
-            rev <- Cons(makeStyledSpan(strSlice(raw, @i + 1, @i + 2), inBold, inItalic, inStrike), @rev);
-            i <- @i + 2;
-            start <- @i
-        } else if (b == 96) {
-            let openEnd = cell (@i + 1);
-            while (@openEnd < n && strByteAt(raw, @openEnd) == 96) { openEnd <- @openEnd + 1 };
-            let ticks = @openEnd - @i;
-            let j = cell @openEnd;
-            let close = cell (-1);
-            while (@j < n && @close < 0) {
-                let jb = strByteAt(raw, @j);
-                if (jb == 10) {
-                    j <- n
-                } else if (jb == 96) {
-                    let runEnd = cell (@j + 1);
-                    while (@runEnd < n && strByteAt(raw, @runEnd) == 96) { runEnd <- @runEnd + 1 };
-                    if (@runEnd - @j == ticks) { close <- @j } else { j <- @runEnd }
-                } else {
-                    j <- @j + 1
-                }
-            };
-            if (@close > @openEnd) {
-                let codeRaw = strSlice(raw, @openEnd, @close);
-                let cn = strLen(codeRaw);
-                let codeTxt = if (ticks > 1 && cn >= 2 && strByteAt(codeRaw, 0) == 32 && strByteAt(codeRaw, cn - 1) == 32 && !isAllSpaces(codeRaw)) {
-                    strSlice(codeRaw, 1, cn - 1)
-                } else {
-                    codeRaw
-                };
-                if (strLen(codeTxt) > 0) {
-                    flushPlain(@i);
-                    rev <- Cons(spanCode(codeTxt), @rev);
-                    i <- @close + ticks;
-                    start <- @i
-                } else {
-                    i <- @openEnd
-                }
-            } else {
-                i <- @openEnd
-            }
-        } else if (!inStrike && b == 126 && @i + 1 < n && strByteAt(raw, @i + 1) == 126 && @i + 2 < n && !isSpaceOrTab(strByteAt(raw, @i + 2))) {
-            let close = findClosingDelim(raw, n, @i + 2, 126, 2, false);
-            if (close > @i + 2) {
-                flushPlain(@i);
-                parseInlineInto(strSlice(raw, @i + 2, close), inBold, inItalic, true, rev);
-                i <- close + 2;
-                start <- @i
-            } else {
-                i <- @i + 1
-            }
-        } else if (!inBold && !inItalic && (b == 42 || b == 95) && @i + 2 < n && strByteAt(raw, @i + 1) == b && strByteAt(raw, @i + 2) == b && @i + 3 < n && !isSpaceOrTab(strByteAt(raw, @i + 3))) {
-            let prevWord = b == 95 && @i > 0 && isAsciiWordChar(strByteAt(raw, @i - 1));
-            if (!prevWord) {
-                let close = findClosingDelim(raw, n, @i + 3, b, 3, b == 95);
-                if (close > @i + 3) {
-                    flushPlain(@i);
-                    parseInlineInto(strSlice(raw, @i + 3, close), true, true, inStrike, rev);
-                    i <- close + 3;
-                    start <- @i
-                } else {
-                    i <- @i + 1
-                }
-            } else {
-                i <- @i + 1
-            }
-        } else if (!inBold && (b == 42 || b == 95) && @i + 1 < n && strByteAt(raw, @i + 1) == b && @i + 2 < n && !isSpaceOrTab(strByteAt(raw, @i + 2))) {
-            let prevWord = b == 95 && @i > 0 && isAsciiWordChar(strByteAt(raw, @i - 1));
-            if (!prevWord) {
-                let close = findClosingDelim(raw, n, @i + 2, b, 2, b == 95);
-                if (close > @i + 2) {
-                    flushPlain(@i);
-                    parseInlineInto(strSlice(raw, @i + 2, close), true, inItalic, inStrike, rev);
-                    i <- close + 2;
-                    start <- @i
-                } else {
-                    i <- @i + 1
-                }
-            } else {
-                i <- @i + 1
-            }
-        } else if (!inItalic && (b == 42 || b == 95) && @i + 1 < n && strByteAt(raw, @i + 1) != b && !isSpaceOrTab(strByteAt(raw, @i + 1)) && strByteAt(raw, @i + 1) != 10) {
-            let prevWord = b == 95 && @i > 0 && isAsciiWordChar(strByteAt(raw, @i - 1));
-            if (!prevWord) {
-                let close = findClosingDelim(raw, n, @i + 1, b, 1, b == 95);
-                if (close > @i + 1) {
-                    flushPlain(@i);
-                    parseInlineInto(strSlice(raw, @i + 1, close), inBold, true, inStrike, rev);
-                    i <- close + 1;
-                    start <- @i
-                } else {
-                    i <- @i + 1
-                }
-            } else {
-                i <- @i + 1
-            }
-        } else if (b == 60) {
-            // Autolink `<https://...>`, `<http://...>`, `<mailto:...>`
-            let j = cell (@i + 1);
-            let gt = cell (-1);
-            while (@j < n && @gt < 0) {
-                let jb = strByteAt(raw, @j);
-                if (jb == 62) { gt <- @j }
-                else if (jb == 10 || jb == 32 || jb == 9 || jb == 60) { j <- n }
-                else { j <- @j + 1 }
-            };
-            if (@gt > @i + 1) {
-                let inner = strSlice(raw, @i + 1, @gt);
-                if (isSafeClickableUrl(inner)) {
-                    flushPlain(@i);
-                    rev <- Cons(spanLink(inner, inner), @rev);
-                    i <- @gt + 1;
-                    start <- @i
-                } else {
-                    i <- @i + 1
-                }
-            } else {
-                i <- @i + 1
-            }
-        } else if (b == 91) {
-            let j = cell (@i + 1);
-            let rb = cell (-1);
-            let inCodeTick = cell false;
-            while (@j < n && @rb < 0) {
-                let jb = strByteAt(raw, @j);
-                if (jb == 10) {
-                    j <- n
-                } else if (jb == 92 && @j + 1 < n) {
-                    j <- @j + 2
-                } else if (jb == 96) {
-                    inCodeTick <- !(@inCodeTick);
-                    j <- @j + 1
-                } else if (!(@inCodeTick) && jb == 93) {
-                    rb <- @j
-                } else if (!(@inCodeTick) && jb == 91) {
-                    j <- n
-                } else {
-                    j <- @j + 1
-                }
-            };
-            if (@rb > @i + 1 && @rb + 1 < n && strByteAt(raw, @rb + 1) == 40) {
-                match parseMarkdownLinkTarget(raw, n, @rb + 1) {
-                    Some((href, angleWrapped, rp)) -> match classifyLinkHref(href, angleWrapped) {
-                        Some(openTarget) -> {
-                            let lbl = cleanLinkLabel(strSlice(raw, @i + 1, @rb));
-                            if (strLen(lbl) > 0) {
-                                flushPlain(@i);
-                                rev <- Cons(spanLink(lbl, openTarget), @rev);
-                                i <- rp + 1;
-                                start <- @i
-                            } else {
-                                i <- @i + 1
-                            }
-                        },
-                        None -> i <- @i + 1,
-                    },
-                    None -> i <- @i + 1,
-                }
-            } else {
-                i <- @i + 1
-            }
-        } else {
-            i <- @i + 1
-        }
-    };
-    flushPlain(n)
-}
+def isClickableHref(url: String): Bool =
+    isWebUrl(url) || strStartsWith(strTrim(url), "/api/")
 
-/// Parse inline Markdown (`` `code` ``, `**bold**`, `*italic*`, `***bold italic***`, `~~strike~~`, `[label](url)`, `<https://...>`, escapes) into `List TextSpan`.
-pub def parseMarkdownInline(raw: String): List TextSpan = {
-    let rev: Cell (List TextSpan) = cell Nil;
-    parseInlineInto(raw, false, false, false, rev);
-    listRev(@rev)
-}
-
-/// Quick check whether `s` may contain inline Markdown syntax.
-pub def hasInlineMarkdown(s: String): Bool = {
-    let n = strLen(s);
-    let i = cell 0;
-    let found = cell false;
-    while (@i < n && !(@found)) {
-        let b = strByteAt(s, @i);
-        if (b == 96 || b == 91 || b == 42 || b == 95 || b == 126 || b == 92 || b == 60) {
-            found <- true
-        } else {
-            i <- @i + 1
-        }
-    };
-    @found
-}
-
-// ============================================================================
-// Block Markdown Parser (`parseMarkdown`, `parseMarkdownWith`)
-// ============================================================================
-
-data ListMarker {
-    indent: Int,
-    ordered: Bool,
-    startNum: Int,
-    contentCol: Int,
-    checked: Option Bool,
-    rest: String,
-}
-
-def stripTrailingHeadingHashes(s: String): String = {
-    let t = strTrim(s);
-    let n = strLen(t);
-    if (n == 0) ""
-    else {
-        let end = cell n;
-        while (@end > 0 && strByteAt(t, @end - 1) == 35) { end <- @end - 1 };
-        if (@end == n) t
-        else if (@end == 0) ""
-        else if (isSpaceOrTab(strByteAt(t, @end - 1))) strTrim(strSlice(t, 0, @end))
-        else t
-    }
-}
-
-def parseAtxHeading(line: String): Option (Int, String) = {
-    let (ind, pos) = leadingIndent(line);
-    if (ind > 3) None
-    else {
-        let n = strLen(line);
-        let hashes = cell 0;
-        while (pos + @hashes < n && @hashes < 7 && strByteAt(line, pos + @hashes) == 35) {
-            hashes <- @hashes + 1
-        };
-        if (@hashes >= 1 && @hashes <= 6 && pos + @hashes < n) {
-            let sepLen = spaceSepLenAt(line, n, pos + @hashes);
-            if (sepLen > 0) {
-                let title = stripTrailingHeadingHashes(strSlice(line, pos + @hashes + sepLen, n));
-                if (strLen(title) > 0) Some((@hashes, title)) else None
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-}
-
-def isHorizontalRuleLine(line: String): Bool = {
-    let (ind, pos) = leadingIndent(line);
-    if (ind > 3) false
-    else {
-        let t = strTrim(strSlice(line, pos, strLen(line)));
-        let n = strLen(t);
-        if (n < 3) false
-        else {
-            let marker = strByteAt(t, 0);
-            if (marker != 45 && marker != 42 && marker != 95) false
-            else {
-                let i = cell 0;
-                let count = cell 0;
-                let ok = cell true;
-                while (@i < n && @ok) {
-                    let b = strByteAt(t, @i);
-                    if (b == marker) { count <- @count + 1 }
-                    else if (!isSpaceOrTab(b)) { ok <- false };
-                    i <- @i + 1
-                };
-                @ok && @count >= 3
-            }
-        }
-    }
-}
-
-/// Detect opening fenced code line (`` ``` `` or `~~~`, up to 3 spaces indent).
-/// Returns `Some((fenceChar, fenceLen, lang))`.
-def parseFenceOpen(line: String): Option (Int, Int, String) = {
-    let (ind, pos) = leadingIndent(line);
-    if (ind > 3) None
-    else {
-        let n = strLen(line);
-        if (pos + 2 >= n) None
-        else {
-            let ch = strByteAt(line, pos);
-            if (ch != 96 && ch != 126) None
-            else {
-                let k = cell pos;
-                while (@k < n && strByteAt(line, @k) == ch) { k <- @k + 1 };
-                let flen = @k - pos;
-                if (flen < 3) None
-                else {
-                    let info = strTrim(strSlice(line, @k, n));
-                    // Backtick fence info string cannot contain backticks (CommonMark)
-                    if (ch == 96 && strContains(info, "`")) None
-                    else {
-                        let inLen = strLen(info);
-                        let sp = cell 0;
-                        while (@sp < inLen && !isSpaceOrTab(strByteAt(info, @sp))) { sp <- @sp + 1 };
-                        let lang = strSlice(info, 0, @sp);
-                        Some((ch, flen, lang))
-                    }
-                }
-            }
-        }
-    }
-}
-
-def isFenceClose(line: String, fenceChar: Int, minLen: Int): Bool = {
-    let (ind, pos) = leadingIndent(line);
-    if (ind > 3) false
-    else {
-        let n = strLen(line);
-        let k = cell pos;
-        while (@k < n && strByteAt(line, @k) == fenceChar) { k <- @k + 1 };
-        let flen = @k - pos;
-        if (flen < minLen) false
-        else {
-            let ok = cell true;
-            while (@k < n && @ok) {
-                if (!isSpaceOrTab(strByteAt(line, @k))) { ok <- false };
-                k <- @k + 1
-            };
-            @ok
-        }
-    }
-}
-
-def stripQuoteLine(line: String): Option String = {
-    let (ind, pos) = leadingIndent(line);
-    let n = strLen(line);
-    if (ind <= 3 && pos < n && strByteAt(line, pos) == 62) {
-        let after = pos + 1;
-        if (after < n && strByteAt(line, after) == 32) Some(strSlice(line, after + 1, n))
-        else if (after < n && strByteAt(line, after) == 9) Some(strSlice(line, after + 1, n))
-        else Some(strSlice(line, after, n))
-    } else {
-        None
-    }
-}
-
-def parseCalloutHeader(firstLine: String): Option (MdCalloutKind, String) = {
-    let t = strTrim(firstLine);
-    let n = strLen(t);
-    if (n >= 4 && strByteAt(t, 0) == 91 && strByteAt(t, 1) == 33) {
-        let rb = cell 2;
-        while (@rb < n && strByteAt(t, @rb) != 93) { rb <- @rb + 1 };
-        if (@rb < n && @rb > 2) {
-            let tag = asciiUpper(strSlice(t, 2, @rb));
-            let customTitle = strTrim(strSlice(t, @rb + 1, n));
-            if (tag == "NOTE") Some((MdCalloutNote, if (strLen(customTitle) > 0) customTitle else "Note"))
-            else if (tag == "TIP") Some((MdCalloutTip, if (strLen(customTitle) > 0) customTitle else "Tip"))
-            else if (tag == "IMPORTANT") Some((MdCalloutImportant, if (strLen(customTitle) > 0) customTitle else "Important"))
-            else if (tag == "WARNING") Some((MdCalloutWarning, if (strLen(customTitle) > 0) customTitle else "Warning"))
-            else if (tag == "CAUTION") Some((MdCalloutCaution, if (strLen(customTitle) > 0) customTitle else "Caution"))
-            else None
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Parse task-list checkbox prefix (`[ ] `, `[x] `, `[X] `) at start of list item content.
-def parseTaskPrefix(rest: String): (Option Bool, String) = {
-    let n = strLen(rest);
-    if (n >= 3 && strByteAt(rest, 0) == 91 && strByteAt(rest, 2) == 93) {
-        let mid = strByteAt(rest, 1);
-        let isUnchecked = mid == 32;
-        let isChecked = mid == 120 || mid == 88;
-        if (isUnchecked || isChecked) {
-            if (n == 3) {
-                (Some(isChecked), "")
-            } else {
-                let sepLen = spaceSepLenAt(rest, n, 3);
-                if (sepLen > 0) (Some(isChecked), strSlice(rest, 3 + sepLen, n))
-                else (None, rest)
-            }
-        } else {
-            (None, rest)
-        }
-    } else {
-        (None, rest)
-    }
-}
-
-/// Parse an unordered (`- `, `* `, `+ `) or ordered (`1. `, `1) `) list item marker.
-def parseListMarker(line: String): Option ListMarker = {
-    let (ind, pos) = leadingIndent(line);
-    let n = strLen(line);
-    if (pos >= n) {
-        None
-    } else {
-        let b = strByteAt(line, pos);
-        if (b == 45 || b == 42 || b == 43) {
-            if (pos + 1 == n) {
-                Some(ListMarker {
-                    indent: ind,
-                    ordered: false,
-                    startNum: 1,
-                    contentCol: ind + 2,
-                    checked: None,
-                    rest: "",
-                })
-            } else {
-                let sepLen = spaceSepLenAt(line, n, pos + 1);
-                if (sepLen > 0) {
-                    let rawRest = strSlice(line, pos + 1 + sepLen, n);
-                    let (chk, itemRest) = parseTaskPrefix(rawRest);
-                    Some(ListMarker {
-                        indent: ind,
-                        ordered: false,
-                        startNum: 1,
-                        contentCol: ind + 2,
-                        checked: chk,
-                        rest: itemRest,
-                    })
-                } else {
-                    None
-                }
-            }
-        } else if (isAsciiDigit(b)) {
-            let k = cell pos;
-            let num = cell 0;
-            while (@k < n && @k - pos < 9 && isAsciiDigit(strByteAt(line, @k))) {
-                num <- @num * 10 + (strByteAt(line, @k) - 48);
-                k <- @k + 1
-            };
-            let digits = @k - pos;
-            if (digits > 0 && @k < n && (strByteAt(line, @k) == 46 || strByteAt(line, @k) == 41)) {
-                let afterDelim = @k + 1;
-                if (afterDelim == n) {
-                    Some(ListMarker {
-                        indent: ind,
-                        ordered: true,
-                        startNum: @num,
-                        contentCol: ind + digits + 2,
-                        checked: None,
-                        rest: "",
-                    })
-                } else {
-                    let sepLen = spaceSepLenAt(line, n, afterDelim);
-                    if (sepLen > 0) {
-                        let rawRest = strSlice(line, afterDelim + sepLen, n);
-                        let (chk, itemRest) = parseTaskPrefix(rawRest);
-                        Some(ListMarker {
-                            indent: ind,
-                            ordered: true,
-                            startNum: @num,
-                            contentCol: ind + digits + 2,
-                            checked: chk,
-                            rest: itemRest,
-                        })
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-}
-
-/// Split a GFM table row respecting escaped `\|` and inline `` `...` `` spans.
-def splitTableCells(line: String): List String = {
-    let t = strTrim(line);
-    let n = strLen(t);
-    let lo = if (n > 0 && strByteAt(t, 0) == 124) 1 else 0;
-    let hi = if (n > lo && strByteAt(t, n - 1) == 124 && !(n - 2 >= lo && strByteAt(t, n - 2) == 92)) n - 1 else n;
-    let cellsRev: Cell (List String) = cell Nil;
-    let buf = cell bytesNew();
-    let i = cell lo;
-    let inCode = cell false;
-    while (@i < hi) {
-        let b = strByteAt(t, @i);
-        if (b == 92 && @i + 1 < hi && strByteAt(t, @i + 1) == 124) {
-            let _ = bytesPushByte(@buf, 124);
-            i <- @i + 2
-        } else if (b == 96) {
-            inCode <- !(@inCode);
-            let _ = bytesPushByte(@buf, b);
-            i <- @i + 1
-        } else if (!(@inCode) && b == 124) {
-            cellsRev <- Cons(strTrim(bytesToString(@buf)), @cellsRev);
-            buf <- bytesNew();
-            i <- @i + 1
-        } else {
-            let _ = bytesPushByte(@buf, b);
-            i <- @i + 1
-        }
-    };
-    cellsRev <- Cons(strTrim(bytesToString(@buf)), @cellsRev);
-    listRev(@cellsRev)
-}
-
-def hasUnescapedPipe(line: String): Bool = {
-    let t = strTrim(line);
-    let n = strLen(t);
-    let i = cell 0;
-    let found = cell false;
-    while (@i < n && !(@found)) {
-        let b = strByteAt(t, @i);
-        if (b == 92 && @i + 1 < n) { i <- @i + 2 }
-        else if (b == 124) { found <- true }
-        else { i <- @i + 1 }
-    };
-    @found
-}
-
-/// Parse GFM table separator row (e.g. `| :--- | :---: | ---: |` or `---|---`) into column alignments.
-def parseTableSepAligns(line: String): Option (List MdAlign) = {
-    let t = strTrim(line);
-    if (!hasUnescapedPipe(t)) {
-        None
-    } else {
-        let rawCells = splitTableCells(t);
-        if (listLen(rawCells) == 0) {
-            None
-        } else {
-            let alignsRev: Cell (List MdAlign) = cell Nil;
-            let cur = cell rawCells;
-            let ok = cell true;
-            while (match @cur { Nil -> false, _ -> @ok }) {
-                match @cur {
-                    Cons(c, r) -> {
-                        cur <- r;
-                        let ct = strTrim(c);
-                        let cn = strLen(ct);
-                        if (cn == 0) {
-                            ok <- false
-                        } else {
-                            let leftColon = strByteAt(ct, 0) == 58;
-                            let rightColon = strByteAt(ct, cn - 1) == 58;
-                            let dStart = if (leftColon) 1 else 0;
-                            let dEnd = if (rightColon) cn - 1 else cn;
-                            if (dEnd <= dStart) {
-                                ok <- false
-                            } else {
-                                let k = cell dStart;
-                                while (@k < dEnd && @ok) {
-                                    if (strByteAt(ct, @k) != 45) { ok <- false };
-                                    k <- @k + 1
-                                };
-                                if (@ok) {
-                                    let al = if (leftColon && rightColon) MdAlignCenter
-                                        else if (rightColon) MdAlignRight
-                                        else MdAlignLeft;
-                                    alignsRev <- Cons(al, @alignsRev)
-                                }
-                            }
-                        }
-                    },
-                    Nil -> (),
-                }
-            };
-            if (@ok) Some(listRev(@alignsRev)) else None
-        }
-    }
-}
-
-def isBlockInterrupt(line: String): Bool =
-    match parseAtxHeading(line) { Some(_) -> true, None -> false }
-        || isHorizontalRuleLine(line)
-        || match parseFenceOpen(line) { Some(_) -> true, None -> false }
-        || match stripQuoteLine(line) { Some(_) -> true, None -> false }
-        || match parseListMarker(line) { Some(_) -> true, None -> false }
-
-/// Split paragraph text on `$$...$$` display math (only when `enableDisplayMath` is true).
-/// Single `$` is intentionally NEVER treated as math; respects inline backticks and `\$$`.
-def emitParagraphWithMath(txt: String, enableDisplayMath: Bool, rev: Cell (List MdBlock)): Void = {
-    let trimmed = strTrim(txt);
-    if (strLen(trimmed) == 0) {
-        ()
-    } else if (!enableDisplayMath || !strContains(trimmed, "$$")) {
-        rev <- Cons(MdParagraph(trimmed), @rev)
-    } else {
-        let n = strLen(trimmed);
-        let i = cell 0;
-        let start = cell 0;
-        let inBacktick = cell false;
-        while (@i < n) {
-            let b = strByteAt(trimmed, @i);
-            if (b == 96) {
-                inBacktick <- !(@inBacktick);
-                i <- @i + 1
-            } else if (!(@inBacktick) && b == 36 && @i + 1 < n && strByteAt(trimmed, @i + 1) == 36) {
-                let escaped = @i > 0 && strByteAt(trimmed, @i - 1) == 92;
-                if (escaped) {
-                    i <- @i + 2
-                } else {
-                    let j = cell (@i + 2);
-                    let close = cell (-1);
-                    while (@j + 1 < n && @close < 0) {
-                        if (strByteAt(trimmed, @j) == 36 && strByteAt(trimmed, @j + 1) == 36) {
-                            let cEsc = @j > @i + 2 && strByteAt(trimmed, @j - 1) == 92;
-                            if (cEsc) { j <- @j + 2 } else { close <- @j }
-                        } else {
-                            j <- @j + 1
-                        }
-                    };
-                    if (@close >= @i + 2) {
-                        let expr = strTrim(strSlice(trimmed, @i + 2, @close));
-                        if (strLen(expr) > 0) {
-                            let before = strTrim(strSlice(trimmed, @start, @i));
-                            if (strLen(before) > 0) { rev <- Cons(MdParagraph(before), @rev) };
-                            rev <- Cons(MdCustom("math", expr), @rev);
-                            i <- @close + 2;
-                            start <- @i
-                        } else {
-                            i <- @close + 2
-                        }
-                    } else {
-                        i <- @i + 2
-                    }
-                }
-            } else {
-                i <- @i + 1
-            }
-        };
-        let tail = strTrim(strSlice(trimmed, @start, n));
-        if (strLen(tail) > 0) { rev <- Cons(MdParagraph(tail), @rev) }
-    }
-}
-
-def makeCodeOrCustomBlock(lang: String, body: String, opts: MdParseOptions): MdBlock =
-    match (opts.customFenceKind)(asciiLower(strTrim(lang))) {
-        Some(kind) -> MdCustom(kind, strTrim(body)),
-        None -> MdCode(lang, body),
-    }
-
-def parseLines(lines: List String, opts: MdParseOptions, depth: Int): List MdBlock = {
-    let rev: Cell (List MdBlock) = cell Nil;
-    let proseBuf: Cell (List String) = cell Nil;
-    let flushProse = () -> {
-        let joined = joinLines(listRev(@proseBuf), "\n");
-        if (strLen(strTrim(joined)) > 0) {
-            emitParagraphWithMath(joined, opts.enableDisplayMath, rev)
-        };
-        proseBuf <- Nil
-    };
-
-    let cur = cell lines;
+def lowerInlinesInto(
+    inlines: List Inline,
+    inBold: Bool,
+    inItalic: Bool,
+    inStrike: Bool,
+    rev: Cell (List TextSpan)
+): Void = {
+    let cur = cell inlines;
     while (match @cur { Nil -> false, _ -> true }) {
         match @cur {
-            Nil -> (),
-            Cons(line, rest) -> {
-                if (isBlankLine(line)) {
-                    flushProse();
-                    cur <- rest
-                } else if (opts.enableDisplayMath && strTrim(line) == "$$") {
-                    // Multi-line `$$\n...\n$$` display math block
-                    flushProse();
-                    let mathLines: Cell (List String) = cell Nil;
-                    let mCur = cell rest;
-                    let closed = cell false;
-                    while (match @mCur { Nil -> false, _ -> !(@closed) }) {
-                        match @mCur {
-                            Cons(ml, mr) -> {
-                                mCur <- mr;
-                                if (strTrim(ml) == "$$") { closed <- true }
-                                else { mathLines <- Cons(ml, @mathLines) }
-                            },
-                            Nil -> (),
+            Cons(node, rest) -> {
+                cur <- rest;
+                match node {
+                    Text(s) ->
+                        if (strLen(s) > 0) {
+                            rev <- Cons(makeStyledSpan(s, inBold, inItalic, inStrike), @rev)
+                        },
+                    Code(c) ->
+                        if (strLen(c) > 0) {
+                            rev <- Cons(spanCode(c), @rev)
+                        },
+                    Emphasis(xs) -> lowerInlinesInto(xs, inBold, true, inStrike, rev),
+                    Strong(xs) -> lowerInlinesInto(xs, true, inItalic, inStrike, rev),
+                    Strike(xs) -> lowerInlinesInto(xs, inBold, inItalic, true, rev),
+                    Link { label, url, title: _ } -> {
+                        let lbl = strTrim(inlinesPlainText(label));
+                        if (strLen(lbl) > 0) {
+                            let cleanUrl = strTrim(url);
+                            if (!isSafeUrl(cleanUrl)) {
+                                rev <- Cons(makeStyledSpan(lbl, inBold, inItalic, inStrike), @rev)
+                            } else if (isClickableHref(cleanUrl)) {
+                                rev <- Cons(spanLink(lbl, cleanUrl), @rev)
+                            } else {
+                                rev <- Cons(spanLink(lbl, ""), @rev)
+                            }
                         }
-                    };
-                    if (@closed) {
-                        let expr = strTrim(joinLines(listRev(@mathLines), "\n"));
-                        if (strLen(expr) > 0) { rev <- Cons(MdCustom("math", expr), @rev) };
-                        cur <- @mCur
-                    } else {
-                        proseBuf <- Cons(line, @proseBuf);
-                        cur <- rest
-                    }
-                } else {
-                    match parseFenceOpen(line) {
-                        Some((fChar, fLen, lang)) -> {
-                            flushProse();
-                            let codeLines: Cell (List String) = cell Nil;
-                            let fCur = cell rest;
-                            let closed = cell false;
-                            while (match @fCur { Nil -> false, _ -> !(@closed) }) {
-                                match @fCur {
-                                    Cons(fl, fr) -> {
-                                        fCur <- fr;
-                                        if (isFenceClose(fl, fChar, fLen)) { closed <- true }
-                                        else { codeLines <- Cons(fl, @codeLines) }
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            let body = joinLines(listRev(@codeLines), "\n");
-                            rev <- Cons(makeCodeOrCustomBlock(lang, body, opts), @rev);
-                            cur <- @fCur
-                        },
-                        None -> match parseAtxHeading(line) {
-                            Some((lvl, title)) -> {
-                                flushProse();
-                                rev <- Cons(MdHeading(lvl, title), @rev);
-                                cur <- rest
-                            },
-                            None -> if (isHorizontalRuleLine(line)) {
-                                flushProse();
-                                rev <- Cons(MdRule, @rev);
-                                cur <- rest
-                            } else match stripQuoteLine(line) {
-                                Some(firstQ) -> {
-                                    flushProse();
-                                    let qLines: Cell (List String) = cell [firstQ];
-                                    let qCur = cell rest;
-                                    while (match @qCur {
-                                        Cons(ql, qr) -> match stripQuoteLine(ql) {
-                                            Some(stripped) -> {
-                                                qLines <- Cons(stripped, @qLines);
-                                                qCur <- qr;
-                                                true
-                                            },
-                                            None -> false,
-                                        },
-                                        Nil -> false,
-                                    }) { () };
-                                    let orderedQ = listRev(@qLines);
-                                    if (depth < 8) {
-                                        match orderedQ {
-                                            Cons(qHead, qTail) -> match parseCalloutHeader(qHead) {
-                                                Some((kind, title)) -> {
-                                                    let inner = parseLines(qTail, opts, depth + 1);
-                                                    rev <- Cons(MdCallout(kind, title, inner), @rev)
-                                                },
-                                                None -> {
-                                                    let inner = parseLines(orderedQ, opts, depth + 1);
-                                                    rev <- Cons(MdQuote(inner), @rev)
-                                                },
-                                            },
-                                            Nil -> (),
-                                        }
-                                    } else {
-                                        let fallback = strTrim(joinLines(orderedQ, "\n"));
-                                        if (strLen(fallback) > 0) {
-                                            rev <- Cons(MdQuote([MdParagraph(fallback)]), @rev)
-                                        }
-                                    };
-                                    cur <- @qCur
-                                },
-                                None -> match parseListMarker(line) {
-                                    Some(firstM) if (depth < 8) -> {
-                                        flushProse();
-                                        let baseIndent = firstM.indent;
-                                        let baseOrdered = firstM.ordered;
-                                        let baseStart = firstM.startNum;
-                                        let itemsRev: Cell (List MdListItem) = cell Nil;
-                                        let lCur = cell Cons(line, rest);
-                                        let moreItems = cell true;
-                                        while (@moreItems) {
-                                            match @lCur {
-                                                Cons(curLine, curRest) -> match parseListMarker(curLine) {
-                                                    Some(m) if (m.indent >= baseIndent && m.indent <= baseIndent + 1 && m.ordered == baseOrdered) -> {
-                                                        let itemLinesRev: Cell (List String) = cell [m.rest];
-                                                        let childStrip = cell (-1);
-                                                        let pendingBlanks = cell 0;
-                                                        let inFence = cell false;
-                                                        let fChar = cell 0;
-                                                        let fLen = cell 0;
-                                                        let iCur = cell curRest;
-                                                        let cont = cell true;
-                                                        while (@cont) {
-                                                            match @iCur {
-                                                                Nil -> cont <- false,
-                                                                Cons(nl, nr) -> {
-                                                                    if (isBlankLine(nl)) {
-                                                                        if (@inFence) {
-                                                                            itemLinesRev <- Cons("", @itemLinesRev)
-                                                                        } else {
-                                                                            pendingBlanks <- @pendingBlanks + 1
-                                                                        };
-                                                                        iCur <- nr
-                                                                    } else {
-                                                                        let (nInd, _) = leadingIndent(nl);
-                                                                        if (@inFence) {
-                                                                            let stripC = if (@childStrip > 0) @childStrip else m.contentCol;
-                                                                            let stripped = stripIndentCols(nl, stripC);
-                                                                            itemLinesRev <- Cons(stripped, @itemLinesRev);
-                                                                            if (isFenceClose(stripped, @fChar, @fLen)) { inFence <- false };
-                                                                            iCur <- nr
-                                                                        } else if (nInd >= baseIndent + 2) {
-                                                                            if (@childStrip < 0) {
-                                                                                childStrip <- if (nInd < m.contentCol) nInd else m.contentCol
-                                                                            };
-                                                                            if (@pendingBlanks > 0) {
-                                                                                itemLinesRev <- Cons("", @itemLinesRev);
-                                                                                pendingBlanks <- 0
-                                                                            };
-                                                                            let stripped = stripIndentCols(nl, @childStrip);
-                                                                            match parseFenceOpen(stripped) {
-                                                                                Some((fc, fl, _)) -> {
-                                                                                    inFence <- true;
-                                                                                    fChar <- fc;
-                                                                                    fLen <- fl
-                                                                                },
-                                                                                None -> (),
-                                                                            };
-                                                                            itemLinesRev <- Cons(stripped, @itemLinesRev);
-                                                                            iCur <- nr
-                                                                        } else if (@pendingBlanks == 0 && !isBlockInterrupt(nl)) {
-                                                                            // Lazy continuation line of the current list item paragraph
-                                                                            itemLinesRev <- Cons(strTrim(nl), @itemLinesRev);
-                                                                            iCur <- nr
-                                                                        } else {
-                                                                            cont <- false
-                                                                        }
-                                                                    }
-                                                                },
-                                                            }
-                                                        };
-                                                        let itemBlocks = parseLines(listRev(@itemLinesRev), opts, depth + 1);
-                                                        itemsRev <- Cons(MdListItem { checked: m.checked, blocks: itemBlocks }, @itemsRev);
-                                                        lCur <- @iCur
-                                                    },
-                                                    _ -> moreItems <- false,
-                                                },
-                                                Nil -> moreItems <- false,
-                                            }
-                                        };
-                                        rev <- Cons(MdList(baseOrdered, baseStart, listRev(@itemsRev)), @rev);
-                                        cur <- @lCur
-                                    },
-                                    _ -> if (hasUnescapedPipe(line)) {
-                                        match rest {
-                                            Cons(sepLine, afterSep) -> match parseTableSepAligns(sepLine) {
-                                                Some(aligns) -> {
-                                                    flushProse();
-                                                    let headers = splitTableCells(line);
-                                                    let rowsRev: Cell (List (List String)) = cell Nil;
-                                                    let rCur = cell afterSep;
-                                                    while (match @rCur {
-                                                        Cons(rl, rr) ->
-                                                            if (!isBlankLine(rl) && hasUnescapedPipe(rl) && !isBlockInterrupt(rl)) {
-                                                                rowsRev <- Cons(splitTableCells(rl), @rowsRev);
-                                                                rCur <- rr;
-                                                                true
-                                                            } else {
-                                                                false
-                                                            },
-                                                        Nil -> false,
-                                                    }) { () };
-                                                    rev <- Cons(MdTable(headers, aligns, listRev(@rowsRev)), @rev);
-                                                    cur <- @rCur
-                                                },
-                                                None -> {
-                                                    proseBuf <- Cons(line, @proseBuf);
-                                                    cur <- rest
-                                                },
-                                            },
-                                            Nil -> {
-                                                proseBuf <- Cons(line, @proseBuf);
-                                                cur <- rest
-                                            },
-                                        }
-                                    } else {
-                                        proseBuf <- Cons(line, @proseBuf);
-                                        cur <- rest
-                                    },
-                                },
-                            },
-                        },
-                    }
+                    },
+                    Image { alt, url, title: _ } -> {
+                        let lbl = if (strLen(strTrim(alt)) > 0) alt else url;
+                        if (strLen(lbl) > 0) {
+                            rev <- Cons(makeStyledSpan(lbl, inBold, inItalic, inStrike), @rev)
+                        }
+                    },
+                    SoftBreak -> rev <- Cons(makeStyledSpan("\n", inBold, inItalic, inStrike), @rev),
+                    HardBreak -> rev <- Cons(makeStyledSpan("\n", inBold, inItalic, inStrike), @rev),
                 }
             },
+            Nil -> (),
         }
-    };
-    flushProse();
+    }
+}
+
+/// Lower a `markdown` `List Inline` AST into Carafe `List TextSpan` with safe URL sanitization.
+pub def inlinesToSpans(inlines: List Inline): List TextSpan = {
+    let rev: Cell (List TextSpan) = cell Nil;
+    lowerInlinesInto(inlines, false, false, false, rev);
     listRev(@rev)
 }
 
-/// Parse `raw` Markdown with explicit options (`enableDisplayMath`, `customFenceKind`).
-pub def parseMarkdownWith(raw: String, opts: MdParseOptions): List MdBlock = {
-    let rawLines = listMap(strSplitChar(raw, '\n'), stripTrailingCr);
-    parseLines(rawLines, opts, 0)
-}
-
-/// Parse `raw` Markdown using standard CommonMark + GFM options.
-pub def parseMarkdown(raw: String): List MdBlock =
-    parseMarkdownWith(raw, defaultMdParseOptions())
+/// Parse inline Markdown into Carafe `List TextSpan` (powered by `markdown.parseInline`).
+pub def parseMarkdownInline(raw: String): List TextSpan =
+    inlinesToSpans(parseInline(raw))
 
 // ============================================================================
-// Minimalist Flat Markdown Renderer (`markdownView`, `markdownViewWith`, `renderMarkdownBlocks`)
+// Minimalist Flat Markdown Renderer (`markdownView`, `markdownViewWith`, `renderMarkdown`, `renderMarkdownBlocks`)
 // ============================================================================
 
 def mdRichText(
@@ -1519,24 +322,25 @@ def mdRichText(
     })))
 }
 
-def mdTextBlock(
-    txt: String,
+def mdInlinesBlock(
+    inlines: List Inline,
     styleFn: () -> MdStyle,
     muted: Bool,
     fontSize: Float,
     fontWeight: Int
-): Void = {
-    if (hasInlineMarkdown(txt)) {
-        let _ = mdRichText(parseMarkdownInline(txt), styleFn, muted, fontSize, fontWeight);
-        ()
-    } else {
+): Void = match inlines {
+    Cons(Text(txt), Nil) -> {
         let _ = selectableText(txt)
             |> fillW
             |> size(fontSize)
             |> weight(fontWeight)
             |> ink(() -> if (muted) styleFn().mutedColor else styleFn().textColor);
         ()
-    }
+    },
+    _ -> {
+        let _ = mdRichText(inlinesToSpans(inlines), styleFn, muted, fontSize, fontWeight);
+        ()
+    },
 }
 
 def defaultFlatCodeBlock(lang: String, codeSrc: String, styleFn: () -> MdStyle): Void = {
@@ -1608,10 +412,10 @@ def visualUnits(s: String): Int = {
     @u
 }
 
-def nthStr(xs: List String, idx: Int): String = {
+def nthInlines(xs: List (List Inline), idx: Int): List Inline = {
     let cur = cell xs;
     let i = cell 0;
-    let out = cell "";
+    let out: Cell (List Inline) = cell Nil;
     while (@i <= idx && match @cur { Nil -> false, _ -> true }) {
         match @cur {
             Cons(h, r) -> {
@@ -1625,10 +429,10 @@ def nthStr(xs: List String, idx: Int): String = {
     @out
 }
 
-def nthAlign(xs: List MdAlign, idx: Int): MdAlign = {
+def nthAlign(xs: List Align, idx: Int): Align = {
     let cur = cell xs;
     let i = cell 0;
-    let out = cell MdAlignLeft;
+    let out = cell AlignLeft;
     while (@i <= idx && match @cur { Nil -> false, _ -> true }) {
         match @cur {
             Cons(h, r) -> {
@@ -1642,14 +446,18 @@ def nthAlign(xs: List MdAlign, idx: Int): MdAlign = {
     @out
 }
 
-def computeTableColWidth(headers: List String, rows: List (List String), colIdx: Int): Float = {
-    let maxU = cell visualUnits(nthStr(headers, colIdx));
+def computeTableColWidth(
+    headers: List (List Inline),
+    rows: List (List (List Inline)),
+    colIdx: Int
+): Float = {
+    let maxU = cell visualUnits(inlinesPlainText(nthInlines(headers, colIdx)));
     let rc = cell rows;
     while (match @rc { Nil -> false, _ -> true }) {
         match @rc {
             Cons(r, rr) -> {
                 rc <- rr;
-                let u = visualUnits(nthStr(r, colIdx));
+                let u = visualUnits(inlinesPlainText(nthInlines(r, colIdx)));
                 if (u > @maxU) { maxU <- u }
             },
             Nil -> (),
@@ -1659,13 +467,18 @@ def computeTableColWidth(headers: List String, rows: List (List String), colIdx:
     if (px < 92.0) 92.0 else if (px > 300.0) 300.0 else px
 }
 
-def applyCellAlign(v: View, al: MdAlign): View = match al {
-    MdAlignCenter -> v |> justifyMid,
-    MdAlignRight -> v |> justifyEnd,
-    MdAlignLeft -> v |> justifyStart,
+def applyCellAlign(v: View, al: Align): View = match al {
+    AlignCenter -> v |> justifyMid,
+    AlignRight -> v |> justifyEnd,
+    AlignLeft -> v |> justifyStart,
 }
 
-def renderMdTable(headers: List String, aligns: List MdAlign, rows: List (List String), styleFn: () -> MdStyle): Void = {
+def renderMdTable(
+    headers: List (List Inline),
+    aligns: List Align,
+    rows: List (List (List Inline)),
+    styleFn: () -> MdStyle
+): Void = {
     let colCount = listLen(headers);
     let totalW = cell 0.0;
     let wIdx = cell 0;
@@ -1683,21 +496,24 @@ def renderMdTable(headers: List String, aligns: List MdAlign, rows: List (List S
                     while (@idx < colCount) {
                         let cIdx = @idx;
                         let colW = computeTableColWidth(headers, rows, cIdx);
-                        let h = nthStr(headers, cIdx);
+                        let hInlines = nthInlines(headers, cIdx);
                         let al = nthAlign(aligns, cIdx);
                         idx <- cIdx + 1;
                         let cellV = row(() -> {
-                            if (hasInlineMarkdown(h)) {
-                                let _ = mdRichText(parseMarkdownInline(h), styleFn, true, 12.0, 600);
-                                ()
-                            } else {
-                                let _ = text(h)
-                                    |> fillW
-                                    |> size(12.0)
-                                    |> weight(600)
-                                    |> wrap
-                                    |> ink(() -> styleFn().mutedColor);
-                                ()
+                            match hInlines {
+                                Cons(Text(h), Nil) -> {
+                                    let _ = text(h)
+                                        |> fillW
+                                        |> size(12.0)
+                                        |> weight(600)
+                                        |> wrap
+                                        |> ink(() -> styleFn().mutedColor);
+                                    ()
+                                },
+                                _ -> {
+                                    let _ = mdRichText(inlinesToSpans(hInlines), styleFn, true, 12.0, 600);
+                                    ()
+                                },
                             }
                         })
                             |> width(colW)
@@ -1726,11 +542,11 @@ def renderMdTable(headers: List String, aligns: List MdAlign, rows: List (List S
                                 while (@idx < colCount) {
                                     let cIdx = @idx;
                                     let colW = computeTableColWidth(headers, rows, cIdx);
-                                    let cellText = nthStr(rCells, cIdx);
+                                    let cellInlines = nthInlines(rCells, cIdx);
                                     let al = nthAlign(aligns, cIdx);
                                     idx <- cIdx + 1;
                                     let cellV = row(() -> {
-                                        mdTextBlock(cellText, styleFn, false, 12.5, 400)
+                                        mdInlinesBlock(cellInlines, styleFn, false, 12.5, 400)
                                     })
                                         |> width(colW)
                                         |> padTRBL(8.5, 14.0, 8.5, 14.0)
@@ -1759,18 +575,18 @@ def renderMdTable(headers: List String, aligns: List MdAlign, rows: List (List S
     ()
 }
 
-def calloutColors(kind: MdCalloutKind, s: MdStyle): (Color, Color, Color) = match kind {
-    MdCalloutNote -> (s.calloutNoteLine, s.calloutNoteBg, s.calloutNoteFg),
-    MdCalloutTip -> (s.calloutTipLine, s.calloutTipBg, s.calloutTipFg),
-    MdCalloutImportant -> (s.calloutImportantLine, s.calloutImportantBg, s.calloutImportantFg),
-    MdCalloutWarning -> (s.calloutWarningLine, s.calloutWarningBg, s.calloutWarningFg),
-    MdCalloutCaution -> (s.calloutCautionLine, s.calloutCautionBg, s.calloutCautionFg),
+def calloutColors(kind: CalloutKind, s: MdStyle): (Color, Color, Color) = match kind {
+    CalloutNote -> (s.calloutNoteLine, s.calloutNoteBg, s.calloutNoteFg),
+    CalloutTip -> (s.calloutTipLine, s.calloutTipBg, s.calloutTipFg),
+    CalloutImportant -> (s.calloutImportantLine, s.calloutImportantBg, s.calloutImportantFg),
+    CalloutWarning -> (s.calloutWarningLine, s.calloutWarningBg, s.calloutWarningFg),
+    CalloutCaution -> (s.calloutCautionLine, s.calloutCautionBg, s.calloutCautionFg),
 }
 
 def renderMdList(
     ordered: Bool,
     startNum: Int,
-    items: List MdListItem,
+    items: List ListItem,
     depth: Int,
     styleFn: () -> MdStyle,
     hooks: MdHooks,
@@ -1902,7 +718,7 @@ def renderMdList(
 }
 
 def renderMdBlockList(
-    blocks: List MdBlock,
+    blocks: List Block,
     styleFn: () -> MdStyle,
     hooks: MdHooks,
     depth: Int,
@@ -1918,32 +734,32 @@ def renderMdBlockList(
                 let isFirst = @blkIdx == 0;
                 blkIdx <- @blkIdx + 1;
                 match blk {
-                    MdHeading(lvl, title) -> {
-                        let fs = if (lvl == 1) bodySz + 4.5
-                            else if (lvl == 2) bodySz + 2.5
-                            else if (lvl == 3) bodySz + 1.0
-                            else if (lvl == 4) bodySz
-                            else if (lvl == 5) bodySz - 0.5
+                    Heading { level, inlines } -> {
+                        let fs = if (level == 1) bodySz + 4.5
+                            else if (level == 2) bodySz + 2.5
+                            else if (level == 3) bodySz + 1.0
+                            else if (level == 4) bodySz
+                            else if (level == 5) bodySz - 0.5
                             else bodySz - 1.0;
-                        let fw = if (lvl == 1) 700 else 600;
+                        let fw = if (level == 1) 700 else 600;
                         let topPad = if (isFirst) 0.0
-                            else if (lvl == 1) 8.0
-                            else if (lvl == 2) 6.0
-                            else if (lvl == 3) 4.0
+                            else if (level == 1) 8.0
+                            else if (level == 2) 6.0
+                            else if (level == 3) 4.0
                             else 2.0;
-                        let botPad = if (lvl <= 2) 2.0 else 0.0;
+                        let botPad = if (level <= 2) 2.0 else 0.0;
                         let _ = col(() -> {
-                            mdTextBlock(title, styleFn, mutedBody || lvl >= 6, fs, fw)
+                            mdInlinesBlock(inlines, styleFn, mutedBody || level >= 6, fs, fw)
                         })
                             |> fillW
                             |> padTRBL(topPad, 0.0, botPad, 0.0)
                             |> alignStretch;
                         ()
                     },
-                    MdParagraph(txt) -> {
-                        mdTextBlock(txt, styleFn, mutedBody, if (mutedBody && depth == 0) bodySz - 0.5 else bodySz, 400)
+                    Paragraph(inlines) -> {
+                        mdInlinesBlock(inlines, styleFn, mutedBody, if (mutedBody && depth == 0) bodySz - 0.5 else bodySz, 400)
                     },
-                    MdRule -> {
+                    Rule -> {
                         let _ = row(() -> {
                             let _ = emptyBox()
                                 |> fillW
@@ -1953,7 +769,7 @@ def renderMdBlockList(
                         }) |> fillW |> padXY(0.0, 6.0) |> testId("md-rule");
                         ()
                     },
-                    MdQuote(innerBlocks) -> {
+                    Quote(innerBlocks) -> {
                         let _ = col(() -> {
                             renderMdBlockList(innerBlocks, styleFn, hooks, depth + 1, true)
                         })
@@ -1967,7 +783,7 @@ def renderMdBlockList(
                             |> testId("md-quote");
                         ()
                     },
-                    MdCallout(kind, title, innerBlocks) -> {
+                    Callout { kind, title, blocks: innerBlocks } -> {
                         let _ = col(() -> {
                             let _ = text(title)
                                 |> size(12.5)
@@ -1996,17 +812,17 @@ def renderMdBlockList(
                             |> testId("md-callout");
                         ()
                     },
-                    MdList(ordered, startNum, items) -> {
-                        renderMdList(ordered, startNum, items, depth, styleFn, hooks, mutedBody)
+                    ListBlock { ordered, start, items } -> {
+                        renderMdList(ordered, start, items, depth, styleFn, hooks, mutedBody)
                     },
-                    MdTable(headers, aligns, rows) -> {
+                    Table { headers, aligns, rows } -> {
                         renderMdTable(headers, aligns, rows, styleFn)
                     },
-                    MdCode(lang, code) -> match hooks.renderCode {
+                    CodeBlock { info: _, lang, code } -> match hooks.renderCode {
                         Some(customCodeFn) -> customCodeFn(lang, code),
                         None -> defaultFlatCodeBlock(lang, code, styleFn),
                     },
-                    MdCustom(kind, payload) -> {
+                    Custom { kind, payload } -> {
                         if (!((hooks.renderCustom)(kind, payload))) {
                             match hooks.renderCode {
                                 Some(customCodeFn) -> customCodeFn(kind, payload),
@@ -2021,9 +837,9 @@ def renderMdBlockList(
     }
 }
 
-/// Render a pre-parsed `List MdBlock` with reactive theme tokens and extension hooks.
+/// Render a pre-parsed `List Block` with reactive theme tokens and extension hooks.
 pub def renderMarkdownBlocks(
-    blocks: List MdBlock,
+    blocks: List Block,
     styleFn: () -> MdStyle,
     hooks: MdHooks
 ): View =
@@ -2034,15 +850,23 @@ pub def renderMarkdownBlocks(
         |> gap(styleFn().blockGap)
         |> alignStretch
 
-/// Parse and render `raw` Markdown with custom reactive styling, parse options, and extension hooks.
+/// Render a pre-parsed `markdown.Document` with reactive theme tokens and extension hooks.
+pub def renderMarkdown(
+    doc: Document,
+    styleFn: () -> MdStyle,
+    hooks: MdHooks
+): View =
+    renderMarkdownBlocks(doc.blocks, styleFn, hooks)
+
+/// Parse and render `raw` Markdown with custom reactive styling, `markdown.Options`, and extension hooks.
 pub def markdownViewWith(
     raw: String,
     styleFn: () -> MdStyle,
-    opts: MdParseOptions,
+    opts: Options,
     hooks: MdHooks
 ): View =
-    renderMarkdownBlocks(parseMarkdownWith(raw, opts), styleFn, hooks)
+    renderMarkdown(parseWith(raw, opts), styleFn, hooks)
 
 /// Parse and render `raw` Markdown using Carafe's active reactive `theme()`.
 pub def markdownView(raw: String): View =
-    markdownViewWith(raw, () -> defaultMdStyle(theme()), defaultMdParseOptions(), defaultMdHooks())
+    markdownViewWith(raw, () -> defaultMdStyle(theme()), defaultOptions(), defaultMdHooks())
