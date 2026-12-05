@@ -304,6 +304,7 @@ export class CarafeWebGLRenderer {
     this.ovBuf = new Float32Array(22 * 256);
     this.ovBatches = [];
     this.ovCount = 0;
+    this.lastOvSlot = null;
 
     this.nextTexId = 1;
     this.lastBgColor = 0;
@@ -446,7 +447,12 @@ export class CarafeWebGLRenderer {
 
   drawBatches() {
     this.bindAtlasTextures();
-    this.drawLayerBatches(this.baseSlot, this.batches);
+    if (this.lastCount > 0 && this.batches.length > 0) {
+      this.drawLayerBatches(this.baseSlot, this.batches);
+    }
+    if (this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0) {
+      this.drawLayerBatches(this.lastOvSlot, this.ovBatches);
+    }
   }
 
   // Fast 32-bit FNV-1a content-space hash for a single native UIScrollView tile band `[tileY, tileY + sliceH]`.
@@ -926,6 +932,7 @@ export class CarafeWebGLRenderer {
       this.ovCount = 0;
       this.ovBatches = [];
     }
+    this.lastOvSlot = ovSlot;
 
     this.lastBgColor = bgColor;
     this.lastW = w;
@@ -941,14 +948,26 @@ export class CarafeWebGLRenderer {
     }
   }
 
-  canCompScroll() {
+  canCompScroll(inOverlay = false) {
+    if (inOverlay) {
+      return !!(this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0);
+    }
     return this.lastCount > 0 && this.batches.length > 0;
   }
 
-  // Zero-Wasm, Zero-Copy, Zero-BufferUpload GPU vertex-shader uniform scroll frame (multi-batch `OP_IMAGE` safe)!
-  presentCompScroll(clipX, clipY, clipW, clipH, deltaY, curScrollY, maxScrollY, innerY, innerH, contentH, hideThumb = false) {
-    const count = this.lastCount;
-    if (count <= 0 || this.batches.length === 0) return false;
+  // Zero-Wasm, Zero-Copy, Zero-BufferUpload GPU vertex-shader uniform scroll frame
+  // (multi-batch `OP_IMAGE` safe + two-layer base/overlay isolation so overlay drawers/modals
+  // never vanish during drag and scroll shifts only apply to the active layer)!
+  presentCompScroll(
+    clipX, clipY, clipW, clipH,
+    deltaY, curScrollY, maxScrollY,
+    innerY, innerH, contentH,
+    hideThumb = false,
+    inOverlay = false
+  ) {
+    const hasBase = this.lastCount > 0 && this.batches.length > 0;
+    const hasOv = !!(this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0);
+    if (inOverlay ? !hasOv : !hasBase) return false;
     const gl = this.gl;
     const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
     const pxW = Math.max(1, Math.round(w * dpr));
@@ -983,10 +1002,33 @@ export class CarafeWebGLRenderer {
       gl.uniform1f(this.uDpr, dpr);
       this.glUniformDpr = dpr;
     }
-    gl.uniform4f(this.uScrollClip, clipX, clipY, clipW, clipH);
-    gl.uniform2f(this.uScrollShift, deltaY, thumbY);
-    this.glScrollActive = true;
-    this.drawBatches();
+
+    this.bindAtlasTextures();
+    if (inOverlay) {
+      if (hasBase) {
+        if (this.glScrollActive) {
+          gl.uniform4f(this.uScrollClip, 0.0, 0.0, 0.0, 0.0);
+          gl.uniform2f(this.uScrollShift, 0.0, 0.0);
+          this.glScrollActive = false;
+        }
+        this.drawLayerBatches(this.baseSlot, this.batches);
+      }
+      gl.uniform4f(this.uScrollClip, clipX, clipY, clipW, clipH);
+      gl.uniform2f(this.uScrollShift, deltaY, thumbY);
+      this.glScrollActive = true;
+      this.drawLayerBatches(this.lastOvSlot, this.ovBatches);
+    } else {
+      gl.uniform4f(this.uScrollClip, clipX, clipY, clipW, clipH);
+      gl.uniform2f(this.uScrollShift, deltaY, thumbY);
+      this.glScrollActive = true;
+      this.drawLayerBatches(this.baseSlot, this.batches);
+      if (hasOv) {
+        gl.uniform4f(this.uScrollClip, 0.0, 0.0, 0.0, 0.0);
+        gl.uniform2f(this.uScrollShift, 0.0, 0.0);
+        this.glScrollActive = false;
+        this.drawLayerBatches(this.lastOvSlot, this.ovBatches);
+      }
+    }
     return true;
   }
 }
@@ -1694,6 +1736,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       syncNativeScroller();
     } else if (preserveVbo) {
       carriedVbo = {
+        nodeId: c.nodeId,
+        inOverlay: !!c.inOverlay,
         vboScrollY: c.vboScrollY,
         curScrollY: c.curScrollY,
         clipX: c.clipX,
@@ -1719,7 +1763,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       return renderer.presentCompScroll(
         comp.clipX, comp.clipY, comp.clipW, comp.clipH,
         deltaFromVbo, clampedY, comp.maxScrollY,
-        comp.innerY, comp.innerH, comp.contentH
+        comp.innerY, comp.innerH, comp.contentH,
+        false,
+        !!comp.inOverlay
       );
     }
     // Crossed overscan window (~840px on iPhone): single Wasm sync to refill fresh ±1050px GPU VBO
@@ -1733,7 +1779,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       comp.vboScrollY = clampedY;
       carriedVbo = null;
     }
-    if (!renderer.canCompScroll()) {
+    if (!renderer.canCompScroll(!!comp.inOverlay)) {
       comp = null;
     }
     return true;
@@ -1792,9 +1838,20 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       const painted = !!api.carafe_step_frame(curW, curH);
       if (painted) {
         comp.vboScrollY = clampedY;
+        comp.renderedY = clampedY;
         carriedVbo = null;
-        if (!renderer.canCompScroll()) {
+        if (!renderer.canCompScroll(!!comp.inOverlay)) {
           comp = null;
+        } else if (Math.abs(comp.curScrollY - clampedY) > 0.05) {
+          const deltaFromVbo = -(comp.curScrollY - comp.vboScrollY);
+          renderer.presentCompScroll(
+            comp.clipX, comp.clipY, comp.clipW, comp.clipH,
+            deltaFromVbo, clampedY, comp.maxScrollY,
+            comp.innerY, comp.innerH, comp.contentH,
+            false,
+            !!comp.inOverlay
+          );
+          comp.renderedY = comp.curScrollY;
         }
       }
       return painted;
@@ -2641,13 +2698,18 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     api.carafe_touch_start(x, y);
 
     // Arm zero-upload GPU vertex-shader scroll fast-path when touching a vertical scroll container
-    if (renderer.canCompScroll() && typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5) {
+    const scrollValid = typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5;
+    const scrollInOverlay = scrollValid && api.carafe_scroll_info(12) > 0.5;
+    if (scrollValid && renderer.canCompScroll(scrollInOverlay)) {
       const clipX = api.carafe_scroll_info(1);
       const clipY = api.carafe_scroll_info(2);
       const clipW = api.carafe_scroll_info(3);
       const clipH = api.carafe_scroll_info(4);
       const sy = api.carafe_scroll_info(5);
+      const nodeId = Math.round(api.carafe_scroll_info(11));
       const sameVbo = carriedVbo
+        && carriedVbo.inOverlay === scrollInOverlay
+        && carriedVbo.nodeId === nodeId
         && Math.abs(carriedVbo.clipX - clipX) < 0.5
         && Math.abs(carriedVbo.clipY - clipY) < 0.5
         && Math.abs(carriedVbo.clipW - clipW) < 0.5
@@ -2656,6 +2718,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       const curSy = sameVbo ? carriedVbo.curScrollY : sy;
       carriedVbo = null;
       comp = {
+        nodeId,
+        inOverlay: scrollInOverlay,
         clipX,
         clipY,
         clipW,

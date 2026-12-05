@@ -187,6 +187,10 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   const boundImgTexs = [];
   const boundByUnit = new Map();
   let activeUnit = 100;
+  let boundVao = null;
+  let curScrollClip = [0, 0, 0, 0];
+  let curScrollShift = [0, 0];
+  const drawLog = [];
   const mockGl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
     ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, FLOAT: 7, TEXTURE_2D: 8,
@@ -203,9 +207,9 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     linkProgram: () => {},
     getProgramParameter: () => true,
     getUniformLocation: (_p, name) => name,
-    createVertexArray: () => ({}),
+    createVertexArray: () => ({ id: Math.random() }),
     createBuffer: () => ({}),
-    bindVertexArray: () => {},
+    bindVertexArray: (vao) => { boundVao = vao; },
     bindBuffer: () => {},
     bufferData: () => {},
     bufferSubData: () => {},
@@ -226,14 +230,18 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     useProgram: () => {},
     uniform1i: () => {},
     uniform1f: () => {},
-    uniform2f: () => {},
-    uniform4f: () => {},
+    uniform2f: (loc, a, b) => { if (loc === "u_scrollShift") curScrollShift = [a, b]; },
+    uniform4f: (loc, a, b, c, d) => { if (loc === "u_scrollClip") curScrollClip = [a, b, c, d]; },
     viewport: () => {},
     enable: () => {},
     blendFunc: () => {},
     clearColor: () => {},
     clear: () => {},
-    drawArraysInstanced: (_m, _f, _c, insts) => { drawCalls += 1; totalInstances += insts; },
+    drawArraysInstanced: (_m, _f, _c, insts) => {
+      drawCalls += 1;
+      totalInstances += insts;
+      drawLog.push({ vao: boundVao, insts, scrollClip: [...curScrollClip], scrollShift: [...curScrollShift] });
+    },
   };
   const prevDoc = globalThis.document;
   globalThis.document = {
@@ -335,6 +343,40 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     const layerI32sDark = [43, 3, 34, 7, 0, 0, 500];
     r.present(layerOps, layerOps.length, mkLayerF32(0, 0.93, 0.93, 0.94), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0x18181BFF, 400, 600, 2);
     assert.equal(r.atlasRasterizations, rastersAfterFirst, "GPU white-glyph tinting must cause 0 atlas rasterizations on color/theme change");
+
+    // 7b. Regression: GPU compositor scroll (`presentCompScroll`) MUST keep the overlay layer visible
+    //     and isolate `u_scrollClip`/`u_scrollShift` strictly to the active layer (`inOverlay` vs base)!
+    assert.equal(r.canCompScroll(false), true, "base layer must support compositor scroll");
+    assert.equal(r.canCompScroll(true), true, "overlay layer must support compositor scroll when overlay ops exist");
+    assert(r.lastOvSlot !== null, "present() must retain lastOvSlot for compositor scroll replay");
+
+    // Scrolling an overlay scrollBox (e.g. mobile drawer task list): base layer draws UNSHIFTED, overlay draws SHIFTED!
+    drawLog.length = 0;
+    assert.equal(r.presentCompScroll(0, 120, 288, 420, -48, 48, 400, 120, 420, 820, false, true), true);
+    assert.equal(drawLog.length, 2, "overlay compositor scroll must draw both baseSlot and lastOvSlot");
+    assert.equal(drawLog[0].vao, r.baseSlot.vao, "pass 0 must draw base layer underneath");
+    assert.deepEqual(drawLog[0].scrollClip, [0, 0, 0, 0], "base layer must NOT receive overlay scroll clip");
+    assert.equal(drawLog[1].vao, r.lastOvSlot.vao, "pass 1 must draw overlay layer on top (drawer must never vanish)");
+    assert.deepEqual(drawLog[1].scrollClip, [0, 120, 288, 420], "overlay layer must receive overlay scroll clip");
+    assert.equal(drawLog[1].scrollShift[0], -48, "overlay layer must receive scroll deltaY");
+
+    // Scrolling a base scrollBox while an overlay is visible: base layer draws SHIFTED, overlay draws UNSHIFTED on top!
+    drawLog.length = 0;
+    assert.equal(r.presentCompScroll(0, 60, 400, 500, -32, 32, 800, 60, 500, 1300, false, false), true);
+    assert.equal(drawLog.length, 2, "base compositor scroll must preserve visible overlay on top");
+    assert.equal(drawLog[0].vao, r.baseSlot.vao, "pass 0 must draw base layer");
+    assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500], "base layer must receive base scroll clip");
+    assert.equal(drawLog[0].scrollShift[0], -32, "base layer must receive scroll deltaY");
+    assert.equal(drawLog[1].vao, r.lastOvSlot.vao, "pass 1 must draw overlay layer on top");
+    assert.deepEqual(drawLog[1].scrollClip, [0, 0, 0, 0], "overlay layer must NOT shift during base-layer scroll");
+
+    // When overlay closes (no overlay ops after baseOpEnd), lastOvSlot clears cleanly and canCompScroll(true) is false
+    const baseOnlyOps = [5, 1, 2];
+    const baseOnlyF32 = mkLayerF32(0, 0.93, 0.93, 0.94).subarray(0, 34);
+    r.present(baseOnlyOps, baseOnlyOps.length, baseOnlyF32, 34, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0x18181BFF, 400, 600, 2);
+    assert.equal(r.lastOvSlot, null, "closing overlay must clear lastOvSlot");
+    assert.equal(r.canCompScroll(true), false, "overlay compositor scroll must be disabled when overlay is closed");
+    assert.equal(r.canCompScroll(false), true, "base compositor scroll must remain enabled when overlay is closed");
 
     // 8. Regression: async OP_IMAGE `img.onload` right after glyph atlas upload (TEXTURE0 active)
     //    MUST bind the image on TEXTURE2 (`u_image`) and NEVER clobber TEXTURE0 (`u_atlas0`)!
