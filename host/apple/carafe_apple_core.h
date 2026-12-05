@@ -100,6 +100,13 @@ static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     UIFont *f = (familyId == 1)
         ? [UIFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w]
         : [UIFont systemFontOfSize:(CGFloat)sizePx weight:w];
+    if (familyId == 2 && f) {
+        UIFontDescriptor *desc = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic)];
+        if (desc) {
+            UIFont *it = [UIFont fontWithDescriptor:desc size:(CGFloat)sizePx];
+            if (it) f = it;
+        }
+    }
 #else
     NSFontWeight w = NSFontWeightRegular;
     if (weight >= 700) w = NSFontWeightBold;
@@ -108,6 +115,13 @@ static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     NSFont *f = (familyId == 1)
         ? [NSFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w]
         : [NSFont systemFontOfSize:(CGFloat)sizePx weight:w];
+    if (familyId == 2 && f) {
+        NSFontDescriptor *desc = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic)];
+        if (desc) {
+            NSFont *it = [NSFont fontWithDescriptor:desc size:(CGFloat)sizePx];
+            if (it) f = it;
+        }
+    }
 #endif
     if (f && cache.count < 256) cache[keyObj] = f;
     return (__bridge CTFontRef)f;

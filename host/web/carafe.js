@@ -222,9 +222,10 @@ function compileProgram(gl, vsSrc, fsSrc) {
 }
 
 function cssFont(familyId, sizePx, weight) {
-  const fam = FONT_FAMILIES[familyId] || FONT_FAMILIES[0];
+  const italic = familyId === 2 ? "italic " : "";
+  const fam = FONT_FAMILIES[familyId === 1 ? 1 : 0] || FONT_FAMILIES[0];
   const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
-  return `${w} ${sizePx}px ${fam}`;
+  return `${italic}${w} ${sizePx}px ${fam}`;
 }
 
 function hasSurrogatePair(str) {
