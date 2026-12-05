@@ -22,6 +22,7 @@ use carafe.color.{Color, colorR, colorG, colorB, colorA, colorFromRaw, transpare
 use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, FontSans, FontMono, fontSans, fontMono, TextMeasurer, measureText, lineHeightOf,
+    utf8LeadLen, utf8Prev,
     VisualLine, layoutVisualLines, layoutNextVisualLine, caretVisualPos, hitTestTextX,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText, editSnippetAround,
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanCode, SpanMuted, SpanAccent, SpanLink
@@ -680,8 +681,44 @@ def measureRichSpanWidth(m: TextMeasurer, base: FontSpec, sp: TextSpan): Float =
     }
 }
 
-/// Lay out inline `TextSpan`s with automatic CJK/word line-wrapping for long spans (O(N) cursor-based
-/// single-line extraction + O(N) Bytes string builders), plus parallel `VisualLine`s for text selection.
+def richStrHasNewline(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        if (strByteAt(s, @i) == 10) { found <- true } else { i <- @i + 1 }
+    };
+    @found
+}
+
+def richStrHasSpace(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        if (strByteAt(s, @i) == 32) { found <- true } else { i <- @i + 1 }
+    };
+    @found
+}
+
+/// Return true when breaking `s` at `endByte` falls on a natural boundary (space, `-`, `/`, CJK)
+/// rather than a forced mid-word ASCII split.
+def isCleanWrapBoundary(s: String, totalLen: Int, startPos: Int, endByte: Int): Bool = {
+    if (endByte <= startPos || endByte >= totalLen) true
+    else {
+        let prevB = utf8Prev(s, endByte);
+        let prevCh = strByteAt(s, prevB);
+        let prevLen = endByte - prevB;
+        let nextCh = strByteAt(s, endByte);
+        let nextLen = utf8LeadLen(nextCh);
+        prevCh == 32 || prevCh == 45 || prevCh == 47 || prevLen >= 3
+            || nextCh == 32 || nextLen >= 3
+    }
+}
+
+/// Lay out inline `TextSpan`s with automatic CJK/word line-wrapping for long spans — including long
+/// inline `SpanCode` pills (O(N) cursor-based single-line extraction + O(N) Bytes string builders),
+/// plus parallel `VisualLine`s for text selection.
 def layoutRichSpans(
     m: TextMeasurer,
     base: FontSpec,
@@ -749,11 +786,58 @@ def layoutRichSpans(
                 let f = fontForSpan(base, sp.style);
                 let isCode = match sp.style { SpanCode -> true, _ -> false };
                 if (isCode) {
-                    let w = measureText(m, f, sp.text) + 8.0;
-                    if (maxW > 0.0 && @curX > 0.0 && @curX + w > maxW) {
-                        finishLine()
-                    };
-                    pushRun(sp.text, sp.style, w)
+                    let s = sp.text;
+                    let totalLen = strLen(s);
+                    let codePad = 8.0;
+                    if (totalLen == 0) {
+                        ()
+                    } else if (maxW <= 0.0) {
+                        let w = measureText(m, f, s) + codePad;
+                        pushRun(s, sp.style, w)
+                    } else {
+                        let hasNl = richStrHasNewline(s);
+                        let fullW = measureText(m, f, s) + codePad;
+                        if (!hasNl && @curX + fullW <= maxW) {
+                            pushRun(s, sp.style, fullW)
+                        } else if (!hasNl && fullW <= maxW && (!richStrHasSpace(s) || fullW <= maxW * 0.45)) {
+                            // Short or single-token inline code pill fits whole on one line: keep unbroken.
+                            if (@curX > 0.0) {
+                                finishLine()
+                            };
+                            pushRun(s, sp.style, fullW)
+                        } else {
+                            // Long (or multi-line) inline code: wrap naturally across lines with per-line pill padding.
+                            let pos = cell 0;
+                            let lineTextW = maxFloat(f.size, maxW - codePad);
+                            while (@pos < totalLen) {
+                                let availTextW = maxW - @curX - codePad;
+                                if (@curX > 0.0 && availTextW < f.size * 2.5) {
+                                    finishLine()
+                                } else {
+                                    let segW = if (@curX > 0.0) availTextW else lineTextW;
+                                    let (first, nextPos, hitNl) = layoutNextVisualLine(m, f, s, @pos, segW);
+                                    let take = first.text;
+                                    if (@curX > 0.0 && !hitNl && nextPos < totalLen
+                                        && (strLen(take) == 0 || !isCleanWrapBoundary(s, totalLen, @pos, first.endByte))) {
+                                        finishLine()
+                                    } else if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
+                                        finishLine()
+                                    } else {
+                                        if (strLen(take) > 0) {
+                                            let tw = measureText(m, f, take) + codePad;
+                                            pushRun(take, sp.style, tw)
+                                        };
+                                        if (nextPos >= totalLen && !hitNl) {
+                                            pos <- totalLen
+                                        } else {
+                                            pos <- if (nextPos > @pos) nextPos else totalLen;
+                                            finishLine()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if (maxW <= 0.0) {
                     let w = measureText(m, f, sp.text);
                     pushRun(sp.text, sp.style, w)
@@ -769,7 +853,10 @@ def layoutRichSpans(
                             let segW = if (@curX > 0.0) avail else maxW;
                             let (first, nextPos, hitNl) = layoutNextVisualLine(m, f, s, @pos, segW);
                             let take = first.text;
-                            if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
+                            if (@curX > 0.0 && !hitNl && nextPos < totalLen
+                                && (strLen(take) == 0 || !isCleanWrapBoundary(s, totalLen, @pos, first.endByte))) {
+                                finishLine()
+                            } else if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
                                 finishLine()
                             } else {
                                 if (strLen(take) > 0) {
