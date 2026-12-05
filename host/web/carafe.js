@@ -332,7 +332,9 @@ export class CarafeWebGLRenderer {
 
     // 1x1 dummy texture for unbound image slot (avoids WebGL2 sampler completeness warnings)
     this.dummyTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+    this.boundImg = this.dummyTex;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
@@ -340,7 +342,7 @@ export class CarafeWebGLRenderer {
     // Dual-page 4096x4096 RGBA8 Glyph Atlas: allocate page 0 upfront and page 1 lazily on overflow (saves 64 MiB VRAM at startup)
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
     this.atlasSize = Math.min(4096, maxTex);
-    this.pages = [this.makeAtlasPage(), null];
+    this.pages = [this.makeAtlasPage(0), null];
     this.activePage = 0;
     this.atlasGen = 1;
 
@@ -457,6 +459,7 @@ export class CarafeWebGLRenderer {
       h = Math.imul(h, 16777619);
     };
     mix(bgColor >>> 0);
+    mix(this.atlasGen | 0);
     mix(Math.round(dpr * 100));
     mix(Math.round(clipX * 2));
     mix(Math.round(clipY * 2));
@@ -504,10 +507,13 @@ export class CarafeWebGLRenderer {
     return h >>> 0;
   }
 
-  makeAtlasPage() {
+  makeAtlasPage(pageIdx = 0) {
     const gl = this.gl;
     const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + pageIdx);
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (pageIdx === 0) this.boundAtlas0 = tex;
+    else this.boundAtlas1 = tex;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -531,10 +537,7 @@ export class CarafeWebGLRenderer {
   rotatePage() {
     const nextIdx = (this.activePage + 1) % this.pages.length;
     if (!this.pages[nextIdx]) {
-      this.gl.activeTexture(this.gl.TEXTURE0 + nextIdx);
-      this.pages[nextIdx] = this.makeAtlasPage();
-      if (nextIdx === 0) this.boundAtlas0 = this.pages[0].tex;
-      else this.boundAtlas1 = this.pages[1].tex;
+      this.pages[nextIdx] = this.makeAtlasPage(nextIdx);
     }
     const p = this.pages[nextIdx];
     p.shelfX = 2; p.shelfY = 2; p.shelfH = 0;
@@ -575,7 +578,11 @@ export class CarafeWebGLRenderer {
     img.onload = () => {
       const gl = this.gl;
       const tex = gl.createTexture();
+      // Always upload OP_IMAGE textures on TEXTURE2 (`u_image`) and keep `boundImg` in sync
+      // so async image loads never clobber TEXTURE0/TEXTURE1 (`u_atlas0`/`u_atlas1`) glyph atlases.
+      gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      this.boundImg = tex;
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -587,6 +594,7 @@ export class CarafeWebGLRenderer {
       entry.width = img.naturalWidth || img.width;
       entry.height = img.naturalHeight || img.height;
       entry.loading = false;
+      this.cachedBaseGen = -1;
       if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height);
     };
     img.onerror = () => { entry.loading = false; };
@@ -894,7 +902,7 @@ export class CarafeWebGLRenderer {
         ops, ovStartOi, opCount, f32s, f32Count, ovStartFi, i32s, i32Count, ovStartIi, strs, strCount, dpr, true
       );
       // If packing overlay glyphs triggered an atlas page rotation, refresh base layer immediately so UVs stay valid
-      if (this.atlasGen !== preOvAtlasGen && baseHit) {
+      if (this.atlasGen !== preOvAtlasGen) {
         const baseRes = this.packOpRange(
           ops, startOi, baseOpEnd, f32s, f32Count, startFi, i32s, i32Count, startIi, strs, strCount, dpr, false
         );
@@ -2732,6 +2740,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
       refreshMetrics();
       api.carafe_init(curW, curH);
+      if (typeof api.carafe_on_image_loaded === "function") {
+        for (const [imgUrl, entry] of renderer.imgCache.entries()) {
+          if (entry && entry.tex && entry.width > 0 && entry.height > 0) {
+            api.carafe_on_image_loaded(imgUrl, entry.width, entry.height);
+          }
+        }
+      }
       redraw();
 
       hideHmrOverlay();

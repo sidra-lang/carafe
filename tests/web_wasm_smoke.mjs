@@ -183,7 +183,8 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   let totalInstances = 0;
   const boundOffsets = [];
   const boundImgTexs = [];
-  let activeUnit = 0;
+  const boundByUnit = new Map();
+  let activeUnit = 100;
   const mockGl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
     ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, FLOAT: 7, TEXTURE_2D: 8,
@@ -211,7 +212,10 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     vertexAttribDivisor: () => {},
     createTexture: () => ({ id: Math.random() }),
     activeTexture: (u) => { activeUnit = u; },
-    bindTexture: (_t, tex) => { if (activeUnit === 102) boundImgTexs.push(tex); },
+    bindTexture: (_t, tex) => {
+      boundByUnit.set(activeUnit, tex);
+      if (activeUnit === 102) boundImgTexs.push(tex);
+    },
     texParameteri: () => {},
     texImage2D: () => {},
     texSubImage2D: () => {},
@@ -329,6 +333,50 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     const layerI32sDark = [43, 3, 34, 7, 0, 0, 500];
     r.present(layerOps, layerOps.length, mkLayerF32(0, 0.93, 0.93, 0.94), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0x18181BFF, 400, 600, 2);
     assert.equal(r.atlasRasterizations, rastersAfterFirst, "GPU white-glyph tinting must cause 0 atlas rasterizations on color/theme change");
+
+    // 8. Regression: async OP_IMAGE `img.onload` right after glyph atlas upload (TEXTURE0 active)
+    //    MUST bind the image on TEXTURE2 (`u_image`) and NEVER clobber TEXTURE0 (`u_atlas0`)!
+    const prevImage = globalThis.Image;
+    let lastMockImg = null;
+    globalThis.Image = class MockImage {
+      constructor() {
+        this.naturalWidth = 390;
+        this.naturalHeight = 844;
+        lastMockImg = this;
+      }
+      set src(v) { this._src = v; }
+      get src() { return this._src; }
+    };
+    try {
+      // Force glyph upload on TEXTURE0 so activeUnit === TEXTURE0 before img.onload fires
+      const gEntry = r.getAtlasEntry("AtlasGuardTest", 0, 14, 500, 0.1, 0.1, 0.1, 2);
+      assert(gEntry && gEntry.page === 0);
+      assert.equal(activeUnit, mockGl.TEXTURE0, "glyph rasterization leaves TEXTURE0 active");
+      assert.equal(boundByUnit.get(mockGl.TEXTURE0), r.pages[0].tex);
+
+      const imgEntry = r.getImageEntry("/api/artifacts/upload_shot.png");
+      assert(lastMockImg && typeof lastMockImg.onload === "function");
+      lastMockImg.onload();
+
+      assert.equal(
+        boundByUnit.get(mockGl.TEXTURE0),
+        r.pages[0].tex,
+        "img.onload must NEVER overwrite TEXTURE0 (u_atlas0) glyph atlas binding"
+      );
+      assert.equal(
+        boundByUnit.get(mockGl.TEXTURE2),
+        imgEntry.tex,
+        "img.onload must upload image texture on TEXTURE2 (u_image)"
+      );
+      assert.equal(r.boundImg, imgEntry.tex, "boundImg cache must stay in sync with TEXTURE2");
+      assert.equal(r.cachedBaseGen, -1, "img.onload must invalidate cachedBaseGen so next frame packs OP_IMAGE");
+
+      // Next frame still keeps TEXTURE0 bound to glyph atlas page 0
+      r.present(layerOps, layerOps.length, mkLayerF32(0, 0.1, 0.1, 0.1), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0xFFFFFFFF, 400, 600, 2);
+      assert.equal(boundByUnit.get(mockGl.TEXTURE0), r.pages[0].tex, "TEXTURE0 must remain glyph atlas page 0 on subsequent draw");
+    } finally {
+      globalThis.Image = prevImage;
+    }
   } finally {
     globalThis.document = prevDoc;
   }
