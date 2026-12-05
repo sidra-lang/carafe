@@ -191,6 +191,9 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   let curScrollClip = [0, 0, 0, 0];
   let curScrollShift = [0, 0];
   const drawLog = [];
+  const texClears = [];
+  const texSubUploads = [];
+  const ctxOps = [];
   const mockGl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
     ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, FLOAT: 7, TEXTURE_2D: 8,
@@ -223,8 +226,14 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
       if (activeUnit === 102) boundImgTexs.push(tex);
     },
     texParameteri: () => {},
-    texImage2D: () => {},
-    texSubImage2D: () => {},
+    texImage2D: (_t, _lvl, _ifmt, w, h, _b, _fmt, _ty, data) => {
+      if (data === null && w > 1 && h > 1) {
+        texClears.push({ unit: activeUnit, tex: boundByUnit.get(activeUnit), w, h });
+      }
+    },
+    texSubImage2D: (_t, _lvl, x, y, w, h) => {
+      texSubUploads.push({ unit: activeUnit, tex: boundByUnit.get(activeUnit), x, y, w, h });
+    },
     pixelStorei: () => {},
     getParameter: () => 4096,
     useProgram: () => {},
@@ -250,9 +259,15 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
       height: 0,
       getContext: () => ({
         setTransform: () => {},
-        clearRect: () => {},
+        clearRect: (x, y, w, h) => { ctxOps.push({ op: "clearRect", x, y, w, h }); },
+        save: () => { ctxOps.push({ op: "save" }); },
+        beginPath: () => {},
+        rect: (x, y, w, h) => { ctxOps.push({ op: "rect", x, y, w, h }); },
+        clip: () => { ctxOps.push({ op: "clip" }); },
+        translate: (x, y) => { ctxOps.push({ op: "translate", x, y }); },
         scale: () => {},
         fillText: () => {},
+        restore: () => { ctxOps.push({ op: "restore" }); },
         measureText: (s) => ({ width: s.length * 8 }),
       }),
     }),
@@ -418,6 +433,83 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
       // Next frame still keeps TEXTURE0 bound to glyph atlas page 0
       r.present(layerOps, layerOps.length, mkLayerF32(0, 0.1, 0.1, 0.1), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0xFFFFFFFF, 400, 600, 2);
       assert.equal(boundByUnit.get(mockGl.TEXTURE0), r.pages[0].tex, "TEXTURE0 must remain glyph atlas page 0 on subsequent draw");
+
+      // 8b. Regression: Glyph atlas linear-filter bleed prevention (recycled page zero-clear +
+      //     1-texel transparent padding ring + mid-frame eviction repack).
+      texClears.length = 0;
+      texSubUploads.length = 0;
+      ctxOps.length = 0;
+
+      // Fresh glyph upload at dpr=3 (iPhone scale): must clear & upload (pxW+2)x(pxH+2) at (shelfX-1, shelfY-1)
+      // and clip rasterization strictly to [1..pxW, 1..pxH] so edge texels are guaranteed transparent (0,0,0,0).
+      const e1 = r.getAtlasEntry("LineAlpha", 0, 14, 400, 0.1, 0.1, 0.1, 3);
+      assert(e1 && e1.page === 0);
+      assert.equal(texClears.length, 1, "DPR change (2 -> 3) resetAllPages must zero-clear allocated atlas page 0");
+      assert.equal(texClears[0].unit, mockGl.TEXTURE0);
+      assert.equal(texClears[0].tex, r.pages[0].tex);
+      assert.equal(texSubUploads.length, 1);
+      const up1 = texSubUploads[0];
+      const pxW1 = Math.round((e1.u1 - e1.u0) * r.atlasSize);
+      const pxH1 = Math.round((e1.v1 - e1.v0) * r.atlasSize);
+      const sx1 = Math.round(e1.u0 * r.atlasSize);
+      const sy1 = Math.round(e1.v0 * r.atlasSize);
+      assert.equal(up1.x, sx1 - 1, "texSubImage2D must start 1 texel left of u0 for transparent gutter");
+      assert.equal(up1.y, sy1 - 1, "texSubImage2D must start 1 texel above v0 for transparent gutter");
+      assert.equal(up1.w, pxW1 + 2, "texSubImage2D width must include 1px transparent gutter on left+right");
+      assert.equal(up1.h, pxH1 + 2, "texSubImage2D height must include 1px transparent gutter on top+bottom");
+      const lastClear = ctxOps.findLast((c) => c.op === "clearRect");
+      const lastClipRect = ctxOps.findLast((c) => c.op === "rect");
+      assert.deepEqual(lastClear, { op: "clearRect", x: 0, y: 0, w: pxW1 + 2, h: pxH1 + 2 });
+      assert.deepEqual(lastClipRect, { op: "rect", x: 1, y: 1, w: pxW1, h: pxH1 });
+
+      // Adjacent glyph on same shelf must not overlap previous glyph's 1px transparent gutter
+      const e2 = r.getAtlasEntry("LineBeta", 0, 14, 400, 0.1, 0.1, 0.1, 3);
+      assert(e2 && e2.page === 0);
+      const up2 = texSubUploads[texSubUploads.length - 1];
+      assert(up2.x >= up1.x + up1.w, `adjacent glyph upload (${up2.x}) must not overlap prior gutter (${up1.x + up1.w})`);
+
+      // Rotate page 0 -> page 1 (lazy alloc, no eviction yet), then page 1 -> page 0 (recycles page 0: MUST zero-clear!)
+      const evictionsBefore = r.atlasEvictions;
+      texClears.length = 0;
+      r.rotatePage(); // allocates page 1
+      assert.equal(r.activePage, 1);
+      assert.equal(r.atlasEvictions, evictionsBefore, "first lazy page 1 allocation must not count as eviction");
+      assert.equal(texClears.length, 1, "new page 1 allocation initializes texture to transparent");
+      assert.equal(texClears[0].unit, mockGl.TEXTURE1);
+
+      texClears.length = 0;
+      r.rotatePage(); // recycles page 0!
+      assert.equal(r.activePage, 0);
+      assert.equal(r.atlasEvictions, evictionsBefore + 1, "recycling page 0 must increment atlasEvictions");
+      assert.equal(texClears.length, 1, "recycling existing page 0 MUST zero-clear its GPU texture");
+      assert.equal(texClears[0].unit, mockGl.TEXTURE0);
+      assert.equal(texClears[0].tex, r.pages[0].tex);
+      assert.equal(r.boundAtlas0, r.pages[0].tex);
+
+      // Mid-frame base eviction: put "KeepMe" on page 0, move activePage to page 1 nearly full,
+      // then render a base frame with ["KeepMe", "OverflowTrigger"] so op 1 evicts page 0 mid-pass.
+      // present() MUST detect atlasEvictions change and repack op 0 cleanly onto the cleared page 0!
+      const keepEntry = r.getAtlasEntry("KeepMe", 0, 14, 400, 0.1, 0.1, 0.1, 3);
+      assert.equal(keepEntry.page, 0);
+      r.rotatePage(); // now on page 1 (evicted page 1; "KeepMe" still cached on page 0!)
+      assert.equal(r.activePage, 1);
+      r.pages[1].shelfY = r.atlasSize - 10; // next new glyph on page 1 overflows -> rotates back to & clears page 0!
+      const evOps = [2, 2];
+      const evF32 = new Float32Array([
+        10, 10, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+        10, 32, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+      ]);
+      const evI32 = [0, 0, 400, 1, 0, 400];
+      const evStrs = ["KeepMe", "OverflowTrigger"];
+      r.present(evOps, evOps.length, evF32, evF32.length, evI32, evI32.length, evStrs, evStrs.length, 0xFFFFFFFF, 400, 600, 3);
+      assert.equal(r.activePage, 0, "overflow on page 1 must rotate back to page 0");
+      // After mid-frame repack, "KeepMe" (instance 0) and "OverflowTrigger" (instance 1) must both reside on fresh page 0
+      // with distinct non-overlapping UVs!
+      const inst0U0 = r.buf[4], inst0V0 = r.buf[5], inst0Mode = r.buf[17];
+      const inst1U0 = r.buf[22 + 4], inst1V0 = r.buf[22 + 5], inst1Mode = r.buf[22 + 17];
+      assert.equal(inst0Mode, 1.0, "repacked op 0 must sample atlas0");
+      assert.equal(inst1Mode, 1.0, "op 1 must sample atlas0");
+      assert(inst0U0 !== inst1U0 || inst0V0 !== inst1V0, "repacked op 0 and op 1 must not collide at the same recycled UV origin");
     } finally {
       globalThis.Image = prevImage;
     }

@@ -903,8 +903,13 @@ static inline void carafe_push_uber(
         [self rotateAtlasPage];
     }
 
-    size_t bytesPerRow = (size_t)pxW * 4;
-    size_t needBytes = (size_t)pxH * bytesPerRow;
+    // Rasterize inside a 1-texel transparent gutter `[1..pxW, 1..pxH]` of `(pxW+2) x (pxH+2)`
+    // and upload at `(_shelfX - 1, _shelfY - 1)` so Metal linear filtering edge taps always
+    // sample pure transparent black (0,0,0,0) even after atlas page rotation.
+    int padW = pxW + 2;
+    int padH = pxH + 2;
+    size_t bytesPerRow = (size_t)padW * 4;
+    size_t needBytes = (size_t)padH * bytesPerRow;
     uint8_t *buf = NULL;
     BOOL usedTemp = NO;
     if (needBytes <= 4u * 1024u * 1024u) {
@@ -922,23 +927,25 @@ static inline void carafe_push_uber(
         }
     }
     if (!buf) {
-        buf = (uint8_t *)calloc((size_t)pxH, bytesPerRow);
+        buf = (uint8_t *)calloc((size_t)padH, bytesPerRow);
         usedTemp = YES;
     }
-    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bytesPerRow, srgb,
+    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, srgb,
                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     if (cg) {
         CGContextSetAllowsAntialiasing(cg, true);
         CGContextSetShouldAntialias(cg, true);
         CGContextSetAllowsFontSmoothing(cg, true);
         CGContextSetShouldSmoothFonts(cg, true);
+        CGContextClipToRect(cg, CGRectMake(1.0, 1.0, (CGFloat)pxW, (CGFloat)pxH));
+        CGContextTranslateCTM(cg, 1.0, 1.0);
         CGContextScaleCTM(cg, dpr, dpr);
         float baselineY = (logicalH - (float)(ascent + descent)) * 0.5f + (float)descent;
         CGContextSetTextPosition(cg, 0.5, baselineY);
         CTLineDraw(line, cg);
         CGContextRelease(cg);
 
-        MTLRegion reg = MTLRegionMake2D((NSUInteger)_shelfX, (NSUInteger)_shelfY, (NSUInteger)pxW, (NSUInteger)pxH);
+        MTLRegion reg = MTLRegionMake2D((NSUInteger)(_shelfX - 1), (NSUInteger)(_shelfY - 1), (NSUInteger)padW, (NSUInteger)padH);
         [_atlasTex[_activePage] replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
         _pageUsed[_activePage] = YES;
     }

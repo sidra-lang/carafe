@@ -346,6 +346,7 @@ export class CarafeWebGLRenderer {
     this.pages = [this.makeAtlasPage(0), null];
     this.activePage = 0;
     this.atlasGen = 1;
+    this.atlasEvictions = 0;
 
     this.scratchCanvas = document.createElement("canvas");
     // Pre-allocate CPU-backed scratch canvas (`willReadFrequently: true`) to avoid WebKit
@@ -528,9 +529,24 @@ export class CarafeWebGLRenderer {
     return { tex, shelfX: 2, shelfY: 2, shelfH: 0 };
   }
 
+  clearAtlasPage(pageIdx, p) {
+    if (!p) return;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0 + pageIdx);
+    gl.bindTexture(gl.TEXTURE_2D, p.tex);
+    if (pageIdx === 0) this.boundAtlas0 = p.tex;
+    else this.boundAtlas1 = p.tex;
+    // Zero-initialize the recycled 4K GPU texture so stale glyph pixels from a previous
+    // generation can never bleed through GL_LINEAR filtering into new shelf gutters.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.atlasSize, this.atlasSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    p.shelfX = 2;
+    p.shelfY = 2;
+    p.shelfH = 0;
+  }
+
   resetAllPages(dpr) {
-    for (const p of this.pages) {
-      if (p) { p.shelfX = 2; p.shelfY = 2; p.shelfH = 0; }
+    for (let i = 0; i < this.pages.length; i++) {
+      if (this.pages[i]) this.clearAtlasPage(i, this.pages[i]);
     }
     this.activePage = 0;
     this.cachedDpr = dpr;
@@ -544,9 +560,11 @@ export class CarafeWebGLRenderer {
     const nextIdx = (this.activePage + 1) % this.pages.length;
     if (!this.pages[nextIdx]) {
       this.pages[nextIdx] = this.makeAtlasPage(nextIdx);
+    } else {
+      this.clearAtlasPage(nextIdx, this.pages[nextIdx]);
+      this.atlasEvictions += 1;
     }
     const p = this.pages[nextIdx];
-    p.shelfX = 2; p.shelfY = 2; p.shelfH = 0;
     const evictFrom = (outer) => {
       for (const sub of outer.values()) {
         for (const [k, v] of sub.entries()) {
@@ -657,12 +675,22 @@ export class CarafeWebGLRenderer {
       p = this.rotatePage();
     }
 
+    // Rasterize inside a 1-texel transparent gutter `[1..pxW, 1..pxH]` of `(pxW+2) x (pxH+2)`
+    // and upload at `(shelfX - 1, shelfY - 1)` so GL_LINEAR edge taps always sample pure
+    // transparent black (0,0,0,0) and never bleed from neighboring shelves or recycled pages.
+    const padW = pxW + 2;
+    const padH = pxH + 2;
     const sc = this.scratchCanvas;
-    if (sc.width < pxW) sc.width = pxW;
-    if (sc.height < pxH) sc.height = pxH;
+    if (sc.width < padW) sc.width = padW;
+    if (sc.height < padH) sc.height = padH;
     const ctx = this.scratchCtx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, pxW, pxH);
+    ctx.clearRect(0, 0, padW, padH);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(1, 1, pxW, pxH);
+    ctx.clip();
+    ctx.translate(1, 1);
     ctx.scale(dpr, dpr);
     ctx.font = font;
     if (!isColorEmoji) {
@@ -673,6 +701,7 @@ export class CarafeWebGLRenderer {
     }
     ctx.textBaseline = "middle";
     ctx.fillText(str, 0.5, logicalH * 0.5);
+    ctx.restore();
 
     // Direct WebGL2 Canvas2D -> Texture sub-rect upload (zero getImageData CPU readback)
     const gl = this.gl;
@@ -681,7 +710,7 @@ export class CarafeWebGLRenderer {
     if (this.activePage === 0) this.boundAtlas0 = p.tex;
     else this.boundAtlas1 = p.tex;
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, p.shelfX, p.shelfY, pxW, pxH, gl.RGBA, gl.UNSIGNED_BYTE, sc);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, p.shelfX - 1, p.shelfY - 1, padW, padH, gl.RGBA, gl.UNSIGNED_BYTE, sc);
     this.atlasRasterizations += 1;
 
     const entry = {
@@ -886,9 +915,17 @@ export class CarafeWebGLRenderer {
       ovStartFi = baseF32End;
       ovStartIi = baseI32End;
     } else {
-      const baseRes = this.packOpRange(
+      const preBaseEvictions = this.atlasEvictions;
+      let baseRes = this.packOpRange(
         ops, startOi, baseOpEnd, f32s, f32Count, startFi, i32s, i32Count, startIi, strs, strCount, dpr, false
       );
+      // If packing base glyphs evicted & cleared an existing atlas page mid-frame,
+      // re-pack once so earlier ops in this frame do not keep UVs pointing at the cleared page.
+      if (this.atlasEvictions !== preBaseEvictions) {
+        baseRes = this.packOpRange(
+          ops, startOi, baseOpEnd, f32s, f32Count, startFi, i32s, i32Count, startIi, strs, strCount, dpr, false
+        );
+      }
       this.lastHadImages = baseRes.hasAnyImage;
       this.lastCount = baseRes.len / 22;
       this.batches = baseRes.batches;
@@ -904,7 +941,8 @@ export class CarafeWebGLRenderer {
     let ovSlot = null;
     if (ovStartOi < opCount) {
       const preOvAtlasGen = this.atlasGen;
-      const ovRes = this.packOpRange(
+      const preOvEvictions = this.atlasEvictions;
+      let ovRes = this.packOpRange(
         ops, ovStartOi, opCount, f32s, f32Count, ovStartFi, i32s, i32Count, ovStartIi, strs, strCount, dpr, true
       );
       // If packing overlay glyphs triggered an atlas page rotation, refresh base layer immediately so UVs stay valid
@@ -919,6 +957,11 @@ export class CarafeWebGLRenderer {
         this.baseUploads += 1;
         this.cachedBaseGen = hasMeta ? baseGen : -1;
         this.cachedBaseAtlasGen = this.atlasGen;
+        if (this.atlasEvictions !== preOvEvictions) {
+          ovRes = this.packOpRange(
+            ops, ovStartOi, opCount, f32s, f32Count, ovStartFi, i32s, i32Count, ovStartIi, strs, strCount, dpr, true
+          );
+        }
       }
       this.ovCount = ovRes.len / 22;
       this.ovBatches = ovRes.batches;
