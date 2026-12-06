@@ -2255,8 +2255,53 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let longPressTimer = null;
   let longPressFired = false;
   let momentumRaf = 0;
+  let edgeAutoScrollRaf = 0;
+  let touchInertiaScrolling = false;
   let lastTapTs = 0, lastTapX = 0, lastTapY = 0;
   const touchSamples = []; // { x, y, t } recent 90ms samples for accurate px/ms velocity
+
+  const stopEdgeAutoScroll = () => {
+    if (edgeAutoScrollRaf) {
+      cancelAnimationFrame(edgeAutoScrollRaf);
+      edgeAutoScrollRaf = 0;
+    }
+  };
+  const isHandleDragMode = () => {
+    if (!api || typeof api.carafe_touch_mode !== "function") return false;
+    const m = api.carafe_touch_mode() | 0;
+    return m === 5 || m === 6 || m === 7;
+  };
+  const isSelectionGestureMode = () => {
+    if (!api || typeof api.carafe_touch_mode !== "function") return false;
+    const m = api.carafe_touch_mode() | 0;
+    return m === 5 || m === 6 || m === 7 || m === 8;
+  };
+  const ensureEdgeAutoScroll = () => {
+    if (edgeAutoScrollRaf || !api || typeof api.carafe_edge_auto_scroll !== "function") return;
+    let prevTs = 0;
+    const stepAuto = (ts) => {
+      if (disposed || !api || !isHandleDragMode()) {
+        edgeAutoScrollRaf = 0;
+        return;
+      }
+      const dt = prevTs === 0 ? 16.67 : Math.min(48, Math.max(4, ts - prevTs));
+      prevTs = ts;
+      if (api.carafe_edge_auto_scroll(dt)) {
+        redraw();
+      }
+      edgeAutoScrollRaf = requestAnimationFrame(stepAuto);
+    };
+    edgeAutoScrollRaf = requestAnimationFrame(stepAuto);
+  };
+  const clearTouchInertiaFlag = (doRedraw) => {
+    if (touchInertiaScrolling) {
+      touchInertiaScrolling = false;
+      if (api && typeof api.carafe_set_touch_scrolling === "function") {
+        api.carafe_set_touch_scrolling(false);
+        if (doRedraw) scheduleRedraw();
+      }
+    }
+  };
 
   const stopMomentum = (forTouchStart) => {
     stopScrollLoop();
@@ -2264,6 +2309,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       cancelAnimationFrame(momentumRaf);
       momentumRaf = 0;
     }
+    clearTouchInertiaFlag(!forTouchStart);
     if (comp) {
       // Carry VBO across consecutive swipe catches without a synchronous draw outside rAF
       flushCompScroll(!forTouchStart, !!forTouchStart);
@@ -2382,6 +2428,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(canvas, "touchstart", (ev) => {
     const wasCoasting = !!(comp && comp.phase === "inertia" && Math.abs(comp.velY) > 0.15);
     stopMomentum(true);
+    stopEdgeAutoScroll();
     cancelLongPress();
     pendingTouch = null;
     if (ev.touches.length !== 1) return;
@@ -2404,9 +2451,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     touchCaughtInertia = wasCoasting;
     longPressFired = false;
     api.carafe_touch_start(x, y);
+    const hitSelectionOverlay = isSelectionGestureMode();
 
     // Arm zero-upload GPU vertex-shader scroll fast-path when touching a vertical scroll container
-    const scrollValid = typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5;
+    const scrollValid = !hitSelectionOverlay && typeof api.carafe_scroll_info === "function" && api.carafe_scroll_info(0) > 0.5;
     const scrollInOverlay = scrollValid && api.carafe_scroll_info(12) > 0.5;
     if (scrollValid && renderer.canCompScroll(scrollInOverlay)) {
       const clipX = api.carafe_scroll_info(1);
@@ -2449,11 +2497,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         phase: "drag",
         velY: 0,
       };
-    } else if (typeof api.carafe_touch_is_scrolling === "function" && !api.carafe_touch_is_scrolling()) {
+    } else if (hitSelectionOverlay || (typeof api.carafe_touch_is_scrolling === "function" && !api.carafe_touch_is_scrolling())) {
       carriedVbo = null;
       scheduleRedraw();
     } else {
       carriedVbo = null;
+    }
+
+    if (hitSelectionOverlay) {
+      if (isHandleDragMode()) ensureEdgeAutoScroll();
+      return;
     }
 
     longPressTimer = setTimeout(() => {
@@ -2462,6 +2515,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         stopScrollLoop();
         comp = null;
         longPressFired = true;
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          try { navigator.vibrate(10); } catch (_) {}
+        }
         if (typeof api.carafe_touch_long_press === "function") {
           api.carafe_touch_long_press(touchStartX, touchStartY);
         } else {
@@ -2469,6 +2525,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           api.carafe_key_down("a", false, true);
           api.carafe_pointer_up(touchStartX, touchStartY);
         }
+        if (isHandleDragMode()) ensureEdgeAutoScroll();
         scheduleRedraw();
       }
     }, 380);
@@ -2519,6 +2576,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   addEvt(canvas, "touchend", (ev) => {
     cancelLongPress();
+    stopEdgeAutoScroll();
     const t = ev.changedTouches[0];
     if (!t) return;
     const [x, y] = localXY(t.clientX, t.clientY);
@@ -2529,6 +2587,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     } else {
       pendingTouch = null;
     }
+    const wasSelOverlay = isSelectionGestureMode();
     const wasScroll = comp !== null || (typeof api.carafe_touch_is_scrolling === "function"
       ? !!api.carafe_touch_is_scrolling()
       : !longPressFired);
@@ -2543,8 +2602,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       return;
     }
 
-    // Detect clean double-tap for word selection in selectable text & text inputs
-    if (!touchPanned && !touchCaughtInertia && now - lastTapTs < 300 && Math.hypot(x - lastTapX, y - lastTapY) < 26) {
+    // Detect clean double-tap for word selection in selectable text & text inputs (never on selection toolbar/handles)
+    if (!wasSelOverlay && !touchPanned && !touchCaughtInertia && now - lastTapTs < 300 && Math.hypot(x - lastTapX, y - lastTapY) < 26) {
       stopScrollLoop();
       comp = null;
       lastTapTs = 0;
@@ -2558,9 +2617,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (!touchPanned && !touchCaughtInertia) {
       stopScrollLoop();
       comp = null;
-      lastTapTs = now;
-      lastTapX = x;
-      lastTapY = y;
+      if (!wasSelOverlay) {
+        lastTapTs = now;
+        lastTapX = x;
+        lastTapY = y;
+      } else {
+        lastTapTs = 0;
+      }
       api.carafe_touch_end(x, y);
       redraw();
       return;
@@ -2607,6 +2670,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     } else if (wasScroll && !comp && Math.hypot(vx, vy) > 0.10) {
       const anchorX = touchStartX;
       const anchorY = touchStartY;
+      touchInertiaScrolling = true;
+      if (typeof api.carafe_set_touch_scrolling === "function") {
+        api.carafe_set_touch_scrolling(true);
+      }
       let prevTs = 0;
       const stepInertia = (ts) => {
         const dt = prevTs === 0 ? 16.67 : Math.min(32, Math.max(4, ts - prevTs));
@@ -2616,12 +2683,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         vy *= decay;
         if (Math.hypot(vx, vy) < 0.025) {
           momentumRaf = 0;
+          clearTouchInertiaFlag(true);
           return;
         }
         api.carafe_scroll_wheel(anchorX, anchorY, -vx * dt, -vy * dt);
         const moved = redraw();
         if (!moved) {
           momentumRaf = 0;
+          clearTouchInertiaFlag(true);
           return;
         }
         momentumRaf = requestAnimationFrame(stepInertia);
@@ -2637,6 +2706,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   addEvt(canvas, "touchcancel", () => {
     cancelLongPress();
+    stopEdgeAutoScroll();
     stopMomentum(false);
     pendingTouch = null;
     longPressFired = false;
