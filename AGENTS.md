@@ -17,13 +17,26 @@
 
 1. **Zero host FFI in core modules**:
    - All modules except `src/host.sdr` must stay 100% pure Sidra so `sidra test`, `sidra check`, and `sidra verify` run headlessly on every OS.
-2. **Host ABI parity**:
-   - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_macos.m` and `host/web/carafe.js`.
-3. **Sidra Taste & Flat Visual Identity**:
+2. **Thin Host Policy (Strict Anti-Bloat Rule — Do NOT Add Logic to `host/`)**:
+   - `host/web/*` and `host/apple/*` are **strictly thin platform IO + GPU execution adapters**.
+   - **Never implement any of the following in JS, Objective-C, or C host code**:
+     - Gesture recognition: long-press timers, double-tap detection, pan deadzones, horizontal/vertical axis locking, velocity sampling, or edge-swipe arbitration.
+     - Scroll physics & animation math: inertia deceleration (`0.998^dt`), rubber-band curves, spring return, consecutive-flick velocity stacking, finger prediction, scrollbar thumb geometry, or overscan refill decisions.
+     - Layout, hit-testing, state machines, or UI/business logic.
+     - Legacy dual-track compatibility shims for deprecated Wasm exports (e.g. legacy 2-space IME sentinels).
+   - **Where new logic MUST go**: Every cross-platform interaction, gesture, timing, or physics feature belongs in pure Sidra (`src/scroll.sdr`, `src/headless.sdr`, `src/app.sdr`, etc.) and must be tested deterministically in `tests/spec.sdr`. Hosts may only forward raw OS/DOM events and execute minimal render/IO primitives declared in `src/host.sdr` (such as `carafe_host_present` and `carafe_host_present_scroll`).
+   - **Hard CI Line Budgets** (`make check-host-budget`, enforced on every PR):
+     - `host/web/carafe.js` **≤ 2,300 lines** (comparable to the entire Apple host)
+     - `host/apple/*` combined **≤ 2,200 lines**
+     - `tests/web_wasm_smoke.mjs` **≤ 1,000 lines** (test UI/gesture/physics logic in `tests/spec.sdr`, not Node DOM mocks)
+   - Any PR touching `host/` must explicitly justify why the change is strictly OS/WebGL2/DOM-specific and cannot live in pure Sidra.
+3. **Host ABI parity**:
+   - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, and `host/web/carafe.js`.
+4. **Sidra Taste & Flat Visual Identity**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Rect { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Built-in theme & kit use flat solid fills and crisp 1px borders (no gradients, no drop shadows).
-4. **macOS deployment target**:
+5. **macOS deployment target**:
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` when building native macOS binaries.
 
 ## Verification Commands
@@ -32,6 +45,7 @@
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+make check-host-budget
 make showcase-web && node tests/web_wasm_smoke.mjs
 MACOSX_DEPLOYMENT_TARGET=14.0 make showcase-native && ./build/carafe-showcase --smoke
 ```

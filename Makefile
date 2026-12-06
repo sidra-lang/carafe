@@ -1,7 +1,7 @@
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: check verify test showcase-native showcase-web showcase-ios-sim shot-native serve clean
+.PHONY: check verify test check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
 
 check:
 	sidra check
@@ -11,6 +11,16 @@ verify:
 
 test:
 	sidra test
+
+check-host-budget:
+	@WEB_LINES=$$(wc -l < host/web/carafe.js | tr -d ' '); \
+	APPLE_LINES=$$(cat host/apple/carafe_apple_core.h host/apple/carafe_macos.m host/apple/carafe_ios.m | wc -l | tr -d ' '); \
+	SMOKE_LINES=$$(wc -l < tests/web_wasm_smoke.mjs | tr -d ' '); \
+	echo "Host budget: host/web/carafe.js=$${WEB_LINES}/2300, host/apple/*=$${APPLE_LINES}/2200, tests/web_wasm_smoke.mjs=$${SMOKE_LINES}/1000"; \
+	test "$$WEB_LINES" -le 2300 || { echo "ERROR: host/web/carafe.js ($$WEB_LINES lines) exceeds 2300-line Thin Host budget — move logic to pure Sidra (src/)!"; exit 1; }; \
+	test "$$APPLE_LINES" -le 2200 || { echo "ERROR: host/apple/* ($$APPLE_LINES lines) exceeds 2200-line Thin Host budget — move logic to pure Sidra (src/)!"; exit 1; }; \
+	test "$$SMOKE_LINES" -le 1000 || { echo "ERROR: tests/web_wasm_smoke.mjs ($$SMOKE_LINES lines) exceeds 1000-line budget — write unit tests in tests/spec.sdr!"; exit 1; }; \
+	! grep -qE "rubberBand|longPressTimer|ensureScrollLoop|caughtInertiaVelY|0\.998|stripSentinel" host/web/carafe.js || { echo "ERROR: forbidden scroll-physics / gesture / legacy-sentinel logic detected in host/web/carafe.js — must live in pure Sidra (src/scroll.sdr)!"; exit 1; }
 
 showcase-native:
 	cd examples/showcase && sidra build --target native --release -o ../../build/carafe-showcase

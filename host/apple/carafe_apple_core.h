@@ -212,6 +212,15 @@ void carafe_host_request_redraw(void) {
     carafe_platform_schedule_redraw();
 }
 
+int32_t carafe_host_present_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay
+) {
+    (void)clipX; (void)clipY; (void)clipW; (void)clipH;
+    (void)deltaY; (void)thumbY; (void)inOverlay;
+    return 0;
+}
+
 // ============================================================================
 // Async HTTP (`NSURLSession`), Streaming SSE & Timers (`NSTimer`)
 // ============================================================================

@@ -4,9 +4,10 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
-use std.vec.{vecLen, vecGet}
+use std.vec.{vecLen, vecGet, vecClear, vecPush}
 use std.map.{mapInsert, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
+use std.math.sqrt
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
@@ -17,12 +18,22 @@ use carafe.hmr.{
 }
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish}
-use carafe.flex.{UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY}
+use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY}
 use carafe.view.mountView
 use carafe.async.{
     AsyncHost, PickedFile, noopAsyncHost, installAsyncHost, disposeAsyncHost,
+    scheduleRuntimeTimer, clearTimer,
     dispatchHttpResponse, dispatchSseEvent, dispatchSseError, dispatchTimer, dispatchClipboard,
     dispatchFilePicked, dispatchFileDropState, dispatchFileDropped
+}
+use carafe.scroll.{
+    TouchSample, CompPhase, CompIdle, CompDrag, CompInertia, CompWheel,
+    CompSession, CarriedVbo, ScrollEngine, scrollEngineNew, scrollEngineReset,
+    scrollEngineCompInFlight, scrollEngineHasActiveLoop, scrollAdvanceFrameDt,
+    rubberBand, applyRubberBandY, stepInertiaVelocity, stepEdgeSpring,
+    computeScrollThumbY, stackFlickVelocity, isDoubleTap, matchesCarriedVbo,
+    scrollRecordTouchSample, scrollEstimateReleaseVelocity, computeDragEffectiveY,
+    edgeSwipeResetSamples, edgeSwipePushSample, edgeSwipeEstimateVx
 }
 use carafe.headless.{
     HostEffect, EffNone, EffSetCursor, EffFocusIme, EffBlurIme, imeEffectForFocus,
@@ -38,6 +49,7 @@ use carafe.theme.{themeSignal, theme, setDarkTheme}
 pub data HostBridge {
     measureText: MeasureFn,
     present: FrameBuffers -> Void,
+    presentScroll: (Float, Float, Float, Float, Float, Float, Bool) -> Bool,
     setCursor: String -> Void,
     focusIme: (Int, String, Float, Float, Float, Float, String) -> Void,
     blurIme: () -> Void,
@@ -51,6 +63,7 @@ pub data Runtime {
     tree: UiTree,
     painter: Painter,
     host: HostBridge,
+    scroll: ScrollEngine,
     dirty: Cell Bool,
     lastFrame: Cell (Option FrameBuffers),
     baseRepaintCount: Cell Int,
@@ -61,6 +74,7 @@ pub data Runtime {
 pub def headlessHost(): HostBridge = HostBridge {
     measureText: fallbackMeasure,
     present: _ -> (),
+    presentScroll: (_, _, _, _, _, _, _) -> false,
     setCursor: _ -> (),
     focusIme: (_, _, _, _, _, _, _) -> (),
     blurIme: () -> (),
@@ -228,6 +242,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         tree: tree,
         painter: painterNew(w, h, initBg),
         host: host,
+        scroll: scrollEngineNew(),
         dirty: dirty,
         lastFrame: cell None,
         baseRepaintCount: cell 0,
@@ -291,6 +306,9 @@ pub def runtimeRestoreHmr(snapshot: String): Bool = {
 /// Cleanly tear down a live `Runtime` (disposing all effects, timers, SSE streams, and dirty hooks)
 /// prior to swapping in a new hot-reloaded module instance.
 pub def runtimeDispose(rt: Runtime): Void = {
+    cancelLongPressTimer(rt.scroll);
+    cancelWheelSettleTimer(rt.scroll);
+    scrollEngineReset(rt.scroll);
     cachedPrimaryScrollId <- -1;
     cachedWheelScrollId <- -1;
     cachedFilePickerGen <- -1;
@@ -305,6 +323,163 @@ pub def runtimeDispose(rt: Runtime): Void = {
         None -> (),
     };
     hmrClearEntries()
+}
+
+def cancelLongPressTimer(se: ScrollEngine): Void = {
+    let tid = @se.longPressTimerId;
+    if (tid >= 0) {
+        se.longPressTimerId <- -1;
+        clearTimer(tid)
+    }
+}
+
+def cancelWheelSettleTimer(se: ScrollEngine): Void = {
+    let tid = @se.wheelSettleTimerId;
+    if (tid >= 0) {
+        se.wheelSettleTimerId <- -1;
+        clearTimer(tid)
+    }
+}
+
+def hasActiveOverlaySelection(t: UiTree): Bool = match treeGet(t, @t.focusedId) {
+    Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
+        editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.caretToolbarVisible),
+    _ -> false,
+}
+
+def syncCompToTree(rt: Runtime, c: CompSession, clampedY: Float): Void = {
+    let delta = clampedY - @c.wasmScrollY;
+    if (absFloat(delta) > 0.01) {
+        runtimeScrollSetY(rt, c.nodeId, clampedY);
+        c.wasmScrollY <- clampedY
+    }
+}
+
+def emitCompScroll(rt: Runtime, c: CompSession, visualY: Float): Bool = {
+    let clampedY = clampFloat(0.0, c.maxScrollY, visualY);
+    let deltaFromVbo = 0.0 - (visualY - @c.vboScrollY);
+    let thumbY = computeScrollThumbY(clampedY, c.maxScrollY, c.innerY, c.innerH, c.contentH);
+    (rt.host.presentScroll)(c.clipX, c.clipY, c.clipW, c.clipH, deltaFromVbo, thumbY, c.inOverlay)
+}
+
+def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
+    let se = rt.scroll;
+    cancelWheelSettleTimer(se);
+    se.prevStepTs <- 0.0;
+    match @se.comp {
+        Some(c) -> {
+            se.comp <- None;
+            let clamped = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+            syncCompToTree(rt, c, clamped);
+            if (preserveVbo) {
+                se.carriedVbo <- Some(CarriedVbo {
+                    nodeId: c.nodeId,
+                    nodeGen: c.nodeGen,
+                    inOverlay: c.inOverlay,
+                    vboScrollY: @c.vboScrollY,
+                    curScrollY: @c.curScrollY,
+                    clipX: c.clipX,
+                    clipY: c.clipY,
+                    clipW: c.clipW,
+                    clipH: c.clipH,
+                })
+            } else {
+                se.carriedVbo <- None;
+                let hadDeferred = @se.deferredRedraw;
+                se.deferredRedraw <- false;
+                if (doRepaint) {
+                    if (@rt.tree.paintDirty || @rt.tree.layoutDirty || @rt.dirty) {
+                        rt.dirty <- true;
+                        (rt.host.asyncHost.requestRedraw)()
+                    } else if (absFloat(clamped - @c.renderedY) > 0.01) {
+                        if (!emitCompScroll(rt, c, clamped)) {
+                            rt.dirty <- true;
+                            (rt.host.asyncHost.requestRedraw)()
+                        }
+                    };
+                    if (hadDeferred) {
+                        (rt.host.asyncHost.requestRedraw)()
+                    }
+                } else if (hadDeferred) {
+                    (rt.host.asyncHost.requestRedraw)()
+                }
+            }
+        },
+        None -> (),
+    }
+}
+
+def stopScrollMomentum(rt: Runtime, forTouchStart: Bool): Void = {
+    let se = rt.scroll;
+    cancelWheelSettleTimer(se);
+    if (@se.fallback.active) {
+        se.fallback.active <- false;
+        se.fallback.prevTs <- 0.0;
+        handleSetTouchScrolling(rt.tree, false);
+        if (!forTouchStart) {
+            (rt.host.asyncHost.requestRedraw)()
+        }
+    };
+    flushCompScroll(rt, !forTouchStart, forTouchStart)
+}
+
+def armCompForNode(
+    rt: Runtime,
+    n: Node,
+    x: Float,
+    y: Float,
+    phase: CompPhase,
+    moved: Bool,
+    initDeltaY: Float
+): Bool = {
+    let t = rt.tree;
+    let se = rt.scroll;
+    let r = @n.layoutRect;
+    let inner = @n.innerRect;
+    let maxY = maxFloat(0.0, @n.contentH - inner.h);
+    if (maxY <= 0.0 || !(@n.alive) || !(@n.visible) || !(@n.scrollable) || @n.scrollXEnabled || @n.isVirtualScroll || hasAncestorTransformOrFade(t, n.id)) {
+        se.carriedVbo <- None;
+        false
+    } else {
+        let sy = @n.scrollY;
+        let matched = matchesCarriedVbo(@se.carriedVbo, n.id, @n.gen, @n.inOverlay, r.x, r.y, r.w, r.h);
+        let vboSy = match matched { Some(cv) -> cv.vboScrollY, None -> sy };
+        let curSy = match matched { Some(cv) -> cv.curScrollY, None -> sy };
+        let targetSy = clampFloat(0.0, maxY, curSy + initDeltaY);
+        if (phase == CompWheel && absFloat(targetSy - curSy) < 0.01) {
+            false
+        } else {
+            se.carriedVbo <- None;
+            se.prevStepTs <- 0.0;
+            se.comp <- Some(CompSession {
+                nodeId: n.id,
+                nodeGen: @n.gen,
+                inOverlay: @n.inOverlay,
+                clipX: r.x,
+                clipY: r.y,
+                clipW: r.w,
+                clipH: r.h,
+                innerY: inner.y,
+                innerH: inner.h,
+                contentH: @n.contentH,
+                maxScrollY: maxY,
+                overscanY: minFloat(2400.0, r.h * 3.0),
+                startScrollY: cell curSy,
+                wasmScrollY: cell sy,
+                vboScrollY: cell vboSy,
+                curScrollY: cell curSy,
+                renderedY: cell curSy,
+                targetScrollY: cell targetSy,
+                anchorX: cell x,
+                anchorY: cell y,
+                startY: cell y,
+                moved: cell moved,
+                phase: cell phase,
+                velY: cell 0.0,
+            });
+            true
+        }
+    }
 }
 
 /// Update system/app reduced-motion preference dynamically on a running `Runtime`.
@@ -324,44 +499,277 @@ pub def runtimeIsAnimating(_rt: Runtime): Bool = animHasActive()
 pub def runtimeAnimStepMs(_rt: Runtime): Float = animMinStepMs()
 
 /// Reset animation clock timestamp after background/hidden tab resume so elapsed dt does not jump.
-pub def runtimeResetAnimClock(_rt: Runtime): Void = animResetClock()
+pub def runtimeResetAnimClock(rt: Runtime): Void = {
+    animResetClock();
+    rt.scroll.prevStepTs <- 0.0;
+    rt.scroll.fallback.prevTs <- 0.0;
+    rt.scroll.edgeAutoScrollPrevTs <- 0.0
+}
 
-/// Advance one frame: ticks active animations via `host.nowMs`, then performs layout + GPU
-/// command emission ONLY when dirty or resized. Requests the next vsync frame ONLY while
-/// animations remain active (`0%` idle work once settled).
+data CompStepOutcome {
+    CompStepNone,
+    CompStepPresented(Bool),
+    CompStepNeedRepaint { keepActive: Bool, postVisualY: Float, postClampedY: Float },
+}
+
+def applyCompScrollY(rt: Runtime, c: CompSession, visualY: Float, keepActive: Bool): CompStepOutcome = {
+    let se = rt.scroll;
+    c.curScrollY <- visualY;
+    if (absFloat(visualY - @c.renderedY) < 0.04) {
+        CompStepPresented(false)
+    } else {
+        let clampedY = clampFloat(0.0, c.maxScrollY, visualY);
+        let refillAt = maxFloat(160.0, c.overscanY * 0.80);
+        if (absFloat(clampedY - @c.vboScrollY) < refillAt) {
+            if (emitCompScroll(rt, c, visualY)) {
+                c.renderedY <- visualY;
+                CompStepPresented(true)
+            } else {
+                // Non-uniform host (Apple Metal / headless Tester / empty VBO): sync into tree & repaint
+                syncCompToTree(rt, c, clampedY);
+                c.vboScrollY <- clampedY;
+                c.renderedY <- clampedY;
+                if (@c.phase == CompWheel) {
+                    se.comp <- None;
+                    cancelWheelSettleTimer(se)
+                };
+                CompStepNeedRepaint { keepActive: keepActive && @c.phase != CompWheel, postVisualY: clampedY, postClampedY: clampedY }
+            }
+        } else {
+            // Crossed overscan window: single tree sync to refill fresh GPU VBO, then apply rubber-band if any
+            syncCompToTree(rt, c, clampedY);
+            CompStepNeedRepaint { keepActive: keepActive, postVisualY: visualY, postClampedY: clampedY }
+        }
+    }
+}
+
+/// Advance one frame: steps pure-Sidra scroll physics (using zero-upload `host.presentScroll` when
+/// inside overscan), edge auto-scroll, and active animations via `host.nowMs`, then performs layout + GPU
+/// command emission ONLY when dirty or resized (`0%` idle work once settled).
 pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
-    let stillAnimating = if (animHasActive()) animTick((rt.host.nowMs)()) else false;
+    let now = (rt.host.nowMs)();
     let t = rt.tree;
+    let se = rt.scroll;
     let resized = @t.viewportW != w || @t.viewportH != h;
-    if (!(@rt.dirty) && !(@t.layoutDirty) && !(@t.paintDirty) && !resized) {
-        if (stillAnimating || animHasActive()) {
-            (rt.host.asyncHost.requestRedraw)()
-        };
+    if (resized) {
+        flushCompScroll(rt, false, false)
+    };
+
+    // 1. Edge auto-scroll during active touch selection / caret handle drag (modes 5/6/7)
+    let dm = @t.dragMode;
+    let handleAutoActive = (dm == 5 || dm == 6 || dm == 7) && !(@t.longPressPendingMove);
+    if (handleAutoActive) {
+        let prevTs = @se.edgeAutoScrollPrevTs;
+        let dtAuto = if (prevTs <= 0.0 || now <= prevTs) 16.67 else clampFloat(4.0, 48.0, now - prevTs);
+        se.edgeAutoScrollPrevTs <- now;
+        let _ = handleEdgeAutoScroll(t, dtAuto);
+        ()
+    } else {
+        se.edgeAutoScrollPrevTs <- 0.0
+    };
+
+    // 2. Active GPU compositor scroll fast-path (0 layout, 0 paint, 0 VBO upload within overscan!)
+    let compRefillActive = cell false;
+    let compKeepLoop = cell false;
+    let compPostVisualY = cell 0.0;
+    let compPostClampedY = cell 0.0;
+    let compShortCircuit = cell 0; // 0=continue to paint, 1=return true (presented), 2=return false (still)
+
+    match @se.comp {
+        Some(c) if (!resized && !(@t.layoutDirty) && !(@t.paintDirty) && !(@rt.dirty) && !(@se.longPressFired)) -> {
+            let dt = scrollAdvanceFrameDt(se, now);
+            let outcome = match @c.phase {
+                CompWheel -> {
+                    let targetY = @c.targetScrollY;
+                    let out = applyCompScrollY(rt, c, targetY, false);
+                    let more = absFloat(@c.targetScrollY - @c.curScrollY) > 0.05;
+                    if (more) { compKeepLoop <- true };
+                    out
+                },
+                CompDrag -> {
+                    if (!(@se.touchPanned)) {
+                        CompStepNone
+                    } else {
+                        let (effY, moving) = computeDragEffectiveY(se, now, dt);
+                        let rawScrollY = @c.startScrollY - (effY - @c.startY);
+                        let visualY = applyRubberBandY(rawScrollY, c.maxScrollY, c.clipH);
+                        let out = applyCompScrollY(rt, c, visualY, true);
+                        match out {
+                            CompStepPresented(drew) -> {
+                                if (drew || moving) { compKeepLoop <- true }
+                            },
+                            CompStepNeedRepaint { keepActive, postVisualY: _, postClampedY: _ } -> {
+                                if (keepActive) { compKeepLoop <- true }
+                            },
+                            CompStepNone -> (),
+                        };
+                        out
+                    }
+                },
+                CompInertia -> {
+                    let yCur = @c.curScrollY;
+                    if (yCur < 0.0 || yCur > c.maxScrollY) {
+                        let target = if (yCur < 0.0) 0.0 else c.maxScrollY;
+                        let (nextY, nextVel, settled) = stepEdgeSpring(yCur, target, @c.velY, dt);
+                        c.velY <- nextVel;
+                        if (settled) {
+                            c.curScrollY <- target;
+                            flushCompScroll(rt, true, false);
+                            CompStepNone
+                        } else {
+                            compKeepLoop <- true;
+                            applyCompScrollY(rt, c, nextY, true)
+                        }
+                    } else {
+                        let nextVel = stepInertiaVelocity(@c.velY, dt);
+                        c.velY <- nextVel;
+                        if (absFloat(nextVel) < 0.018) {
+                            flushCompScroll(rt, true, false);
+                            CompStepNone
+                        } else {
+                            let rawNext = yCur + nextVel * dt;
+                            let nextY = if (rawNext < 0.0) {
+                                c.velY <- nextVel * 0.55;
+                                rubberBand(rawNext, c.clipH)
+                            } else if (rawNext > c.maxScrollY) {
+                                c.velY <- nextVel * 0.55;
+                                c.maxScrollY + rubberBand(rawNext - c.maxScrollY, c.clipH)
+                            } else {
+                                rawNext
+                            };
+                            compKeepLoop <- true;
+                            applyCompScrollY(rt, c, nextY, true)
+                        }
+                    }
+                },
+                CompIdle -> CompStepNone,
+            };
+            match outcome {
+                CompStepPresented(drew) -> {
+                    // VBO Shield: defer decorative animations while GPU uniform scroll is in flight
+                    if (scrollEngineCompInFlight(se) && animHasActive()) {
+                        se.deferredRedraw <- true
+                    };
+                    if (@compKeepLoop || handleAutoActive) {
+                        (rt.host.asyncHost.requestRedraw)()
+                    };
+                    compShortCircuit <- if (drew) 1 else 2
+                },
+                CompStepNeedRepaint { keepActive, postVisualY, postClampedY } -> {
+                    compRefillActive <- true;
+                    compKeepLoop <- keepActive;
+                    compPostVisualY <- postVisualY;
+                    compPostClampedY <- postClampedY
+                },
+                CompStepNone -> (),
+            }
+        },
+        Some(c) -> {
+            // External async update (SSE/timer/resize/layout) arrived during compositor scroll:
+            // sync clamped scroll offset before repaint so GPU VBO stays coherent.
+            let clampedY = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+            syncCompToTree(rt, c, clampedY);
+            compRefillActive <- true;
+            compPostVisualY <- @c.curScrollY;
+            compPostClampedY <- clampedY;
+            if (scrollEngineHasActiveLoop(se)) { compKeepLoop <- true }
+        },
+        None -> (),
+    };
+
+    if (@compShortCircuit == 1) {
+        true
+    } else if (@compShortCircuit == 2) {
         false
     } else {
-        cachedPrimaryScrollId <- -1;
-        cachedWheelScrollId <- -1;
-        layoutTree(t, w, h);
-        if (@t.pendingFocusIme) {
-            t.pendingFocusIme <- false;
-            applyHostEffect(rt, imeEffectForFocus(t))
+        // 3. Non-compositor fallback inertia (scrollBoxX / virtualList / non-uniform hosts)
+        if (@se.fallback.active) {
+            let prevTs = @se.fallback.prevTs;
+            let dtFb = if (prevTs <= 0.0 || now <= prevTs) 16.67 else clampFloat(4.0, 32.0, now - prevTs);
+            se.fallback.prevTs <- now;
+            let vx = stepInertiaVelocity(@se.fallback.vx, dtFb);
+            let vy = stepInertiaVelocity(@se.fallback.vy, dtFb);
+            se.fallback.vx <- vx;
+            se.fallback.vy <- vy;
+            if (sqrt(vx * vx + vy * vy) < 0.025) {
+                se.fallback.active <- false;
+                se.fallback.prevTs <- 0.0;
+                handleSetTouchScrolling(t, false)
+            } else {
+                let moved = handleScrollWheel(t, @se.fallback.anchorX, @se.fallback.anchorY, 0.0 - vx * dtFb, 0.0 - vy * dtFb);
+                if (!moved) {
+                    se.fallback.active <- false;
+                    se.fallback.prevTs <- 0.0;
+                    handleSetTouchScrolling(t, false)
+                }
+            }
         };
-        let didBase = paintTreeLayered(t, rt.painter, w, h, resized);
-        if (didBase) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 }
-        else { rt.overlaySkipCount <- @rt.overlaySkipCount + 1 };
-        let fb = painterFinish(rt.painter);
-        rt.lastFrame <- Some(fb);
-        rt.dirty <- false;
-        (rt.host.present)(fb);
-        if (stillAnimating || animHasActive()) {
-            (rt.host.asyncHost.requestRedraw)()
+
+        // 4. Tick active animations (respecting VBO shield while compositor scroll is in flight)
+        let inCompFlight = scrollEngineCompInFlight(se) && !(@compRefillActive);
+        let stillAnimating = if (inCompFlight) {
+            if (animHasActive()) { se.deferredRedraw <- true };
+            false
+        } else if (animHasActive()) {
+            animTick(now)
+        } else {
+            false
         };
-        true
+
+        if (!(@rt.dirty) && !(@t.layoutDirty) && !(@t.paintDirty) && !resized) {
+            if (stillAnimating || (!inCompFlight && animHasActive()) || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+                (rt.host.asyncHost.requestRedraw)()
+            };
+            false
+        } else {
+            cachedPrimaryScrollId <- -1;
+            cachedWheelScrollId <- -1;
+            if (!(@compRefillActive)) {
+                se.carriedVbo <- None
+            };
+            layoutTree(t, w, h);
+            if (@t.pendingFocusIme) {
+                t.pendingFocusIme <- false;
+                applyHostEffect(rt, imeEffectForFocus(t))
+            };
+            let didBase = paintTreeLayered(t, rt.painter, w, h, resized);
+            if (didBase) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 }
+            else { rt.overlaySkipCount <- @rt.overlaySkipCount + 1 };
+            let fb = painterFinish(rt.painter);
+            rt.lastFrame <- Some(fb);
+            rt.dirty <- false;
+            (rt.host.present)(fb);
+
+            // If we just refilled VBO mid-scroll, update anchor and re-apply rubber-band offset in same frame
+            if (@compRefillActive) {
+                match @se.comp {
+                    Some(c) -> {
+                        let clampedY = @compPostClampedY;
+                        let visualY = @compPostVisualY;
+                        c.vboScrollY <- clampedY;
+                        c.renderedY <- clampedY;
+                        se.carriedVbo <- None;
+                        if (absFloat(visualY - clampedY) > 0.05) {
+                            if (emitCompScroll(rt, c, visualY)) {
+                                c.renderedY <- visualY
+                            }
+                        }
+                    },
+                    None -> (),
+                }
+            };
+
+            if (stillAnimating || (!inCompFlight && animHasActive()) || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+                (rt.host.asyncHost.requestRedraw)()
+            };
+            true
+        }
     }
 }
 
 /// Force a frame render even if clean.
 pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
+    flushCompScroll(rt, false, false);
     rt.dirty <- true;
     rt.tree.layoutDirty <- true;
     rt.tree.layoutFullDirty <- true;
@@ -384,6 +792,7 @@ pub def runtimePointerDrag(rt: Runtime, x: Float, y: Float): Void =
     handlePointerDrag(rt.tree, x, y)
 
 pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
+    stopScrollMomentum(rt, false);
     let eff = handlePointerDown(rt.tree, x, y);
     applyHostEffect(rt, eff)
 }
@@ -394,30 +803,247 @@ pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = {
 }
 
 pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
+    let se = rt.scroll;
+    let now = (rt.host.nowMs)();
+    let wasCoasting = match @se.comp {
+        Some(c) if (@c.phase == CompInertia && absFloat(@c.velY) > 0.15) -> {
+            se.caughtInertiaVelY <- @c.velY;
+            se.caughtInertiaTs <- now;
+            true
+        },
+        _ -> {
+            se.caughtInertiaVelY <- 0.0;
+            se.caughtInertiaTs <- -10000.0;
+            false
+        },
+    };
+    stopScrollMomentum(rt, true);
+    cancelLongPressTimer(se);
+    se.pendingTouchValid <- false;
+    se.touchActive <- true;
+    se.touchStartX <- x;
+    se.touchStartY <- y;
+    se.lastTouchX <- x;
+    se.lastTouchY <- y;
+    se.lastTouchTs <- now;
+    se.lastUsedTouchTs <- 0.0;
+    se.dragVy <- 0.0;
+    se.predOffset <- 0.0;
+    se.predMisses <- 0;
+    vecClear(se.samples);
+    vecPush(se.samples, TouchSample { x: x, y: y, ts: now });
+    se.touchPanned <- false;
+    se.touchCaughtInertia <- wasCoasting;
+    se.longPressFired <- false;
+    se.edgeAutoScrollPrevTs <- 0.0;
+
     let eff = handleTouchStart(rt.tree, x, y);
-    applyHostEffect(rt, eff)
+    applyHostEffect(rt, eff);
+
+    let dm = @rt.tree.dragMode;
+    let hitSelOverlay = dm == 5 || dm == 6 || dm == 7 || dm == 8;
+    let armedComp = if (!hitSelOverlay && dm == 4 && !hasActiveOverlaySelection(rt.tree)) {
+        match treeGet(rt.tree, @rt.tree.dragNodeId) {
+            Some(n) -> armCompForNode(rt, n, x, y, CompDrag, false, 0.0),
+            None -> {
+                se.carriedVbo <- None;
+                false
+            },
+        }
+    } else {
+        se.carriedVbo <- None;
+        false
+    };
+    if (!armedComp && (hitSelOverlay || dm != 4)) {
+        (rt.host.asyncHost.requestRedraw)()
+    };
+    if (!hitSelOverlay) {
+        let lpTid = scheduleRuntimeTimer(380, () -> {
+            se.longPressTimerId <- -1;
+            if (@se.touchActive && !(@se.touchPanned) && !(@se.touchCaughtInertia)) {
+                se.comp <- None;
+                se.prevStepTs <- 0.0;
+                se.longPressFired <- true;
+                let lpEff = handleTouchLongPress(rt.tree, @se.touchStartX, @se.touchStartY);
+                applyHostEffect(rt, lpEff);
+                (rt.host.asyncHost.requestRedraw)()
+            }
+        });
+        se.longPressTimerId <- lpTid
+    }
 }
 
-pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void =
-    handleTouchMove(rt.tree, x, y)
+pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
+    let se = rt.scroll;
+    let now = (rt.host.nowMs)();
+    if (!(@se.touchPanned) && (absFloat(x - @se.touchStartX) > 4.0 || absFloat(y - @se.touchStartY) > 4.0)) {
+        se.touchPanned <- true;
+        cancelLongPressTimer(se);
+        let dx0 = x - @se.touchStartX;
+        let dy0 = y - @se.touchStartY;
+        match @se.comp {
+            Some(c) -> {
+                if (absFloat(dx0) > absFloat(dy0) * 1.15) {
+                    // Horizontal swipe intent: release vertical GPU fast-path so nested scrollBoxX pans
+                    se.comp <- None;
+                    se.prevStepTs <- 0.0
+                } else if (!(@c.moved)) {
+                    c.moved <- true;
+                    c.startY <- @se.touchStartY + clampFloat(-4.0, 4.0, dy0)
+                }
+            },
+            None -> (),
+        }
+    };
+    if (!(@se.longPressFired)) {
+        scrollRecordTouchSample(se, x, y, now)
+    };
+    match @se.comp {
+        Some(c) if (!(@se.longPressFired)) -> {
+            if (@se.touchPanned) {
+                c.phase <- CompDrag;
+                let rawScrollY = @c.startScrollY - (y - @c.startY);
+                c.curScrollY <- applyRubberBandY(rawScrollY, c.maxScrollY, c.clipH);
+                (rt.host.asyncHost.requestRedraw)()
+            }
+        },
+        _ -> {
+            handleTouchMove(rt.tree, x, y);
+            (rt.host.asyncHost.requestRedraw)()
+        },
+    }
+}
 
 pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
-    let eff = handleTouchEnd(rt.tree, x, y);
-    applyHostEffect(rt, eff)
+    let se = rt.scroll;
+    let now = (rt.host.nowMs)();
+    cancelLongPressTimer(se);
+    se.touchActive <- false;
+    se.edgeAutoScrollPrevTs <- 0.0;
+    let dm = @rt.tree.dragMode;
+    let wasSelOverlay = dm == 5 || dm == 6 || dm == 7 || dm == 8;
+    let hasComp = match @se.comp { Some(_) -> true, None -> false };
+    let wasScroll = hasComp || dm == 4;
+
+    if (@se.longPressFired) {
+        se.comp <- None;
+        se.prevStepTs <- 0.0;
+        se.longPressFired <- false;
+        let eff = handleTouchEnd(rt.tree, x, y);
+        applyHostEffect(rt, eff);
+        (rt.host.asyncHost.requestRedraw)()
+    } else if (!wasSelOverlay && !(@se.touchPanned) && !(@se.touchCaughtInertia)
+        && isDoubleTap(x, y, now, @se.lastTapX, @se.lastTapY, @se.lastTapTs)) {
+        se.comp <- None;
+        se.prevStepTs <- 0.0;
+        se.lastTapTs <- -10000.0;
+        let _ = handleTouchEnd(rt.tree, x, y);
+        let dtEff = handleTouchDoubleTap(rt.tree, x, y);
+        applyHostEffect(rt, dtEff);
+        (rt.host.asyncHost.requestRedraw)()
+    } else if (!(@se.touchPanned) && !(@se.touchCaughtInertia)) {
+        se.comp <- None;
+        se.prevStepTs <- 0.0;
+        if (!wasSelOverlay) {
+            se.lastTapTs <- now;
+            se.lastTapX <- x;
+            se.lastTapY <- y
+        } else {
+            se.lastTapTs <- -10000.0
+        };
+        let eff = handleTouchEnd(rt.tree, x, y);
+        applyHostEffect(rt, eff);
+        (rt.host.asyncHost.requestRedraw)()
+    } else {
+        se.touchCaughtInertia <- false;
+        if (hasComp) {
+            // Pan gesture ended on GPU compositor: clear dragMode without firing tap click
+            rt.tree.dragMode <- 0;
+            rt.tree.dragNodeId <- -1;
+            rt.tree.dragScrollXNodeId <- -1;
+            rt.tree.dragScrollYNodeId <- -1;
+            rt.tree.dragAxisLock <- 0;
+            rt.tree.touchMoved <- false;
+            let eff = handlePointerUp(rt.tree, x, y);
+            applyHostEffect(rt, eff)
+        } else {
+            let eff = handleTouchEnd(rt.tree, x, y);
+            applyHostEffect(rt, eff)
+        };
+        let (vx, vy) = if (wasScroll && @se.touchPanned) {
+            scrollEstimateReleaseVelocity(se, now)
+        } else {
+            (0.0, 0.0)
+        };
+        match @se.comp {
+            Some(c) -> {
+                let isOverscrolled = @c.curScrollY < -0.2 || @c.curScrollY > c.maxScrollY + 0.2;
+                if (wasScroll && (isOverscrolled || absFloat(vy) > 0.08)) {
+                    let launchVelY = stackFlickVelocity(0.0 - vy, @se.caughtInertiaVelY, now - @se.caughtInertiaTs);
+                    se.caughtInertiaVelY <- 0.0;
+                    se.caughtInertiaTs <- -10000.0;
+                    c.phase <- CompInertia;
+                    c.velY <- launchVelY;
+                    (rt.host.asyncHost.requestRedraw)()
+                } else {
+                    flushCompScroll(rt, true, false)
+                }
+            },
+            None -> {
+                if (wasScroll && sqrt(vx * vx + vy * vy) > 0.10) {
+                    se.fallback.active <- true;
+                    se.fallback.anchorX <- @se.touchStartX;
+                    se.fallback.anchorY <- @se.touchStartY;
+                    se.fallback.vx <- vx;
+                    se.fallback.vy <- vy;
+                    se.fallback.prevTs <- 0.0;
+                    handleSetTouchScrolling(rt.tree, true);
+                    (rt.host.asyncHost.requestRedraw)()
+                } else {
+                    (rt.host.asyncHost.requestRedraw)()
+                }
+            },
+        }
+    }
+}
+
+/// Cancel an in-progress touch gesture (e.g. OS interruption / system gesture).
+pub def runtimeTouchCancel(rt: Runtime): Void = {
+    let se = rt.scroll;
+    cancelLongPressTimer(se);
+    se.touchActive <- false;
+    se.longPressFired <- false;
+    se.touchPanned <- false;
+    se.touchCaughtInertia <- false;
+    se.edgeAutoScrollPrevTs <- 0.0;
+    stopScrollMomentum(rt, false);
+    rt.tree.dragMode <- 0;
+    rt.tree.dragNodeId <- -1;
+    rt.tree.dragScrollXNodeId <- -1;
+    rt.tree.dragScrollYNodeId <- -1;
+    rt.tree.dragAxisLock <- 0;
+    rt.tree.touchScrolling <- false;
+    rt.tree.touchMoved <- false
 }
 
 pub def runtimeTouchLongPress(rt: Runtime, x: Float, y: Float): Void = {
+    cancelLongPressTimer(rt.scroll);
+    rt.scroll.comp <- None;
+    rt.scroll.prevStepTs <- 0.0;
+    rt.scroll.longPressFired <- true;
     let eff = handleTouchLongPress(rt.tree, x, y);
     applyHostEffect(rt, eff)
 }
 
 pub def runtimeTouchDoubleTap(rt: Runtime, x: Float, y: Float): Void = {
+    stopScrollMomentum(rt, false);
     let eff = handleTouchDoubleTap(rt.tree, x, y);
     applyHostEffect(rt, eff)
 }
 
-/// Whether the active touch gesture is panning a scroll container (rather than dragging a handle/toolbar).
-pub def runtimeTouchIsScroll(rt: Runtime): Bool = @rt.tree.dragMode == 4
+/// Whether touch scroll or inertia is actively in flight (rather than a tap or handle drag).
+pub def runtimeTouchIsScroll(rt: Runtime): Bool =
+    @rt.tree.dragMode == 4 || scrollEngineHasActiveLoop(rt.scroll)
 
 /// Active touch/pointer drag mode (`0=none, 4=touchScroll, 5=selStartHandle, 6=selEndHandle, 7=caretHandle, 8=selToolbarPress`).
 pub def runtimeTouchMode(rt: Runtime): Int = @rt.tree.dragMode
@@ -652,8 +1278,68 @@ pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = {
 }
 
 pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = {
-    let _ = handleScrollWheel(rt.tree, x, y, dx, dy);
-    ()
+    let se = rt.scroll;
+    let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
+    let handledByComp = if (verticalDominant) {
+        let reused = match @se.comp {
+            Some(c) if (@c.phase == CompWheel
+                && x >= c.clipX && x <= c.clipX + c.clipW
+                && y >= c.clipY && y <= c.clipY + c.clipH) -> {
+                let nextTarget = clampFloat(0.0, c.maxScrollY, @c.targetScrollY + dy);
+                if (absFloat(nextTarget - @c.targetScrollY) >= 0.01 || absFloat(nextTarget - @c.curScrollY) >= 0.05) {
+                    c.anchorX <- x;
+                    c.anchorY <- y;
+                    c.targetScrollY <- nextTarget;
+                    cancelWheelSettleTimer(se);
+                    se.wheelSettleTimerId <- scheduleRuntimeTimer(110, () -> {
+                        se.wheelSettleTimerId <- -1;
+                        match @se.comp {
+                            Some(cur) if (@cur.phase == CompWheel) -> flushCompScroll(rt, true, false),
+                            _ -> (),
+                        }
+                    });
+                    (rt.host.asyncHost.requestRedraw)()
+                };
+                true
+            },
+            _ -> false,
+        };
+        if (reused) {
+            true
+        } else {
+            flushCompScroll(rt, false, true);
+            if (runtimeWheelTarget(rt, x, y)) {
+                match treeGetGen(rt.tree, @cachedWheelScrollId, @cachedWheelScrollGen) {
+                    Some(n) -> {
+                        if (armCompForNode(rt, n, x, y, CompWheel, true, dy)) {
+                            cancelWheelSettleTimer(se);
+                            se.wheelSettleTimerId <- scheduleRuntimeTimer(110, () -> {
+                                se.wheelSettleTimerId <- -1;
+                                match @se.comp {
+                                    Some(cur) if (@cur.phase == CompWheel) -> flushCompScroll(rt, true, false),
+                                    _ -> (),
+                                }
+                            });
+                            (rt.host.asyncHost.requestRedraw)();
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    None -> false,
+                }
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if (!handledByComp) {
+        stopScrollMomentum(rt, false);
+        let _ = handleScrollWheel(rt.tree, x, y, dx, dy);
+        (rt.host.asyncHost.requestRedraw)()
+    }
 }
 
 pub def runtimeKeyDown(rt: Runtime, key: String, shift: Bool, cmd: Bool): Void = {
@@ -714,8 +1400,13 @@ pub def runtimeImeText(rt: Runtime): String =
 pub def runtimeImeSetSelection(rt: Runtime, anchorU16: Int, cursorU16: Int): Void =
     handleImeSetSelection(rt.tree, anchorU16, cursorU16)
 
-pub def runtimeBlur(rt: Runtime): Void =
+pub def runtimeBlur(rt: Runtime): Void = {
+    cancelLongPressTimer(rt.scroll);
+    cancelWheelSettleTimer(rt.scroll);
+    stopScrollMomentum(rt, false);
+    scrollEngineReset(rt.scroll);
     handleBlur(rt.tree)
+}
 
 // Async & resource completion entry points (signal mutations automatically mark dirty via setDirtyHook)
 pub def runtimeOnHttpResponse(rt: Runtime, reqId: Int, status: Int, body: String): Void = {
@@ -745,14 +1436,39 @@ pub def runtimeOnImageLoaded(rt: Runtime, _url: String, _w: Float, _h: Float): V
 }
 
 // Edge-swipe arbitration entry points (0=yielded/none, 1=armed/undecided, 2=locked/close)
-pub def runtimeEdgeSwipeStart(rt: Runtime, x: Float, y: Float): Int =
-    handleEdgeSwipeBegin(rt.tree, x, y)
+pub def runtimeEdgeSwipeStart(rt: Runtime, x: Float, y: Float): Int = {
+    let mode = handleEdgeSwipeBegin(rt.tree, x, y);
+    if (mode == 1 || mode == 2) {
+        edgeSwipeResetSamples(rt.scroll, x, y, (rt.host.nowMs)())
+    };
+    mode
+}
 
-pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int =
-    handleEdgeSwipeMove(rt.tree, x, y)
+pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int = {
+    let se = rt.scroll;
+    let now = (rt.host.nowMs)();
+    edgeSwipePushSample(se, x, y, now);
+    let state = handleEdgeSwipeMove(rt.tree, x, y);
+    if (state == 2) {
+        cancelLongPressTimer(se);
+        stopScrollMomentum(rt, false);
+        se.touchPanned <- false;
+        se.longPressFired <- false;
+        (rt.host.asyncHost.requestRedraw)()
+    };
+    state
+}
 
-pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool =
-    handleEdgeSwipeEnd(rt.tree, vx, cancelled)
+pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool = {
+    let effVx = if (absFloat(vx) > 0.0001) vx else edgeSwipeEstimateVx(rt.scroll, (rt.host.nowMs)());
+    let consumed = handleEdgeSwipeEnd(rt.tree, effVx, cancelled);
+    if (consumed) {
+        rt.scroll.touchPanned <- false;
+        rt.scroll.longPressFired <- false;
+        (rt.host.asyncHost.requestRedraw)()
+    };
+    consumed
+}
 
 // Native file picker & drag-and-drop delivery entry points
 pub def runtimeOnFilePicked(

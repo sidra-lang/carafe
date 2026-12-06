@@ -55,7 +55,8 @@ use carafe.{
     sparkline, barChart, hbarChart, lineChart, areaChart, donutChart, scatterChart,
     Choice, Form, tabs, form,
     httpGet, sseSubscribe, setTimeout, setInterval,
-    runtimeStepFrame, runtimeScrollInfo, runtimeWheelTarget, runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeTouchLongPress, runtimeScrollWheel, runtimeScrollSetY, runtimeAnimStepMs, runtimeResetAnimClock,
+    runtimeStepFrame, runtimeScrollInfo, runtimeWheelTarget, runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeTouchCancel, runtimeTouchLongPress, runtimeScrollWheel, runtimeScrollSetY, runtimeAnimStepMs, runtimeResetAnimClock,
+    runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd,
     runtimeFilePickerInfo, runtimeFilePickerAccept, runtimeOnNodeFilePicked,
     runtimeImeInfo, runtimeImeText, runtimeImeSetSelection,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
@@ -68,7 +69,12 @@ use carafe.{
     testerClipboard, testerSetClipboard, testerOpenedUrls, testerHttpQueue, testerSseSubs,
     testerScrollFaults, testerHasDrawnText, testerImageCount,
     testerImeHint, testerImeText, testerImeSelection, testerImeSetSelection, testerEdgeSwipeStart, testerEdgeSwipe,
-    testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile
+    testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile,
+    testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll
+}
+use carafe.scroll.{
+    rubberBand, stepEdgeSpring, stepInertiaVelocity, stackFlickVelocity,
+    computeScrollThumbY, isDoubleTap
 }
 
 data DemoTab : Eq, Choice {
@@ -2863,6 +2869,170 @@ def testExtremePerfAndPowerInvariants(): Void = {
     printLn("[PASS] extreme perf & power invariants (setEq/memoEq/eachEq, nested batch flush, dirty-mount layout propagation, 0-redraw no-op timers, 20fps animLoopFps, runtimeScrollSetY, imeStateGen)")
 }
 
+def testPureSidraScrollPhysicsAndGestures(): Void = {
+    // 1. Pure scroll physics primitives
+    let rb100 = rubberBand(100.0, 600.0);
+    let rb300 = rubberBand(300.0, 600.0);
+    assert(rb100 > 40.0 && rb100 < 60.0);
+    assert(rb300 > rb100 && rb300 < 150.0);
+    assert(rubberBand(-100.0, 600.0) == 0.0 - rb100);
+
+    // Critically-damped edge spring settles cleanly to 0.0 without oscillating positive
+    let sy = cell (-80.0);
+    let sv = cell 0.0;
+    let settled = cell false;
+    let steps = cell 0;
+    while (!(@settled) && @steps < 120) {
+        let (ny, nv, done) = stepEdgeSpring(@sy, 0.0, @sv, 16.0);
+        assert(ny <= 0.001);
+        sy <- ny;
+        sv <- nv;
+        settled <- done;
+        steps <- @steps + 1
+    };
+    assert(@settled);
+    assert(@sy == 0.0);
+
+    // Exponential inertia decay & consecutive same-direction flick stacking
+    let v1 = stepInertiaVelocity(2.0, 16.0);
+    assert(v1 < 2.0 && v1 > 1.9);
+    let boosted = stackFlickVelocity(2.0, 1.5, 180.0);
+    assert(boosted > 2.8);
+    assert(stackFlickVelocity(2.0, -1.5, 180.0) == 2.0);
+    assert(stackFlickVelocity(2.0, 1.5, 500.0) == 2.0);
+    assert(isDoubleTap(50.0, 50.0, 200.0, 55.0, 55.0, 50.0));
+    assert(!isDoubleTap(50.0, 50.0, 400.0, 55.0, 55.0, 50.0));
+    assert(!isDoubleTap(100.0, 50.0, 200.0, 55.0, 55.0, 50.0));
+    let ty0 = computeScrollThumbY(0.0, 1000.0, 50.0, 400.0, 1400.0);
+    let ty1 = computeScrollThumbY(1000.0, 1000.0, 50.0, 400.0, 1400.0);
+    assert(ty0 == 50.0);
+    assert(ty1 > 300.0 && ty1 < 450.0);
+
+    // 2. End-to-end 120Hz zero-upload GPU uniform scroll + inertia + wheel settle in pure Sidra
+    let sc = scrollController();
+    let t = testerNew(400.0, 500.0, () -> {
+        let _ = scrollBox(() -> {
+            let i = cell 0;
+            while (@i < 60) {
+                let _ = selectableText("Scrollable paragraph item line " + intToStr(@i)) |> height(36.0);
+                i <- @i + 1
+            };
+            ()
+        }) |> bindScroll(sc) |> fill |> testId("phys-scroll");
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    let sb = testerBounds(t, "phys-scroll");
+    let fullBefore = testerPresentCount(t);
+    let compBefore = testerPresentScrollCount(t);
+
+    // Drag upward over 3 frames (32ms) and release with upward flick velocity
+    testerAdvanceMs(t, 16);
+    runtimeTouchStart(t.rt, sb.x + 120.0, sb.y + 320.0);
+    testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, sb.x + 120.0, sb.y + 260.0);
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, sb.x + 120.0, sb.y + 180.0);
+    let _ = testerStep(t);
+    assert(testerPresentCount(t) == fullBefore);
+    assert(testerPresentScrollCount(t) > compBefore);
+
+    // Release -> inertia advances via zero-upload presentScroll, then syncs final scrollY
+    runtimeTouchEnd(t.rt, sb.x + 120.0, sb.y + 180.0);
+    let compAfterDrag = testerPresentScrollCount(t);
+    let k = cell 0;
+    while (@k < 15) {
+        testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        k <- @k + 1
+    };
+    assert(testerPresentScrollCount(t) > compAfterDrag);
+    let s = cell 0;
+    while (@s < 200) {
+        testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        s <- @s + 1
+    };
+    assert(scrollOffsetY(sc) > 200.0);
+
+    // Desktop vertical wheel fast-path drives presentScroll with 0 full uploads until 110ms settle
+    let fullBeforeWheel = testerPresentCount(t);
+    let compBeforeWheel = testerPresentScrollCount(t);
+    runtimeScrollWheel(t.rt, sb.x + 120.0, sb.y + 200.0, 0.0, -90.0);
+    let _ = testerStep(t);
+    assert(testerPresentCount(t) == fullBeforeWheel);
+    assert(testerPresentScrollCount(t) == compBeforeWheel + 1);
+    let (wDelta, _wThumb) = testerLastCompScroll(t);
+    assert(wDelta > 80.0);
+    let preSettleY = scrollOffsetY(sc);
+    testerAdvanceMs(t, 120);
+    let _ = testerStep(t);
+    assert(scrollOffsetY(sc) < preSettleY - 80.0);
+
+    // 3. Pure-Sidra 380ms long-press timer & double-tap detection (zero JS timers!)
+    let t2 = testerNew(400.0, 300.0, () -> {
+        let _ = col(() -> {
+            let _ = selectableText("alpha beta gamma delta") |> testId("lp-text");
+            ()
+        }) |> fill |> pad(16.0);
+        ()
+    });
+    let tb = testerBounds(t2, "lp-text");
+    testerAdvanceMs(t2, 100);
+    runtimeTouchStart(t2.rt, tb.x + 14.0, tb.y + 10.0);
+    testerAdvanceMs(t2, 390);
+    let _ = testerStep(t2);
+    assert(testerTouchMode(t2) == 6);
+    runtimeTouchEnd(t2.rt, tb.x + 14.0, tb.y + 10.0);
+    let _ = testerStep(t2);
+
+    // Two taps 120ms apart -> pure-Sidra double-tap selects word directly
+    let t3 = testerNew(400.0, 300.0, () -> {
+        let _ = col(() -> {
+            let _ = selectableText("hello carafe world") |> testId("dt-text");
+            ()
+        }) |> fill |> pad(16.0);
+        ()
+    });
+    let db = testerBounds(t3, "dt-text");
+    testerAdvanceMs(t3, 100);
+    runtimeTouchStart(t3.rt, db.x + 56.0, db.y + 10.0);
+    runtimeTouchEnd(t3.rt, db.x + 56.0, db.y + 10.0);
+    let _ = testerStep(t3);
+    testerAdvanceMs(t3, 120);
+    runtimeTouchStart(t3.rt, db.x + 58.0, db.y + 10.0);
+    runtimeTouchEnd(t3.rt, db.x + 58.0, db.y + 10.0);
+    let _ = testerStep(t3);
+    match testerFindTag(t3, "dt-text") {
+        Some(n) -> assert((@n.editState).anchor != (@n.editState).cursor),
+        None -> assert(false),
+    };
+
+    // 4. Edge-swipe release velocity estimated natively in Sidra when host passes vx=0.0
+    let swDone = cell false;
+    let t4 = testerNew(400.0, 400.0, () -> {
+        let _ = col(() -> {
+            let _ = text("swipe body");
+            ()
+        }) |> fill |> onEdgeSwipe(EdgeLeft, 0.0, 280.0, false, ev -> match ev {
+            SwipeEnd { progress: _, shouldComplete, cancelled: _ } -> if (shouldComplete) { swDone <- true },
+            SwipeMove { progress: _, deltaX: _ } -> (),
+        });
+        ()
+    });
+    testerAdvanceMs(t4, 50);
+    assert(runtimeEdgeSwipeStart(t4.rt, 40.0, 150.0) == 1);
+    testerAdvanceMs(t4, 16);
+    assert(runtimeEdgeSwipeMove(t4.rt, 75.0, 151.0) == 2);
+    testerAdvanceMs(t4, 16);
+    assert(runtimeEdgeSwipeMove(t4.rt, 105.0, 152.0) == 2);
+    assert(runtimeEdgeSwipeEnd(t4.rt, 0.0, false));
+    assert(@swDone);
+
+    printLn("[PASS] pure-Sidra scroll physics, 120Hz GPU compositor fast-path, 380ms long-press, double-tap & edge-swipe velocity")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -2888,5 +3058,6 @@ def main(): Void = {
     testComfortableLineHeightAndTextAreaDetails();
     testIosNativeSelectionGesturesAndActions();
     testExtremePerfAndPowerInvariants();
+    testPureSidraScrollPhysicsAndGestures();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
