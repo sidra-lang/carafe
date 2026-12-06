@@ -9,7 +9,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet, vecClear}
-use std.math.{exp, pow, sqrt}
+use std.math.{exp, log, pow, sqrt}
 use carafe.geom.{minFloat, maxFloat, clampFloat, absFloat}
 
 /// Timestamped pointer/touch sample for velocity estimation.
@@ -185,16 +185,58 @@ pub def applyRubberBandY(rawY: Float, maxScrollY: Float, clipH: Float): Float =
 pub def stepInertiaVelocity(velY: Float, dtMs: Float): Float =
     velY * pow(0.998, maxFloat(0.0, dtMs))
 
-/// Critically-damped iOS edge bounce spring return (`k = 210`, `c = 29`, zero oscillation).
+/// Exact closed-form displacement over `dtMs` under `0.998^t` exponential deceleration (`px`).
+/// Mathematically framerate-independent across 60Hz, 120Hz, and variable frame steps (matching Invar).
+pub def stepInertiaDelta(velY: Float, dtMs: Float): Float = {
+    let dt = maxFloat(0.0, dtMs);
+    if (dt <= 0.0 || velY == 0.0) 0.0
+    else velY * (pow(0.998, dt) - 1.0) / log(0.998)
+}
+
+/// Closed-form Apple WWDC 2018 projection: where a gesture at `pos` released at `velPxPerSec`
+/// comes to rest under standard iOS `0.998`/ms deceleration (`pos + vel * 0.499`).
+pub def projectLanding(pos: Float, velPxPerSec: Float): Float =
+    pos + velPxPerSec * (0.998 / (1.0 - 0.998) / 1000.0)
+
+/// Index of the detent in `detents` nearest to `projectLanding(pos, velPxPerSec)` (or `None` if empty).
+pub def snapDetent(pos: Float, velPxPerSec: Float, detents: Vec Float): Option Int = {
+    let n = vecLen(detents);
+    if (n <= 0) None
+    else {
+        let proj = projectLanding(pos, velPxPerSec);
+        let bestIdx = cell 0;
+        let bestDist = cell 1.0e18;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(detents, @i) {
+                Some(d) -> {
+                    let dist = absFloat(d - proj);
+                    if (dist < @bestDist) {
+                        bestDist <- dist;
+                        bestIdx <- @i
+                    }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        Some(@bestIdx)
+    }
+}
+
+/// Exact analytical critically-damped iOS edge bounce spring return (`w = sqrt(210)`, zero oscillation,
+/// unconditionally stable at any `dtMs` and framerate-independent across 60Hz/120Hz).
 /// Returns `(nextY, nextVelY, settled)`.
 pub def stepEdgeSpring(yCur: Float, target: Float, velY: Float, dtMs: Float): (Float, Float, Bool) = {
     let overTop = yCur < target;
-    let dtSec = dtMs * 0.001;
-    let disp = yCur - target;
-    let velPxSec = velY * 1000.0;
-    let acc = -210.0 * disp - 29.0 * velPxSec;
-    let nextVelSec = velPxSec + acc * dtSec;
-    let nextY = yCur + nextVelSec * dtSec;
+    let dtSec = maxFloat(0.0, dtMs) * 0.001;
+    let w = sqrt(210.0);
+    let a = yCur - target;
+    let b = velY * 1000.0 + w * a;
+    let e = exp((0.0 - w) * dtSec);
+    let disp = (a + b * dtSec) * e;
+    let nextVelSec = disp * (0.0 - w) + b * e;
+    let nextY = target + disp;
     let nextVel = nextVelSec * 0.001;
     let settled = (overTop && nextY >= target)
         || (!overTop && nextY <= target)
@@ -285,18 +327,22 @@ def pruneSampleRing(samples: Vec TouchSample, maxCount: Int, maxAgeMs: Float, no
 }
 
 /// Record a touch movement sample for de-jittered release velocity estimation.
+/// Ignores zero-motion duplicate samples within 25ms (lift-stall guard, matching Invar `Tracker::up`).
 pub def scrollRecordTouchSample(se: ScrollEngine, x: Float, y: Float, nowMs: Float): Void = {
     let dt = nowMs - @se.lastTouchTs;
-    if (dt > 0.5 && dt < 90.0) {
-        let instVy = (y - @se.lastTouchY) / dt;
-        let curVy = @se.dragVy;
-        se.dragVy <- if (absFloat(curVy) < 0.001) instVy else curVy * 0.4 + instVy * 0.6
-    };
-    se.lastTouchX <- x;
-    se.lastTouchY <- y;
-    se.lastTouchTs <- nowMs;
-    vecPush(se.samples, TouchSample { x: x, y: y, ts: nowMs });
-    pruneSampleRing(se.samples, 16, 100.0, nowMs)
+    let samePos = absFloat(x - @se.lastTouchX) < 0.01 && absFloat(y - @se.lastTouchY) < 0.01;
+    if (!(samePos && dt > 0.0 && dt < 25.0)) {
+        if (dt > 0.5 && dt < 90.0) {
+            let instVy = (y - @se.lastTouchY) / dt;
+            let curVy = @se.dragVy;
+            se.dragVy <- if (absFloat(curVy) < 0.001) instVy else curVy * 0.4 + instVy * 0.6
+        };
+        se.lastTouchX <- x;
+        se.lastTouchY <- y;
+        se.lastTouchTs <- nowMs;
+        vecPush(se.samples, TouchSample { x: x, y: y, ts: nowMs });
+        pruneSampleRing(se.samples, 16, 100.0, nowMs)
+    }
 }
 
 /// Compute de-jittered recency-weighted release velocity `(vx, vy)` in logical `px/ms`.

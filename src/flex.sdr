@@ -28,11 +28,12 @@ use carafe.text.{
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanLink
 }
 use carafe.paint.{
-    Painter, drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawLine, drawImage,
+    Painter, PaintSegment, drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawLine, drawImage,
     pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
     currentOpacity, pushOpacity, popOpacity,
     currentTransform, pushTransform, popTransform, transformRect,
-    painterBeginLayeredBase, painterCommitBase, painterRewindToBase, painterHasBase
+    painterBeginLayeredBase, painterCommitBase, painterRewindToBase, painterHasBase,
+    painterMark, painterCaptureSegment, painterBlitSegment
 }
 
 /// Cached laid-out inline rich text run relative to a node's `innerRect` origin.
@@ -201,8 +202,10 @@ pub data Node {
     onFilePick: Cell (Option (PickedFile -> Void)),
     tag: Cell String,
 
-    // Computed layout cache
+    // Computed layout & retained subtree paint cache
     subtreeLayoutDirty: Cell Bool,
+    subtreePaintDirty: Cell Bool,
+    paintCache: Cell (Option PaintSegment),
     fitCached: Cell Bool,
     layoutValid: Cell Bool,
     fitW: Cell Float,
@@ -249,6 +252,7 @@ pub data UiTree {
     paintDirty: Cell Bool,
     rootPaintDirty: Cell Bool,
     overlayPaintDirty: Cell Bool,
+    globalPaintGen: Cell Int,
     hoveredId: Cell Int,
     pressedId: Cell Int,
     focusedId: Cell Int,
@@ -421,6 +425,8 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     tag: cell "",
 
     subtreeLayoutDirty: cell true,
+    subtreePaintDirty: cell true,
+    paintCache: cell None,
     fitCached: cell false,
     layoutValid: cell false,
     fitW: cell 0.0,
@@ -481,6 +487,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         paintDirty: cell true,
         rootPaintDirty: cell true,
         overlayPaintDirty: cell true,
+        globalPaintGen: cell 1,
         hoveredId: cell (-1),
         pressedId: cell (-1),
         focusedId: cell (-1),
@@ -561,6 +568,7 @@ pub def markLayoutDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
     tree.rootPaintDirty <- true;
     tree.overlayPaintDirty <- true;
+    tree.globalPaintGen <- @tree.globalPaintGen + 1;
     notifyDirty()
 }
 
@@ -575,10 +583,11 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
     while (@cur >= 0) {
         match treeGet(tree, @cur) {
             Some(n) -> {
-                if (treeWasDirty && @n.layoutValid && @n.subtreeLayoutDirty && !(@n.fitCached) && @n.fitHGen == 0) {
+                if (treeWasDirty && @n.layoutValid && @n.subtreeLayoutDirty && @n.subtreePaintDirty && !(@n.fitCached) && @n.fitHGen == 0) {
                     cur <- -1
                 } else {
                     n.subtreeLayoutDirty <- true;
+                    n.subtreePaintDirty <- true;
                     n.fitCached <- false;
                     n.fitHGen <- 0;
                     cur <- @n.parent
@@ -602,6 +611,7 @@ pub def markPaintDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
     tree.rootPaintDirty <- true;
     tree.overlayPaintDirty <- true;
+    tree.globalPaintGen <- @tree.globalPaintGen + 1;
     notifyDirty()
 }
 
@@ -612,9 +622,24 @@ pub def markOverlayPaintDirty(tree: UiTree): Void = {
     notifyDirty()
 }
 
-/// Mark only the owning layer (`root` or `overlay`) of `id` paint-dirty so overlay animations skip base repaints.
+/// Mark only the owning layer (`root` or `overlay`) of `id` paint-dirty and propagate `subtreePaintDirty`
+/// upward so clean sibling subtrees can blit from their retained `PaintSegment` cache in O(1).
 pub def markNodePaintDirty(tree: UiTree, id: Int): Void = {
     tree.paintDirty <- true;
+    let cur = cell id;
+    while (@cur >= 0) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (@n.subtreePaintDirty) {
+                    cur <- -1
+                } else {
+                    n.subtreePaintDirty <- true;
+                    cur <- @n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
     match treeGet(tree, id) {
         Some(n) if (@n.inOverlay) -> tree.overlayPaintDirty <- true,
         _ -> tree.rootPaintDirty <- true,
@@ -684,6 +709,8 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.gen <- @n.gen + 1;
         n.layoutValid <- false;
         n.fitCached <- false;
+        n.subtreePaintDirty <- true;
+        n.paintCache <- None;
         if (@tree.hoveredId == id) { tree.hoveredId <- -1 };
         if (@tree.pressedId == id) { tree.pressedId <- -1 };
         if (@tree.focusedId == id) { tree.focusedId <- -1 };
@@ -1359,6 +1386,8 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
         let inner = rectInsetEdges(bounds, @n.pad);
         n.innerRect <- inner;
         n.subtreeLayoutDirty <- false;
+        n.subtreePaintDirty <- true;
+        n.paintCache <- None;
         n.layoutValid <- true;
 
         if (@n.isTextInput) {
@@ -1711,6 +1740,8 @@ def shiftSubtreeRec(tree: UiTree, id: Int, dx: Float, dy: Float): Void = match t
     Some(n) -> if (@n.alive && @n.visible) {
         n.layoutRect <- shiftRect(@n.layoutRect, dx, dy);
         n.innerRect <- shiftRect(@n.innerRect, dx, dy);
+        n.subtreePaintDirty <- true;
+        n.paintCache <- None;
         if (@n.scrollable) {
             n.scrollbarTrackRect <- shiftRect(@n.scrollbarTrackRect, dx, dy)
         };
@@ -1769,7 +1800,8 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
         tree.layoutFullDirty <- true;
         tree.paintDirty <- true;
         tree.rootPaintDirty <- true;
-        tree.overlayPaintDirty <- true
+        tree.overlayPaintDirty <- true;
+        tree.globalPaintGen <- @tree.globalPaintGen + 1
     };
     let pass = cell 0;
     while (@tree.layoutDirty && @pass < 2) {
@@ -2338,11 +2370,46 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
     }
 }
 
-def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id) {
-    None -> (),
-    Some(n) -> if (@n.alive && @n.visible) {
+def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id) {
+    None -> true,
+    Some(n) -> if (!(@n.alive) || !(@n.visible)) {
+        n.subtreePaintDirty <- false;
+        true
+    } else {
+        let curC0 = currentClip(p);
+        let curXf0 = currentTransform(p);
+        let curOp0 = currentOpacity(p);
+        let cMargin0 = currentCullMarginY(p);
+        let isRootOrOv = id == tree.rootId || id == tree.overlayRootId;
+        let hasCustom = match @n.customPaint { Some(_) -> true, None -> false };
+        let nodeEligible = !isRootOrOv
+            && !hasCustom
+            && !(@n.isTextInput)
+            && !(@n.scrollable)
+            && !(@n.scrollXEnabled)
+            && @tree.focusedId != id;
+        let cacheHit = if (nodeEligible && !(@n.subtreePaintDirty)) {
+            match @n.paintCache {
+                Some(seg) if (seg.segGen == @tree.globalPaintGen
+                    && seg.segClip == curC0
+                    && seg.segXf == curXf0
+                    && seg.segOpacity == curOp0
+                    && seg.segCullMarginY == cMargin0) -> {
+                    painterBlitSegment(p, seg);
+                    true
+                },
+                _ -> false,
+            }
+        } else {
+            false
+        };
+        if (cacheHit) {
+            true
+        } else {
+        let mark = painterMark(p);
+        let childrenSafe = cell true;
         let nodeOp = @n.opacity;
-        if (nodeOp > 0.001 && currentOpacity(p) * nodeOp > 0.001) {
+        if (nodeOp > 0.001 && curOp0 * nodeOp > 0.001) {
             let pushedOp = nodeOp < 0.9999;
             if (pushedOp) { pushOpacity(p, nodeOp) };
             let r = @n.layoutRect;
@@ -2358,7 +2425,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
             let cMargin = currentCullMarginY(p);
             let cullTop = curC.y - cMargin;
             let cullBot = curC.y + curC.h + cMargin;
-            let culled = id != tree.rootId && id != tree.overlayRootId
+            let culled = !isRootOrOv
                 && !(screenR.w > 0.0 && screenR.h > 0.0 && curC.w > 0.0 && curC.h > 0.0
                     && screenR.x < curC.x + curC.w && screenR.x + screenR.w > curC.x
                     && screenR.y < cullBot && screenR.y + screenR.h > cullTop);
@@ -2532,7 +2599,11 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
             let i = cell 0;
             while (@i < len) {
                 match vecGet(chs, @i) {
-                    Some(cid) -> paintNode(tree, p, cid),
+                    Some(cid) -> {
+                        if (!paintNode(tree, p, cid)) {
+                            childrenSafe <- false
+                        }
+                    },
                     None -> (),
                 };
                 i <- @i + 1
@@ -2568,6 +2639,17 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
             };
             if (pushedXf) { popTransform(p) };
             if (pushedOp) { popOpacity(p) }
+        };
+        n.subtreePaintDirty <- false;
+        let canCache = nodeEligible && @childrenSafe;
+        let (op0, _, _, _, _, _, _) = mark;
+        let (op1, _, _, _, _, _, _) = painterMark(p);
+        if (canCache && (op1 - op0) >= 6) {
+            n.paintCache <- Some(painterCaptureSegment(p, @tree.globalPaintGen, curC0, curXf0, curOp0, cMargin0, mark))
+        } else if (!canCache) {
+            n.paintCache <- None
+        };
+        canCache
         }
     },
 }
@@ -3065,9 +3147,10 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
 
 /// Paint the full retained tree (main root + floating overlay layer + active selection handles/toolbar) into `p`.
 pub def paintTree(tree: UiTree, p: Painter): Void = {
-    paintNode(tree, p, tree.rootId);
+    let _ = paintNode(tree, p, tree.rootId);
     if (hasVisibleOverlay(tree)) {
-        paintNode(tree, p, tree.overlayRootId)
+        let _ = paintNode(tree, p, tree.overlayRootId);
+        ()
     };
     paintSelectionOverlay(tree, p);
     tree.paintDirty <- false;
@@ -3085,12 +3168,13 @@ pub def paintTreeLayered(tree: UiTree, p: Painter, w: Float, h: Float, forceBase
         false
     } else {
         let _ = painterBeginLayeredBase(p, w, h, @tree.bgColor);
-        paintNode(tree, p, tree.rootId);
+        let _ = paintNode(tree, p, tree.rootId);
         painterCommitBase(p);
         true
     };
     if (hasVisibleOverlay(tree)) {
-        paintNode(tree, p, tree.overlayRootId)
+        let _ = paintNode(tree, p, tree.overlayRootId);
+        ()
     };
     paintSelectionOverlay(tree, p);
     tree.paintDirty <- false;

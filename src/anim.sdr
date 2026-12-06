@@ -12,6 +12,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
+use std.math.{pi, exp, sqrt, sin, cos}
 use carafe.geom.{
     Vec2, Rect, Edges, vec2, rect, edgesTRBL,
     minFloat, maxFloat, clampFloat, absFloat, roundInt
@@ -106,6 +107,23 @@ pub verified def springGentle(): Motion = spring(260.0, 28.0)
 
 /// Playful underdamped spring with noticeable bounce.
 pub verified def springBouncy(): Motion = spring(360.0, 19.0)
+
+/// Intuitive perceptual spring parameterized by visual duration (seconds) and bounce (`[-0.5, 0.95]`),
+/// matching Apple SwiftUI / Invar / Motion (`w = 2*pi / (1.2 * visualSec)`, `zeta = clamp(1 - bounce, 0.05, 1.5)`).
+pub def motionSpring(visualSec: Float, bounce: Float): Motion = {
+    let vis = maxFloat(0.05, visualSec);
+    let w = (2.0 * pi()) / (1.2 * vis);
+    let k = w * w;
+    let zeta = clampFloat(0.05, 1.5, 1.0 - bounce);
+    let c = 2.0 * zeta * w;
+    Spring {
+        stiffness: maxFloat(1.0, k),
+        damping: maxFloat(1.0, c),
+        mass: 1.0,
+        precision: 0.001,
+        delayMs: 0.0,
+    }
+}
 
 // ============================================================================
 // Pure Easing & 4-Channel Vector Math (SMT-Verified)
@@ -443,47 +461,81 @@ pub def animTick(nowMs: Float): Bool = {
 }
 
 // ============================================================================
-// Substepped Semi-Implicit Symplectic Spring Integrator (4 Channels)
+// Closed-Form Analytical Damped Harmonic Oscillator (4 Channels, O(1))
 // ============================================================================
+// Evaluates exact displacement & velocity at elapsed time `tSec` for all 3 regimes
+// (underdamped, critically damped, overdamped), matching Invar / Compose `SpringSimulation`:
+// 24Hz, 60Hz, and 120Hz frame rates follow the exact same curve (< 1e-6 error) with zero drift.
 
-def stepSpring4(
-    pos: Anim4,
-    vel: Anim4,
+/// Evaluate 1D analytical damped spring `(pos, vel)` at `tSec` from initial `(start, v0)` toward `target`.
+pub def evalSpring1(
+    start: Float,
+    v0: Float,
+    target: Float,
+    stiffness: Float,
+    damping: Float,
+    mass: Float,
+    tSec: Float
+): (Float, Float) = {
+    let d = start - target;
+    if (tSec <= 0.0) {
+        (start, v0)
+    } else {
+        let m = maxFloat(0.01, mass);
+        let k = maxFloat(0.01, stiffness);
+        let c = maxFloat(0.0, damping);
+        let w = sqrt(k / m);
+        let zeta = c / (2.0 * sqrt(k * m));
+        let r = (0.0 - zeta) * w;
+        if (zeta > 1.0001) {
+            let s = w * sqrt(zeta * zeta - 1.0);
+            let gp = r + s;
+            let gm = r - s;
+            let b = (gm * d - v0) / (gm - gp);
+            let a = d - b;
+            let ea = exp(gm * tSec);
+            let eb = exp(gp * tSec);
+            let x = a * ea + b * eb;
+            let v = a * gm * ea + b * gp * eb;
+            (target + x, v)
+        } else if (zeta >= 0.9999) {
+            let a = d;
+            let b = v0 + w * d;
+            let e = exp((0.0 - w) * tSec);
+            let x = (a + b * tSec) * e;
+            let v = x * (0.0 - w) + b * e;
+            (target + x, v)
+        } else {
+            let wd = w * sqrt(1.0 - zeta * zeta);
+            let cs = d;
+            let sn = ((0.0 - r) * d + v0) / wd;
+            let e = exp(r * tSec);
+            let ang = wd * tSec;
+            let ca = cos(ang);
+            let sa = sin(ang);
+            let x = e * (cs * ca + sn * sa);
+            let v = x * r + e * ((0.0 - wd) * cs * sa + wd * sn * ca);
+            (target + x, v)
+        }
+    }
+}
+
+def evalSpring4(
+    start: Anim4,
+    v0: Anim4,
     target: Anim4,
     stiffness: Float,
     damping: Float,
     mass: Float,
-    dtSec: Float
+    tSec: Float
 ): (Anim4, Anim4) = {
-    let m = maxFloat(0.01, mass);
-    let k = maxFloat(0.01, stiffness);
-    let c = maxFloat(0.0, damping);
-    let maxStep = 0.004; // 250Hz substeps for unconditional stability even on stiff springs
-    let rem = cell dtSec;
-    let p0 = cell pos.c0; let p1 = cell pos.c1; let p2 = cell pos.c2; let p3 = cell pos.c3;
-    let v0 = cell vel.c0; let v1 = cell vel.c1; let v2 = cell vel.c2; let v3 = cell vel.c3;
-    while (@rem > 0.000001) {
-        let h = minFloat(@rem, maxStep);
-        rem <- @rem - h;
-
-        let a0 = (-k * (@p0 - target.c0) - c * @v0) / m;
-        let a1 = (-k * (@p1 - target.c1) - c * @v1) / m;
-        let a2 = (-k * (@p2 - target.c2) - c * @v2) / m;
-        let a3 = (-k * (@p3 - target.c3) - c * @v3) / m;
-
-        v0 <- @v0 + a0 * h;
-        v1 <- @v1 + a1 * h;
-        v2 <- @v2 + a2 * h;
-        v3 <- @v3 + a3 * h;
-
-        p0 <- @p0 + @v0 * h;
-        p1 <- @p1 + @v1 * h;
-        p2 <- @p2 + @v2 * h;
-        p3 <- @p3 + @v3 * h
-    };
+    let (p0, vel0) = evalSpring1(start.c0, v0.c0, target.c0, stiffness, damping, mass, tSec);
+    let (p1, vel1) = evalSpring1(start.c1, v0.c1, target.c1, stiffness, damping, mass, tSec);
+    let (p2, vel2) = evalSpring1(start.c2, v0.c2, target.c2, stiffness, damping, mass, tSec);
+    let (p3, vel3) = evalSpring1(start.c3, v0.c3, target.c3, stiffness, damping, mass, tSec);
     (
-        Anim4 { c0: @p0, c1: @p1, c2: @p2, c3: @p3 },
-        Anim4 { c0: @v0, c1: @v1, c2: @v2, c3: @v3 }
+        Anim4 { c0: p0, c1: p1, c2: p2, c3: p3 },
+        Anim4 { c0: vel0, c1: vel1, c2: vel2, c3: vel3 }
     )
 }
 
@@ -499,6 +551,7 @@ pub opaque data Anim a {
     toTarget: (a, Motion, Option (() -> Void)) -> Void,
     snapTo: a -> Void,
     setVel: Anim4 -> Void,
+    getVel: () -> Anim4,
 }
 
 instance Live (Anim a) a {
@@ -531,6 +584,10 @@ pub def animSnap(a: Anim a, value: a): Void =
 pub def animSetVelocity(a: Anim a, vel: Anim4): Void =
     (a.setVel)(vel)
 
+/// Read current analytical velocity (`units/sec` across 4 channels) of `a`.
+pub def animVelocity(a: Anim a): Anim4 =
+    (a.getVel)()
+
 /// Convenience fling helper for scalar `Anim Float` with release velocity in units/sec.
 pub def animFling(a: Anim Float, target: Float, velPerSec: Float, motion: Motion): Void = {
     animSetVelocity(a, Anim4 { c0: velPerSec, c1: 0.0, c2: 0.0, c3: 0.0 });
@@ -545,6 +602,7 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
     let pos = cell init4;
     let vel = cell anim4Zero();
     let start = cell init4;
+    let startVel = cell anim4Zero();
     let target4 = cell init4;
     let targetVal = cell initial;
     let span = cell 0.0;
@@ -557,6 +615,8 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
         let tv = @targetVal;
         pos <- @target4;
         vel <- anim4Zero();
+        start <- @target4;
+        startVel <- anim4Zero();
         match @driverRef {
             Some(d) -> d.active <- false,
             None -> (),
@@ -598,8 +658,23 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
                             false
                         } else {
                             let e = evalEase(ease, u);
-                            let cur4 = anim4Lerp(@start, @target4, e);
+                            let s4 = @start;
+                            let t4 = @target4;
+                            let cur4 = anim4Lerp(s4, t4, e);
+                            // Analytical/1ms backward-difference velocity (units/sec) so interrupting
+                            // a Tween into a Spring preserves continuous momentum (matching Invar/Compose).
+                            let prevMs = maxFloat(0.0, activeMs - 1.0);
+                            let stepSec = (activeMs - prevMs) * 0.001;
+                            let deDt = if (stepSec > 0.00001) {
+                                (e - evalEase(ease, clampFloat(0.0, 1.0, prevMs / durationMs))) / stepSec
+                            } else 0.0;
                             pos <- cur4;
+                            vel <- Anim4 {
+                                c0: (t4.c0 - s4.c0) * deDt,
+                                c1: (t4.c1 - s4.c1) * deDt,
+                                c2: (t4.c2 - s4.c2) * deDt,
+                                c3: (t4.c3 - s4.c3) * deDt,
+                            };
                             set(sig, fromAnim(cur4));
                             true
                         }
@@ -609,11 +684,10 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
                     if (nextElapsed < delayMs) {
                         true
                     } else {
-                        let prevElapsed = nextElapsed - dtMs;
-                        let activeDtMs = if (prevElapsed < delayMs) nextElapsed - delayMs else dtMs;
-                        if (activeDtMs > 0.0) {
-                            let (nextPos, nextVel) = stepSpring4(
-                                @pos, @vel, @target4, stiffness, damping, mass, activeDtMs / 1000.0
+                        let activeSec = (nextElapsed - delayMs) * 0.001;
+                        if (activeSec > 0.0) {
+                            let (nextPos, nextVel) = evalSpring4(
+                                @start, @startVel, @target4, stiffness, damping, mass, activeSec
                             );
                             pos <- nextPos;
                             vel <- nextVel;
@@ -654,6 +728,7 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
         pos <- v4;
         vel <- anim4Zero();
         start <- v4;
+        startVel <- anim4Zero();
         target4 <- v4;
         targetVal <- v;
         span <- 0.0;
@@ -671,6 +746,7 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
             pos <- next4;
             vel <- anim4Zero();
             start <- next4;
+            startVel <- anim4Zero();
             target4 <- next4;
             targetVal <- nextTarget;
             span <- 0.0;
@@ -690,6 +766,8 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
             if (dist <= 0.0001 && curVelAbs <= 0.001) {
                 pos <- next4;
                 vel <- anim4Zero();
+                start <- next4;
+                startVel <- anim4Zero();
                 target4 <- next4;
                 targetVal <- nextTarget;
                 onDoneCell <- None;
@@ -708,8 +786,11 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
                 curMotion <- m;
                 onDoneCell <- cbOpt;
                 match m {
-                    Tween { durationMs: _, ease: _, delayMs: _ } -> vel <- anim4Zero(),
-                    _ -> (),
+                    Tween { durationMs: _, ease: _, delayMs: _ } -> {
+                        vel <- anim4Zero();
+                        startVel <- anim4Zero()
+                    },
+                    _ -> startVel <- @vel,
                 };
                 wakeDriver(drv)
             }
@@ -721,7 +802,16 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
         driver: drv,
         toTarget: toTarget,
         snapTo: snapTo,
-        setVel: v -> vel <- v,
+        setVel: v -> {
+            vel <- v;
+            start <- @pos;
+            startVel <- v;
+            elapsedMs <- match @curMotion {
+                Spring { stiffness: _, damping: _, mass: _, precision: _, delayMs } -> delayMs,
+                _ -> 0.0,
+            }
+        },
+        getVel: () -> @vel,
     }
 }
 
@@ -795,6 +885,7 @@ pub def (Live s a) => animateWith(src: s, motion: Motion, interp: (a, a, Float) 
             set(sig, v)
         },
         setVel: _ -> (),
+        getVel: () -> animVelocity(prog),
     }
 }
 
@@ -898,6 +989,7 @@ pub def (Live s Bool) => animLoopFps(
             set(sig, clampFloat(0.0, 1.0, v))
         },
         setVel: _ -> (),
+        getVel: () -> anim4Zero(),
     }
 }
 

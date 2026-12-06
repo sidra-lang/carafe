@@ -17,7 +17,7 @@ use carafe.hmr.{
     hmrCollectMap, hmrEncodeJsonMap
 }
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
-use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish}
+use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash}
 use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY}
 use carafe.view.mountView
 use carafe.async.{
@@ -30,7 +30,7 @@ use carafe.scroll.{
     TouchSample, CompPhase, CompIdle, CompDrag, CompInertia, CompWheel,
     CompSession, CarriedVbo, ScrollEngine, scrollEngineNew, scrollEngineReset,
     scrollEngineCompInFlight, scrollEngineHasActiveLoop, scrollAdvanceFrameDt,
-    rubberBand, applyRubberBandY, stepInertiaVelocity, stepEdgeSpring,
+    rubberBand, applyRubberBandY, stepInertiaVelocity, stepInertiaDelta, stepEdgeSpring,
     computeScrollThumbY, stackFlickVelocity, isDoubleTap, matchesCarriedVbo,
     scrollRecordTouchSample, scrollEstimateReleaseVelocity, computeDragEffectiveY,
     edgeSwipeResetSamples, edgeSwipePushSample, edgeSwipeEstimateVx
@@ -68,6 +68,11 @@ pub data Runtime {
     lastFrame: Cell (Option FrameBuffers),
     baseRepaintCount: Cell Int,
     overlaySkipCount: Cell Int,
+    lastPresentHashValid: Cell Bool,
+    lastPresentHash: Cell Int,
+    lastPresentW: Cell Float,
+    lastPresentH: Cell Float,
+    sameFrameSkipCount: Cell Int,
 }
 
 /// Zero-FFI deterministic host bridge for headless unit tests and CI.
@@ -230,7 +235,8 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
             tree.scrollBarColor <- th.scrollThumb;
             tree.paintDirty <- true;
             tree.rootPaintDirty <- true;
-            tree.overlayPaintDirty <- true
+            tree.overlayPaintDirty <- true;
+            tree.globalPaintGen <- @tree.globalPaintGen + 1
         });
         build()
     });
@@ -247,6 +253,11 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         lastFrame: cell None,
         baseRepaintCount: cell 0,
         overlaySkipCount: cell 0,
+        lastPresentHashValid: cell false,
+        lastPresentHash: cell 0,
+        lastPresentW: cell 0.0,
+        lastPresentH: cell 0.0,
+        sameFrameSkipCount: cell 0,
     }
 }
 
@@ -359,7 +370,11 @@ def emitCompScroll(rt: Runtime, c: CompSession, visualY: Float): Bool = {
     let clampedY = clampFloat(0.0, c.maxScrollY, visualY);
     let deltaFromVbo = 0.0 - (visualY - @c.vboScrollY);
     let thumbY = computeScrollThumbY(clampedY, c.maxScrollY, c.innerY, c.innerH, c.contentH);
-    (rt.host.presentScroll)(c.clipX, c.clipY, c.clipW, c.clipH, deltaFromVbo, thumbY, c.inOverlay)
+    let ok = (rt.host.presentScroll)(c.clipX, c.clipY, c.clipW, c.clipH, deltaFromVbo, thumbY, c.inOverlay);
+    if (ok) {
+        rt.lastPresentHashValid <- false
+    };
+    ok
 }
 
 def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
@@ -494,9 +509,14 @@ pub def runtimeSetReducedMotion(rt: Runtime, enabled: Bool): Void = {
 /// Whether the runtime currently has active in-flight animations requiring vsync frames.
 pub def runtimeIsAnimating(_rt: Runtime): Bool = animHasActive()
 
-/// Minimum cadence interval (ms) across active animations (`0.0` for full vsync or idle; `> 0.0` when ONLY
-/// frame-rate-paced ambient `animLoopFps` drivers are running, allowing hosts to sleep between frames).
-pub def runtimeAnimStepMs(_rt: Runtime): Float = animMinStepMs()
+/// Minimum cadence interval (ms) across active animations & scroll physics (`0.0` for full vsync or idle;
+/// `> 0.0` ONLY when frame-rate-paced ambient `animLoopFps` drivers are running alone without scroll/drag).
+pub def runtimeAnimStepMs(rt: Runtime): Float = {
+    let dm = @rt.tree.dragMode;
+    let handleAuto = (dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove);
+    if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto) 0.0
+    else animMinStepMs()
+}
 
 /// Reset animation clock timestamp after background/hidden tab resume so elapsed dt does not jump.
 pub def runtimeResetAnimClock(rt: Runtime): Void = {
@@ -621,13 +641,14 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                             applyCompScrollY(rt, c, nextY, true)
                         }
                     } else {
-                        let nextVel = stepInertiaVelocity(@c.velY, dt);
+                        let prevVel = @c.velY;
+                        let nextVel = stepInertiaVelocity(prevVel, dt);
                         c.velY <- nextVel;
                         if (absFloat(nextVel) < 0.018) {
                             flushCompScroll(rt, true, false);
                             CompStepNone
                         } else {
-                            let rawNext = yCur + nextVel * dt;
+                            let rawNext = yCur + stepInertiaDelta(prevVel, dt);
                             let nextY = if (rawNext < 0.0) {
                                 c.velY <- nextVel * 0.55;
                                 rubberBand(rawNext, c.clipH)
@@ -687,8 +708,10 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             let prevTs = @se.fallback.prevTs;
             let dtFb = if (prevTs <= 0.0 || now <= prevTs) 16.67 else clampFloat(4.0, 32.0, now - prevTs);
             se.fallback.prevTs <- now;
-            let vx = stepInertiaVelocity(@se.fallback.vx, dtFb);
-            let vy = stepInertiaVelocity(@se.fallback.vy, dtFb);
+            let prevVx = @se.fallback.vx;
+            let prevVy = @se.fallback.vy;
+            let vx = stepInertiaVelocity(prevVx, dtFb);
+            let vy = stepInertiaVelocity(prevVy, dtFb);
             se.fallback.vx <- vx;
             se.fallback.vy <- vy;
             if (sqrt(vx * vx + vy * vy) < 0.025) {
@@ -696,7 +719,11 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                 se.fallback.prevTs <- 0.0;
                 handleSetTouchScrolling(t, false)
             } else {
-                let moved = handleScrollWheel(t, @se.fallback.anchorX, @se.fallback.anchorY, 0.0 - vx * dtFb, 0.0 - vy * dtFb);
+                let moved = handleScrollWheel(
+                    t, @se.fallback.anchorX, @se.fallback.anchorY,
+                    0.0 - stepInertiaDelta(prevVx, dtFb),
+                    0.0 - stepInertiaDelta(prevVy, dtFb)
+                );
                 if (!moved) {
                     se.fallback.active <- false;
                     se.fallback.prevTs <- 0.0;
@@ -738,7 +765,27 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             let fb = painterFinish(rt.painter);
             rt.lastFrame <- Some(fb);
             rt.dirty <- false;
-            (rt.host.present)(fb);
+
+            // Identical-frame skip (`same_as_shown` / `presentQuiet`): O(1)-amortized incremental hash
+            // over cached segments + newly painted ops; skips host GPU upload & draw when identical.
+            let fHash = painterVisualHash(rt.painter);
+            let sameAsShown = !resized
+                && !(@compRefillActive)
+                && @rt.lastPresentHashValid
+                && @rt.lastPresentHash == fHash
+                && @rt.lastPresentW == w
+                && @rt.lastPresentH == h;
+            let didPresent = if (sameAsShown) {
+                rt.sameFrameSkipCount <- @rt.sameFrameSkipCount + 1;
+                false
+            } else {
+                rt.lastPresentHashValid <- true;
+                rt.lastPresentHash <- fHash;
+                rt.lastPresentW <- w;
+                rt.lastPresentH <- h;
+                (rt.host.present)(fb);
+                true
+            };
 
             // If we just refilled VBO mid-scroll, update anchor and re-apply rubber-band offset in same frame
             if (@compRefillActive) {
@@ -762,7 +809,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             if (stillAnimating || (!inCompFlight && animHasActive()) || @compKeepLoop || @se.fallback.active || handleAutoActive) {
                 (rt.host.asyncHost.requestRedraw)()
             };
-            true
+            didPresent
         }
     }
 }
@@ -770,12 +817,14 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
 /// Force a frame render even if clean.
 pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
     flushCompScroll(rt, false, false);
+    rt.lastPresentHashValid <- false;
     rt.dirty <- true;
     rt.tree.layoutDirty <- true;
     rt.tree.layoutFullDirty <- true;
     rt.tree.paintDirty <- true;
     rt.tree.rootPaintDirty <- true;
     rt.tree.overlayPaintDirty <- true;
+    rt.tree.globalPaintGen <- @rt.tree.globalPaintGen + 1;
     let _ = runtimeStepFrame(rt, w, h);
     match @rt.lastFrame {
         Some(fb) -> fb,
@@ -1431,6 +1480,7 @@ pub def runtimeOnClipboard(rt: Runtime, text: String): Void = {
 }
 
 pub def runtimeOnImageLoaded(rt: Runtime, _url: String, _w: Float, _h: Float): Void = {
+    rt.lastPresentHashValid <- false;
     markPaintDirty(rt.tree);
     rt.dirty <- true
 }

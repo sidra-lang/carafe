@@ -29,7 +29,7 @@ use carafe.geom.{
     Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero, edgesTRBL,
     minFloat, maxFloat, clampFloat
 }
-use carafe.color.{Color, colorA, colorR32, colorG32, colorB32, colorA32, scaleAlpha, transparent}
+use carafe.color.{Color, colorRaw, colorA, colorR32, colorG32, colorB32, colorA32, scaleAlpha, transparent}
 use carafe.text.{FontSpec, fontFamilyId}
 
 pub def opQuad(): Int32 = 1i32
@@ -80,6 +80,29 @@ pub data FrameBuffers {
     imageCount: Int,
 }
 
+/// Snapshot of a clean subtree's recorded GPU draw commands for O(1)-walk blitting (`RideKept`-style).
+pub data PaintSegment {
+    segGen: Int,
+    segClip: Rect,
+    segXf: PaintTransform,
+    segOpacity: Float,
+    segCullMarginY: Float,
+    segOps: MutArray Int32,
+    segOpCount: Int,
+    segF32s: MutArray Float32,
+    segF32Count: Int,
+    segI32s: MutArray Int32,
+    segI32Count: Int,
+    segStrs: MutArray String,
+    segStrCount: Int,
+    segQuadCount: Int,
+    segTextCount: Int,
+    segLineCount: Int,
+    segImageCount: Int,
+    segHash: Int,
+    segPow: Int,
+}
+
 /// Reusable zero-allocation painter recording clipped, transformed, opacity-modulated draw commands.
 pub opaque data Painter {
     opsBuf: Cell (MutArray Int32),
@@ -91,6 +114,7 @@ pub opaque data Painter {
     strBuf: Cell (MutArray String),
     strCount: Cell Int,
     strMap: Map String Int,
+    remapBuf: Cell (MutArray Int),
 
     clipBuf: Cell (MutArray Rect),
     clipLen: Cell Int,
@@ -118,6 +142,16 @@ pub opaque data Painter {
     baseTextCount: Cell Int,
     baseLineCount: Cell Int,
     baseImageCount: Cell Int,
+
+    // Incremental visual hash for O(1) identical-frame skip on cached subtrees & base layer
+    visHash: Cell Int,
+    visHashOpIdx: Cell Int,
+    visHashF32Idx: Cell Int,
+    visHashI32Idx: Cell Int,
+    baseVisHash: Cell Int,
+
+    // Subtree paint cache telemetry
+    segCacheHits: Cell Int,
 }
 
 /// Create a new `Painter` covering `viewport` with background clear color `bg`.
@@ -136,6 +170,7 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         strBuf: cell arrayNew(256, ""),
         strCount: cell 0,
         strMap: mapWithCapacity(256),
+        remapBuf: cell arrayNew(64, 0),
 
         clipBuf: cell clips,
         clipLen: cell 1,
@@ -162,6 +197,14 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         baseTextCount: cell 0,
         baseLineCount: cell 0,
         baseImageCount: cell 0,
+
+        visHash: cell 0,
+        visHashOpIdx: cell 0,
+        visHashF32Idx: cell 0,
+        visHashI32Idx: cell 0,
+        baseVisHash: cell 0,
+
+        segCacheHits: cell 0,
     }
 }
 
@@ -190,6 +233,10 @@ pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
     p.lineCount <- 0;
     p.imageCount <- 0;
     p.baseValid <- false;
+    p.visHash <- 0;
+    p.visHashOpIdx <- 0;
+    p.visHashF32Idx <- 0;
+    p.visHashI32Idx <- 0;
     resetStacks(p, vp)
 }
 
@@ -307,12 +354,15 @@ pub def painterBeginLayeredBase(p: Painter, w: Float, h: Float, bg: Color): Int 
     arraySet(ib, 2, 0i32);
     arraySet(ib, 3, 4i32);
     p.i32Count <- 4;
+    p.visHashOpIdx <- 1;
+    p.visHashI32Idx <- 4;
     nextGen
 }
 
 /// Seal the base layer (`rootId`) watermark in-place inside `OP_LAYER_META` so subsequent
 /// overlay-only frames can rewind in O(1) without touching base data.
 pub def painterCommitBase(p: Painter): Void = {
+    flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
     let opEnd = @p.opCount;
     let f32End = @p.f32Count;
     let i32End = @p.i32Count;
@@ -330,6 +380,7 @@ pub def painterCommitBase(p: Painter): Void = {
     p.baseTextCount <- @p.textCount;
     p.baseLineCount <- @p.lineCount;
     p.baseImageCount <- @p.imageCount;
+    p.baseVisHash <- @p.visHash;
     p.baseValid <- true
 }
 
@@ -351,6 +402,10 @@ pub def painterRewindToBase(p: Painter): Void = {
     p.textCount <- @p.baseTextCount;
     p.lineCount <- @p.baseLineCount;
     p.imageCount <- @p.baseImageCount;
+    p.visHash <- @p.baseVisHash;
+    p.visHashOpIdx <- @p.baseOpCount;
+    p.visHashF32Idx <- @p.baseF32Count;
+    p.visHashI32Idx <- @p.baseI32Count;
     resetStacks(p, @p.viewport)
 }
 
@@ -735,4 +790,337 @@ pub def painterFinish(p: Painter): FrameBuffers = FrameBuffers {
     textCount: @p.textCount,
     lineCount: @p.lineCount,
     imageCount: @p.imageCount,
+}
+
+/// Snapshot current command cursor `(opCount, f32Count, i32Count, quadCount, textCount, lineCount, imageCount)`
+/// before painting a potentially cacheable subtree.
+pub def painterMark(p: Painter): (Int, Int, Int, Int, Int, Int, Int) =
+    (@p.opCount, @p.f32Count, @p.i32Count, @p.quadCount, @p.textCount, @p.lineCount, @p.imageCount)
+
+/// Capture commands emitted since `mark` into a self-contained `PaintSegment` with local string indices.
+pub def painterCaptureSegment(
+    p: Painter,
+    globalGen: Int,
+    clip: Rect,
+    xf: PaintTransform,
+    opacity: Float,
+    cullMarginY: Float,
+    mark: (Int, Int, Int, Int, Int, Int, Int)
+): PaintSegment = {
+    let (op0, f0, i0, q0, t0, l0, im0) = mark;
+    let opN = @p.opCount - op0;
+    let fN = @p.f32Count - f0;
+    let iN = @p.i32Count - i0;
+    let segOps = arrayNew(if (opN > 0) opN else 1, 0i32);
+    let segF32 = arrayNew(if (fN > 0) fN else 1, 0.0f32);
+    let segI32 = arrayNew(if (iN > 0) iN else 1, 0i32);
+    let srcOps = @p.opsBuf;
+    let srcF32 = @p.f32Buf;
+    let srcI32 = @p.i32Buf;
+    let srcStrs = @p.strBuf;
+
+    let k = cell 0;
+    while (@k < opN) {
+        arraySet(segOps, @k, arrayGet(srcOps, op0 + @k));
+        k <- @k + 1
+    };
+    let fk = cell 0;
+    while (@fk < fN) {
+        arraySet(segF32, @fk, arrayGet(srcF32, f0 + @fk));
+        fk <- @fk + 1
+    };
+    let ik = cell 0;
+    while (@ik < iN) {
+        arraySet(segI32, @ik, arrayGet(srcI32, i0 + @ik));
+        ik <- @ik + 1
+    };
+
+    // Remap global string indices inside OP_TEXT (2) and OP_IMAGE (4) to a compact local string table
+    let localStrCap = cell 16;
+    let localStrs = cell arrayNew(16, "");
+    let localStrCount = cell 0;
+    let localMap: Map Int Int = mapWithCapacity(16);
+    let oi = cell 0;
+    let ii = cell 0;
+    while (@oi < opN) {
+        let op = arrayGet(segOps, @oi);
+        if (op == opText() && @ii + 3 <= iN) {
+            let gSid = i32ToInt(arrayGet(segI32, @ii));
+            let lSid = match mapGet(localMap, gSid) {
+                Some(lid) -> lid,
+                None -> {
+                    let lid = @localStrCount;
+                    if (lid >= @localStrCap) {
+                        let nc = @localStrCap * 2;
+                        let nb = arrayNew(nc, "");
+                        let ci = cell 0;
+                        while (@ci < lid) { arraySet(nb, @ci, arrayGet(@localStrs, @ci)); ci <- @ci + 1 };
+                        localStrs <- nb;
+                        localStrCap <- nc
+                    };
+                    arraySet(@localStrs, lid, arrayGet(srcStrs, gSid));
+                    localStrCount <- lid + 1;
+                    mapInsert(localMap, gSid, lid);
+                    lid
+                },
+            };
+            arraySet(segI32, @ii, intToI32(lSid));
+            ii <- @ii + 3
+        } else if (op == opImage() && @ii + 2 <= iN) {
+            let gSid = i32ToInt(arrayGet(segI32, @ii));
+            let lSid = match mapGet(localMap, gSid) {
+                Some(lid) -> lid,
+                None -> {
+                    let lid = @localStrCount;
+                    if (lid >= @localStrCap) {
+                        let nc = @localStrCap * 2;
+                        let nb = arrayNew(nc, "");
+                        let ci = cell 0;
+                        while (@ci < lid) { arraySet(nb, @ci, arrayGet(@localStrs, @ci)); ci <- @ci + 1 };
+                        localStrs <- nb;
+                        localStrCap <- nc
+                    };
+                    arraySet(@localStrs, lid, arrayGet(srcStrs, gSid));
+                    localStrCount <- lid + 1;
+                    mapInsert(localMap, gSid, lid);
+                    lid
+                },
+            };
+            arraySet(segI32, @ii, intToI32(lSid));
+            ii <- @ii + 2
+        } else if (op == opLayerMeta() && @ii + 4 <= iN) {
+            ii <- @ii + 4
+        };
+        oi <- @oi + 1
+    };
+
+    let (segH, segP) = hashOpsRolling(
+        0, 1,
+        segOps, 0, opN,
+        segF32, 0, fN,
+        segI32, 0, iN,
+        @localStrs
+    );
+    // Advance painter's incremental visual hash over this captured segment in O(1)
+    if (@p.visHashOpIdx <= op0) {
+        flushVisHashTo(p, op0, f0, i0);
+        p.visHash <- @p.visHash * segP + segH;
+        p.visHashOpIdx <- @p.opCount;
+        p.visHashF32Idx <- @p.f32Count;
+        p.visHashI32Idx <- @p.i32Count
+    };
+
+    PaintSegment {
+        segGen: globalGen,
+        segClip: clip,
+        segXf: xf,
+        segOpacity: opacity,
+        segCullMarginY: cullMarginY,
+        segOps: segOps,
+        segOpCount: opN,
+        segF32s: segF32,
+        segF32Count: fN,
+        segI32s: segI32,
+        segI32Count: iN,
+        segStrs: @localStrs,
+        segStrCount: @localStrCount,
+        segQuadCount: @p.quadCount - q0,
+        segTextCount: @p.textCount - t0,
+        segLineCount: @p.lineCount - l0,
+        segImageCount: @p.imageCount - im0,
+        segHash: segH,
+        segPow: segP,
+    }
+}
+
+/// Blit a previously captured `PaintSegment` straight into `p` without walking the UI subtree.
+pub def painterBlitSegment(p: Painter, seg: PaintSegment): Void = {
+    flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
+    let sc = seg.segStrCount;
+    if (sc > arrayLen(@p.remapBuf)) {
+        let nc = cell (arrayLen(@p.remapBuf) * 2);
+        while (@nc < sc) { nc <- @nc * 2 };
+        p.remapBuf <- arrayNew(@nc, 0)
+    };
+    let remap = @p.remapBuf;
+    let si = cell 0;
+    while (@si < sc) {
+        arraySet(remap, @si, internStr(p, arrayGet(seg.segStrs, @si)));
+        si <- @si + 1
+    };
+
+    let opN = seg.segOpCount;
+    let fN = seg.segF32Count;
+    let iN = seg.segI32Count;
+    ensureOps(p, opN);
+    ensureF32(p, fN);
+    ensureI32(p, iN);
+
+    let dstOps = @p.opsBuf;
+    let dstF32 = @p.f32Buf;
+    let dstI32 = @p.i32Buf;
+    let op0 = @p.opCount;
+    let f0 = @p.f32Count;
+    let i0 = @p.i32Count;
+
+    let fk = cell 0;
+    while (@fk < fN) {
+        arraySet(dstF32, f0 + @fk, arrayGet(seg.segF32s, @fk));
+        fk <- @fk + 1
+    };
+    let ik = cell 0;
+    while (@ik < iN) {
+        arraySet(dstI32, i0 + @ik, arrayGet(seg.segI32s, @ik));
+        ik <- @ik + 1
+    };
+    let oi = cell 0;
+    let ii = cell 0;
+    while (@oi < opN) {
+        let op = arrayGet(seg.segOps, @oi);
+        arraySet(dstOps, op0 + @oi, op);
+        if (op == opText() && @ii + 3 <= iN) {
+            let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
+            arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
+            ii <- @ii + 3
+        } else if (op == opImage() && @ii + 2 <= iN) {
+            let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
+            arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
+            ii <- @ii + 2
+        } else if (op == opLayerMeta() && @ii + 4 <= iN) {
+            ii <- @ii + 4
+        };
+        oi <- @oi + 1
+    };
+
+    p.opCount <- op0 + opN;
+    p.f32Count <- f0 + fN;
+    p.i32Count <- i0 + iN;
+    p.quadCount <- @p.quadCount + seg.segQuadCount;
+    p.textCount <- @p.textCount + seg.segTextCount;
+    p.lineCount <- @p.lineCount + seg.segLineCount;
+    p.imageCount <- @p.imageCount + seg.segImageCount;
+    p.visHash <- @p.visHash * seg.segPow + seg.segHash;
+    p.visHashOpIdx <- op0 + opN;
+    p.visHashF32Idx <- f0 + fN;
+    p.visHashI32Idx <- i0 + iN;
+    p.segCacheHits <- @p.segCacheHits + 1
+}
+
+/// Number of subtree paint cache hits recorded on `p`.
+pub def painterSegCacheHits(p: Painter): Int = @p.segCacheHits
+
+def fnvMix(h: Int, v: Int): Int = (h ^ v) * 1099511628211
+
+def hashStr(h0: Int, s: String): Int = {
+    let sl = strLen(s);
+    let h = cell fnvMix(h0, sl);
+    let bi = cell 0;
+    while (@bi < sl) {
+        h <- fnvMix(@h, strByteAt(s, @bi));
+        bi <- @bi + 1
+    };
+    @h
+}
+
+def hashF32Slice(h0: Int, f32s: MutArray Float32, f0: Int, count: Int): Int = {
+    let h = cell h0;
+    let k = cell 0;
+    while (@k < count) {
+        let bits = f32ToBits32(arrayGet(f32s, f0 + @k)) & 0xFFFFFFFF;
+        let norm = if (bits == 0x80000000) 0 else bits;
+        h <- fnvMix(@h, norm);
+        k <- @k + 1
+    };
+    @h
+}
+
+// Associative rolling polynomial hash over draw ops:
+//   H(A ++ B) = H(A) * B^|B| + H(B) (mod 2^64)
+// Guarantees identical 64-bit hashes regardless of whether subtrees are painted directly or blitted at any nesting depth.
+def hashOpsRolling(
+    h0: Int, pow0: Int,
+    ops: MutArray Int32, op0: Int, opEnd: Int,
+    f32s: MutArray Float32, f0: Int, fEnd: Int,
+    i32s: MutArray Int32, i0: Int, iEnd: Int,
+    strs: MutArray String
+): (Int, Int) = {
+    let base = 1315423911;
+    let h = cell h0;
+    let pow = cell pow0;
+    let oi = cell op0;
+    let fi = cell f0;
+    let ii = cell i0;
+    while (@oi < opEnd) {
+        let op = arrayGet(ops, @oi);
+        if (op == opLayerMeta() && @ii + 4 <= iEnd) {
+            ii <- @ii + 4
+        } else {
+            let oh = cell fnvMix(-3750763034362895579, i32ToInt(op));
+            if (op == opQuad() && @fi + 22 <= fEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 22);
+                fi <- @fi + 22
+            } else if (op == opText() && @fi + 12 <= fEnd && @ii + 3 <= iEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 12);
+                let sid = i32ToInt(arrayGet(i32s, @ii));
+                oh <- hashStr(@oh, arrayGet(strs, sid));
+                oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)));
+                oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 2)));
+                fi <- @fi + 12;
+                ii <- @ii + 3
+            } else if (op == opLine() && @fi + 13 <= fEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 13);
+                fi <- @fi + 13
+            } else if (op == opImage() && @fi + 10 <= fEnd && @ii + 2 <= iEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 10);
+                let sid = i32ToInt(arrayGet(i32s, @ii));
+                oh <- hashStr(@oh, arrayGet(strs, sid));
+                oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)));
+                fi <- @fi + 10;
+                ii <- @ii + 2
+            };
+            h <- @h * base + @oh;
+            pow <- @pow * base
+        };
+        oi <- @oi + 1
+    };
+    (@h, @pow)
+}
+
+def flushVisHashTo(p: Painter, opEnd: Int, fEnd: Int, iEnd: Int): Void = {
+    let op0 = @p.visHashOpIdx;
+    let f0 = @p.visHashF32Idx;
+    let i0 = @p.visHashI32Idx;
+    if (op0 < opEnd || f0 < fEnd || i0 < iEnd) {
+        let (nh, _np) = hashOpsRolling(
+            @p.visHash, 1,
+            @p.opsBuf, op0, opEnd,
+            @p.f32Buf, f0, fEnd,
+            @p.i32Buf, i0, iEnd,
+            @p.strBuf
+        );
+        p.visHash <- nh;
+        p.visHashOpIdx <- opEnd;
+        p.visHashF32Idx <- fEnd;
+        p.visHashI32Idx <- iEnd
+    }
+}
+
+/// O(1)-amortized associative 64-bit visual fingerprint of the current `Painter` frame:
+/// cached `PaintSegment` subtrees and retained base layers combine in O(1), hashing only newly painted ops.
+pub def painterVisualHash(p: Painter): Int = {
+    flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
+    fnvMix(fnvMix(fnvMix(@p.visHash, colorRaw(@p.bgColor)), @p.opCount), @p.f32Count)
+}
+
+/// Standalone 64-bit associative visual fingerprint of `FrameBuffers` (guaranteed equal to `painterVisualHash`).
+pub def frameVisualHash(fb: FrameBuffers): Int = {
+    let hasMeta = fb.opCount > 0 && fb.i32Count >= 4 && arrayGet(fb.ops, 0) == opLayerMeta();
+    let (h1, _p1) = hashOpsRolling(
+        0, 1,
+        fb.ops, if (hasMeta) 1 else 0, fb.opCount,
+        fb.f32s, 0, fb.f32Count,
+        fb.i32s, if (hasMeta) 4 else 0, fb.i32Count,
+        fb.strs
+    );
+    fnvMix(fnvMix(fnvMix(h1, colorRaw(fb.bgColor)), fb.opCount), fb.f32Count)
 }

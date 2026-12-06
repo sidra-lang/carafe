@@ -12,11 +12,15 @@
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
+    BOOL _presentedScrollThisStep;
     NSString *_markedText;
     BOOL _handlingKey;
     CGFloat _lastDpr;
+    float _lastPacedHz;
+    CFTimeInterval _lastResizeDrawTime;
 }
-- (void)redrawIfDirty:(BOOL)force;
+- (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx;
+- (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
 @end
@@ -38,6 +42,15 @@ static void carafe_platform_schedule_redraw(void) {
         atomic_store(&g_redraw_pending, false);
         if (g_active_view) [g_active_view wakeDisplayLink];
     });
+}
+
+static int32_t carafe_platform_present_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay
+) {
+    if (!g_active_view) return 0;
+    return [g_active_view presentCompScrollClipX:clipX clipY:clipY clipW:clipW clipH:clipH
+                                          deltaY:deltaY thumbY:thumbY inOverlay:inOverlay];
 }
 
 int32_t carafe_host_reduced_motion(void) {
@@ -166,6 +179,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     self.layer = _metalLayer;
     _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _markedText = @"";
+    _lastPacedHz = -1.0f;
 
     NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:NSZeroRect
                                                       options:(NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect)
@@ -194,6 +208,8 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     [super viewDidMoveToWindow];
     if (self.window && !_displayLink) {
         _displayLink = [self displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+        _lastPacedHz = 0.0f;
         _displayLink.paused = !_needsFrame;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
@@ -202,56 +218,80 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)wakeDisplayLink {
     _needsFrame = YES;
     if (_displayLink) {
+        carafe_update_display_link_rate(_displayLink, &_lastPacedHz);
         if (_displayLink.paused) _displayLink.paused = NO;
     } else {
         bool expected = false;
         if (atomic_compare_exchange_strong(&g_redraw_pending, &expected, true)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 atomic_store(&g_redraw_pending, false);
-                [self redrawIfDirty:NO];
+                [self redrawIfDirty:NO syncTransaction:NO];
             });
         }
     }
 }
 
 - (void)onDisplayLink:(CADisplayLink *)link {
+    CFTimeInterval frameDur = link.targetTimestamp - link.timestamp;
+    if (frameDur > 0.0 && (CACurrentMediaTime() - _lastResizeDrawTime) < frameDur) return;
     _needsFrame = NO;
-    [self redrawIfDirty:NO];
-    if (!_needsFrame) {
-        link.paused = YES;
-    }
+    [self redrawIfDirty:NO syncTransaction:NO];
+    if (_needsFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
+    else link.paused = YES;
 }
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 
-- (void)redrawIfDirty:(BOOL)force {
+- (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
+                           deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv {
+    NSSize sz = self.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0 || !_renderer || ![_renderer canCompScroll:(inOv != 0)]) return 0;
+    CGFloat dpr = self.window ? self.window.backingScaleFactor : 2.0;
+    if (dpr < 1.0) dpr = 1.0;
+    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
+    if (fabs(_metalLayer.contentsScale - dpr) > 0.01) _metalLayer.contentsScale = dpr;
+    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantSize)) _metalLayer.drawableSize = wantSize;
+    _lastDpr = dpr;
+    id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+    if (!drawable) return 0;
+    if ([_renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
+                                         clipX:cx clipY:cy clipW:cw clipH:ch
+                                        deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
+        _presentedScrollThisStep = YES;
+        return 1;
+    }
+    return 0;
+}
+
+- (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx {
     NSSize sz = self.bounds.size;
     if (sz.width <= 0 || sz.height <= 0) return;
     CGFloat dpr = self.window ? self.window.backingScaleFactor : 2.0;
     if (dpr < 1.0) dpr = 1.0;
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
 
+    _presentedScrollThisStep = NO;
     uint8_t changed = carafe_step_frame(sz.width, sz.height, NULL);
+    if (_presentedScrollThisStep) return;
     if (!changed && !force && !dprChanged) return;
 
     CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(_metalLayer.contentsScale - dpr) > 0.01) {
-        _metalLayer.contentsScale = dpr;
-    }
-    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantSize)) {
-        _metalLayer.drawableSize = wantSize;
-    }
+    if (fabs(_metalLayer.contentsScale - dpr) > 0.01) _metalLayer.contentsScale = dpr;
+    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantSize)) _metalLayer.drawableSize = wantSize;
     _lastDpr = dpr;
 
     id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
     if (!drawable) return;
-    [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
+    [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr syncTransaction:syncTx];
 }
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
-    [self redrawIfDirty:YES];
+    _metalLayer.presentsWithTransaction = YES;
+    [self redrawIfDirty:YES syncTransaction:YES];
+    _metalLayer.presentsWithTransaction = NO;
+    _lastResizeDrawTime = CACurrentMediaTime();
 }
 
 - (NSPoint)localPt:(NSEvent *)ev {
@@ -268,7 +308,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     [self.window makeFirstResponder:self];
     NSPoint p = [self localPt:ev];
     carafe_pointer_down(p.x, p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)mouseDragged:(NSEvent *)ev {
@@ -280,7 +320,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)mouseUp:(NSEvent *)ev {
     NSPoint p = [self localPt:ev];
     carafe_pointer_up(p.x, p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)scrollWheel:(NSEvent *)ev {
@@ -300,11 +340,11 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
         _handlingKey = YES;
         [self interpretKeyEvents:@[ev]];
         _handlingKey = NO;
-        [self redrawIfDirty:NO];
+        carafe_platform_schedule_redraw();
         return;
     }
     [self dispatchSpecialKey:ev shift:shift cmd:cmd];
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)dispatchSpecialKey:(NSEvent *)ev shift:(uint8_t)shift cmd:(uint8_t)cmd {
@@ -332,7 +372,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
     _markedText = @"";
     if (s.length > 0) carafe_ime_commit(gs_dup_cstr(s.UTF8String), NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
@@ -340,13 +380,13 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
     _markedText = s ?: @"";
     carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)unmarkText {
     _markedText = @"";
     carafe_ime_preedit(gs_dup_cstr(""), NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (NSRange)selectedRange { return NSMakeRange(0, 0); }
@@ -480,7 +520,7 @@ int main(int argc, char **argv) {
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
 
-        [view redrawIfDirty:YES];
+        [view redrawIfDirty:YES syncTransaction:NO];
         [NSApp run];
     }
     return 0;

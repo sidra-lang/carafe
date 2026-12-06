@@ -1121,7 +1121,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(canvas, "mousedown", (ev) => ev.preventDefault());
   addEvt(canvas, "contextmenu", (ev) => ev.preventDefault());
 
-  let api = null, rafScheduled = false, rafId = 0;
+  let api = null, rafScheduled = false, rafId = 0, paceTimer = 0;
+  let displayFrameMs = 16.67, lastRafTs = 0, inStepFrame = false;
   let isHidden = typeof document !== "undefined" && !!document.hidden;
   let metricsDirty = false, pendingDrag = null, pointerDown = false;
   let rectLeft = 0, rectTop = 0;
@@ -1197,7 +1198,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       api.carafe_pointer_drag(pd.x, pd.y);
     }
     fullPresentSinceStep = false;
-    const painted = !!api.carafe_step_frame(curW, curH);
+    inStepFrame = true;
+    let painted = false;
+    try { painted = !!api.carafe_step_frame(curW, curH); } finally { inStepFrame = false; }
     if (fullPresentSinceStep) {
       syncNativeFilePicker();
       syncImeMirror(false);
@@ -1205,12 +1208,34 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     return painted;
   };
 
-  const scheduleRedraw = () => {
-    if (disposed || !api || isHidden || rafScheduled) return;
+  const cancelFrameWake = () => {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
+    rafScheduled = false;
+    lastRafTs = 0;
+  };
+
+  const scheduleRedraw = (allowPace = false) => {
+    if (disposed || !api || isHidden) return;
+    if (!allowPace && paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
+    if (rafScheduled || (allowPace && paceTimer)) return;
+    if (allowPace && typeof api.carafe_anim_step_ms === "function") {
+      const stepMs = Number(api.carafe_anim_step_ms()) || 0;
+      if (stepMs > displayFrameMs * 1.5) {
+        const waitMs = Math.max(1, Math.round(stepMs - 1.5 * displayFrameMs));
+        paceTimer = setTimeout(() => { paceTimer = 0; scheduleRedraw(false); }, waitMs);
+        return;
+      }
+    }
     rafScheduled = true;
-    rafId = requestAnimationFrame(() => {
+    rafId = requestAnimationFrame((rafTs) => {
       rafId = 0;
       rafScheduled = false;
+      if (rafTs > 0 && lastRafTs > 0) {
+        const dt = rafTs - lastRafTs;
+        if (dt >= 3 && dt <= 25) displayFrameMs = displayFrameMs * 0.8 + dt * 0.2;
+      }
+      if (rafTs > 0) lastRafTs = rafTs;
       if (!disposed && !isHidden) redraw();
     });
   };
@@ -1605,7 +1630,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
     },
     carafe_host_open_url: (url) => { if (gen === instanceGen && url) window.open(url, "_blank", "noopener,noreferrer"); },
-    carafe_host_request_redraw: () => { if (gen === instanceGen) scheduleRedraw(); },
+    carafe_host_request_redraw: () => { if (gen === instanceGen) scheduleRedraw(inStepFrame); },
     carafe_host_reduced_motion: () =>
       (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) ? 1 : 0,
     carafe_host_pick_files: (reqId, accept, multiple, maxBytes) => {
@@ -2035,8 +2060,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     addEvt(document, "visibilitychange", () => {
       isHidden = !!document.hidden;
       if (isHidden) {
-        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-        rafScheduled = false;
+        cancelFrameWake();
       } else {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
         metricsDirty = true;
@@ -2046,8 +2070,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }
   addEvt(canvas, "webglcontextlost", (ev) => {
     if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
-    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    rafScheduled = false;
+    cancelFrameWake();
   });
   addEvt(canvas, "webglcontextrestored", () => {
     renderer.cachedBaseGen = -1;
@@ -2212,8 +2235,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (disposed) return;
     disposed = true;
     instanceGen += 1;
-    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    rafScheduled = false;
+    cancelFrameWake();
     detachEdgeSwipe();
     disconnectHmr();
     clearAsyncResources();
