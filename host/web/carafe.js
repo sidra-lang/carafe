@@ -1692,6 +1692,11 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (pointerDown) { pendingDrag = { x, y }; scheduleRedraw(); }
     else api.carafe_pointer_move(x, y);
   }, { passive: true });
+  addEvt(window, "pointermove", (ev) => {
+    if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas) return;
+    const [x, y] = localXY(ev.clientX, ev.clientY);
+    pendingDrag = { x, y }; scheduleRedraw();
+  }, { passive: true });
   addEvt(canvas, "pointerdown", (ev) => {
     if (ev.pointerType === "touch") return;
     if (isCoarseTouch && performance.now() - lastTouchEventTs < 800) return;

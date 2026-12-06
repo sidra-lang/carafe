@@ -24,7 +24,7 @@ use carafe.text.{
     FontSpec, FontSans, FontMono, FontSansItalic, fontSans, fontMono, TextMeasurer, measureText, lineHeightOf, lineHeightWith,
     utf8LeadLen, utf8Prev,
     VisualLine, layoutVisualLines, layoutNextVisualLine, caretVisualPos, hitTestTextX,
-    TextEdit, editNew, editClamp, editSelRange, editHasSelection, editDisplayText, editSnippetAround,
+    TextEdit, editNew, editClamp, editSelRange, editHasSelection, editSelected, editDisplayText, editSnippetAround,
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanLink
 }
 use carafe.paint.{
@@ -263,7 +263,7 @@ pub data UiTree {
 
     // Active pointer drag / touch scroll / touch handle tracking
     // dragMode: 0=none, 1=nodeDrag, 2=textSelect, 3=scrollbarV, 4=touchScroll,
-    //           5=selStartHandle, 6=selEndHandle, 7=caretHandle, 8=selToolbarPress
+    //           5=selStartHandle, 6=selEndHandle, 7=caretHandle, 8=selToolbarPress, 9=pendingTextSelect
     dragMode: Cell Int,
     dragNodeId: Cell Int,
     dragScrollXNodeId: Cell Int,
@@ -284,6 +284,13 @@ pub data UiTree {
     desktopSelMenuVisible: Cell Bool,
     pendingFocusIme: Cell Bool,
     caretToolbarVisible: Cell Bool,
+    selScopeId: Cell Int,
+    selAnchorNodeId: Cell Int,
+    selAnchorByte: Cell Int,
+    selFocusNodeId: Cell Int,
+    selFocusByte: Cell Int,
+    selMultiActive: Cell Bool,
+    selNodes: Vec Int,
     selStartHandleRect: Cell Rect,
     selEndHandleRect: Cell Rect,
     caretHandleRect: Cell Rect,
@@ -515,6 +522,13 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         desktopSelMenuVisible: cell false,
         pendingFocusIme: cell false,
         caretToolbarVisible: cell false,
+        selScopeId: cell (-1),
+        selAnchorNodeId: cell (-1),
+        selAnchorByte: cell 0,
+        selFocusNodeId: cell (-1),
+        selFocusByte: cell 0,
+        selMultiActive: cell false,
+        selNodes: vecNew(),
         selStartHandleRect: cell rectZero(),
         selEndHandleRect: cell rectZero(),
         caretHandleRect: cell rectZero(),
@@ -715,6 +729,9 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         if (@tree.pressedId == id) { tree.pressedId <- -1 };
         if (@tree.focusedId == id) { tree.focusedId <- -1 };
         if (@tree.selectionCopyNodeId == id) { tree.selectionCopyNodeId <- -1 };
+        if (@tree.selScopeId == id) { tree.selScopeId <- -1 };
+        if (@tree.selAnchorNodeId == id) { tree.selAnchorNodeId <- -1 };
+        if (@tree.selFocusNodeId == id) { tree.selFocusNodeId <- -1 };
         if (@tree.dragNodeId == id) {
             tree.dragNodeId <- -1;
             tree.dragMode <- 0
@@ -905,7 +922,7 @@ def layoutRichSpans(
         }
     };
 
-    let finishLine = () -> {
+    let finishLine = (appendNl: Bool) -> {
         let lt = if (@lineHasBytes) bytesToString(@lineBuf) else "";
         let sb = @lineStartByte;
         let eb = sb + strLen(lt);
@@ -913,7 +930,13 @@ def layoutRichSpans(
         if (strLen(lt) > 0) {
             bytesPushStr(fullBuf, lt)
         };
-        lineStartByte <- eb;
+        if (appendNl) {
+            bytesPushStr(fullBuf, "\n");
+            curByte <- eb + 1;
+            lineStartByte <- eb + 1
+        } else {
+            lineStartByte <- eb
+        };
         maxLineW <- maxFloat(@maxLineW, @curX);
         curX <- 0.0;
         curY <- @curY + lh;
@@ -948,7 +971,7 @@ def layoutRichSpans(
                         } else if (!hasNl && fullW <= maxW && (!richStrHasSpace(s) || fullW <= maxW * 0.45)) {
                             // Short or single-token inline code pill fits whole on one line: keep unbroken.
                             if (@curX > 0.0) {
-                                finishLine()
+                                finishLine(false)
                             };
                             pushRun(s, sp.style, fullW)
                         } else {
@@ -958,16 +981,16 @@ def layoutRichSpans(
                             while (@pos < totalLen) {
                                 let availTextW = maxW - @curX - codePad;
                                 if (@curX > 0.0 && availTextW < f.size * 2.5) {
-                                    finishLine()
+                                    finishLine(false)
                                 } else {
                                     let segW = if (@curX > 0.0) availTextW else lineTextW;
                                     let (first, nextPos, hitNl) = layoutNextVisualLine(m, f, s, @pos, segW);
                                     let take = first.text;
                                     if (@curX > 0.0 && !hitNl && nextPos < totalLen
                                         && (strLen(take) == 0 || !isCleanWrapBoundary(s, totalLen, @pos, first.endByte))) {
-                                        finishLine()
+                                        finishLine(false)
                                     } else if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
-                                        finishLine()
+                                        finishLine(false)
                                     } else {
                                         if (strLen(take) > 0) {
                                             let tw = measureText(m, f, take) + codePad;
@@ -977,7 +1000,7 @@ def layoutRichSpans(
                                             pos <- totalLen
                                         } else {
                                             pos <- if (nextPos > @pos) nextPos else totalLen;
-                                            finishLine()
+                                            finishLine(hitNl)
                                         }
                                     }
                                 }
@@ -994,16 +1017,16 @@ def layoutRichSpans(
                     while (@pos < totalLen) {
                         let avail = maxW - @curX;
                         if (@curX > 0.0 && avail < base.size * 1.1) {
-                            finishLine()
+                            finishLine(false)
                         } else {
                             let segW = if (@curX > 0.0) avail else maxW;
                             let (first, nextPos, hitNl) = layoutNextVisualLine(m, f, s, @pos, segW);
                             let take = first.text;
                             if (@curX > 0.0 && !hitNl && nextPos < totalLen
                                 && (strLen(take) == 0 || !isCleanWrapBoundary(s, totalLen, @pos, first.endByte))) {
-                                finishLine()
+                                finishLine(false)
                             } else if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
-                                finishLine()
+                                finishLine(false)
                             } else {
                                 if (strLen(take) > 0) {
                                     let tw = measureText(m, f, take);
@@ -1013,7 +1036,7 @@ def layoutRichSpans(
                                     pos <- totalLen
                                 } else {
                                     pos <- if (nextPos > @pos) nextPos else totalLen;
-                                    finishLine()
+                                    finishLine(hitNl)
                                 }
                             }
                         }
@@ -2133,11 +2156,14 @@ pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int,
     let base = @n.font;
     let runs = @n.richRuns;
     let nr = vecLen(runs);
-    if (nr <= 0) (0, 0.0)
+    if (nr <= 0 || bytePos <= 0) (0, 0.0)
     else {
         let found = cell false;
         let outLine = cell 0;
         let outX = cell 0.0;
+        let hasBefore = cell false;
+        let lastBeforeLine = cell 0;
+        let lastBeforeX = cell 0.0;
         let i = cell 0;
         while (@i < nr && !(@found)) {
             match vecGet(runs, @i) {
@@ -2157,6 +2183,10 @@ pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int,
                         outLine <- run.lineIdx;
                         outX <- x;
                         found <- true
+                    } else if (run.endByte <= bytePos) {
+                        hasBefore <- true;
+                        lastBeforeLine <- run.lineIdx;
+                        lastBeforeX <- run.dx + run.w
                     }
                 },
                 None -> (),
@@ -2164,10 +2194,25 @@ pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int,
             i <- @i + 1
         };
         if (@found) (@outLine, @outX)
-        else if (bytePos <= 0) (0, 0.0)
-        else match vecGet(runs, nr - 1) {
-            Some(last) -> (last.lineIdx, last.dx + last.w),
-            None -> (0, 0.0),
+        else {
+            // Handle explicit newline gaps or blank lines between runs cleanly via `visualLines`
+            let vlines = @n.visualLines;
+            let nl = vecLen(vlines);
+            let blankLine = cell (-1);
+            let vi = cell 0;
+            while (@vi < nl && @blankLine < 0) {
+                match vecGet(vlines, @vi) {
+                    Some(vl) if (vl.startByte == bytePos && vl.endByte == bytePos) -> blankLine <- @vi,
+                    _ -> (),
+                };
+                vi <- @vi + 1
+            };
+            if (@blankLine >= 0) (@blankLine, 0.0)
+            else if (@hasBefore) (@lastBeforeLine, @lastBeforeX)
+            else match vecGet(runs, nr - 1) {
+                Some(last) -> (last.lineIdx, last.dx + last.w),
+                None -> (0, 0.0),
+            }
         }
     }
 }
@@ -2180,42 +2225,52 @@ pub def richHitTestPoint(tree: UiTree, n: Node, localX: Float, localY: Float): I
     let nr = vecLen(runs);
     if (nr <= 0) 0
     else {
-        let nl = vecLen(@n.visualLines);
+        let vlines = @n.visualLines;
+        let nl = vecLen(vlines);
         let maxRow = if (nl > 0) nl - 1 else 0;
-        let rawRow = if (lh > 0.0) floatToInt(localY / lh) else 0;
-        let rowIdx = clampInt(0, maxRow, rawRow);
-        let found = cell false;
-        let result = cell 0;
-        let seenRow = cell false;
-        let lastRowEnd = cell 0;
-        let i = cell 0;
-        let pastRow = cell false;
-        while (@i < nr && !(@found) && !(@pastRow)) {
-            match vecGet(runs, @i) {
-                Some(run) if (run.lineIdx == rowIdx) -> {
-                    if (!(@seenRow) && localX <= run.dx) {
-                        result <- run.startByte;
-                        found <- true
-                    } else if (localX <= run.dx + run.w) {
-                        let f = fontForSpan(base, run.style);
-                        let padL = match run.style { SpanCode -> 4.0, _ -> 0.0 };
-                        let rel = hitTestTextX(tree.measurer, f, run.text, maxFloat(0.0, localX - run.dx - padL));
-                        result <- run.startByte + rel;
-                        found <- true
-                    };
-                    seenRow <- true;
-                    lastRowEnd <- run.endByte
-                },
-                Some(run) if (run.lineIdx > rowIdx) -> pastRow <- true,
-                _ -> (),
+        if (localY < 0.0) {
+            0
+        } else if (lh > 0.0 && localY >= intToFloat(maxRow + 1) * lh) {
+            strLen((@n.editState).text)
+        } else {
+            let rawRow = if (lh > 0.0) floatToInt(localY / lh) else 0;
+            let rowIdx = clampInt(0, maxRow, rawRow);
+            let found = cell false;
+            let result = cell 0;
+            let seenRow = cell false;
+            let lastRowEnd = cell 0;
+            let i = cell 0;
+            let pastRow = cell false;
+            while (@i < nr && !(@found) && !(@pastRow)) {
+                match vecGet(runs, @i) {
+                    Some(run) if (run.lineIdx == rowIdx) -> {
+                        if (!(@seenRow) && localX <= run.dx) {
+                            result <- run.startByte;
+                            found <- true
+                        } else if (localX <= run.dx + run.w) {
+                            let f = fontForSpan(base, run.style);
+                            let padL = match run.style { SpanCode -> 4.0, _ -> 0.0 };
+                            let rel = hitTestTextX(tree.measurer, f, run.text, maxFloat(0.0, localX - run.dx - padL));
+                            result <- run.startByte + rel;
+                            found <- true
+                        };
+                        seenRow <- true;
+                        lastRowEnd <- run.endByte
+                    },
+                    Some(run) if (run.lineIdx > rowIdx) -> pastRow <- true,
+                    _ -> (),
+                };
+                i <- @i + 1
             };
-            i <- @i + 1
-        };
-        if (@found) @result
-        else if (@seenRow) @lastRowEnd
-        else match vecGet(runs, nr - 1) {
-            Some(last) -> last.endByte,
-            None -> 0,
+            if (@found) @result
+            else if (@seenRow) @lastRowEnd
+            else match vecGet(vlines, rowIdx) {
+                Some(vl) -> vl.startByte,
+                None -> match vecGet(runs, nr - 1) {
+                    Some(last) -> last.endByte,
+                    None -> 0,
+                },
+            }
         }
     }
 }
@@ -2314,8 +2369,8 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
         };
         qi <- @qi + 1
     };
-    // Pass 2: exact per-run selection highlight (single-focus invariant: only focused node displays selection)
-    if (@n.selectable && @tree.focusedId == n.id) {
+    // Pass 2: exact per-run selection highlight (supports both single-node focus and cross-node range selection)
+    if (@n.selectable && (@tree.focusedId == n.id || @tree.selMultiActive)) {
         let e = editClamp(@n.editState);
         if (editHasSelection(e)) {
             let (lo, hi) = editSelRange(e);
@@ -2387,7 +2442,8 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             && !(@n.isTextInput)
             && !(@n.scrollable)
             && !(@n.scrollXEnabled)
-            && @tree.focusedId != id;
+            && @tree.focusedId != id
+            && !(@n.selectable && editHasSelection(@n.editState));
         let cacheHit = if (nodeEligible && !(@n.subtreePaintDirty)) {
             match @n.paintCache {
                 Some(seg) if (seg.segGen == @tree.globalPaintGen
@@ -2570,7 +2626,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             let nl = vecLen(lines);
             let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
             let startY = inner.y + (if (nl <= 1) (inner.h - totalH) * 0.5 else maxFloat(0.0, (inner.h - totalH) * 0.5));
-            if (@n.selectable && isFocus) {
+            if (@n.selectable && (isFocus || @tree.selMultiActive)) {
                 let e = editClamp(@n.editState);
                 if (editHasSelection(e)) {
                     let (lo, hi) = editSelRange(e);
@@ -2974,6 +3030,115 @@ def paintFloatingEditMenu(
     }
 }
 
+/// Resolve active text selection endpoints `(startNode, startByte, endNode, endByte)` across either
+/// a multi-node range selection (`tree.selNodes`) or a single focused selectable/input node.
+pub def activeSelectionEndpoints(tree: UiTree): Option (Node, Int, Node, Int) = {
+    if (@tree.selMultiActive && vecLen(tree.selNodes) > 0) {
+        let len = vecLen(tree.selNodes);
+        let firstN: Cell (Option Node) = cell None;
+        let firstLo = cell 0;
+        let lastN: Cell (Option Node) = cell None;
+        let lastHi = cell 0;
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(tree.selNodes, @i) {
+                Some(nid) -> match treeGet(tree, nid) {
+                    Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
+                        let e = editClamp(@n.editState);
+                        if (editHasSelection(e)) {
+                            let (lo, hi) = editSelRange(e);
+                            match @firstN {
+                                None -> {
+                                    firstN <- Some(n);
+                                    firstLo <- lo
+                                },
+                                Some(_) -> (),
+                            };
+                            lastN <- Some(n);
+                            lastHi <- hi
+                        }
+                    },
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        match (@firstN, @lastN) {
+            (Some(sn), Some(en)) -> Some((sn, @firstLo, en, @lastHi)),
+            _ -> None,
+        }
+    } else {
+        match treeGet(tree, @tree.focusedId) {
+            Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
+                let e = editClamp(@n.editState);
+                if (editHasSelection(e)) {
+                    let (lo, hi) = editSelRange(e);
+                    Some((n, lo, n, hi))
+                } else {
+                    None
+                }
+            },
+            _ -> None,
+        }
+    }
+}
+
+/// Whether `tree` currently has any non-empty text selection (single-node or multi-node).
+pub def treeHasSelection(tree: UiTree): Bool =
+    match activeSelectionEndpoints(tree) {
+        Some(_) -> true,
+        None -> false,
+    }
+
+/// Collect the full selected text across single-node or multi-node range selection
+/// (joins same-row cells with `\t` and distinct vertical blocks with `\n`).
+pub def collectSelectedText(tree: UiTree): String = {
+    if (@tree.selMultiActive && vecLen(tree.selNodes) > 0) {
+        let buf = bytesNew();
+        let hasAny = cell false;
+        let prevY = cell 0.0;
+        let prevLh = cell 0.0;
+        let len = vecLen(tree.selNodes);
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(tree.selNodes, @i) {
+                Some(nid) -> match treeGet(tree, nid) {
+                    Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
+                        let seg = editSelected(editClamp(@n.editState));
+                        if (strLen(seg) > 0) {
+                            let curY = (@n.innerRect).y;
+                            let curLh = nodeLineHeight(n);
+                            if (@hasAny) {
+                                let rowTol = minFloat(curLh, @prevLh) * 0.5;
+                                if (absFloat(curY - @prevY) < rowTol) {
+                                    bytesPushStr(buf, "\t")
+                                } else {
+                                    bytesPushStr(buf, "\n")
+                                }
+                            };
+                            bytesPushStr(buf, seg);
+                            hasAny <- true;
+                            prevY <- curY;
+                            prevLh <- curLh
+                        }
+                    },
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@hasAny) bytesToString(buf) else ""
+    } else {
+        match treeGet(tree, @tree.focusedId) {
+            Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) ->
+                editSelected(editClamp(@n.editState)),
+            _ -> "",
+        }
+    }
+}
+
 /// Paint ancestor-clipped iOS-native lollipop selection handles, editable caret drag handle,
 /// iOS 17 cursor loupe, and `UIEditMenuInteraction` floating menu (with custom `SelectionAction`s).
 def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
@@ -2988,49 +3153,63 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
     vecClear(tree.selMenuItems);
     tree.selectionCopyNodeId <- -1;
 
-    match treeGet(tree, @tree.focusedId) {
-        Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
-            let e = editClamp(@n.editState);
-            let dm = @tree.dragMode;
-            let hasSel = editHasSelection(e);
-            let isTouchSel = @tree.touchInputMode || dm == 5 || dm == 6;
-            let needsTouchCaret = !hasSel && @n.isTextInput && (@tree.touchInputMode || dm == 7);
-            let customActs = if (hasSel && !(@n.isTextInput))
-                resolveSelectionActions(tree, n.id) else Nil;
+    let dm = @tree.dragMode;
+    let isTouchSel = @tree.touchInputMode || dm == 5 || dm == 6;
+    let dark = treeIsDark(tree);
+
+    match activeSelectionEndpoints(tree) {
+        Some((startNode, startLo, endNode, endHi)) -> {
+            let isSingle = startNode.id == endNode.id;
+            let isEditable = isSingle && @startNode.isTextInput;
+            let customActs = if (!isEditable) {
+                let ca = resolveSelectionActions(tree, startNode.id);
+                match ca {
+                    Cons(_, _) -> ca,
+                    Nil -> if (!isSingle) resolveSelectionActions(tree, endNode.id) else Nil,
+                }
+            } else Nil;
             let hasCustomActs = match customActs { Cons(_, _) -> true, Nil -> false };
             let isDesktopCustomSel = !isTouchSel && dm == 0 && hasCustomActs && @tree.desktopSelMenuVisible;
-            if ((hasSel && (isTouchSel || isDesktopCustomSel)) || needsTouchCaret) {
-            let effClip = nodeEffectiveClip(tree, n.id);
-            let handleClip = nodeHandleClip(tree, n.id);
-            let clipTop = effClip.y;
-            let clipBot = effClip.y + effClip.h;
-            let dark = treeIsDark(tree);
-            let handleCol = if (colorA(@n.selectionHandleColor) > 0) @n.selectionHandleColor
-                            else colorFromRaw(if (dark) 0x0A84FFFF else 0x007AFFFF);
+            if (isTouchSel || isDesktopCustomSel) {
+                let effClip = if (isSingle) {
+                    nodeEffectiveClip(tree, startNode.id)
+                } else if (@tree.selScopeId >= 0) {
+                    match treeGet(tree, @tree.selScopeId) {
+                        Some(sc) -> rectIntersect(nodeEffectiveClip(tree, sc.id), @sc.layoutRect),
+                        None -> rect(0.0, 0.0, @tree.viewportW, @tree.viewportH),
+                    }
+                } else {
+                    rect(0.0, 0.0, @tree.viewportW, @tree.viewportH)
+                };
+                let startHandleClip = nodeHandleClip(tree, startNode.id);
+                let endHandleClip = nodeHandleClip(tree, endNode.id);
+                let clipTop = effClip.y;
+                let clipBot = effClip.y + effClip.h;
+                let handleCol = if (colorA(@startNode.selectionHandleColor) > 0) @startNode.selectionHandleColor
+                                else colorFromRaw(if (dark) 0x0A84FFFF else 0x007AFFFF);
 
-            if (hasSel && (isTouchSel || isDesktopCustomSel)) {
-                let (lo, hi) = editSelRange(e);
-                let (sx, sy, lh) = textByteScreenPosAt(tree, n, lo, false);
-                let (ex, ey, _) = textByteScreenPosAt(tree, n, hi, true);
-                let singleLine = absFloat(sy - ey) < 1.0;
-                let vInset = selectionLineInset((@n.font).size, lh);
-                let startTop = sy + vInset;
-                let startBot = if (singleLine) sy + lh - vInset else sy + lh;
-                let endTop = if (singleLine) ey + vInset else ey;
-                let endBot = ey + lh - vInset;
-                let startVis = startBot > handleClip.y + 1.0 && startTop < handleClip.y + handleClip.h - 1.0;
-                let endVis = endBot > handleClip.y + 1.0 && endTop < handleClip.y + handleClip.h - 1.0;
+                let (sx, sy, sLh) = textByteScreenPosAt(tree, startNode, startLo, false);
+                let (ex, ey, eLh) = textByteScreenPosAt(tree, endNode, endHi, true);
+                let singleLine = isSingle && absFloat(sy - ey) < 1.0;
+                let sInset = selectionLineInset((@startNode.font).size, sLh);
+                let eInset = selectionLineInset((@endNode.font).size, eLh);
+                let startTop = sy + sInset;
+                let startBot = if (singleLine) sy + sLh - sInset else sy + sLh;
+                let endTop = if (singleLine) ey + eInset else ey;
+                let endBot = ey + eLh - eInset;
+                let startVis = !rectIsEmpty(startHandleClip) && startBot > startHandleClip.y + 1.0 && startTop < startHandleClip.y + startHandleClip.h - 1.0;
+                let endVis = !rectIsEmpty(endHandleClip) && endBot > endHandleClip.y + 1.0 && endTop < endHandleClip.y + endHandleClip.h - 1.0;
                 let spanOverlaps = endBot > clipTop + 2.0 && startTop < clipBot - 2.0;
 
                 if (spanOverlaps && !rectIsEmpty(effClip)) {
-                    tree.selectionCopyNodeId <- n.id;
+                    tree.selectionCopyNodeId <- startNode.id;
 
                     // 1. iOS-native solid lollipop grabber handles (touch mode only)
-                    if (isTouchSel && !rectIsEmpty(handleClip)) {
-                        pushClip(p, handleClip);
+                    if (isTouchSel) {
                         let dStart = if (dm == 5) 12.5 else 11.0;
                         let dEnd = if (dm == 6) 12.5 else 11.0;
                         if (startVis) {
+                            pushClip(p, startHandleClip);
                             let stemH = maxFloat(4.0, startBot - startTop);
                             let knobY = startTop - dStart + 1.5;
                             drawFillRect(p, rect(sx - 1.0, startTop, 2.0, stemH), handleCol);
@@ -3039,9 +3218,11 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                             tree.selStartBarMidY <- (startTop + startBot) * 0.5;
                             tree.selStartKnobCenterX <- sx;
                             tree.selStartKnobCenterY <- knobY + dStart * 0.5;
-                            tree.selStartHandleRect <- rectIntersect(rect(sx - 24.0, knobY - 14.0, 48.0, stemH + dStart + 18.0), handleClip)
+                            tree.selStartHandleRect <- rectIntersect(rect(sx - 24.0, knobY - 14.0, 48.0, stemH + dStart + 18.0), startHandleClip);
+                            popClip(p)
                         };
                         if (endVis) {
+                            pushClip(p, endHandleClip);
                             let stemH = maxFloat(4.0, endBot - endTop);
                             let knobY = endBot - 1.5;
                             drawFillRect(p, rect(ex - 1.0, endTop, 2.0, stemH), handleCol);
@@ -3050,20 +3231,28 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                             tree.selEndBarMidY <- (endTop + endBot) * 0.5;
                             tree.selEndKnobCenterX <- ex;
                             tree.selEndKnobCenterY <- knobY + dEnd * 0.5;
-                            tree.selEndHandleRect <- rectIntersect(rect(ex - 24.0, endTop - 6.0, 48.0, stemH + dEnd + 18.0), handleClip)
-                        };
-                        popClip(p)
+                            tree.selEndHandleRect <- rectIntersect(rect(ex - 24.0, endTop - 6.0, 48.0, stemH + dEnd + 18.0), endHandleClip);
+                            popClip(p)
+                        }
                     };
 
                     // 2. Cursor loupe (only while actively dragging a handle past deadzone) or floating edit menu
                     if (dm == 5 || dm == 6) {
                         if (!(@tree.longPressPendingMove)) {
-                            let (lx, ly, _) = textByteScreenPosAt(tree, n, e.cursor, dm == 6);
-                            paintCursorLoupe(tree, p, n, lx, ly, e.cursor, handleCol)
+                            let (loupeNode, loupeByte) = if (!isSingle) {
+                                match treeGet(tree, @tree.selFocusNodeId) {
+                                    Some(fn) if (@fn.alive && @fn.visible) -> (fn, @tree.selFocusByte),
+                                    _ -> if (dm == 5) (startNode, startLo) else (endNode, endHi),
+                                }
+                            } else {
+                                (startNode, (editClamp(@startNode.editState)).cursor)
+                            };
+                            let (lx, ly, _) = textByteScreenPosAt(tree, loupeNode, loupeByte, dm == 6);
+                            paintCursorLoupe(tree, p, loupeNode, lx, ly, loupeByte, handleCol)
                         }
                     } else if (!(@tree.touchScrolling)) {
                         let specs: Vec (String, SelMenuActionKind) = vecNew();
-                        if (@n.isTextInput) {
+                        if (isEditable) {
                             vecPush(specs, ("Cut", SelActCut));
                             vecPush(specs, ("Copy", SelActCopy));
                             vecPush(specs, ("Paste", SelActPaste));
@@ -3087,10 +3276,11 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         let knobClear = if (isTouchSel) 11.0 else 0.0;
                         let visTopY = maxFloat(clipTop, startTop);
                         let visBotY = minFloat(clipBot, endBot);
-                        let inner = @n.innerRect;
-                        let topMidX = if (singleLine) (sx + ex) * 0.5 else (sx + (inner.x + inner.w)) * 0.5;
-                        let botMidX = if (singleLine) (sx + ex) * 0.5 else (inner.x + ex) * 0.5;
-                        let menuClip = if (@n.isTextInput) rect(0.0, 0.0, @tree.viewportW, @tree.viewportH) else effClip;
+                        let sInner = @startNode.innerRect;
+                        let eInner = @endNode.innerRect;
+                        let topMidX = if (singleLine) (sx + ex) * 0.5 else (sx + (sInner.x + sInner.w)) * 0.5;
+                        let botMidX = if (singleLine) (sx + ex) * 0.5 else (eInner.x + ex) * 0.5;
+                        let menuClip = if (isEditable) rect(0.0, 0.0, @tree.viewportW, @tree.viewportH) else effClip;
                         paintFloatingEditMenu(
                             tree, p, specs,
                             topMidX, botMidX,
@@ -3099,7 +3289,16 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         )
                     }
                 }
-            } else if (@n.isTextInput && !editHasSelection(e) && (@tree.touchInputMode || dm == 7)) {
+            }
+        },
+        None -> match treeGet(tree, @tree.focusedId) {
+            Some(n) if (@n.alive && @n.visible && @n.isTextInput && (@tree.touchInputMode || dm == 7)) -> {
+                let e = editClamp(@n.editState);
+                let effClip = nodeEffectiveClip(tree, n.id);
+                let clipTop = effClip.y;
+                let clipBot = effClip.y + effClip.h;
+                let handleCol = if (colorA(@n.selectionHandleColor) > 0) @n.selectionHandleColor
+                                else colorFromRaw(if (dark) 0x0A84FFFF else 0x007AFFFF);
                 let caretByte = e.cursor + strLen(e.preedit);
                 let (cx, cy, lh) = textByteScreenPos(tree, n, caretByte);
                 let inView = cy + lh > clipTop && cy < clipBot && !rectIsEmpty(effClip);
@@ -3138,10 +3337,9 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         )
                     }
                 }
-            }
-            }
+            },
+            _ -> (),
         },
-        _ -> (),
     }
 }
 

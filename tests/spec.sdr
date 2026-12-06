@@ -12,7 +12,7 @@
 use std.control.{(|>)}
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
-use std.str.{intToStr, strContains}
+use std.str.{intToStr, strContains, strStartsWith}
 use carafe.{
     signal, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
@@ -29,7 +29,7 @@ use carafe.{
     SelectionAction, selectionAction, selectionActionKeep,
     col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList,
     present, presentOverlay, presentOverlayWarm,
-    fill, fillW, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
+    fill, fillW, fillH, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     opacity, offset, offsetX, offsetY, scale, pointerEvents,
     bg, border, radius, size, bold, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, testId,
     theme, setDarkTheme,
@@ -80,6 +80,7 @@ use carafe.scroll.{
 use carafe.geom.{absFloat}
 use carafe.anim.{animTick, animHasActive, animInstallClock}
 use carafe.paint.{painterSegCacheHits, painterVisualHash, frameVisualHash}
+use carafe.app.{runtimePointerDown, runtimePointerDrag, runtimePointerUp}
 
 data DemoTab : Eq, Choice {
     Overview,
@@ -3239,6 +3240,229 @@ def testInvarParityPhysicsPaintCacheAndPacing(): Void = {
     printLn("[PASS] closed-form springs/scroll, 60/120Hz parity, subtree PaintSegment cache, identical-frame skip & adaptive pacing")
 }
 
+def testCrossLineAndMultiNodeSelection(): Void = {
+    // 1. Single-node multi-line selection: out-of-bounds Y clamping + richText SoftBreak `\n` preservation
+    let tSingle = testerNew(360.0, 260.0, () -> {
+        let _ = col(() -> {
+            let _ = selectableText("First line alpha\nSecond line beta\nThird line gamma")
+                |> fillW
+                |> testId("ml-plain");
+            let _ = richParagraph([
+                spanPlain("Rich line one"),
+                spanPlain("\n"),
+                spanBold("Rich line two"),
+                spanPlain("\n\n"),
+                spanPlain("Rich line four"),
+            ]) |> testId("ml-rich");
+            ()
+        }) |> fill |> pad(12.0) |> gap(12.0);
+        ()
+    });
+    let _ = testerStep(tSingle);
+
+    // Dragging below last line at x=0 MUST select to END of text (never snap backward to start of last line!)
+    let plR = testerBounds(tSingle, "ml-plain");
+    testerDrag(tSingle, plR.x + 2.0, plR.y + 6.0, plR.x + 1.0, plR.y + plR.h - 2.0);
+    // Single-node multiline from line 1 to start of line 3
+    testerKey(tSingle, "c", false, true);
+    assert(strContains(testerClipboard(tSingle), "First line alpha\nSecond line beta"));
+    // Drag above line 0 at far right from middle of line 2 -> snaps to byte 0 (start of text)
+    testerDrag(tSingle, plR.x + 40.0, plR.y + 24.0, plR.x + 200.0, plR.y - 8.0);
+    testerKey(tSingle, "c", false, true);
+    assert(strStartsWith(testerClipboard(tSingle), "First line alpha"));
+
+    // RichText SoftBreak/HardBreak preserves `\n` on copy and handles blank line hit-testing without jumping to end
+    let rlR = testerBounds(tSingle, "ml-rich");
+    testerDrag(tSingle, rlR.x + 2.0, rlR.y + 6.0, rlR.x + 200.0, rlR.y + rlR.h - 4.0);
+    testerKey(tSingle, "c", false, true);
+    let copiedRich = testerClipboard(tSingle);
+    assert(strContains(copiedRich, "Rich line one\nRich line two"));
+    assert(strContains(copiedRich, "\n\nRich line four"));
+
+    // 2. Multi-node cross-paragraph / cross-block / cross-message selection (Desktop + Mobile + Scope isolation)
+    let quotedOut = cell "";
+    let sc = scrollController();
+    let mdDoc = "# Title Heading\n\nFirst paragraph line.\n\n- Bullet alpha\n- Bullet beta\n- Bullet gamma\n\n| ColA | ColB |\n| --- | --- |\n| Val1 | Val2 |\n\n> [!NOTE]\n> Callout body text\n\nFinal paragraph here.\n\nExtra line 1\n\nExtra line 2\n\nExtra line 3\n\nExtra line 4\n\nExtra line 5\n\nExtra line 6";
+    let tMulti = testerNew(640.0, 320.0, () -> {
+        let _ = row(() -> {
+            // Left sidebar scrollBox (isolated scope: must never leak into main scrollBox selection!)
+            let _ = scrollBox(() -> {
+                let _ = selectableText("Sidebar Nav Item") |> fillW |> testId("sb-item");
+                ()
+            }) |> width(140.0) |> fillH |> pad(8.0) |> testId("sb-scroll");
+
+            // Main transcript scrollBox
+            let _ = scrollBox(() -> {
+                let _ = col(() -> {
+                    let _ = markdownView(mdDoc) |> fillW;
+                    ()
+                })
+                    |> fillW
+                    |> gap(8.0)
+                    |> alignStretch
+                    |> selectionActions([
+                        selectionAction("Quote", sel -> quotedOut <- sel),
+                    ]);
+                ()
+            }) |> fillW |> fillH |> pad(12.0) |> bindScroll(sc) |> testId("main-scroll");
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(tMulti);
+
+    let findNodeByText = (needle: String) -> {
+        let nodes = tMulti.rt.tree.nodes;
+        let nn = vecLen(nodes);
+        let i = cell 0;
+        let found: Cell (Option carafe.flex.Node) = cell None;
+        while (@i < nn && match @found { Some(_) -> false, None -> true }) {
+            match vecGet(nodes, @i) {
+                Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput) && strContains((@n.editState).text, needle)) ->
+                    found <- Some(n),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        match @found {
+            Some(n) -> n,
+            None -> { assert(false); match vecGet(nodes, 0) { Some(n0) -> n0, None -> { assert(false); panic("empty") } } },
+        }
+    };
+
+    let nHeading = findNodeByText("Title Heading");
+    let nPara1 = findNodeByText("First paragraph line.");
+    let nBull1 = findNodeByText("Bullet alpha");
+    let nBull2 = findNodeByText("Bullet beta");
+    let nColA = findNodeByText("ColA");
+    let nVal2 = findNodeByText("Val2");
+    let nCalloutTitle = findNodeByText("Note");
+    let nCalloutBody = findNodeByText("Callout body text");
+    let hR = @nHeading.innerRect;
+    let p1R = @nPara1.innerRect;
+    let b1R = @nBull1.innerRect;
+    let b2R = @nBull2.innerRect;
+
+    // 2a. Desktop forward drag across Heading -> Paragraph -> Bullet 1 -> Bullet 2
+    testerDrag(tMulti, hR.x + 2.0, hR.y + 8.0, b2R.x + b2R.w, b2R.y + 8.0);
+    assert(@(tMulti.rt.tree.selMultiActive));
+    assert(vecLen(tMulti.rt.tree.selNodes) >= 4);
+    testerKey(tMulti, "c", false, true);
+    let copiedFwd = testerClipboard(tMulti);
+    assert(strContains(copiedFwd, "Title Heading"));
+    assert(strContains(copiedFwd, "First paragraph line."));
+    assert(strContains(copiedFwd, "Bullet alpha"));
+    assert(strContains(copiedFwd, "Bullet beta"));
+    assert(!strContains(copiedFwd, "Sidebar Nav Item"));
+
+    // Desktop floating action bar [Quote | Copy] works on multi-node selection and clears ALL selected nodes!
+    let qRect = match testerFindSelectionAction(tMulti, "Quote") {
+        Some(r) -> r,
+        None -> { assert(false); hR },
+    };
+    testerClickAt(tMulti, qRect.x + qRect.w * 0.5, qRect.y + qRect.h * 0.5);
+    assert(strContains(@quotedOut, "Title Heading\nFirst paragraph line.\nBullet alpha\nBullet beta"));
+    assert(!(@(tMulti.rt.tree.selMultiActive)));
+    assert(!carafe.text.editHasSelection(carafe.text.editClamp(@nHeading.editState)));
+    assert(!carafe.text.editHasSelection(carafe.text.editClamp(@nPara1.editState)));
+    assert(!carafe.text.editHasSelection(carafe.text.editClamp(@nBull1.editState)));
+    assert(!carafe.text.editHasSelection(carafe.text.editClamp(@nBull2.editState)));
+
+    // 2b. Desktop backward (upward) drag from Bullet 2 -> Paragraph 1 copies in forward document order
+    testerDrag(tMulti, b2R.x + b2R.w, b2R.y + 8.0, p1R.x + 2.0, p1R.y + 8.0);
+    testerKey(tMulti, "c", false, true);
+    let copiedBack = testerClipboard(tMulti);
+    assert(strContains(copiedBack, "First paragraph line.\nBullet alpha\nBullet beta"));
+
+    // 2c. Drag starting in vertical gap between Paragraph 1 and Bullet 1 initiates cross-node selection on drag,
+    //     while a plain click in the gap clears selection without selecting anything
+    let gapY = (p1R.y + p1R.h + b1R.y) * 0.5;
+    testerClickAt(tMulti, p1R.x + 12.0, gapY);
+    assert(!(@(tMulti.rt.tree.selMultiActive)));
+    assert(!carafe.flex.treeHasSelection(tMulti.rt.tree));
+    testerDrag(tMulti, p1R.x + 12.0, gapY, b2R.x + b2R.w, b2R.y + 8.0);
+    testerKey(tMulti, "c", false, true);
+    assert(strContains(testerClipboard(tMulti), "Bullet alpha\nBullet beta"));
+
+    // 2d. Multi-node -> single-node shrink clears previously selected sibling nodes (zero orphan highlights!)
+    runtimePointerDown(tMulti.rt, hR.x + 2.0, hR.y + 8.0);
+    runtimePointerDrag(tMulti.rt, b1R.x + 40.0, b1R.y + 8.0);
+    let _ = testerStep(tMulti);
+    assert(carafe.text.editHasSelection(carafe.text.editClamp(@nPara1.editState)));
+    runtimePointerDrag(tMulti.rt, hR.x + 40.0, hR.y + 8.0);
+    let _ = testerStep(tMulti);
+    runtimePointerUp(tMulti.rt, hR.x + 40.0, hR.y + 8.0);
+    let _ = testerStep(tMulti);
+    assert(!(@(tMulti.rt.tree.selMultiActive)));
+    assert(!carafe.text.editHasSelection(carafe.text.editClamp(@nPara1.editState)));
+    assert(!carafe.text.editHasSelection(carafe.text.editClamp(@nBull1.editState)));
+
+    // 2e. Markdown plain table header & callout title are selectable; table cells join same row with `\t` and rows with `\n`
+    let colAR = @nColA.innerRect;
+    let val2R = @nVal2.innerRect;
+    let cTitleR = @nCalloutTitle.innerRect;
+    let cBodyR = @nCalloutBody.innerRect;
+    assert(cTitleR.h > 0.0 && cBodyR.h > 0.0);
+    testerDrag(tMulti, colAR.x + 1.0, colAR.y + 6.0, val2R.x + val2R.w, val2R.y + 6.0);
+    testerKey(tMulti, "c", false, true);
+    let copiedTbl = testerClipboard(tMulti);
+    assert(strContains(copiedTbl, "ColA\tColB\nVal1\tVal2"));
+
+    // 2f. Mobile touch cross-node selection via draggable lollipop handles + crossover flip across nodes
+    testerClickAt(tMulti, 10.0, 10.0); // clear
+    testerTouchLongPress(tMulti, p1R.x + 10.0, p1R.y + 8.0);
+    let eh0 = @(tMulti.rt.tree.selEndHandleRect);
+    assert(eh0.w > 10.0);
+    runtimeTouchStart(tMulti.rt, eh0.x + eh0.w * 0.5, eh0.y + eh0.h * 0.5);
+    runtimeTouchMove(tMulti.rt, b2R.x + b2R.w, b2R.y + b2R.h);
+    let _ = testerStep(tMulti);
+    assert(@(tMulti.rt.tree.selMultiActive));
+    runtimeTouchEnd(tMulti.rt, b2R.x + b2R.w, b2R.y + b2R.h);
+    let _ = testerStep(tMulti);
+    // Both start & end handles exist across different nodes, and floating Copy copies full cross-node text
+    assert((@(tMulti.rt.tree.selStartHandleRect)).w > 10.0);
+    assert((@(tMulti.rt.tree.selEndHandleRect)).w > 10.0);
+    let mCopyR = match testerFindSelectionAction(tMulti, "Copy") {
+        Some(r) -> r,
+        None -> { assert(false); hR },
+    };
+    testerTouchDrag(tMulti, mCopyR.x + mCopyR.w * 0.5, mCopyR.y + mCopyR.h * 0.5, mCopyR.x + mCopyR.w * 0.5, mCopyR.y + mCopyR.h * 0.5);
+    let mobileCopied = testerClipboard(tMulti);
+    assert(strContains(mobileCopied, "First"));
+    assert(strContains(mobileCopied, "Bullet alpha"));
+    assert(strContains(mobileCopied, "Bullet beta"));
+
+    // 2g. Mobile handle crossover flip across nodes (start handle dragged down past end handle -> flips 5 -> 6)
+    testerTouchLongPress(tMulti, p1R.x + 10.0, p1R.y + 8.0);
+    let sh0 = @(tMulti.rt.tree.selStartHandleRect);
+    assert(sh0.w > 10.0);
+    runtimeTouchStart(tMulti.rt, sh0.x + sh0.w * 0.5, sh0.y + sh0.h * 0.5);
+    assert(testerTouchMode(tMulti) == 5);
+    runtimeTouchMove(tMulti.rt, b1R.x + 60.0, b1R.y + 8.0);
+    let _ = testerStep(tMulti);
+    assert(testerTouchMode(tMulti) == 6);
+    assert(@(tMulti.rt.tree.selMultiActive));
+    runtimeTouchEnd(tMulti.rt, b1R.x + 60.0, b1R.y + 8.0);
+    let _ = testerStep(tMulti);
+
+    // 2h. Desktop drag edge auto-scroll (`mode == 2` near bottom 44px hot zone of scrollBox)
+    testerKey(tMulti, "Escape", false, false);
+    assert(!carafe.flex.treeHasSelection(tMulti.rt.tree));
+    let scR = testerBounds(tMulti, "main-scroll");
+    let syBefore = scrollOffsetY(sc);
+    runtimePointerDown(tMulti.rt, hR.x + 2.0, hR.y + 8.0);
+    runtimePointerDrag(tMulti.rt, hR.x + 40.0, scR.y + scR.h - 4.0);
+    let _ = testerStep(tMulti);
+    assert(carafe.headless.isEdgeAutoScrollHot(tMulti.rt.tree));
+    let _ = carafe.headless.handleEdgeAutoScroll(tMulti.rt.tree, 40.0);
+    let _ = testerStep(tMulti);
+    assert(scrollOffsetY(sc) > syBefore);
+    runtimePointerUp(tMulti.rt, hR.x + 40.0, scR.y + scR.h - 4.0);
+    let _ = testerStep(tMulti);
+
+    printLn("[PASS] cross-line & multi-node selection (plain/richText SoftBreak, desktop/mobile handles, gap drag, table TSV, scope isolation, edge auto-scroll)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -3266,5 +3490,6 @@ def main(): Void = {
     testExtremePerfAndPowerInvariants();
     testPureSidraScrollPhysicsAndGestures();
     testInvarParityPhysicsPaintCacheAndPacing();
+    testCrossLineAndMultiNodeSelection();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
