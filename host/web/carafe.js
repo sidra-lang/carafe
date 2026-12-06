@@ -603,7 +603,7 @@ export class CarafeWebGLRenderer {
     }
     const adv = this.measureCtx.measureText(str).width;
     const logicalW = Math.ceil(adv + 2);
-    const logicalH = Math.ceil(sizePx * 1.42 + 2);
+    const logicalH = Math.ceil(sizePx * 1.44 + 2);
     const pxW = Math.max(1, Math.ceil(logicalW * dpr));
     const pxH = Math.max(1, Math.ceil(logicalH * dpr));
     if (pxW > this.atlasSize - 4 || pxH > this.atlasSize - 4) return null;
@@ -721,7 +721,9 @@ export class CarafeWebGLRenderer {
         if (sid >= 0 && sid < strCount && a > 0.001) {
           const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, dpr);
           if (e) {
-            b[len + 0] = tx; b[len + 1] = ty; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
+            const lh = sz * 1.58;
+            const yOff = (lh - e.logicalH) * 0.5 * tScale;
+            b[len + 0] = tx; b[len + 1] = ty + yOff; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
             b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
             if (e.tinted) {
               b[len + 8] = r; b[len + 9] = g; b[len + 10] = bl; b[len + 11] = a;
@@ -1484,7 +1486,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     width: "20px",
     height: "24px",
     fontSize: "16px",
-    lineHeight: "22px",
+    lineHeight: "25px",
     fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
     whiteSpace: "pre-wrap",
     wordBreak: "break-word",

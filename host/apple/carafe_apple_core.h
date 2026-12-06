@@ -900,7 +900,7 @@ static inline void carafe_push_uber(
     CGFloat ascent = 0, descent = 0, leading = 0;
     double adv = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
     float logicalW = (float)ceil(adv + 2.0);
-    float logicalH = (float)ceil(fmax(sz * 1.42, ascent + descent + 2.0));
+    float logicalH = (float)ceil(fmax(sz * 1.44, ascent + descent + 2.0));
     int pxW = (int)ceilf(logicalW * dpr);
     int pxH = (int)ceilf(logicalH * dpr);
     if (pxW <= 0 || pxH <= 0 || pxW > ATLAS_SIZE - 4 || pxH > ATLAS_SIZE - 4) {
@@ -1025,7 +1025,9 @@ static inline void carafe_push_uber(
                     if (e) {
                         UberInstCPU gi;
                         memset(&gi, 0, sizeof(gi));
-                        gi.bounds[0] = tx; gi.bounds[1] = ty;
+                        float lh = sz * 1.58f;
+                        float yOff = (lh - e.logicalH) * 0.5f * tScale;
+                        gi.bounds[0] = tx; gi.bounds[1] = ty + yOff;
                         gi.bounds[2] = e.logicalW * tScale; gi.bounds[3] = e.logicalH * tScale;
                         gi.fill[0]   = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
                         gi.borderColor[3] = a;
