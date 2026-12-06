@@ -9,7 +9,7 @@
 // selection/caret handles, clipboard, `fetch`, `EventSource` SSE, timers, and CJK/iOS IME.
 
 const FONT_FAMILIES = {
-  0: 'system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif',
+  0: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif',
   1: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
 };
 
@@ -112,6 +112,8 @@ uniform sampler2D u_atlas0;
 uniform sampler2D u_atlas1;
 uniform sampler2D u_image;
 uniform float u_dpr;
+uniform float u_textGamma;
+uniform float u_bgLum;
 
 in vec2 v_localPos;
 flat in vec2 v_size;
@@ -169,6 +171,22 @@ void main() {
          : (v_mode < 2.5) ? texture(u_atlas1, v_uv)
          : texture(u_image, v_uv);
   if (v_mode < 2.5) {
+    if (v_borders.x > 0.5 && u_textGamma > 1.01) {
+      // Canvas2D #FFFFFF rasterization on Windows DirectWrite/Skia bakes white-on-black
+      // gamma (a_w ~= cov^(1/gamma)), bloating antialiased edges when tinted dark over light.
+      // Recover linear coverage and apply luminance-matched target gamma (1 - (1 - cov)^(1/gamma)).
+      float aW = clamp(c.a, 0.0, 1.0);
+      if (aW > 0.001 && aW < 0.999) {
+        float cov = pow(aW, u_textGamma);
+        float aB = 1.0 - pow(max(0.0, 1.0 - cov), 1.0 / u_textGamma);
+        float fgLum = dot(v_borderColor.rgb, vec3(0.299, 0.587, 0.114));
+        float darkWeight = (u_bgLum >= 0.5)
+          ? (1.0 - smoothstep(0.72, 0.84, fgLum))
+          : (1.0 - smoothstep(0.16, 0.28, fgLum));
+        float aAdj = mix(aW, aB, darkWeight);
+        c = vec4(aAdj);
+      }
+    }
     c *= vec4(v_borderColor.rgb * v_borderColor.a, v_borderColor.a);
   } else {
     c *= v_borderColor.a;
@@ -249,6 +267,8 @@ export class CarafeWebGLRenderer {
     this.uScrollClip = gl.getUniformLocation(this.uberProg, "u_scrollClip");
     this.uScrollShift = gl.getUniformLocation(this.uberProg, "u_scrollShift");
     this.uDpr = gl.getUniformLocation(this.uberProg, "u_dpr");
+    this.uTextGamma = gl.getUniformLocation(this.uberProg, "u_textGamma");
+    this.uBgLum = gl.getUniformLocation(this.uberProg, "u_bgLum");
     this.uAtlas0 = gl.getUniformLocation(this.uberProg, "u_atlas0");
     this.uAtlas1 = gl.getUniformLocation(this.uberProg, "u_atlas1");
     this.uImage = gl.getUniformLocation(this.uberProg, "u_image");
@@ -319,6 +339,10 @@ export class CarafeWebGLRenderer {
     this.glUniformH = -1;
     this.glUniformDpr = -1;
     this.glClearBg = -1;
+    this.glUniformBgLum = -1;
+    const isWin = typeof navigator !== "undefined"
+      && /Win/i.test(navigator.platform || navigator.userAgent || "");
+    this.textGamma = isWin ? 1.8 : 1.0;
     this.glScrollActive = true;
     this.boundAtlas0 = null;
     this.boundAtlas1 = null;
@@ -371,6 +395,8 @@ export class CarafeWebGLRenderer {
     gl.uniform1i(this.uAtlas0, 0);
     gl.uniform1i(this.uAtlas1, 1);
     gl.uniform1i(this.uImage, 2);
+    gl.uniform1f(this.uTextGamma, this.textGamma);
+    gl.uniform1f(this.uBgLum, 1.0);
   }
 
   ensureCapacity(needed) {
@@ -614,11 +640,12 @@ export class CarafeWebGLRenderer {
       this.measureCtx.font = font;
       this.lastMeasureFont = font;
     }
+    const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
     const adv = this.measureCtx.measureText(str).width;
-    const logicalW = Math.ceil(adv + 2);
-    const logicalH = Math.ceil(sizePx * 1.44 + 2);
-    const pxW = Math.max(1, Math.ceil(logicalW * dpr));
-    const pxH = Math.max(1, Math.ceil(logicalH * dpr));
+    const pxW = Math.max(1, Math.ceil((adv + 2) * dpr));
+    const pxH = Math.max(1, Math.ceil((sizePx * 1.44 + 2) * dpr));
+    const logicalW = pxW * invDpr;
+    const logicalH = pxH * invDpr;
     if (pxW > this.atlasSize - 4 || pxH > this.atlasSize - 4) return null;
 
     let p = this.pages[this.activePage];
@@ -655,8 +682,10 @@ export class CarafeWebGLRenderer {
       const ri = Math.round(r * 255), gi = Math.round(g * 255), bi = Math.round(b * 255);
       ctx.fillStyle = `rgb(${ri},${gi},${bi})`;
     }
+    const drawOffX = Math.max(1, Math.round(0.5 * dpr)) * invDpr;
+    const drawOffY = Math.round(pxH * 0.5) * invDpr;
     ctx.textBaseline = "middle";
-    ctx.fillText(str, 0.5, logicalH * 0.5);
+    ctx.fillText(str, drawOffX, drawOffY);
     ctx.restore();
 
     // Direct WebGL2 Canvas2D -> Texture sub-rect upload (zero getImageData CPU readback)
@@ -766,6 +795,7 @@ export class CarafeWebGLRenderer {
         ii += 3;
         if (sid >= 0 && sid < strCount && a > 0.001) {
           const fullStr = strs[sid];
+          const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
           const emitTextChunk = (chunk, drawX) => {
             const e = this.getAtlasEntry(chunk, fid, sz, wt, r, g, bl, dpr);
             if (!e) return 0;
@@ -773,14 +803,16 @@ export class CarafeWebGLRenderer {
               if (isOverlay) { this.ensureOvCapacity(len + 22); b = this.ovBuf; }
               else { this.ensureCapacity(len + 22); b = this.buf; }
             }
-            b[len + 0] = drawX; b[len + 1] = ty; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
+            const snapX = tScale === 1.0 ? Math.round(drawX * dpr) * invDpr : drawX;
+            const snapY = tScale === 1.0 ? Math.round(ty * dpr) * invDpr : ty;
+            b[len + 0] = snapX; b[len + 1] = snapY; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
             b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
             if (e.tinted) {
               b[len + 8] = r; b[len + 9] = g; b[len + 10] = bl; b[len + 11] = a;
             } else {
               b[len + 8] = 1.0; b[len + 9] = 1.0; b[len + 10] = 1.0; b[len + 11] = a;
             }
-            b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
+            b[len + 12] = e.tinted ? 1.0 : 0.0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
             b[len + 16] = 0.0;
             b[len + 17] = e.page === 0 ? 1.0 : 2.0; // mode 1 = atlas0, mode 2 = atlas1
             b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
@@ -901,15 +933,26 @@ export class CarafeWebGLRenderer {
 
     const u = bgColor >>> 0;
     if (this.glClearBg !== u) {
-      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      const br = ((u >>> 24) & 255) / 255;
+      const bg = ((u >>> 16) & 255) / 255;
+      const bb = ((u >>> 8) & 255) / 255;
+      gl.clearColor(br, bg, bb, (u & 255) / 255);
       this.glClearBg = u;
+      const bgLum = br * 0.299 + bg * 0.587 + bb * 0.114;
+      if (Math.abs(this.glUniformBgLum - bgLum) > 0.001) {
+        gl.uniform1f(this.uBgLum, bgLum);
+        this.glUniformBgLum = bgLum;
+      }
     }
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    if (this.glUniformW !== w || this.glUniformH !== h) {
-      gl.uniform2f(this.uViewport, w, h);
-      this.glUniformW = w;
-      this.glUniformH = h;
+    const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+    const vpW = pxW * invDpr;
+    const vpH = pxH * invDpr;
+    if (this.glUniformW !== vpW || this.glUniformH !== vpH) {
+      gl.uniform2f(this.uViewport, vpW, vpH);
+      this.glUniformW = vpW;
+      this.glUniformH = vpH;
     }
     if (this.glUniformDpr !== dpr) {
       gl.uniform1f(this.uDpr, dpr);
@@ -1077,15 +1120,25 @@ export class CarafeWebGLRenderer {
 
     const u = this.lastBgColor >>> 0;
     if (this.glClearBg !== u) {
-      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      const br = ((u >>> 24) & 255) / 255;
+      const bg = ((u >>> 16) & 255) / 255;
+      const bb = ((u >>> 8) & 255) / 255;
+      gl.clearColor(br, bg, bb, (u & 255) / 255);
       this.glClearBg = u;
+      const bgLum = br * 0.299 + bg * 0.587 + bb * 0.114;
+      if (Math.abs(this.glUniformBgLum - bgLum) > 0.001) {
+        gl.uniform1f(this.uBgLum, bgLum);
+        this.glUniformBgLum = bgLum;
+      }
     }
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    if (this.glUniformW !== w || this.glUniformH !== h) {
-      gl.uniform2f(this.uViewport, w, h);
-      this.glUniformW = w;
-      this.glUniformH = h;
+    const vpW = pxW * invDpr;
+    const vpH = pxH * invDpr;
+    if (this.glUniformW !== vpW || this.glUniformH !== vpH) {
+      gl.uniform2f(this.uViewport, vpW, vpH);
+      this.glUniformW = vpW;
+      this.glUniformH = vpH;
     }
     if (this.glUniformDpr !== dpr) {
       gl.uniform1f(this.uDpr, dpr);

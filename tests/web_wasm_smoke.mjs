@@ -198,6 +198,9 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   let boundVao = null;
   let curScrollClip = [0, 0, 0, 0];
   let curScrollShift = [0, 0];
+  let curTextGamma = null;
+  let curBgLum = null;
+  let lastCtxFont = "";
   const drawLog = [];
   const texClears = [];
   const texSubUploads = [];
@@ -246,7 +249,10 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     getParameter: () => 4096,
     useProgram: () => {},
     uniform1i: () => {},
-    uniform1f: () => {},
+    uniform1f: (loc, v) => {
+      if (loc === "u_textGamma") curTextGamma = v;
+      else if (loc === "u_bgLum") curBgLum = v;
+    },
     uniform2f: (loc, a, b) => { if (loc === "u_scrollShift") curScrollShift = [a, b]; },
     uniform4f: (loc, a, b, c, d) => { if (loc === "u_scrollClip") curScrollClip = [a, b, c, d]; },
     viewport: () => {},
@@ -262,10 +268,11 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   };
   const prevDoc = globalThis.document;
   globalThis.document = {
-    createElement: () => ({
-      width: 0,
-      height: 0,
-      getContext: () => ({
+    createElement: () => {
+      const ctxObj = {
+        _font: "",
+        set font(v) { this._font = v; lastCtxFont = v; },
+        get font() { return this._font; },
         setTransform: () => {},
         clearRect: (x, y, w, h) => { ctxOps.push({ op: "clearRect", x, y, w, h }); },
         save: () => { ctxOps.push({ op: "save" }); },
@@ -274,11 +281,16 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
         clip: () => { ctxOps.push({ op: "clip" }); },
         translate: (x, y) => { ctxOps.push({ op: "translate", x, y }); },
         scale: () => {},
-        fillText: () => {},
+        fillText: (txt, x, y) => { ctxOps.push({ op: "fillText", txt, x, y }); },
         restore: () => { ctxOps.push({ op: "restore" }); },
-        measureText: (s) => ({ width: s.length * 8 }),
-      }),
-    }),
+        measureText: (s) => ({ width: s.length * 8.13 }),
+      };
+      return {
+        width: 0,
+        height: 0,
+        getContext: () => ctxObj,
+      };
+    },
   };
   try {
     const mockCanvas = { width: 400, height: 600, getContext: () => mockGl };
@@ -553,6 +565,52 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
       assert.equal(inst0Mode, 1.0, "repacked op 0 must sample atlas0");
       assert.equal(inst1Mode, 1.0, "op 1 must sample atlas0");
       assert(inst0U0 !== inst1U0 || inst0V0 !== inst1V0, "repacked op 0 and op 1 must not collide at the same recycled UV origin");
+
+      // 8c. Regression: Fractional Windows DPI (1.25 / 1.5) 1:1 atlas texel sizing, physical-pixel
+      //     quad origin snapping, tinted flag (`a_borders.x`), font stack, and DirectWrite gamma.
+      for (const fracDpr of [1.25, 1.5]) {
+        const fe = r.getAtlasEntry("FracDpr中文", 0, 14, 400, 0.1, 0.1, 0.1, fracDpr);
+        const fPxW = Math.round((fe.u1 - fe.u0) * r.atlasSize);
+        const fPxH = Math.round((fe.v1 - fe.v0) * r.atlasSize);
+        assert(Math.abs(fe.logicalW * fracDpr - fPxW) < 1e-4, `logicalW*dpr must match exact atlas pxW at dpr=${fracDpr}`);
+        assert(Math.abs(fe.logicalH * fracDpr - fPxH) < 1e-4, `logicalH*dpr must match exact atlas pxH at dpr=${fracDpr}`);
+        const lastFill = ctxOps.findLast((c) => c.op === "fillText");
+        assert(lastFill, "fillText must be called");
+        assert(Math.abs(lastFill.x * fracDpr - Math.round(lastFill.x * fracDpr)) < 1e-4, `fillText x must snap to physical pixel at dpr=${fracDpr}`);
+        assert(Math.abs(lastFill.y * fracDpr - Math.round(lastFill.y * fracDpr)) < 1e-4, `fillText y must snap to physical pixel at dpr=${fracDpr}`);
+      }
+      assert(lastCtxFont.includes('"Segoe UI"') && lastCtxFont.includes('"Microsoft YaHei UI"'), "sans font stack must include Segoe UI and Microsoft YaHei UI for Windows");
+
+      const fracOps = [2, 2];
+      const fracF32 = new Float32Array([
+        12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+        22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+      ]);
+      const fracI32 = [0, 0, 400, 1, 0, 400];
+      const fracStrs = ["SnapTest", "😀"];
+      r.present(fracOps, 2, fracF32, fracF32.length, fracI32, fracI32.length, fracStrs, 2, 0xFFFFFFFF, 401, 601, 1.25);
+      assert(Math.abs(r.buf[0] * 1.25 - Math.round(r.buf[0] * 1.25)) < 1e-4, "monochrome text X must snap to physical pixel at 1.25x");
+      assert(Math.abs(r.buf[1] * 1.25 - Math.round(r.buf[1] * 1.25)) < 1e-4, "monochrome text Y must snap to physical pixel at 1.25x");
+      assert.equal(r.buf[12], 1.0, "monochrome tinted glyph must set a_borders.x = 1.0");
+      assert.equal(r.buf[22 + 12], 0.0, "color emoji glyph must set a_borders.x = 0.0");
+      assert(curBgLum > 0.99, "light background must set u_bgLum near 1.0");
+      r.present(fracOps, 2, fracF32, fracF32.length, fracI32, fracI32.length, fracStrs, 2, 0x16161AFF, 401, 601, 1.25);
+      assert(curBgLum < 0.15, "dark background must update u_bgLum below 0.15");
+
+      // Windows UA sets u_textGamma = 1.8 while non-Windows keeps 1.0
+      const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      try {
+        Object.defineProperty(globalThis, "navigator", {
+          value: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+          configurable: true,
+        });
+        const winR = new CarafeWebGLRenderer(mockCanvas, null, {});
+        assert.equal(winR.textGamma, 1.8, "Windows must enable DirectWrite gamma compensation (1.8)");
+        assert.equal(curTextGamma, 1.8, "u_textGamma uniform must be uploaded as 1.8 on Windows");
+      } finally {
+        if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+        else delete globalThis.navigator;
+      }
     } finally {
       globalThis.Image = prevImage;
     }
