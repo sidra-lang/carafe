@@ -18,7 +18,7 @@ use carafe.hmr.{
 }
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash}
-use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY}
+use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection}
 use carafe.view.mountView
 use carafe.async.{
     AsyncHost, PickedFile, noopAsyncHost, installAsyncHost, disposeAsyncHost,
@@ -39,7 +39,7 @@ use carafe.headless.{
     HostEffect, EffNone, EffSetCursor, EffFocusIme, EffBlurIme, imeEffectForFocus,
     handlePointerMove, handlePointerDrag, handlePointerDown, handlePointerUp,
     handleTouchStart, handleTouchMove, handleTouchEnd,
-    handleTouchLongPress, handleTouchDoubleTap, handleEdgeAutoScroll, handleSetTouchScrolling, handleScrollWheel,
+    handleTouchLongPress, handleTouchDoubleTap, handleEdgeAutoScroll, isEdgeAutoScrollHot, handleSetTouchScrolling, handleScrollWheel,
     handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleImeSetSelection, handleBlur,
     handleEdgeSwipeBegin, handleEdgeSwipeMove, handleEdgeSwipeEnd
 }
@@ -352,11 +352,11 @@ def cancelWheelSettleTimer(se: ScrollEngine): Void = {
     }
 }
 
-def hasActiveOverlaySelection(t: UiTree): Bool = match treeGet(t, @t.focusedId) {
-    Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
-        editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.caretToolbarVisible),
-    _ -> false,
-}
+def hasActiveOverlaySelection(t: UiTree): Bool =
+    treeHasSelection(t) || match treeGet(t, @t.focusedId) {
+        Some(fn) if (@fn.alive && @fn.visible && @fn.isTextInput && @t.caretToolbarVisible) -> true,
+        _ -> false,
+    }
 
 def syncCompToTree(rt: Runtime, c: CompSession, clampedY: Float): Void = {
     let delta = clampedY - @c.wasmScrollY;
@@ -513,7 +513,8 @@ pub def runtimeIsAnimating(_rt: Runtime): Bool = animHasActive()
 /// `> 0.0` ONLY when frame-rate-paced ambient `animLoopFps` drivers are running alone without scroll/drag).
 pub def runtimeAnimStepMs(rt: Runtime): Float = {
     let dm = @rt.tree.dragMode;
-    let handleAuto = (dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove);
+    let handleAuto = ((dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove))
+        || (dm == 2 && isEdgeAutoScrollHot(rt.tree));
     if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto) 0.0
     else animMinStepMs()
 }
@@ -575,9 +576,10 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
         flushCompScroll(rt, false, false)
     };
 
-    // 1. Edge auto-scroll during active touch selection / caret handle drag (modes 5/6/7)
+    // 1. Edge auto-scroll during active desktop drag-select (mode 2 in hot zone) or touch handle drag (modes 5/6/7)
     let dm = @t.dragMode;
-    let handleAutoActive = (dm == 5 || dm == 6 || dm == 7) && !(@t.longPressPendingMove);
+    let handleAutoActive = ((dm == 5 || dm == 6 || dm == 7) && !(@t.longPressPendingMove))
+        || (dm == 2 && isEdgeAutoScrollHot(t));
     if (handleAutoActive) {
         let prevTs = @se.edgeAutoScrollPrevTs;
         let dtAuto = if (prevTs <= 0.0 || now <= prevTs) 16.67 else clampFloat(4.0, 48.0, now - prevTs);
@@ -1136,12 +1138,7 @@ def hasAncestorTransformOrFade(t: UiTree, nodeId: Int): Bool = {
 pub def runtimeWheelTarget(rt: Runtime, x: Float, y: Float): Bool = {
     let t = rt.tree;
     cachedWheelScrollId <- -1;
-    let hasActiveOverlaySel = match treeGet(t, @t.focusedId) {
-        Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
-            editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.caretToolbarVisible),
-        _ -> false,
-    };
-    if (hasActiveOverlaySel) false
+    if (hasActiveOverlaySelection(t) || @t.dragMode == 2) false
     else {
         let rawHit = hitTest(t, x, y);
         if (rawHit < 0) false
@@ -1386,7 +1383,10 @@ pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float
     };
     if (!handledByComp) {
         stopScrollMomentum(rt, false);
-        let _ = handleScrollWheel(rt.tree, x, y, dx, dy);
+        let moved = handleScrollWheel(rt.tree, x, y, dx, dy);
+        if (moved && @rt.tree.dragMode == 2) {
+            handlePointerDrag(rt.tree, x, y)
+        };
         (rt.host.asyncHost.requestRedraw)()
     }
 }

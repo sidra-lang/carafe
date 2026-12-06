@@ -24,7 +24,8 @@ use carafe.text.{
 use carafe.flex.{
     UiTree, Node, SelMenuActionKind, SelActCopy, SelActAll, SelActCut, SelActPaste, SelActCustom,
     treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
-    richHitTestPoint, nodeLineHeight, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markOverlayPaintDirty
+    richHitTestPoint, nodeLineHeight, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markOverlayPaintDirty,
+    activeSelectionEndpoints, collectSelectedText, treeHasSelection
 }
 use carafe.async.{copyText, pasteText, openUrl, pickFiles}
 
@@ -125,10 +126,16 @@ def textByteAtPoint(tree: UiTree, n: Node, x: Float, y: Float): Int = {
     let localX = x - inner.x;
     if (@n.hasRichText && @n.selectable) {
         richHitTestPoint(tree, n, localX, y - inner.y)
-    } else if (@n.multiline || @n.selectable) {
-        let sy = if (@n.isTextInput) @n.inputScrollY else 0.0;
-        let localY = (y - inner.y) + sy;
+    } else if (@n.isTextInput && @n.multiline) {
+        let localY = (y - inner.y) + @n.inputScrollY;
         hitTestVisualLinesWith(tree.measurer, @n.font, nodeLineHeight(n), @n.visualLines, localX, localY)
+    } else if (@n.selectable) {
+        let lines = @n.visualLines;
+        let lh = nodeLineHeight(n);
+        let nl = vecLen(lines);
+        let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
+        let startY = inner.y + (if (nl <= 1) (inner.h - totalH) * 0.5 else maxFloat(0.0, (inner.h - totalH) * 0.5));
+        hitTestVisualLinesWith(tree.measurer, @n.font, lh, lines, localX, y - startY)
     } else {
         hitTestTextX(tree.measurer, @n.font, (@n.editState).text, localX)
     }
@@ -319,6 +326,415 @@ def clearSelectionOverlays(tree: UiTree): Void = {
     tree.longPressPendingMove <- false
 }
 
+def resolveSelectionScope(tree: UiTree, nodeId: Int): Int = {
+    let scY = findScrollAncestorY(tree, nodeId);
+    if (scY >= 0) scY
+    else match treeGet(tree, nodeId) {
+        Some(n) if (@n.inOverlay) -> tree.overlayRootId,
+        _ -> tree.rootId,
+    }
+}
+
+def collectSelectableInScopeRec(tree: UiTree, scopeId: Int, id: Int, out: Vec Int): Void = match treeGet(tree, id) {
+    Some(n) if (@n.alive && @n.visible) -> {
+        if (id != scopeId && (id == tree.overlayRootId || @n.scrollable)) {
+            ()
+        } else if (@n.isTextInput) {
+            ()
+        } else if (@n.selectable && (@n.hasText || @n.hasRichText)) {
+            let r = @n.innerRect;
+            if (r.h > 0.0 && strLen((@n.editState).text) > 0) {
+                vecPush(out, id)
+            }
+        } else {
+            let chs = @n.children;
+            let len = vecLen(chs);
+            let i = cell 0;
+            while (@i < len) {
+                match vecGet(chs, @i) {
+                    Some(cid) -> collectSelectableInScopeRec(tree, scopeId, cid, out),
+                    None -> (),
+                };
+                i <- @i + 1
+            }
+        }
+    },
+    _ -> (),
+}
+
+def collectSelectableInScope(tree: UiTree, scopeId: Int): Vec Int = {
+    let out: Vec Int = vecNew();
+    if (scopeId >= 0) {
+        collectSelectableInScopeRec(tree, scopeId, scopeId, out)
+    };
+    out
+}
+
+def findNodeIndex(nodes: Vec Int, nid: Int): Int = {
+    let len = vecLen(nodes);
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i < len && @found < 0) {
+        match vecGet(nodes, @i) {
+            Some(v) if (v == nid) -> found <- @i,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+def compareDocPos(nodes: Vec Int, n1: Int, b1: Int, n2: Int, b2: Int): Int = {
+    if (n1 == n2) {
+        if (b1 < b2) -1 else if (b1 > b2) 1 else 0
+    } else {
+        let i1 = findNodeIndex(nodes, n1);
+        let i2 = findNodeIndex(nodes, n2);
+        if (i1 < i2) -1 else if (i1 > i2) 1 else 0
+    }
+}
+
+def clearAllSelection(tree: UiTree): Void = {
+    let len = vecLen(tree.selNodes);
+    let i = cell 0;
+    while (@i < len) {
+        match vecGet(tree.selNodes, @i) {
+            Some(nid) -> {
+                clearNodeSelection(tree, nid);
+                markNodePaintDirty(tree, nid)
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    vecClear(tree.selNodes);
+    if (@tree.focusedId >= 0) {
+        clearNodeSelection(tree, @tree.focusedId);
+        markNodePaintDirty(tree, @tree.focusedId)
+    };
+    tree.selScopeId <- -1;
+    tree.selAnchorNodeId <- -1;
+    tree.selAnchorByte <- 0;
+    tree.selFocusNodeId <- -1;
+    tree.selFocusByte <- 0;
+    tree.selMultiActive <- false
+}
+
+def setSingleSelectionTracking(tree: UiTree, scopeId: Int, nid: Int, anchByte: Int, curByte: Int): Void = {
+    vecClear(tree.selNodes);
+    vecPush(tree.selNodes, nid);
+    tree.selScopeId <- scopeId;
+    tree.selAnchorNodeId <- nid;
+    tree.selAnchorByte <- anchByte;
+    tree.selFocusNodeId <- nid;
+    tree.selFocusByte <- curByte;
+    tree.selMultiActive <- false
+}
+
+def resolvePointInScope(
+    tree: UiTree,
+    nodes: Vec Int,
+    anchorNodeId: Int,
+    x: Float,
+    y: Float
+): Option (Int, Int) = {
+    let len = vecLen(nodes);
+    if (len <= 0) None
+    else {
+        // 1. Direct hitTest first (respects ancestor clips & nested scrollBoxX)
+        let rawHit = hitTest(tree, x, y);
+        let directRes: Option (Int, Int) = if (rawHit >= 0 && findNodeIndex(nodes, rawHit) >= 0) {
+            match treeGet(tree, rawHit) {
+                Some(hn) if (@hn.alive && @hn.visible && @hn.selectable && !(@hn.isTextInput)) ->
+                    Some((rawHit, textByteAtPoint(tree, hn, x, y))),
+                _ -> None,
+            }
+        } else None;
+        match directRes {
+            Some(pair) -> Some(pair),
+            None -> {
+                // 2. Vertical band match (handles left/right margins, short lines, and horizontal rows/tables)
+                let bandNodeId = cell (-1);
+                let bandDistX = cell 1.0e18;
+                let lastAboveId = cell (-1);
+                let lastAboveIdx = cell (-1);
+                let lastAboveBot = cell (-1.0e18);
+                let firstBelowId = cell (-1);
+                let firstBelowIdx = cell (-1);
+                let firstBelowTop = cell 1.0e18;
+                let i = cell 0;
+                while (@i < len) {
+                    match vecGet(nodes, @i) {
+                        Some(nid) -> match treeGet(tree, nid) {
+                            Some(n) if (@n.alive && @n.visible) -> {
+                                let r = @n.innerRect;
+                                if (r.w > 0.0 && r.h > 0.0) {
+                                    let top = r.y;
+                                    let bot = r.y + r.h;
+                                    if (y >= top && y <= bot) {
+                                        let dx = if (x < r.x) r.x - x
+                                                 else if (x > r.x + r.w) x - (r.x + r.w)
+                                                 else 0.0;
+                                        if (@bandNodeId < 0 || dx < @bandDistX) {
+                                            bandNodeId <- nid;
+                                            bandDistX <- dx
+                                        }
+                                    } else if (bot < y) {
+                                        if (@lastAboveId < 0 || bot > @lastAboveBot + 0.5
+                                            || (absFloat(bot - @lastAboveBot) <= 0.5 && @i > @lastAboveIdx)) {
+                                            lastAboveId <- nid;
+                                            lastAboveIdx <- @i;
+                                            lastAboveBot <- bot
+                                        }
+                                    } else if (top > y) {
+                                        if (@firstBelowId < 0 || top < @firstBelowTop - 0.5) {
+                                            firstBelowId <- nid;
+                                            firstBelowIdx <- @i;
+                                            firstBelowTop <- top
+                                        }
+                                    }
+                                }
+                            },
+                            _ -> (),
+                        },
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                if (@bandNodeId >= 0) {
+                    match treeGet(tree, @bandNodeId) {
+                        Some(bn) -> Some((bn.id, textByteAtPoint(tree, bn, x, y))),
+                        None -> None,
+                    }
+                } else if (@lastAboveId >= 0 && @firstBelowId >= 0) {
+                    // Pointer is in vertical gap between blocks: stay flush with drag direction
+                    let anchIdx = if (anchorNodeId >= 0) findNodeIndex(nodes, anchorNodeId) else -1;
+                    if (anchIdx >= 0 && anchIdx >= @firstBelowIdx) {
+                        Some((@firstBelowId, 0))
+                    } else {
+                        match treeGet(tree, @lastAboveId) {
+                            Some(an) -> Some((an.id, strLen((@an.editState).text))),
+                            None -> Some((@firstBelowId, 0)),
+                        }
+                    }
+                } else if (@firstBelowId >= 0) {
+                    Some((@firstBelowId, 0))
+                } else if (@lastAboveId >= 0) {
+                    match treeGet(tree, @lastAboveId) {
+                        Some(an) -> Some((an.id, strLen((@an.editState).text))),
+                        None -> None,
+                    }
+                } else {
+                    None
+                }
+            },
+        }
+    }
+}
+
+def applyRangeSelection(
+    tree: UiTree,
+    scopeId: Int,
+    nodes: Vec Int,
+    anchorId: Int,
+    anchorByte: Int,
+    focusId: Int,
+    focusByte: Int
+): Void = {
+    let aIdx = findNodeIndex(nodes, anchorId);
+    let fIdx = findNodeIndex(nodes, focusId);
+    if (aIdx < 0 || fIdx < 0) {
+        ()
+    } else {
+        let (sIdx, sByte, eIdx, eByte) = if (aIdx < fIdx) {
+            (aIdx, anchorByte, fIdx, focusByte)
+        } else if (aIdx > fIdx) {
+            (fIdx, focusByte, aIdx, anchorByte)
+        } else {
+            (aIdx, anchorByte, fIdx, focusByte)
+        };
+        // Clear any previously selected nodes no longer inside `[sIdx..eIdx]`
+        let prevLen = vecLen(tree.selNodes);
+        let pi = cell 0;
+        while (@pi < prevLen) {
+            match vecGet(tree.selNodes, @pi) {
+                Some(oldId) -> {
+                    let oldIdx = findNodeIndex(nodes, oldId);
+                    if (oldIdx < sIdx || oldIdx > eIdx) {
+                        clearNodeSelection(tree, oldId);
+                        markNodePaintDirty(tree, oldId)
+                    }
+                },
+                None -> (),
+            };
+            pi <- @pi + 1
+        };
+        vecClear(tree.selNodes);
+        tree.selScopeId <- scopeId;
+        tree.selAnchorNodeId <- anchorId;
+        tree.selAnchorByte <- anchorByte;
+        tree.selFocusNodeId <- focusId;
+        tree.selFocusByte <- focusByte;
+        let changed = cell false;
+        if (sIdx == eIdx) {
+            tree.selMultiActive <- false;
+            vecPush(tree.selNodes, anchorId);
+            if (@tree.focusedId != anchorId) {
+                tree.focusedId <- anchorId;
+                changed <- true
+            };
+            match treeGet(tree, anchorId) {
+                Some(n) -> {
+                    let prevE = editClamp(@n.editState);
+                    let nextE = editSetRange(prevE, anchorByte, focusByte);
+                    if (nextE.anchor != prevE.anchor || nextE.cursor != prevE.cursor) {
+                        n.editState <- nextE;
+                        markNodePaintDirty(tree, anchorId);
+                        changed <- true
+                    }
+                },
+                None -> (),
+            }
+        } else {
+            tree.selMultiActive <- true;
+            if (@tree.focusedId != focusId) {
+                tree.focusedId <- focusId;
+                changed <- true
+            };
+            let i = cell sIdx;
+            while (@i <= eIdx) {
+                match vecGet(nodes, @i) {
+                    Some(nid) -> {
+                        vecPush(tree.selNodes, nid);
+                        match treeGet(tree, nid) {
+                            Some(n) -> {
+                                let prevE = editClamp(@n.editState);
+                                let tLen = strLen(prevE.text);
+                                let (na, nc) = if (@i == sIdx) {
+                                    (sByte, tLen)
+                                } else if (@i == eIdx) {
+                                    (0, eByte)
+                                } else {
+                                    (0, tLen)
+                                };
+                                let nextE = editSetRange(prevE, na, nc);
+                                if (nextE.anchor != prevE.anchor || nextE.cursor != prevE.cursor) {
+                                    n.editState <- nextE;
+                                    markNodePaintDirty(tree, nid);
+                                    changed <- true
+                                }
+                            },
+                            None -> (),
+                        }
+                    },
+                    None -> (),
+                };
+                i <- @i + 1
+            }
+        };
+        if (@changed) {
+            markOverlayPaintDirty(tree)
+        }
+    }
+}
+
+def selectAllInScope(tree: UiTree, scopeId: Int): Void = {
+    let nodes = collectSelectableInScope(tree, scopeId);
+    let len = vecLen(nodes);
+    if (len > 0) {
+        let firstId = match vecGet(nodes, 0) { Some(v) -> v, None -> -1 };
+        let lastId = match vecGet(nodes, len - 1) { Some(v) -> v, None -> -1 };
+        let lastLen = match treeGet(tree, lastId) {
+            Some(ln) -> strLen((@ln.editState).text),
+            None -> 0,
+        };
+        if (firstId >= 0 && lastId >= 0) {
+            applyRangeSelection(tree, scopeId, nodes, firstId, 0, lastId, lastLen);
+            markPaintDirty(tree)
+        }
+    }
+}
+
+def isNodePassiveOnly(n: Node): Bool =
+    match @n.onClick { Some(_) -> false, None -> true }
+    && !(@n.filePickActive)
+    && match @n.onDrag { Some(_) -> false, None -> true }
+    && !(@n.isTextInput)
+    && !(@n.selectable)
+    && !(@n.focusable)
+
+def findNearSelectableAnchor(tree: UiTree, rawHit: Int, x: Float, y: Float): Option (Int, Int, Int) = {
+    let scopeId = resolveSelectionScope(tree, rawHit);
+    let nodes = collectSelectableInScope(tree, scopeId);
+    let len = vecLen(nodes);
+    if (len <= 0) None
+    else {
+        // Require pointer to be near an actual selectable node vertically (same band or within 28px gap)
+        let near = cell false;
+        let i = cell 0;
+        while (@i < len && !(@near)) {
+            match vecGet(nodes, @i) {
+                Some(nid) -> match treeGet(tree, nid) {
+                    Some(n) if (@n.alive && @n.visible) -> {
+                        let r = @n.innerRect;
+                        if (r.w > 0.0 && r.h > 0.0 && y >= r.y - 28.0 && y <= r.y + r.h + 28.0) {
+                            near <- true
+                        }
+                    },
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (!(@near)) None
+        else match resolvePointInScope(tree, nodes, -1, x, y) {
+            Some((aid, ab)) -> Some((scopeId, aid, ab)),
+            None -> None,
+        }
+    }
+}
+
+/// Whether active desktop/touch drag-selection (`dragMode` 2/5/6/7) currently sits in an edge auto-scroll hot zone.
+pub def isEdgeAutoScrollHot(tree: UiTree): Bool = {
+    let mode = @tree.dragMode;
+    let did = @tree.dragNodeId;
+    if ((mode != 2 && mode != 5 && mode != 6 && mode != 7) || @tree.longPressPendingMove || did < 0) {
+        false
+    } else {
+        let ly = @tree.dragLastY;
+        let inInput = match treeGet(tree, did) {
+            Some(tn) if (@tn.alive && @tn.isTextInput && @tn.multiline) -> {
+                let ir = @tn.innerRect;
+                let maxSy = maxFloat(0.0, @tn.contentH - ir.h);
+                if (maxSy > 0.5) {
+                    let zone = minFloat(24.0, ir.h * 0.30);
+                    (ly < ir.y + zone && @tn.inputScrollY > 0.0)
+                    || (ly > ir.y + ir.h - zone && @tn.inputScrollY < maxSy)
+                } else false
+            },
+            _ -> false,
+        };
+        if (inInput) true
+        else {
+            let scId = findScrollAncestorY(tree, did);
+            match treeGet(tree, scId) {
+                Some(sc) if (@sc.alive && @sc.scrollable) -> {
+                    let r = @sc.layoutRect;
+                    let maxY = maxFloat(0.0, @sc.contentH - (@sc.innerRect).h);
+                    if (maxY <= 0.5) false
+                    else {
+                        let zone = minFloat(44.0, r.h * 0.25);
+                        (ly < r.y + zone && @sc.scrollY > 0.0)
+                        || (ly > r.y + r.h - zone && @sc.scrollY < maxY)
+                    }
+                },
+                _ -> false,
+            }
+        }
+    }
+}
+
 def executeSelectionMenuItem(tree: UiTree, idx: Int): HostEffect = {
     let nid = @tree.selectionCopyNodeId;
     if (nid < 0 || idx < 0) {
@@ -326,15 +742,9 @@ def executeSelectionMenuItem(tree: UiTree, idx: Int): HostEffect = {
     } else match vecGet(tree.selMenuItems, idx) {
         Some(item) -> match item.itemKind {
             SelActCopy -> {
-                match treeGet(tree, nid) {
-                    Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
-                        let e = editClamp(@sn.editState);
-                        let sel = editSelected(e);
-                        if (strLen(sel) > 0) { copyText(sel) };
-                        sn.editState <- editSetCursor(e, e.cursor, false)
-                    },
-                    _ -> (),
-                };
+                let sel = collectSelectedText(tree);
+                if (strLen(sel) > 0) { copyText(sel) };
+                clearAllSelection(tree);
                 clearSelectionOverlays(tree);
                 tree.dragMode <- 0;
                 tree.dragNodeId <- -1;
@@ -343,13 +753,23 @@ def executeSelectionMenuItem(tree: UiTree, idx: Int): HostEffect = {
                 flushPendingFocusIme(tree, EffNone)
             },
             SelActAll -> {
-                match treeGet(tree, nid) {
-                    Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
-                        sn.editState <- editSelectAll(@sn.editState);
-                        tree.focusedId <- nid;
-                        tree.caretToolbarVisible <- false
-                    },
-                    _ -> (),
+                if (@tree.selMultiActive && @tree.selScopeId >= 0) {
+                    selectAllInScope(tree, @tree.selScopeId);
+                    tree.caretToolbarVisible <- false
+                } else {
+                    match treeGet(tree, nid) {
+                        Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
+                            let nextE = editSelectAll(@sn.editState);
+                            sn.editState <- nextE;
+                            tree.focusedId <- nid;
+                            if (@sn.selectable && !(@sn.isTextInput)) {
+                                let scId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, nid);
+                                setSingleSelectionTracking(tree, scId, nid, nextE.anchor, nextE.cursor)
+                            };
+                            tree.caretToolbarVisible <- false
+                        },
+                        _ -> (),
+                    }
                 };
                 tree.selectionBarPressedIdx <- -1;
                 tree.dragMode <- 0;
@@ -402,17 +822,13 @@ def executeSelectionMenuItem(tree: UiTree, idx: Int): HostEffect = {
                 flushPendingFocusIme(tree, EffNone)
             },
             SelActCustom(act) -> {
-                let selectedText = match treeGet(tree, nid) {
-                    Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) ->
-                        editSelected(editClamp(@sn.editState)),
-                    _ -> "",
-                };
+                let selectedText = collectSelectedText(tree);
                 tree.selectionBarPressedIdx <- -1;
                 tree.dragMode <- 0;
                 tree.dragNodeId <- -1;
                 tree.pressedId <- -1;
                 if (!act.keepSelection) {
-                    clearNodeSelection(tree, nid);
+                    clearAllSelection(tree);
                     clearSelectionOverlays(tree)
                 };
                 if (strLen(selectedText) > 0) {
@@ -433,60 +849,68 @@ def dist2(x1: Float, y1: Float, x2: Float, y2: Float): Float = {
 }
 
 def tryArmHandleDrag(tree: UiTree, x: Float, y: Float): Bool = {
-    let fid = @tree.focusedId;
-    match treeGet(tree, fid) {
-        Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
-            let e = editClamp(@n.editState);
-            if (editHasSelection(e)) {
-                let hitStart = rectContains(@tree.selStartHandleRect, x, y);
-                let hitEnd = rectContains(@tree.selEndHandleRect, x, y);
-                let pickStart = if (hitStart && hitEnd) {
-                    let ds = minFloat(
-                        dist2(x, y, @tree.selStartKnobCenterX, @tree.selStartKnobCenterY),
-                        dist2(x, y, @tree.selStartBarX, @tree.selStartBarMidY)
-                    );
-                    let de = minFloat(
-                        dist2(x, y, @tree.selEndKnobCenterX, @tree.selEndKnobCenterY),
-                        dist2(x, y, @tree.selEndBarX, @tree.selEndBarMidY)
-                    );
-                    ds <= de
-                } else hitStart;
-                if (pickStart) {
-                    let (lo, hi) = editSelRange(e);
-                    n.editState <- editSetRange(e, hi, lo);
-                    tree.dragMode <- 5;
-                    tree.dragNodeId <- fid;
-                    tree.dragGrabOffX <- @tree.selStartBarX - x;
-                    tree.dragGrabOffY <- @tree.selStartBarMidY - y;
-                    tree.dragLastX <- x;
-                    tree.dragLastY <- y;
-                    tree.longPressPendingMove <- false;
-                    tree.touchMoved <- true;
-                    tree.caretToolbarVisible <- false;
-                    markPaintDirty(tree);
-                    true
-                } else if (hitEnd) {
-                    let (lo, hi) = editSelRange(e);
-                    n.editState <- editSetRange(e, lo, hi);
-                    tree.dragMode <- 6;
-                    tree.dragNodeId <- fid;
-                    tree.dragGrabOffX <- @tree.selEndBarX - x;
-                    tree.dragGrabOffY <- @tree.selEndBarMidY - y;
-                    tree.dragLastX <- x;
-                    tree.dragLastY <- y;
-                    tree.longPressPendingMove <- false;
-                    tree.touchMoved <- true;
-                    tree.caretToolbarVisible <- false;
-                    markPaintDirty(tree);
-                    true
+    match activeSelectionEndpoints(tree) {
+        Some((startNode, startLo, endNode, endHi)) -> {
+            let hitStart = rectContains(@tree.selStartHandleRect, x, y);
+            let hitEnd = rectContains(@tree.selEndHandleRect, x, y);
+            let pickStart = if (hitStart && hitEnd) {
+                let ds = minFloat(
+                    dist2(x, y, @tree.selStartKnobCenterX, @tree.selStartKnobCenterY),
+                    dist2(x, y, @tree.selStartBarX, @tree.selStartBarMidY)
+                );
+                let de = minFloat(
+                    dist2(x, y, @tree.selEndKnobCenterX, @tree.selEndKnobCenterY),
+                    dist2(x, y, @tree.selEndBarX, @tree.selEndBarMidY)
+                );
+                ds <= de
+            } else hitStart;
+            if (pickStart) {
+                if (@startNode.isTextInput && startNode.id == endNode.id) {
+                    let e = editClamp(@startNode.editState);
+                    startNode.editState <- editSetRange(e, endHi, startLo);
+                    tree.dragNodeId <- startNode.id
                 } else {
-                    false
-                }
-            } else if (@n.isTextInput && rectContains(@tree.caretHandleRect, x, y)) {
-                tree.dragMode <- 7;
-                tree.dragNodeId <- fid;
-                tree.dragGrabOffX <- @tree.caretBarX - x;
-                tree.dragGrabOffY <- @tree.caretBarMidY - y;
+                    let scId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, startNode.id);
+                    tree.selScopeId <- scId;
+                    tree.selAnchorNodeId <- endNode.id;
+                    tree.selAnchorByte <- endHi;
+                    tree.selFocusNodeId <- startNode.id;
+                    tree.selFocusByte <- startLo;
+                    if (startNode.id == endNode.id) {
+                        startNode.editState <- editSetRange(editClamp(@startNode.editState), endHi, startLo)
+                    };
+                    tree.dragNodeId <- startNode.id
+                };
+                tree.dragMode <- 5;
+                tree.dragGrabOffX <- @tree.selStartBarX - x;
+                tree.dragGrabOffY <- @tree.selStartBarMidY - y;
+                tree.dragLastX <- x;
+                tree.dragLastY <- y;
+                tree.longPressPendingMove <- false;
+                tree.touchMoved <- true;
+                tree.caretToolbarVisible <- false;
+                markPaintDirty(tree);
+                true
+            } else if (hitEnd) {
+                if (@startNode.isTextInput && startNode.id == endNode.id) {
+                    let e = editClamp(@startNode.editState);
+                    startNode.editState <- editSetRange(e, startLo, endHi);
+                    tree.dragNodeId <- startNode.id
+                } else {
+                    let scId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, startNode.id);
+                    tree.selScopeId <- scId;
+                    tree.selAnchorNodeId <- startNode.id;
+                    tree.selAnchorByte <- startLo;
+                    tree.selFocusNodeId <- endNode.id;
+                    tree.selFocusByte <- endHi;
+                    if (startNode.id == endNode.id) {
+                        startNode.editState <- editSetRange(editClamp(@startNode.editState), startLo, endHi)
+                    };
+                    tree.dragNodeId <- endNode.id
+                };
+                tree.dragMode <- 6;
+                tree.dragGrabOffX <- @tree.selEndBarX - x;
+                tree.dragGrabOffY <- @tree.selEndBarMidY - y;
                 tree.dragLastX <- x;
                 tree.dragLastY <- y;
                 tree.longPressPendingMove <- false;
@@ -498,17 +922,35 @@ def tryArmHandleDrag(tree: UiTree, x: Float, y: Float): Bool = {
                 false
             }
         },
-        _ -> false,
+        None -> {
+            let fid = @tree.focusedId;
+            match treeGet(tree, fid) {
+                Some(n) if (@n.alive && @n.visible && @n.isTextInput && rectContains(@tree.caretHandleRect, x, y)) -> {
+                    tree.dragMode <- 7;
+                    tree.dragNodeId <- fid;
+                    tree.dragGrabOffX <- @tree.caretBarX - x;
+                    tree.dragGrabOffY <- @tree.caretBarMidY - y;
+                    tree.dragLastX <- x;
+                    tree.dragLastY <- y;
+                    tree.longPressPendingMove <- false;
+                    tree.touchMoved <- true;
+                    tree.caretToolbarVisible <- false;
+                    markPaintDirty(tree);
+                    true
+                },
+                _ -> false,
+            }
+        },
     }
 }
 
 def updateHandleDrag(tree: UiTree, mode: Int, did: Int, x: Float, y: Float): Void = {
     tree.dragLastX <- x;
     tree.dragLastY <- y;
+    let gx = x + @tree.dragGrabOffX;
+    let gy = y + @tree.dragGrabOffY;
     match treeGet(tree, did) {
-        Some(n) if (@n.alive && (@n.isTextInput || @n.selectable)) -> {
-            let gx = x + @tree.dragGrabOffX;
-            let gy = y + @tree.dragGrabOffY;
+        Some(n) if (@n.alive && @n.isTextInput) -> {
             if (mode == 5 || mode == 6) {
                 let rawPos = textByteAtPoint(tree, n, gx, gy);
                 let e = editClamp(@n.editState);
@@ -529,11 +971,46 @@ def updateHandleDrag(tree: UiTree, mode: Int, did: Int, x: Float, y: Float): Voi
                 n.editState <- editSetCursor(e, pos, true);
                 ensureCaretVisible(tree, n);
                 markPaintDirty(tree)
-            } else if (mode == 7 && @n.isTextInput) {
+            } else if (mode == 7) {
                 let pos = textByteAtPoint(tree, n, gx, gy);
                 n.editState <- editSetCursor(@n.editState, pos, false);
                 ensureCaretVisible(tree, n);
                 markPaintDirty(tree)
+            }
+        },
+        Some(n) if (@n.alive && @n.selectable && (mode == 5 || mode == 6)) -> {
+            let scopeId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, n.id);
+            let nodes = collectSelectableInScope(tree, scopeId);
+            let anchId = if (@tree.selAnchorNodeId >= 0) @tree.selAnchorNodeId else n.id;
+            let anchByte = if (@tree.selAnchorNodeId >= 0) @tree.selAnchorByte else (editClamp(@n.editState)).anchor;
+            match resolvePointInScope(tree, nodes, anchId, gx, gy) {
+                Some((hitId, rawPos)) -> {
+                    let pos = if (hitId == anchId && rawPos == anchByte) {
+                        match treeGet(tree, anchId) {
+                            Some(an) -> {
+                                let atxt = (@an.editState).text;
+                                if (strLen(atxt) > 0) {
+                                    if (mode == 5) {
+                                        if (anchByte > 0) utf8Prev(atxt, anchByte) else utf8Next(atxt, anchByte)
+                                    } else {
+                                        if (anchByte < strLen(atxt)) utf8Next(atxt, anchByte) else utf8Prev(atxt, anchByte)
+                                    }
+                                } else rawPos
+                            },
+                            None -> rawPos,
+                        }
+                    } else rawPos;
+                    let cmp = compareDocPos(nodes, hitId, pos, anchId, anchByte);
+                    if (mode == 5 && cmp > 0) {
+                        tree.dragMode <- 6
+                    } else if (mode == 6 && cmp < 0) {
+                        tree.dragMode <- 5
+                    };
+                    applyRangeSelection(tree, scopeId, nodes, anchId, anchByte, hitId, pos);
+                    tree.dragNodeId <- hitId;
+                    markPaintDirty(tree)
+                },
+                None -> (),
             }
         },
         _ -> (),
@@ -553,8 +1030,10 @@ pub def handlePointerDrag(tree: UiTree, x: Float, y: Float): Void = {
             None -> (),
         }
     } else if (mode == 2) {
+        tree.dragLastX <- x;
+        tree.dragLastY <- y;
         match treeGet(tree, did) {
-            Some(n) if (@n.isTextInput || @n.selectable) -> {
+            Some(n) if (@n.isTextInput) -> {
                 let pos = textByteAtPoint(tree, n, x, y);
                 let prevE = @n.editState;
                 if (pos != prevE.cursor) {
@@ -564,7 +1043,32 @@ pub def handlePointerDrag(tree: UiTree, x: Float, y: Float): Void = {
                     markNodePaintDirty(tree, n.id)
                 }
             },
+            Some(n) if (@n.selectable) -> {
+                let scopeId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, n.id);
+                let nodes = collectSelectableInScope(tree, scopeId);
+                let anchId = if (@tree.selAnchorNodeId >= 0) @tree.selAnchorNodeId else n.id;
+                let anchByte = if (@tree.selAnchorNodeId >= 0) @tree.selAnchorByte else (editClamp(@n.editState)).anchor;
+                match resolvePointInScope(tree, nodes, anchId, x, y) {
+                    Some((hitId, pos)) -> {
+                        applyRangeSelection(tree, scopeId, nodes, anchId, anchByte, hitId, pos);
+                        tree.dragNodeId <- hitId
+                    },
+                    None -> (),
+                }
+            },
             _ -> (),
+        }
+    } else if (mode == 9) {
+        tree.dragLastX <- x;
+        tree.dragLastY <- y;
+        let dx = x - @tree.dragStartX;
+        let dy = y - @tree.dragStartY;
+        if (dx * dx + dy * dy > 9.0 && @tree.selAnchorNodeId >= 0) {
+            let anchId = @tree.selAnchorNodeId;
+            tree.dragMode <- 2;
+            tree.dragNodeId <- anchId;
+            tree.focusedId <- anchId;
+            handlePointerDrag(tree, x, y)
         }
     } else if (mode == 3) {
         match treeGet(tree, did) {
@@ -664,8 +1168,8 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool): Host
             Some(n) if (@n.focusable || @n.isTextInput || @n.selectable) -> target,
             _ -> -1,
         };
-        if (prevFocus >= 0 && prevFocus != nextFocus) {
-            clearNodeSelection(tree, prevFocus)
+        if (prevFocus >= 0 || @tree.selMultiActive || vecLen(tree.selNodes) > 0) {
+            clearAllSelection(tree)
         };
         tree.focusedId <- nextFocus;
 
@@ -678,13 +1182,43 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool): Host
                 if (@n.multiline && hadPreedit) {
                     markNodeLayoutDirty(tree, n.id)
                 };
+                if (@n.selectable && !(@n.isTextInput)) {
+                    let scId = resolveSelectionScope(tree, nextFocus);
+                    setSingleSelectionTracking(tree, scId, nextFocus, pos, pos)
+                };
                 if (!fromTouch) {
                     tree.dragMode <- 2;
-                    tree.dragNodeId <- nextFocus
+                    tree.dragNodeId <- nextFocus;
+                    tree.dragLastX <- x;
+                    tree.dragLastY <- y
                 };
                 markPaintDirty(tree)
             },
-            _ -> (),
+            _ -> {
+                // Desktop drag starting in a paragraph gap or margin next to selectable text:
+                // arm pending cross-node selection (promotes only if dragged > 3px).
+                if (!fromTouch && @tree.dragMode == 0 && rawHit >= 0) {
+                    let canArmGap = if (target < 0) true
+                        else match treeGet(tree, target) {
+                            Some(tn) -> isNodePassiveOnly(tn),
+                            None -> true,
+                        };
+                    if (canArmGap) {
+                        match findNearSelectableAnchor(tree, rawHit, x, y) {
+                            Some((scId, anchId, anchByte)) -> {
+                                tree.dragMode <- 9;
+                                tree.dragNodeId <- anchId;
+                                tree.dragLastX <- x;
+                                tree.dragLastY <- y;
+                                tree.selScopeId <- scId;
+                                tree.selAnchorNodeId <- anchId;
+                                tree.selAnchorByte <- anchByte
+                            },
+                            None -> (),
+                        }
+                    }
+                }
+            },
         };
 
         markPaintDirty(tree);
@@ -721,21 +1255,31 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
         EffNone
     } else if (wasDrag == 2) {
         // Desktop mouse drag-selection release: show floating action bar only when custom `selectionActions` exist
-        match treeGet(tree, wasDragNode) {
-            Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
-                if (editHasSelection(editClamp(@n.editState))) {
-                    let hasCustom = match resolveSelectionActions(tree, n.id) {
-                        Cons(_, _) -> true,
-                        Nil -> false,
-                    };
-                    if (hasCustom) {
-                        tree.desktopSelMenuVisible <- true;
-                        markPaintDirty(tree)
-                    }
+        match activeSelectionEndpoints(tree) {
+            Some((sn, _, en, _)) if (!(@sn.isTextInput)) -> {
+                let hasCustom = match resolveSelectionActions(tree, sn.id) {
+                    Cons(_, _) -> true,
+                    Nil -> if (sn.id != en.id) {
+                        match resolveSelectionActions(tree, en.id) {
+                            Cons(_, _) -> true,
+                            Nil -> false,
+                        }
+                    } else false,
+                };
+                if (hasCustom) {
+                    tree.desktopSelMenuVisible <- true;
+                    markPaintDirty(tree)
                 }
             },
             _ -> (),
         };
+        EffNone
+    } else if (wasDrag == 9) {
+        // Click in empty gap/margin without dragging: discard pending anchor
+        tree.selScopeId <- -1;
+        tree.selAnchorNodeId <- -1;
+        tree.selAnchorByte <- 0;
+        markPaintDirty(tree);
         EffNone
     } else if (pressed >= 0 && wasDrag != 1 && wasDrag != 3) {
         let rawHit = hitTest(tree, x, y);
@@ -838,7 +1382,7 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
                 // Choose natural drag side based on initial drag direction from the long-pressed word
                 if (mode == 6) {
                     match treeGet(tree, @tree.dragNodeId) {
-                        Some(n) if (@n.alive && (@n.selectable || @n.isTextInput)) -> {
+                        Some(n) if (@n.alive && @n.isTextInput) -> {
                             let e = editClamp(@n.editState);
                             let (lo, hi) = editSelRange(e);
                             let rawPos = textByteAtPoint(tree, n, x, y);
@@ -847,6 +1391,25 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
                                 tree.dragMode <- 5
                             } else {
                                 n.editState <- editSetRange(e, lo, hi);
+                                tree.dragMode <- 6
+                            }
+                        },
+                        Some(n) if (@n.alive && @n.selectable) -> {
+                            let e = editClamp(@n.editState);
+                            let (lo, hi) = editSelRange(e);
+                            let scId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, n.id);
+                            let nodes = collectSelectableInScope(tree, scId);
+                            let isBefore = match resolvePointInScope(tree, nodes, n.id, x, y) {
+                                Some((hid, hpos)) -> compareDocPos(nodes, hid, hpos, n.id, lo) < 0,
+                                None -> textByteAtPoint(tree, n, x, y) < lo,
+                            };
+                            if (isBefore) {
+                                n.editState <- editSetRange(e, hi, lo);
+                                setSingleSelectionTracking(tree, scId, n.id, hi, lo);
+                                tree.dragMode <- 5
+                            } else {
+                                n.editState <- editSetRange(e, lo, hi);
+                                setSingleSelectionTracking(tree, scId, n.id, lo, hi);
                                 tree.dragMode <- 6
                             }
                         },
@@ -983,10 +1546,7 @@ pub def handleTouchLongPress(tree: UiTree, x: Float, y: Float): HostEffect = {
         let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
         match treeGet(tree, target) {
             Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
-                let prevFocus = @tree.focusedId;
-                if (prevFocus >= 0 && prevFocus != target) {
-                    clearNodeSelection(tree, prevFocus)
-                };
+                clearAllSelection(tree);
                 tree.focusedId <- target;
                 let pos = textByteAtPoint(tree, n, x, y);
                 n.editState <- editSetCursor(@n.editState, pos, false);
@@ -1006,13 +1566,13 @@ pub def handleTouchLongPress(tree: UiTree, x: Float, y: Float): HostEffect = {
                 imeEffectForFocus(tree)
             },
             Some(n) if (@n.alive && @n.visible && @n.selectable) -> {
-                let prevFocus = @tree.focusedId;
-                if (prevFocus >= 0 && prevFocus != target) {
-                    clearNodeSelection(tree, prevFocus)
-                };
+                clearAllSelection(tree);
                 tree.focusedId <- target;
                 let pos = textByteAtPoint(tree, n, x, y);
-                n.editState <- editSelectWordAt(@n.editState, pos);
+                let nextE = editSelectWordAt(@n.editState, pos);
+                n.editState <- nextE;
+                let scId = resolveSelectionScope(tree, target);
+                setSingleSelectionTracking(tree, scId, target, nextE.anchor, nextE.cursor);
                 tree.caretToolbarVisible <- false;
                 tree.dragMode <- 6;
                 tree.dragNodeId <- target;
@@ -1040,18 +1600,20 @@ pub def handleTouchDoubleTap(tree: UiTree, x: Float, y: Float): HostEffect = {
     let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
     match treeGet(tree, target) {
         Some(n) if (@n.alive && @n.visible && (@n.isTextInput || @n.selectable)) -> {
-            let prevFocus = @tree.focusedId;
-            if (prevFocus >= 0 && prevFocus != target) {
-                clearNodeSelection(tree, prevFocus)
-            };
+            clearAllSelection(tree);
             tree.focusedId <- target;
             let pos = textByteAtPoint(tree, n, x, y);
-            n.editState <- editSelectWordAt(@n.editState, pos);
+            let nextE = editSelectWordAt(@n.editState, pos);
+            n.editState <- nextE;
+            if (@n.selectable && !(@n.isTextInput)) {
+                let scId = resolveSelectionScope(tree, target);
+                setSingleSelectionTracking(tree, scId, target, nextE.anchor, nextE.cursor)
+            };
             tree.caretToolbarVisible <- false;
             tree.longPressPendingMove <- false;
             tree.dragMode <- 0;
             tree.dragNodeId <- -1;
-            if (!(@tree.touchInputMode) && !(@n.isTextInput) && editHasSelection(editClamp(@n.editState))) {
+            if (!(@tree.touchInputMode) && !(@n.isTextInput) && editHasSelection(editClamp(nextE))) {
                 let hasCustom = match resolveSelectionActions(tree, target) {
                     Cons(_, _) -> true,
                     Nil -> false,
@@ -1067,13 +1629,13 @@ pub def handleTouchDoubleTap(tree: UiTree, x: Float, y: Float): HostEffect = {
     }
 }
 
-/// Step edge auto-scrolling while actively dragging a selection or caret handle near the top/bottom
-/// `44px` hot zone of its enclosing vertical `scrollBox` (or `24px` inside a multiline `textArea`).
+/// Step edge auto-scrolling while actively dragging a desktop selection (`mode == 2`) or touch selection / caret handle
+/// (`mode == 5/6/7`) near the top/bottom `44px` hot zone of its enclosing vertical `scrollBox` (or `24px` inside a multiline `textArea`).
 /// Returns `true` if scroll offset advanced and selection updated.
 pub def handleEdgeAutoScroll(tree: UiTree, dtMs: Float): Bool = {
     let mode = @tree.dragMode;
     let did = @tree.dragNodeId;
-    if ((mode != 5 && mode != 6 && mode != 7) || @tree.longPressPendingMove || dtMs <= 0.0 || did < 0) {
+    if ((mode != 2 && mode != 5 && mode != 6 && mode != 7) || @tree.longPressPendingMove || dtMs <= 0.0 || did < 0) {
         false
     } else {
         let clampedDt = minFloat(50.0, dtMs);
@@ -1127,7 +1689,11 @@ pub def handleEdgeAutoScroll(tree: UiTree, dtMs: Float): Bool = {
             }
         };
         if (@scrolled) {
-            updateHandleDrag(tree, @tree.dragMode, did, lx, ly);
+            if (mode == 2) {
+                handlePointerDrag(tree, lx, ly)
+            } else {
+                updateHandleDrag(tree, @tree.dragMode, did, lx, ly)
+            };
             true
         } else {
             false
@@ -1237,8 +1803,8 @@ pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEf
                 EffBlurIme
             },
             None -> {
-                if (@tree.focusedId >= 0) {
-                    clearNodeSelection(tree, @tree.focusedId);
+                if (@tree.focusedId >= 0 || treeHasSelection(tree)) {
+                    clearAllSelection(tree);
                     clearSelectionOverlays(tree);
                     tree.focusedId <- -1;
                     markPaintDirty(tree);
@@ -1273,7 +1839,7 @@ pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEf
             match vecGet(focusables, nextIdx) {
                 Some(nid) -> {
                     if (@tree.focusedId >= 0 && @tree.focusedId != nid) {
-                        clearNodeSelection(tree, @tree.focusedId)
+                        clearAllSelection(tree)
                     };
                     tree.focusedId <- nid;
                     markPaintDirty(tree);
@@ -1296,11 +1862,18 @@ pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEf
                 } else if (@n.selectable && !(@n.isTextInput)) {
                     let e = @n.editState;
                     if (cmd && (key == "a" || key == "A")) {
-                        n.editState <- editSelectAll(e);
-                        markPaintDirty(tree);
+                        if (@tree.selMultiActive && @tree.selScopeId >= 0) {
+                            selectAllInScope(tree, @tree.selScopeId)
+                        } else {
+                            let nextE = editSelectAll(e);
+                            n.editState <- nextE;
+                            let scId = if (@tree.selScopeId >= 0) @tree.selScopeId else resolveSelectionScope(tree, n.id);
+                            setSingleSelectionTracking(tree, scId, n.id, nextE.anchor, nextE.cursor);
+                            markPaintDirty(tree)
+                        };
                         EffNone
                     } else if (cmd && (key == "c" || key == "C")) {
-                        let sel = editSelected(e);
+                        let sel = collectSelectedText(tree);
                         if (strLen(sel) > 0) { copyText(sel) };
                         EffNone
                     } else {
@@ -1410,7 +1983,17 @@ pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEf
                     EffNone
                 }
             },
-            _ -> EffNone,
+            _ -> {
+                if (@tree.selMultiActive) {
+                    if (cmd && (key == "c" || key == "C")) {
+                        let sel = collectSelectedText(tree);
+                        if (strLen(sel) > 0) { copyText(sel) }
+                    } else if (cmd && (key == "a" || key == "A") && @tree.selScopeId >= 0) {
+                        selectAllInScope(tree, @tree.selScopeId)
+                    }
+                };
+                EffNone
+            },
         }
     }
 }
@@ -1477,21 +2060,23 @@ pub def handleBlur(tree: UiTree): Void = {
     tree.edgeSwipeNodeId <- -1;
     tree.touchScrolling <- false;
     clearSelectionOverlays(tree);
-    if (@tree.focusedId >= 0) {
+    if (@tree.focusedId >= 0 || treeHasSelection(tree)) {
         let prevFid = @tree.focusedId;
-        clearNodeSelection(tree, prevFid);
-        match treeGet(tree, prevFid) {
-            Some(n) if (@n.isTextInput && strLen((@n.editState).preedit) > 0) -> {
-                n.editState <- editSetPreedit(@n.editState, "");
-                if (@n.multiline) {
-                    markNodeLayoutDirty(tree, n.id)
-                }
-            },
-            _ -> (),
+        clearAllSelection(tree);
+        if (prevFid >= 0) {
+            match treeGet(tree, prevFid) {
+                Some(n) if (@n.isTextInput && strLen((@n.editState).preedit) > 0) -> {
+                    n.editState <- editSetPreedit(@n.editState, "");
+                    if (@n.multiline) {
+                        markNodeLayoutDirty(tree, n.id)
+                    }
+                },
+                _ -> (),
+            };
+            markNodePaintDirty(tree, prevFid)
         };
         tree.focusedId <- -1;
         tree.imeStateGen <- @tree.imeStateGen + 1;
-        markNodePaintDirty(tree, prevFid);
         markOverlayPaintDirty(tree)
     }
 }
