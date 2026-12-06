@@ -76,6 +76,21 @@ void main() {
           c.w = max(0.0, ny1 - ny0);
         }
       }
+    } else if (u_scrollShift.y < -9000.0) {
+      // Native scroll tile-blit mode (hideThumb == true): strictly cull non-scroll chrome
+      // (headers, borders, composers) so nothing outside u_scrollClip can bleed into tiles.
+      gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+      v_localPos = vec2(0.0);
+      v_screenPos = vec2(-1.0);
+      v_size = vec2(0.0);
+      v_fill = vec4(0.0);
+      v_borderColor = vec4(0.0);
+      v_borders = vec4(0.0);
+      v_radius = 0.0;
+      v_mode = 0.0;
+      v_uv = vec2(0.0);
+      v_clip = vec4(0.0);
+      return;
     }
   }
   float pad = (mode < 0.5 && (a_extra.x > 0.001 || a_borderColor.a > 0.001)) ? 1.0 : 0.0;
@@ -455,6 +470,31 @@ export class CarafeWebGLRenderer {
     if (this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0) {
       this.drawLayerBatches(this.lastOvSlot, this.ovBatches);
     }
+  }
+
+  // Verify that the retained base VBO actually contains at least one non-thumb instance
+  // matching `u_scrollClip` (`inScroll`). Guards against blitting empty/corrupted tiles if an
+  // ancestor transform shifted emitted `a_clip` rects away from the layout clip rect.
+  hasScrollInstances(clipX, clipY, clipW, clipH) {
+    const b = this.buf;
+    const scR = clipX + clipW;
+    const scB = clipY + clipH;
+    const batches = this.batches;
+    for (let bi = 0; bi < batches.length; bi++) {
+      const bt = batches[bi];
+      const endInst = bt.start + bt.count;
+      for (let inst = bt.start; inst < endInst; inst++) {
+        const off = inst * 22;
+        const cx = b[off + 18], cy = b[off + 19], cw = b[off + 20], ch = b[off + 21];
+        if (cw <= 0 || ch <= 0) continue;
+        if (cx < clipX - 0.5 || cy < clipY - 0.5 || cx + cw > scR + 0.5 || cy + ch > scB + 0.5) continue;
+        const mode = b[off + 17];
+        const bx = b[off + 0], bw = b[off + 2], bh = b[off + 3];
+        if (mode < 0.5 && bw <= 5.0 && bx >= scR - 9.0 && bh >= 20.0) continue;
+        return true;
+      }
+    }
+    return false;
   }
 
   // Fast 32-bit FNV-1a content-space hash for a single native UIScrollView tile band `[tileY, tileY + sliceH]`.
@@ -1034,7 +1074,7 @@ export class CarafeWebGLRenderer {
       const ratio = Math.max(0.08, Math.min(1.0, innerH / Math.max(1.0, contentH)));
       const thumbH = Math.max(24.0, innerH * ratio);
       const frac = maxScrollY > 0 ? Math.max(0.0, Math.min(1.0, curScrollY / maxScrollY)) : 0.0;
-      thumbY = innerY + frac * (innerH - thumbH);
+      thumbY = Math.max(-100.0, innerY + frac * (innerH - thumbH));
     }
 
     if (this.glUniformW !== w || this.glUniformH !== h) {
@@ -1573,18 +1613,27 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   const paintNativeTiles = (vboScrollY, centerScrollY) => {
     if (!nsDiv || !renderer.canCompScroll()) return false;
+    if (!renderer.hasScrollInstances(ns.clipX, ns.clipY, ns.clipW, ns.clipH)) return false;
     const dpr = renderer.lastDpr || curDpr;
-    const tileH = Math.max(200, Math.min(640, Math.floor(ns.clipH)));
+    // Match tile height to the full scroll viewport (up to 1024pt) so tall phones (e.g. iPhone Pro Max
+    // with `clipH > 640pt`) span at most 2 tiles per viewport instead of fragmenting into 3 tiles.
+    const tileH = Math.max(200, Math.min(1024, Math.floor(ns.clipH)));
+    if (tileH !== ns.tileH) invalidateNativeTiles();
     const totalH = ns.clipH + ns.maxScrollY;
     ns.tileH = tileH;
     ns.totalH = totalH;
     ns.vboScrollY = vboScrollY;
 
     const maxIdx = Math.max(0, Math.ceil(totalH / tileH) - 1);
-    const centerIdx = Math.max(0, Math.min(maxIdx, Math.floor(centerScrollY / tileH)));
+    const visTopIdx = Math.max(0, Math.min(maxIdx, Math.floor(Math.max(0, centerScrollY) / tileH)));
+    const visBotIdx = Math.max(visTopIdx, Math.min(maxIdx, Math.floor(Math.max(0, centerScrollY + ns.clipH - 0.5) / tileH)));
+    let lo = visTopIdx;
+    let hi = visBotIdx;
+    while (hi - lo + 1 < nsTiles.length && (lo > 0 || hi < maxIdx)) {
+      if (hi < maxIdx && (hi - lo + 1) < nsTiles.length) hi += 1;
+      if (lo > 0 && (hi - lo + 1) < nsTiles.length) lo -= 1;
+    }
     const want = [];
-    const lo = Math.max(0, Math.min(maxIdx - 2, centerIdx - 1));
-    const hi = Math.min(maxIdx, lo + 2);
     for (let idx = lo; idx <= hi; idx++) want.push(idx);
 
     const vboMinY = vboScrollY - ns.overscanY + 4;
@@ -1687,7 +1736,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       );
     }
 
-    if (wantTiles.length === 0) return false;
+    const visTop = Math.max(0, centerScrollY);
+    const visBot = Math.min(totalH, centerScrollY + ns.clipH);
+    if (wantTiles.length === 0 || pMin > visTop + 1.0 || pMax < visBot - 1.0) return false;
     ns.paintedMinY = pMin;
     ns.paintedMaxY = pMax;
     return true;
