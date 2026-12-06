@@ -14,19 +14,19 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.str.{intToStr, strContains}
 use carafe.{
-    signal, memo, get, peek, getMemo, batch, (:=), (+=), (-=), (~=),
+    signal, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
     Color, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
     Motion, Instant, LoopRepeat, LoopPingPong,
     tween, easeOut, easeInOut, linear, delay, spring, springSnappy, springGentle, springBouncy,
     evalEase, reducedMotion, setReducedMotion,
-    animValue, animate, animateWith, animLoop,
+    animValue, animate, animateWith, animLoop, animLoopFps,
     getAnim, peekAnim, isAnimating, animTo, animToThen, animSnap, animFling,
     scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     focusController, bindFocus, focusInput, focusInputEnd,
     SelectionAction, selectionAction, selectionActionKeep,
-    col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, virtualList,
+    col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList,
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     opacity, offset, offsetX, offsetY, scale, pointerEvents,
@@ -55,7 +55,7 @@ use carafe.{
     sparkline, barChart, hbarChart, lineChart, areaChart, donutChart, scatterChart,
     Choice, Form, tabs, form,
     httpGet, sseSubscribe, setTimeout, setInterval,
-    runtimeStepFrame, runtimeScrollInfo, runtimeWheelTarget, runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeTouchLongPress, runtimeScrollWheel,
+    runtimeStepFrame, runtimeScrollInfo, runtimeWheelTarget, runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeTouchLongPress, runtimeScrollWheel, runtimeScrollSetY, runtimeAnimStepMs, runtimeResetAnimClock,
     runtimeFilePickerInfo, runtimeFilePickerAccept, runtimeOnNodeFilePicked,
     runtimeImeInfo, runtimeImeText, runtimeImeSetSelection,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
@@ -2700,6 +2700,108 @@ def testIosNativeSelectionGesturesAndActions(): Void = {
     printLn("[PASS] iOS-native selection handles/beak menu, zero-jump grab, nearest arbitration, CJK punct boundaries, selectionActions inheritance, FocusController, edge auto-scroll & wheel GPU target")
 }
 
+def testExtremePerfAndPowerInvariants(): Void = {
+    // 1. setEq & memoEq suppress no-op propagation; memo evaluates only once on creation
+    let src = signal(10);
+    let evals = cell 0;
+    let m = memo(() -> {
+        evals <- @evals + 1;
+        get(src) * 2
+    });
+    assert(@evals == 1);
+    assert(peekMemo(m) == 20);
+    assert(!setEq(src, 10));
+    assert(@evals == 1);
+    assert(setEq(src, 12));
+    assert(@evals == 2);
+
+    let parity = memoEq(() -> get(src) % 2 == 0);
+    let parityRuns = cell 0;
+    effect(() -> {
+        let _ = getMemo(parity);
+        parityRuns <- @parityRuns + 1
+    });
+    assert(@parityRuns == 1);
+    src := 14;
+    assert(@parityRuns == 1);
+    src := 15;
+    assert(@parityRuns == 2);
+
+    // 2. eachEq updates O(1) changed item without firing surviving unchanged row signals
+    let listSig = signal([(1, "alpha"), (2, "beta"), (3, "gamma")]);
+    let rowUpdates = cell 0;
+    let t = testerNew(420.0, 320.0, () -> {
+        let _ = col(() -> {
+            let _ = eachEq(listSig, p -> match p { (id, _) -> id }, itemSig -> {
+                let _ = text(() -> {
+                    rowUpdates <- @rowUpdates + 1;
+                    match get(itemSig) { (_, lbl) -> lbl }
+                });
+                ()
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(t);
+    let baseUpdates = @rowUpdates;
+    listSig := [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")];
+    let _ = testerStep(t);
+    assert(@rowUpdates == baseUpdates + 1);
+
+    // 3. No-op setInterval wakes ZERO redraws; animLoopFps reports paced step interval
+    let noOpTicks = cell 0;
+    let pacedOn = signal(false);
+    let sc = scrollController();
+    let draft = signal("hello");
+    let t2 = testerNew(420.0, 300.0, () -> {
+        let _ = setInterval(50, () -> { noOpTicks <- @noOpTicks + 1 });
+        let pulse = animLoopFps(pacedOn, 1000.0, LoopPingPong, EaseInOut, 20.0);
+        let _ = col(() -> {
+            let _ = emptyBox() |> width(8.0) |> height(8.0) |> opacity(() -> 0.4 + 0.6 * getAnim(pulse));
+            let _ = scrollBox(() -> {
+                let _ = selectableText("row1\nrow2\nrow3\nrow4\nrow5\nrow6\nrow7\nrow8\nrow9\nrow10\nrow11\nrow12\nrow13\nrow14\nrow15\nrow16\nrow17\nrow18\nrow19\nrow20") |> fillW;
+                ()
+            }) |> fillW |> height(140.0) |> bindScroll(sc) |> testId("perf-scroll");
+            let _ = textInput(draft, "Type...") |> fillW |> height(36.0) |> testId("perf-input");
+            ()
+        }) |> fill |> gap(6.0);
+        ()
+    });
+    let _ = testerStep(t2);
+    let redrawsBefore = @(t2.redrawRequests);
+    testerAdvanceMs(t2, 150);
+    assert(@noOpTicks == 3);
+    assert(@(t2.redrawRequests) == redrawsBefore);
+
+    pacedOn := true;
+    assert(runtimeAnimStepMs(t2.rt) >= 49.0 && runtimeAnimStepMs(t2.rt) <= 51.0);
+    let _ = testerStep(t2);
+    testerAdvanceMs(t2, 16);
+    assert(testerIsAnimating(t2));
+    pacedOn := false;
+    let _ = testerStep(t2);
+    assert(runtimeAnimStepMs(t2.rt) == 0.0);
+    assert(!testerIsAnimating(t2));
+
+    // 4. Direct runtimeScrollSetY + focused TextInput without selection preserves GPU scroll fast-path + imeStateGen
+    let inpR = testerBounds(t2, "perf-input");
+    testerClickAt(t2, inpR.x + 10.0, inpR.y + 10.0);
+    let gen0 = runtimeImeInfo(t2.rt, 8);
+    testerType(t2, "!");
+    let gen1 = runtimeImeInfo(t2.rt, 8);
+    assert(gen1 > gen0);
+    let scR = testerBounds(t2, "perf-scroll");
+    assert(runtimeWheelTarget(t2.rt, scR.x + 12.0, scR.y + 12.0));
+    let scNid = floatToInt(runtimeScrollInfo(t2.rt, 211));
+    assert(scNid >= 0);
+    runtimeScrollSetY(t2.rt, scNid, 60.0);
+    let _ = testerStep(t2);
+    assert(scrollOffsetY(sc) >= 59.0);
+
+    printLn("[PASS] extreme perf & power invariants (setEq/memoEq/eachEq, 0-redraw no-op timers, 20fps animLoopFps, runtimeScrollSetY, imeStateGen)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -2724,5 +2826,6 @@ def main(): Void = {
     testImeMirrorUtf16AndFullWidthSwipe();
     testComfortableLineHeightAndTextAreaDetails();
     testIosNativeSelectionGesturesAndActions();
+    testExtremePerfAndPowerInvariants();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

@@ -10,13 +10,13 @@ use std.str.{strTrim, strStartsWith, intToStr}
 use std.control.{(|>)}
 use carafe.geom.{Rect, maxFloat}
 use carafe.color.{Color, hex, transparent}
-use carafe.signal.{signal, get, bindLive, withOwner, (:=)}
+use carafe.signal.{signal, get, effect, bindLive, withOwner, (:=)}
 use carafe.text.{
     TextSpan, defaultLineHeightRatio,
     spanPlain, spanBold, spanItalic, spanBoldItalic, spanStrike, spanCode, spanLink
 }
 use carafe.paint.{Painter, drawLine}
-use carafe.flex.{Node, markPaintDirty}
+use carafe.flex.{Node, markNodePaintDirty}
 use carafe.async.{copyText, setTimeout}
 use carafe.view.{
     View, withNode, col, row, emptyBox, spacer, scrollBoxX, text, richText,
@@ -122,8 +122,10 @@ pub data MdStyle {
     compact: Bool,
 }
 
-/// Derive a crisp flat minimalist `MdStyle` from Carafe's reactive `Theme`.
-pub def defaultMdStyle(th: Theme): MdStyle =
+def cachedMdThemeDark: Cell (Option (Theme, MdStyle)) = cell None
+def cachedMdThemeLight: Cell (Option (Theme, MdStyle)) = cell None
+
+def buildDefaultMdStyle(th: Theme): MdStyle =
     if (th.isDark) MdStyle {
         textColor: th.ink,
         mutedColor: th.inkMuted,
@@ -210,6 +212,28 @@ pub def defaultMdStyle(th: Theme): MdStyle =
         blockGap: 13.0,
         listItemGap: 8.0,
         compact: false,
+    }
+
+/// Derive a crisp flat minimalist `MdStyle` from Carafe's reactive `Theme` (cached per theme: zero alloc on hit).
+pub def defaultMdStyle(th: Theme): MdStyle =
+    if (th.isDark) {
+        match @cachedMdThemeDark {
+            Some((ct, cs)) if (ct == th) -> cs,
+            _ -> {
+                let s = buildDefaultMdStyle(th);
+                cachedMdThemeDark <- Some((th, s));
+                s
+            },
+        }
+    } else {
+        match @cachedMdThemeLight {
+            Some((ct, cs)) if (ct == th) -> cs,
+            _ -> {
+                let s = buildDefaultMdStyle(th);
+                cachedMdThemeLight <- Some((th, s));
+                s
+            },
+        }
     }
 
 /// Extension slots allowing host applications to render custom blocks (math, mermaid, svg, viz, custom code blocks).
@@ -329,7 +353,7 @@ def mdRichText(
         n.richMutedColor <- s.mutedColor;
         n.richAccentColor <- s.accentColor;
         n.selectionColor <- s.selectionColor;
-        markPaintDirty(v.tree)
+        markNodePaintDirty(v.tree, v.id)
     })))
 }
 
@@ -396,7 +420,7 @@ def defaultFlatCodeBlock(lang: String, codeSrc: String, styleFn: () -> MdStyle):
             let tv = text(codeSrc) |> mono |> size(12.5) |> lineHeight(() -> styleFn().lineHeight) |> selectable |> ink(() -> styleFn().textColor);
             let _ = withNode(tv, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> theme(), (_: Theme) -> {
                 n.selectionColor <- styleFn().selectionColor;
-                markPaintDirty(tv.tree)
+                markNodePaintDirty(tv.tree, tv.id)
             })));
             ()
         }) |> fillW |> padXY(15.0, 13.0);
@@ -458,27 +482,6 @@ def nthAlign(xs: List Align, idx: Int): Align = {
     @out
 }
 
-def computeTableColWidth(
-    headers: List (List Inline),
-    rows: List (List (List Inline)),
-    colIdx: Int
-): Float = {
-    let maxU = cell visualUnits(inlinesPlainText(nthInlines(headers, colIdx)));
-    let rc = cell rows;
-    while (match @rc { Nil -> false, _ -> true }) {
-        match @rc {
-            Cons(r, rr) -> {
-                rc <- rr;
-                let u = visualUnits(inlinesPlainText(nthInlines(r, colIdx)));
-                if (u > @maxU) { maxU <- u }
-            },
-            Nil -> (),
-        }
-    };
-    let px = intToFloat(@maxU) * 7.6 + 32.0;
-    if (px < 92.0) 92.0 else if (px > 300.0) 300.0 else px
-}
-
 def applyCellAlign(v: View, al: Align): View = match al {
     AlignCenter -> v |> justifyMid,
     AlignRight -> v |> justifyEnd,
@@ -492,100 +495,162 @@ def renderMdTable(
     styleFn: () -> MdStyle
 ): Void = {
     let colCount = listLen(headers);
-    let totalW = cell 0.0;
-    let wIdx = cell 0;
-    while (@wIdx < colCount) {
-        totalW <- @totalW + computeTableColWidth(headers, rows, @wIdx);
-        wIdx <- @wIdx + 1
-    };
-    let frameMaxW = if (@totalW > 120.0) @totalW + 2.0 else 122.0;
-    let _ = col(() -> {
-        let _ = scrollBoxX(() -> {
-            let _ = col(() -> {
-                // Header row (minimalist flat horizontal hairline only)
-                let _ = row(() -> {
-                    let idx = cell 0;
-                    while (@idx < colCount) {
-                        let cIdx = @idx;
-                        let colW = computeTableColWidth(headers, rows, cIdx);
-                        let hInlines = nthInlines(headers, cIdx);
-                        let al = nthAlign(aligns, cIdx);
-                        idx <- cIdx + 1;
-                        let cellV = row(() -> {
-                            match hInlines {
-                                Cons(Text(h), Nil) -> {
-                                    let _ = text(h)
-                                        |> fillW
-                                        |> size(12.0)
-                                        |> lineHeight(() -> styleFn().lineHeight)
-                                        |> weight(600)
-                                        |> wrap
-                                        |> ink(() -> styleFn().mutedColor);
-                                    ()
-                                },
-                                _ -> {
-                                    let _ = mdRichText(inlinesToSpans(hInlines), styleFn, true, 12.0, 600);
-                                    ()
-                                },
-                            }
-                        })
-                            |> width(colW)
-                            |> padTRBL(10.0, 14.0, 10.0, 14.0)
-                            |> alignMid;
-                        let _ = applyCellAlign(cellV, al);
-                        ()
+    if (colCount <= 0) ()
+    else {
+        // Precompute column widths & alignments in a single O(R * C) pass (zero repeated scans)
+        let colUnits = arrayNew(colCount, 0);
+        let colAligns = arrayNew(colCount, AlignLeft);
+        let hc0 = cell headers;
+        let ac0 = cell aligns;
+        let ci0 = cell 0;
+        while (@ci0 < colCount) {
+            match @hc0 {
+                Cons(hIn, hRest) -> {
+                    hc0 <- hRest;
+                    arraySet(colUnits, @ci0, visualUnits(inlinesPlainText(hIn)))
+                },
+                Nil -> (),
+            };
+            match @ac0 {
+                Cons(a, aRest) -> {
+                    ac0 <- aRest;
+                    arraySet(colAligns, @ci0, a)
+                },
+                Nil -> (),
+            };
+            ci0 <- @ci0 + 1
+        };
+        let rc0 = cell rows;
+        while (match @rc0 { Nil -> false, _ -> true }) {
+            match @rc0 {
+                Cons(rCells, rr) -> {
+                    rc0 <- rr;
+                    let cc = cell rCells;
+                    let cIdx = cell 0;
+                    while (@cIdx < colCount && match @cc { Nil -> false, _ -> true }) {
+                        match @cc {
+                            Cons(cellIn, cRest) -> {
+                                cc <- cRest;
+                                let u = visualUnits(inlinesPlainText(cellIn));
+                                if (u > arrayGet(colUnits, @cIdx)) {
+                                    arraySet(colUnits, @cIdx, u)
+                                }
+                            },
+                            Nil -> (),
+                        };
+                        cIdx <- @cIdx + 1
                     }
-                })
-                    |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> styleFn().tableBorder)
-                    |> alignStretch;
-
-                // Body rows
-                let rc = cell rows;
-                let rIdx = cell 0;
-                let totalRows = listLen(rows);
-                while (match @rc { Nil -> false, _ -> true }) {
-                    match @rc {
-                        Cons(rCells, rr) -> {
-                            rc <- rr;
-                            let rowNum = @rIdx;
-                            let isLast = rowNum + 1 == totalRows;
-                            rIdx <- rowNum + 1;
-                            let _ = row(() -> {
-                                let idx = cell 0;
-                                while (@idx < colCount) {
-                                    let cIdx = @idx;
-                                    let colW = computeTableColWidth(headers, rows, cIdx);
-                                    let cellInlines = nthInlines(rCells, cIdx);
-                                    let al = nthAlign(aligns, cIdx);
-                                    idx <- cIdx + 1;
-                                    let cellV = row(() -> {
-                                        mdInlinesBlock(cellInlines, styleFn, false, 12.5, 400)
-                                    })
-                                        |> width(colW)
-                                        |> padTRBL(9.5, 14.0, 9.5, 14.0)
-                                        |> alignStart;
-                                    let _ = applyCellAlign(cellV, al);
-                                    ()
+                },
+                Nil -> (),
+            }
+        };
+        let colWidths = arrayNew(colCount, 92.0);
+        let totalW = cell 0.0;
+        let wIdx = cell 0;
+        while (@wIdx < colCount) {
+            let px = intToFloat(arrayGet(colUnits, @wIdx)) * 7.6 + 32.0;
+            let clampedW = if (px < 92.0) 92.0 else if (px > 300.0) 300.0 else px;
+            arraySet(colWidths, @wIdx, clampedW);
+            totalW <- @totalW + clampedW;
+            wIdx <- @wIdx + 1
+        };
+        let frameMaxW = if (@totalW > 120.0) @totalW + 2.0 else 122.0;
+        let _ = col(() -> {
+            let _ = scrollBoxX(() -> {
+                let _ = col(() -> {
+                    // Header row (minimalist flat horizontal hairline only)
+                    let _ = row(() -> {
+                        let hc = cell headers;
+                        let idx = cell 0;
+                        while (@idx < colCount) {
+                            let cIdx = @idx;
+                            let colW = arrayGet(colWidths, cIdx);
+                            let hInlines = match @hc {
+                                Cons(h, hr) -> { hc <- hr; h },
+                                Nil -> Nil,
+                            };
+                            let al = arrayGet(colAligns, cIdx);
+                            idx <- cIdx + 1;
+                            let cellV = row(() -> {
+                                match hInlines {
+                                    Cons(Text(h), Nil) -> {
+                                        let _ = text(h)
+                                            |> fillW
+                                            |> size(12.0)
+                                            |> lineHeight(() -> styleFn().lineHeight)
+                                            |> weight(600)
+                                            |> wrap
+                                            |> ink(() -> styleFn().mutedColor);
+                                        ()
+                                    },
+                                    _ -> {
+                                        let _ = mdRichText(inlinesToSpans(hInlines), styleFn, true, 12.0, 600);
+                                        ()
+                                    },
                                 }
                             })
-                                |> borderTRBL(0.0, 0.0, if (isLast) 0.0 else 1.0, 0.0, () -> styleFn().tableRowBorder)
-                                |> alignStretch;
+                                |> width(colW)
+                                |> padTRBL(10.0, 14.0, 10.0, 14.0)
+                                |> alignMid;
+                            let _ = applyCellAlign(cellV, al);
                             ()
-                        },
-                        Nil -> (),
+                        }
+                    })
+                        |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> styleFn().tableBorder)
+                        |> alignStretch;
+
+                    // Body rows
+                    let rc = cell rows;
+                    let rIdx = cell 0;
+                    let totalRows = listLen(rows);
+                    while (match @rc { Nil -> false, _ -> true }) {
+                        match @rc {
+                            Cons(rCells, rr) -> {
+                                rc <- rr;
+                                let rowNum = @rIdx;
+                                let isLast = rowNum + 1 == totalRows;
+                                rIdx <- rowNum + 1;
+                                let _ = row(() -> {
+                                    let cc = cell rCells;
+                                    let idx = cell 0;
+                                    while (@idx < colCount) {
+                                        let cIdx = @idx;
+                                        let colW = arrayGet(colWidths, cIdx);
+                                        let cellInlines = match @cc {
+                                            Cons(cIn, cRest) -> { cc <- cRest; cIn },
+                                            Nil -> Nil,
+                                        };
+                                        let al = arrayGet(colAligns, cIdx);
+                                        idx <- cIdx + 1;
+                                        let cellV = row(() -> {
+                                            mdInlinesBlock(cellInlines, styleFn, false, 12.5, 400)
+                                        })
+                                            |> width(colW)
+                                            |> padTRBL(9.5, 14.0, 9.5, 14.0)
+                                            |> alignStart;
+                                        let _ = applyCellAlign(cellV, al);
+                                        ()
+                                    }
+                                })
+                                    |> borderTRBL(0.0, 0.0, if (isLast) 0.0 else 1.0, 0.0, () -> styleFn().tableRowBorder)
+                                    |> alignStretch;
+                                ()
+                            },
+                            Nil -> (),
+                        }
                     }
-                }
-            })
-                |> alignStretch;
+                })
+                    |> alignStretch;
+                ()
+            }) |> fillW;
             ()
-        }) |> fillW;
+        })
+            |> fillW
+            |> maxWidth(frameMaxW)
+            |> alignStretch
+            |> testId("md-table");
         ()
-    })
-        |> fillW
-        |> maxWidth(frameMaxW)
-        |> alignStretch
-        |> testId("md-table");
-    ()
+    }
 }
 
 def calloutColors(kind: CalloutKind, s: MdStyle): (Color, Color, Color) = match kind {
@@ -632,13 +697,15 @@ def renderMdList(
                             Some(checked) -> {
                                 let _ = row(() -> {
                                     if (checked) {
+                                        let checkFgCell = cell transparent();
+                                        effect(() -> { checkFgCell <- styleFn().checkFg });
                                         let _ = emptyBox()
                                             |> width(13.0)
                                             |> height(13.0)
                                             |> radius(3.5)
                                             |> bg(() -> styleFn().checkBg)
                                             |> onPaint((p: Painter, r: Rect) -> {
-                                                let c = styleFn().checkFg;
+                                                let c = @checkFgCell;
                                                 drawLine(p, r.x + 3.0, r.y + 6.7, r.x + 5.6, r.y + 9.4, 1.6, c);
                                                 drawLine(p, r.x + 5.6, r.y + 9.4, r.x + 10.2, r.y + 3.8, 1.6, c)
                                             });

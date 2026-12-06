@@ -11,7 +11,7 @@
 //     honors system `reducedMotion`, and detaches immediately when all animations settle (0% idle).
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use carafe.geom.{
     Vec2, Rect, Edges, vec2, rect, edgesTRBL,
     minFloat, maxFloat, clampFloat, absFloat, roundInt
@@ -283,6 +283,7 @@ data AnimDriver {
     id: Int,
     alive: Cell Bool,
     active: Cell Bool,
+    minStepMs: Float,
     tick: Float -> Bool,
 }
 
@@ -290,6 +291,7 @@ def rtReducedMotion: Cell Bool = cell false
 def rtClockNowFn: Cell (() -> Float) = cell (() -> 0.0)
 def rtClockLastMs: Cell Float = cell (-1.0)
 def rtActiveDrivers: Cell (Vec AnimDriver) = cell vecNew()
+def rtActiveScratch: Cell (Vec AnimDriver) = cell vecNew()
 def rtNextDriverId: Cell Int = cell 1
 
 def freshDriverId(): Int = {
@@ -313,7 +315,13 @@ pub def setReducedMotion(enabled: Bool): Void = {
 pub def animInstallClock(nowFn: () -> Float): Void = {
     rtClockNowFn <- nowFn;
     rtClockLastMs <- -1.0;
-    rtActiveDrivers <- vecNew()
+    vecClear(@rtActiveDrivers);
+    vecClear(@rtActiveScratch)
+}
+
+/// Reset the last-tick clock timestamp (e.g. after returning from a backgrounded tab) without losing active drivers.
+pub def animResetClock(): Void = {
+    rtClockLastMs <- -1.0
 }
 
 /// Clear all active animation drivers (called by `runtimeDispose`).
@@ -331,8 +339,30 @@ pub def animDisposeClock(): Void = {
         };
         i <- @i + 1
     };
-    rtActiveDrivers <- vecNew();
+    vecClear(@rtActiveDrivers);
+    vecClear(@rtActiveScratch);
     rtClockLastMs <- -1.0
+}
+
+/// Minimum cadence interval (ms) across active animations (`0.0` when idle or when any full-vsync tween/spring runs;
+/// `> 0.0` when ONLY frame-rate-paced `animLoopFps` drivers are running, letting hosts sleep between ticks).
+pub def animMinStepMs(): Float = {
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let found = cell false;
+    let best = cell 100000.0;
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(ds, @i) {
+            Some(d) if (@d.alive && @d.active) -> {
+                found <- true;
+                if (d.minStepMs < @best) { best <- d.minStepMs }
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    if (@found) @best else 0.0
 }
 
 /// Number of currently live, actively ticking animations.
@@ -381,7 +411,10 @@ pub def animTick(nowMs: Float): Bool = {
             clampFloat(0.0, 50.0, raw)
         };
         let snap = @rtActiveDrivers;
-        rtActiveDrivers <- vecNew();
+        let nextBuf = @rtActiveScratch;
+        vecClear(nextBuf);
+        rtActiveDrivers <- nextBuf;
+        rtActiveScratch <- snap;
         let n = vecLen(snap);
         batch(() -> {
             let i = cell 0;
@@ -392,8 +425,6 @@ pub def animTick(nowMs: Float): Bool = {
                         if (keep && @d.alive && @d.active) {
                             vecPush(@rtActiveDrivers, d)
                         } else if (!keep) {
-                            // Note: if onSettle re-woke `d`, wakeDriver already pushed it into `@rtActiveDrivers`
-                            // after setting `d.active <- true`. When `!keep` and `d` wasn't re-woken, ensure inactive.
                             ()
                         }
                     },
@@ -402,6 +433,7 @@ pub def animTick(nowMs: Float): Bool = {
                 i <- @i + 1
             }
         });
+        vecClear(snap);
         let stillActive = animHasActive();
         if (!stillActive) {
             rtClockLastMs <- -1.0
@@ -607,6 +639,7 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
         id: freshDriverId(),
         alive: cell true,
         active: cell false,
+        minStepMs: 0.0,
         tick: tickFn,
     };
     driverRef <- Some(drv);
@@ -765,17 +798,22 @@ pub def (Live s a) => animateWith(src: s, motion: Motion, interp: (a, a, Float) 
     }
 }
 
-/// Continuous looping animation in `[0.0, 1.0]` that ONLY ticks while `active` is `true`.
-/// Detaches cleanly from `AnimClock` when `active` becomes `false` or its `Owner` disposes (0% idle).
-pub def (Live s Bool) => animLoop(
+/// Continuous looping animation in `[0.0, 1.0]` with an explicit maximum update cadence (`maxFps`).
+/// Ideal for low-power ambient indicators (`pulseDot`, `loadingDots`, `skeletonPulse`) at 15–24 fps
+/// instead of spinning 120Hz ProMotion GPUs. `maxFps <= 0.0` runs unthrottled at full vsync.
+pub def (Live s Bool) => animLoopFps(
     active: s,
     periodMs: Float,
     mode: LoopMode,
-    ease: Ease
+    ease: Ease,
+    maxFps: Float
 ): Anim Float = {
     let period = maxFloat(16.0, periodMs);
+    let stepMs = if (maxFps > 0.0) maxFloat(16.0, 1000.0 / maxFps) else 0.0;
     let sig = signal(0.0);
     let elapsed = cell 0.0;
+    let accum = cell 0.0;
+    let emittedOnce = cell false;
     let running = cell false;
 
     let drvRef: Cell (Option AnimDriver) = cell None;
@@ -795,13 +833,23 @@ pub def (Live s Bool) => animLoop(
             };
             let wrapped = if (next >= cycle) next - intToFloat(floatToInt(next / cycle)) * cycle else next;
             elapsed <- wrapped;
-            let rawT = match mode {
-                LoopRepeat -> clampFloat(0.0, 1.0, wrapped / period),
-                LoopPingPong ->
-                    if (wrapped <= period) clampFloat(0.0, 1.0, wrapped / period)
-                    else clampFloat(0.0, 1.0, 1.0 - (wrapped - period) / period),
+            let nextAcc = @accum + dtMs;
+            if (stepMs <= 0.0 || !(@emittedOnce) || nextAcc >= stepMs) {
+                emittedOnce <- true;
+                accum <- if (stepMs > 0.0 && nextAcc >= stepMs) {
+                    let rem = nextAcc - stepMs;
+                    if (rem < stepMs) rem else 0.0
+                } else 0.0;
+                let rawT = match mode {
+                    LoopRepeat -> clampFloat(0.0, 1.0, wrapped / period),
+                    LoopPingPong ->
+                        if (wrapped <= period) clampFloat(0.0, 1.0, wrapped / period)
+                        else clampFloat(0.0, 1.0, 1.0 - (wrapped - period) / period),
+                };
+                set(sig, evalEase(ease, rawT))
+            } else {
+                accum <- nextAcc
             };
-            set(sig, evalEase(ease, rawT));
             true
         }
     };
@@ -810,6 +858,7 @@ pub def (Live s Bool) => animLoop(
         id: freshDriverId(),
         alive: cell true,
         active: cell false,
+        minStepMs: stepMs,
         tick: tickFn,
     };
     drvRef <- Some(drv);
@@ -826,11 +875,15 @@ pub def (Live s Bool) => animLoop(
                 drv.active <- false;
                 set(sig, 1.0)
             } else {
+                emittedOnce <- false;
+                accum <- 0.0;
                 wakeDriver(drv)
             }
         } else {
             drv.active <- false;
             elapsed <- 0.0;
+            accum <- 0.0;
+            emittedOnce <- false;
             set(sig, 0.0)
         }
     });
@@ -841,8 +894,18 @@ pub def (Live s Bool) => animLoop(
         toTarget: (_, _, _) -> (),
         snapTo: v -> {
             elapsed <- 0.0;
+            accum <- 0.0;
             set(sig, clampFloat(0.0, 1.0, v))
         },
         setVel: _ -> (),
     }
 }
+
+/// Continuous looping animation in `[0.0, 1.0]` that ONLY ticks while `active` is `true`.
+/// Detaches cleanly from `AnimClock` when `active` becomes `false` or its `Owner` disposes (0% idle).
+pub def (Live s Bool) => animLoop(
+    active: s,
+    periodMs: Float,
+    mode: LoopMode,
+    ease: Ease
+): Anim Float = animLoopFps(active, periodMs, mode, ease, 0.0)

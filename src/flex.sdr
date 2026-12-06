@@ -28,7 +28,7 @@ use carafe.text.{
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanLink
 }
 use carafe.paint.{
-    Painter, drawQuad, drawFillRect, drawTextRun, drawLine, drawImage,
+    Painter, drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawLine, drawImage,
     pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
     currentOpacity, pushOpacity, popOpacity,
     currentTransform, pushTransform, popTransform, transformRect,
@@ -245,6 +245,7 @@ pub data UiTree {
     layoutDirty: Cell Bool,
     layoutFullDirty: Cell Bool,
     layoutGen: Cell Int,
+    imeStateGen: Cell Int,
     paintDirty: Cell Bool,
     rootPaintDirty: Cell Bool,
     overlayPaintDirty: Cell Bool,
@@ -476,6 +477,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         layoutDirty: cell true,
         layoutFullDirty: cell true,
         layoutGen: cell 0,
+        imeStateGen: cell 1,
         paintDirty: cell true,
         rootPaintDirty: cell true,
         overlayPaintDirty: cell true,
@@ -568,14 +570,19 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
         Some(n) -> @n.inOverlay,
         None -> false,
     };
+    let treeWasDirty = @tree.layoutDirty;
     let cur = cell id;
     while (@cur >= 0) {
         match treeGet(tree, @cur) {
             Some(n) -> {
-                n.subtreeLayoutDirty <- true;
-                n.fitCached <- false;
-                n.fitHGen <- 0;
-                cur <- @n.parent
+                if (treeWasDirty && @n.subtreeLayoutDirty && !(@n.fitCached) && @n.fitHGen == 0) {
+                    cur <- -1
+                } else {
+                    n.subtreeLayoutDirty <- true;
+                    n.fitCached <- false;
+                    n.fitHGen <- 0;
+                    cur <- @n.parent
+                }
             },
             None -> cur <- -1,
         }
@@ -587,13 +594,22 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
     } else {
         tree.rootPaintDirty <- true
     };
-    notifyDirty()
+    if (!treeWasDirty) {
+        notifyDirty()
+    }
 }
 
 /// Mark tree paint dirty across both root and overlay layers (no re-layout needed).
 pub def markPaintDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
     tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
+    notifyDirty()
+}
+
+/// Mark only the overlay/selection layer paint-dirty so the base layer is reused in O(1).
+pub def markOverlayPaintDirty(tree: UiTree): Void = {
+    tree.paintDirty <- true;
     tree.overlayPaintDirty <- true;
     notifyDirty()
 }
@@ -702,9 +718,9 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.imageUrl <- "";
         n.customPaint <- None;
         n.richSpans <- Nil;
-        n.visualLines <- vecNew();
-        n.richRuns <- vecNew();
-        n.richLinkHits <- vecNew();
+        if (vecLen(@n.visualLines) > 0) { vecClear(@n.visualLines) };
+        if (vecLen(@n.richRuns) > 0) { vecClear(@n.richRuns) };
+        if (vecLen(@n.richLinkHits) > 0) { vecClear(@n.richLinkHits) };
         n.editState <- editNew("");
         n.onClick <- None;
         n.onHoverChange <- None;
@@ -1230,9 +1246,11 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float, full: Bool): 
                                                     SizeFixed(fw) -> clampDim(fw, @cn.minW, @cn.maxW),
                                                     SizePercent(pct) -> clampDim(innerW * pct, @cn.minW, @cn.maxW),
                                                     SizeGrow(_) -> clampDim(innerW, @cn.minW, @cn.maxW),
-                                                    SizeFit -> match @n.align {
+                                                    SizeFit -> if (@n.scrollXEnabled) {
+                                                        clampDim(maxFloat(innerW, @cn.fitW), @cn.minW, @cn.maxW)
+                                                    } else match @n.align {
                                                         AlignStretch -> clampDim(innerW, @cn.minW, @cn.maxW),
-                                                        _ -> minFloat(@cn.fitW, innerW),
+                                                        _ -> clampDim(minFloat(@cn.fitW, innerW), @cn.minW, @cn.maxW),
                                                     },
                                                 };
                                                 let ch = resolveFitHeightForWidth(tree, cid, cw, full);
@@ -1595,28 +1613,31 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
                         };
 
                         let availGrow = maxFloat(0.0, inner.h - @fixedSum - totalGap);
-                        let usedH = cell totalGap;
-                        let hi = cell 0;
-                        while (@hi < vn) {
-                            match vecGet(vis, @hi) {
-                                Some(cid) -> match treeGet(tree, cid) {
-                                    Some(cn) -> {
-                                        let h = match @cn.height {
-                                            SizeGrow(gw) if (!isScroll) -> {
-                                                let share = if (@growSum > 0.0) availGrow * (maxFloat(0.01, gw) / @growSum) else 0.0;
-                                                let ch = clampDim(share, @cn.minH, @cn.maxH);
-                                                arraySet(heights, @hi, ch);
-                                                ch
-                                            },
-                                            _ -> arrayGet(heights, @hi),
-                                        };
-                                        usedH <- @usedH + h
+                        let usedH = cell (totalGap + @fixedSum);
+                        if (!isScroll && @growSum > 0.0) {
+                            usedH <- totalGap;
+                            let hi = cell 0;
+                            while (@hi < vn) {
+                                match vecGet(vis, @hi) {
+                                    Some(cid) -> match treeGet(tree, cid) {
+                                        Some(cn) -> {
+                                            let h = match @cn.height {
+                                                SizeGrow(gw) -> {
+                                                    let share = availGrow * (maxFloat(0.01, gw) / @growSum);
+                                                    let ch = clampDim(share, @cn.minH, @cn.maxH);
+                                                    arraySet(heights, @hi, ch);
+                                                    ch
+                                                },
+                                                _ -> arrayGet(heights, @hi),
+                                            };
+                                            usedH <- @usedH + h
+                                        },
+                                        None -> (),
                                     },
                                     None -> (),
-                                },
-                                None -> (),
-                            };
-                            hi <- @hi + 1
+                                };
+                                hi <- @hi + 1
+                            }
                         };
 
                         n.contentH <- @usedH;
@@ -1808,24 +1829,27 @@ def hitTestRec(
         let nsc = sc * ls;
         let sr = if (nsc == 1.0 && ntx == 0.0 && nty == 0.0) r
                  else rect(r.x * nsc + ntx, r.y * nsc + nty, r.w * nsc, r.h * nsc);
-        let vis = rectIntersect(sr, clipRect);
-        if (!rectContains(vis, px, py)) -1
+        if (!rectContains(sr, px, py) || !rectContains(clipRect, px, py)) -1
         else {
-            let nextClip = if (@n.clip || @n.scrollable || @n.scrollXEnabled) vis else clipRect;
             let chs = @n.children;
-            let i = cell (vecLen(chs) - 1);
-            let hit = cell (-1);
-            while (@i >= 0 && @hit < 0) {
-                match vecGet(chs, @i) {
-                    Some(cid) -> {
-                        let chHit = hitTestRec(tree, cid, px, py, nextClip, ntx, nty, nsc);
-                        if (chHit >= 0) { hit <- chHit }
-                    },
-                    None -> (),
+            let nCh = vecLen(chs);
+            if (nCh == 0) id
+            else {
+                let nextClip = if (@n.clip || @n.scrollable || @n.scrollXEnabled) rectIntersect(sr, clipRect) else clipRect;
+                let i = cell (nCh - 1);
+                let hit = cell (-1);
+                while (@i >= 0 && @hit < 0) {
+                    match vecGet(chs, @i) {
+                        Some(cid) -> {
+                            let chHit = hitTestRec(tree, cid, px, py, nextClip, ntx, nty, nsc);
+                            if (chHit >= 0) { hit <- chHit }
+                        },
+                        None -> (),
+                    };
+                    i <- @i - 1
                 };
-                i <- @i - 1
-            };
-            if (@hit >= 0) @hit else id
+                if (@hit >= 0) @hit else id
+            }
         }
     },
 }
@@ -2237,8 +2261,10 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
     let nr = vecLen(runs);
     let curC = currentClip(p);
     let cMargin = currentCullMarginY(p);
-    let visTop = curC.y - cMargin - lh;
-    let visBot = curC.y + curC.h + cMargin + lh;
+    let xf = currentTransform(p);
+    let invScale = if (xf.scale > 0.001) 1.0 / xf.scale else 1.0;
+    let visTop = (curC.y - cMargin - xf.ty) * invScale - lh;
+    let visBot = (curC.y + curC.h + cMargin - xf.ty) * invScale + lh;
     // Pass 1: inline code pill background quads first (so translucent selection highlights tint code pills continuously)
     let qi = cell 0;
     while (@qi < nr) {
@@ -2332,8 +2358,12 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
             let screenR = transformRect(p, r);
             let curC = currentClip(p);
             let cMargin = currentCullMarginY(p);
-            let cullRect = if (cMargin > 0.0) rect(curC.x, curC.y - cMargin, curC.w, curC.h + cMargin * 2.0) else curC;
-            let culled = id != tree.rootId && id != tree.overlayRootId && rectIsEmpty(rectIntersect(screenR, cullRect));
+            let cullTop = curC.y - cMargin;
+            let cullBot = curC.y + curC.h + cMargin;
+            let culled = id != tree.rootId && id != tree.overlayRootId
+                && !(screenR.w > 0.0 && screenR.h > 0.0 && curC.w > 0.0 && curC.h > 0.0
+                    && screenR.x < curC.x + curC.w && screenR.x + screenR.w > curC.x
+                    && screenR.y < cullBot && screenR.y + screenR.h > cullTop);
             if (!culled) {
                 let inner = @n.innerRect;
         let isHover = @tree.hoveredId == id;
@@ -2345,7 +2375,9 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                    else @n.bg;
         let bCol = if (isFocus && colorA(@n.focusBorderColor) > 0) @n.focusBorderColor
                    else @n.borderColor;
-        drawQuad(p, r, fill, bCol, @n.borders, @n.radius);
+        if (colorA(fill) > 0 || colorA(bCol) > 0) {
+            drawQuad(p, r, fill, bCol, @n.borders, @n.radius)
+        };
 
         if (strLen(@n.imageUrl) > 0) {
             drawImage(p, inner, @n.imageUrl, @n.radius, @n.imageFit)
@@ -2356,7 +2388,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
         if (shouldClip) {
             if (@n.scrollable || @n.scrollXEnabled) {
                 pushClip(p, r);
-                if (@n.scrollable && !(@n.scrollXEnabled)) {
+                if (@n.scrollable && !(@n.scrollXEnabled) && !(@n.isVirtualScroll) && @n.contentH > r.h + 1.0) {
                     setCullMarginY(p, minFloat(2400.0, r.h * 3.0))
                 } else {
                     setCullMarginY(p, 0.0)
@@ -2482,8 +2514,8 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
             };
             let xf = currentTransform(p);
             let invScale = if (xf.scale > 0.001) 1.0 / xf.scale else 1.0;
-            let localCullTop = (cullRect.y - xf.ty) * invScale;
-            let localCullBot = (cullRect.y + cullRect.h - xf.ty) * invScale;
+            let localCullTop = (cullTop - xf.ty) * invScale;
+            let localCullBot = (cullBot - xf.ty) * invScale;
             let visTop = localCullTop - lh;
             let visBot = localCullBot + lh;
             let firstLi = if (lh > 0.0) clampInt(0, nl, floatToInt((visTop - startY) / lh)) else 0;
@@ -2516,7 +2548,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 let frac = clampFloat(0.0, 1.0, @n.scrollY / maxScroll);
                 let thumbY = inner.y + frac * (trackH - thumbH);
                 let thumbX = r.x + r.w - 7.0;
-                drawQuad(p, rect(thumbX, thumbY, 4.0, thumbH), @tree.scrollBarColor, transparent(), edgesZero(), 2.0)
+                drawQuadFlagged(p, rect(thumbX, thumbY, 4.0, thumbH), @tree.scrollBarColor, transparent(), edgesZero(), 2.0, -1.0)
             };
             // Horizontal scrollbar thumb
             if (@n.scrollXEnabled && @n.contentW > inner.w && inner.w > 8.0) {
@@ -2879,21 +2911,24 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
     match treeGet(tree, @tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
             let e = editClamp(@n.editState);
+            let dm = @tree.dragMode;
+            let hasSel = editHasSelection(e);
+            let isTouchSel = @tree.touchInputMode || dm == 5 || dm == 6;
+            let needsTouchCaret = !hasSel && @n.isTextInput && (@tree.touchInputMode || dm == 7);
+            let customActs = if (hasSel && !(@n.isTextInput))
+                resolveSelectionActions(tree, n.id) else Nil;
+            let hasCustomActs = match customActs { Cons(_, _) -> true, Nil -> false };
+            let isDesktopCustomSel = !isTouchSel && dm == 0 && hasCustomActs && @tree.desktopSelMenuVisible;
+            if ((hasSel && (isTouchSel || isDesktopCustomSel)) || needsTouchCaret) {
             let effClip = nodeEffectiveClip(tree, n.id);
             let handleClip = nodeHandleClip(tree, n.id);
             let clipTop = effClip.y;
             let clipBot = effClip.y + effClip.h;
-            let dm = @tree.dragMode;
             let dark = treeIsDark(tree);
             let handleCol = if (colorA(@n.selectionHandleColor) > 0) @n.selectionHandleColor
                             else colorFromRaw(if (dark) 0x0A84FFFF else 0x007AFFFF);
 
-            let customActs = if (!(@n.isTextInput)) resolveSelectionActions(tree, n.id) else Nil;
-            let hasCustomActs = match customActs { Cons(_, _) -> true, Nil -> false };
-            let isTouchSel = @tree.touchInputMode || dm == 5 || dm == 6;
-            let isDesktopCustomSel = !isTouchSel && dm == 0 && hasCustomActs && @tree.desktopSelMenuVisible;
-
-            if (editHasSelection(e) && (isTouchSel || isDesktopCustomSel)) {
+            if (hasSel && (isTouchSel || isDesktopCustomSel)) {
                 let (lo, hi) = editSelRange(e);
                 let (sx, sy, lh) = textByteScreenPosAt(tree, n, lo, false);
                 let (ex, ey, _) = textByteScreenPosAt(tree, n, hi, true);
@@ -3023,6 +3058,7 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         )
                     }
                 }
+            }
             }
         },
         _ -> (),

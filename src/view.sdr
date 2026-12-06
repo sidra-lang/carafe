@@ -8,7 +8,7 @@ use std.control.{(|>)}
 use std.show.{Show, show}
 use std.hash.Hash
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapEntries}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapEntries, mapLen}
 use carafe.geom.{
     Vec2, Rect, Edges, AxisSize, SizeFit, SizeFixed, SizeGrow, SizePercent,
     Direction, DirCol, DirRow, DirStack,
@@ -21,7 +21,7 @@ use carafe.geom.{
 use carafe.async.{PickedFile, subscribeFileDrop}
 use carafe.color.Color
 use carafe.signal.{
-    Signal, signal, get, set, peek, effect, untracked, Live, bindLive,
+    Signal, signal, get, set, setEq, peek, effect, batch, untracked, Live, bindLive,
     Owner, ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
 }
 use carafe.anim.{Anim, Motion, animValue, animTo, animToThen, animSnap}
@@ -29,7 +29,7 @@ use carafe.text.{FontSpec, FontSans, FontMono, TextSpan, editMoveEnd}
 use carafe.paint.{Painter, ImageFit, imageFitCode}
 use carafe.flex.{
     UiTree, Node, SelectionAction, treeGet, treeGetGen, treeAddChild, treeDisposeNode, treeClearChildren, treeSetChildren,
-    markLayoutDirty, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, hasVisibleOverlay
+    markLayoutDirty, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, hasVisibleOverlay, shiftScrollChildren
 }
 
 /// Handle to a retained node inside a `UiTree`.
@@ -57,13 +57,22 @@ pub def scrollToY(sc: ScrollController, y: Float): Void = match @sc.tree {
     Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
         Some(n) -> {
             let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+            let prevY = @n.scrollY;
             let cy = clampFloat(0.0, maxY, y);
             n.scrollY <- cy;
             if (@n.stickToBottom) {
                 n.pinnedBottom <- (maxY - cy) <= 12.0
             };
-            match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, cy), None -> () };
-            markNodeLayoutDirty(t, n.id)
+            let dy = cy - prevY;
+            if (absFloat(dy) > 0.001) {
+                match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, cy), None -> () };
+                if (@t.layoutDirty) {
+                    markNodeLayoutDirty(t, n.id)
+                } else {
+                    shiftScrollChildren(t, n, 0.0, 0.0 - dy);
+                    markNodePaintDirty(t, n.id)
+                }
+            }
         },
         None -> (),
     },
@@ -79,9 +88,18 @@ pub def scrollToBottom(sc: ScrollController): Void = match @sc.tree {
         Some(n) -> {
             n.pinnedBottom <- true;
             let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+            let prevY = @n.scrollY;
             n.scrollY <- maxY;
+            let dy = maxY - prevY;
             match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, maxY), None -> () };
-            markNodeLayoutDirty(t, n.id)
+            if (absFloat(dy) > 0.001) {
+                if (@t.layoutDirty) {
+                    markNodeLayoutDirty(t, n.id)
+                } else {
+                    shiftScrollChildren(t, n, 0.0, 0.0 - dy);
+                    markNodePaintDirty(t, n.id)
+                }
+            }
         },
         None -> (),
     },
@@ -116,12 +134,13 @@ pub def focusInput(fc: FocusController): Void = match @fc.tree {
     Some(t) -> match treeGetGen(t, @fc.nodeId, @fc.nodeGen) {
         Some(n) if (@n.alive && @n.visible) -> {
             t.focusedId <- n.id;
+            t.imeStateGen <- @t.imeStateGen + 1;
             t.desktopSelMenuVisible <- false;
             t.caretToolbarVisible <- false;
             if (@n.isTextInput) {
                 t.pendingFocusIme <- true
             };
-            markPaintDirty(t)
+            markNodePaintDirty(t, n.id)
         },
         _ -> (),
     },
@@ -133,13 +152,14 @@ pub def focusInputEnd(fc: FocusController): Void = match @fc.tree {
     Some(t) -> match treeGetGen(t, @fc.nodeId, @fc.nodeGen) {
         Some(n) if (@n.alive && @n.visible) -> {
             t.focusedId <- n.id;
+            t.imeStateGen <- @t.imeStateGen + 1;
             t.desktopSelMenuVisible <- false;
             t.caretToolbarVisible <- false;
             if (@n.isTextInput) {
                 n.editState <- editMoveEnd(@n.editState, false);
                 t.pendingFocusIme <- true
             };
-            markPaintDirty(t)
+            markNodePaintDirty(t, n.id)
         },
         _ -> (),
     },
@@ -304,9 +324,11 @@ pub def (Live s (List TextSpan)) => richText(src: s): View = {
     let _ = withNode(v, n -> {
         n.hasRichText <- true;
         withOwner(n.owner, () -> bindLive(src, spans -> {
-            n.richSpans <- spans;
-            n.richCacheValid <- false;
-            markNodeLayoutDirty(v.tree, v.id)
+            if (@n.richSpans != spans) {
+                n.richSpans <- spans;
+                n.richCacheValid <- false;
+                markNodeLayoutDirty(v.tree, v.id)
+            }
         }))
     });
     v
@@ -319,7 +341,7 @@ pub def (Live s String) => image(src: s): View = {
         withOwner(n.owner, () -> bindLive(src, url -> {
             if (@n.imageUrl != url) {
                 n.imageUrl <- url;
-                markPaintDirty(v.tree)
+                markNodePaintDirty(v.tree, v.id)
             }
         }))
     });
@@ -413,7 +435,7 @@ pub def (Live s a, Eq a) => switchView(src: s, render: a -> Void): View = {
 }
 
 /// Keyed reactive list (`Solid <For>` style): reuses retained nodes for surviving keys,
-/// updates each item's `Signal a` in place, and disposes removed keys deterministically.
+/// updates each item's `Signal a` in place inside a single `batch`, and disposes removed keys deterministically.
 pub def (Live s (List a), Eq k, Hash k) => each(
     items: s,
     keyOf: a -> k,
@@ -426,77 +448,183 @@ pub def (Live s (List a), Eq k, Hash k) => each(
             n.dir <- DirCol;
             n.align <- AlignStretch;
             withOwner(n.owner, () -> bindLive(items, list -> {
-                let oldMap = @cache;
-                let prevChildren = @n.children;
-                let prevLen = vecLen(prevChildren);
-                let nextMap: Map k (Int, Signal a) = mapNew();
-                let nextOrder: Vec Int = vecNew();
-                let structureChanged = cell false;
-                let cur = cell list;
-                while (match @cur { Nil -> false, _ -> true }) {
-                    match @cur {
-                        Cons(item, rest) -> {
-                            cur <- rest;
-                            let k = keyOf(item);
-                            match mapGet(oldMap, k) {
-                                Some((nid, itemSig)) -> {
-                                    set(itemSig, item);
-                                    mapInsert(nextMap, k, (nid, itemSig));
-                                    let idx = vecLen(nextOrder);
-                                    if (!(@structureChanged)) {
-                                        if (idx >= prevLen) {
-                                            structureChanged <- true
-                                        } else match vecGet(prevChildren, idx) {
-                                            Some(pid) if (pid == nid) -> (),
-                                            _ -> structureChanged <- true,
-                                        }
-                                    };
-                                    vecPush(nextOrder, nid)
-                                },
-                                None -> {
-                                    structureChanged <- true;
-                                    let itemOwn = ownerNew();
-                                    let nid = treeAddChild(slot.tree, slot.id, itemOwn);
-                                    match treeGet(slot.tree, nid) {
-                                        Some(itemNode) -> {
-                                            itemNode.dir <- DirCol;
-                                            itemNode.align <- AlignStretch
-                                        },
-                                        None -> (),
-                                    };
-                                    let itemSig = signal(item);
-                                    untracked(() -> withBuildScope(slot.tree, nid, itemOwn, () -> renderItem(itemSig)));
-                                    mapInsert(nextMap, k, (nid, itemSig));
-                                    vecPush(nextOrder, nid)
-                                },
-                            }
-                        },
-                        Nil -> (),
-                    }
-                };
-                let oldEntries = mapEntries(oldMap);
-                let ne = vecLen(oldEntries);
-                let ei = cell 0;
-                while (@ei < ne) {
-                    match vecGet(oldEntries, @ei) {
-                        Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
-                            Some(_) -> (),
-                            None -> {
-                                structureChanged <- true;
-                                treeDisposeNode(slot.tree, oldId)
+                batch(() -> {
+                    let oldMap = @cache;
+                    let oldLen = mapLen(oldMap);
+                    let prevChildren = @n.children;
+                    let prevLen = vecLen(prevChildren);
+                    let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (prevLen > 8) prevLen + 4 else 8);
+                    let nextOrder: Vec Int = vecNew();
+                    let structureChanged = cell false;
+                    let reusedCount = cell 0;
+                    let cur = cell list;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(item, rest) -> {
+                                cur <- rest;
+                                let k = keyOf(item);
+                                match mapGet(oldMap, k) {
+                                    Some((nid, itemSig)) -> {
+                                        set(itemSig, item);
+                                        mapInsert(nextMap, k, (nid, itemSig));
+                                        reusedCount <- @reusedCount + 1;
+                                        let idx = vecLen(nextOrder);
+                                        if (!(@structureChanged)) {
+                                            if (idx >= prevLen) {
+                                                structureChanged <- true
+                                            } else match vecGet(prevChildren, idx) {
+                                                Some(pid) if (pid == nid) -> (),
+                                                _ -> structureChanged <- true,
+                                            }
+                                        };
+                                        vecPush(nextOrder, nid)
+                                    },
+                                    None -> {
+                                        structureChanged <- true;
+                                        let itemOwn = ownerNew();
+                                        let nid = treeAddChild(slot.tree, slot.id, itemOwn);
+                                        match treeGet(slot.tree, nid) {
+                                            Some(itemNode) -> {
+                                                itemNode.dir <- DirCol;
+                                                itemNode.align <- AlignStretch
+                                            },
+                                            None -> (),
+                                        };
+                                        let itemSig = signal(item);
+                                        untracked(() -> withBuildScope(slot.tree, nid, itemOwn, () -> renderItem(itemSig)));
+                                        mapInsert(nextMap, k, (nid, itemSig));
+                                        vecPush(nextOrder, nid)
+                                    },
+                                }
                             },
-                        },
-                        None -> (),
+                            Nil -> (),
+                        }
                     };
-                    ei <- @ei + 1
-                };
-                if (vecLen(nextOrder) != prevLen) {
-                    structureChanged <- true
-                };
-                cache <- nextMap;
-                if (@structureChanged) {
-                    treeSetChildren(slot.tree, slot.id, nextOrder)
-                }
+                    if (@reusedCount < oldLen) {
+                        let oldEntries = mapEntries(oldMap);
+                        let ne = vecLen(oldEntries);
+                        let ei = cell 0;
+                        while (@ei < ne) {
+                            match vecGet(oldEntries, @ei) {
+                                Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
+                                    Some(_) -> (),
+                                    None -> {
+                                        structureChanged <- true;
+                                        treeDisposeNode(slot.tree, oldId)
+                                    },
+                                },
+                                None -> (),
+                            };
+                            ei <- @ei + 1
+                        }
+                    };
+                    if (vecLen(nextOrder) != prevLen) {
+                        structureChanged <- true
+                    };
+                    cache <- nextMap;
+                    if (@structureChanged) {
+                        treeSetChildren(slot.tree, slot.id, nextOrder)
+                    }
+                })
+            }))
+        },
+        None -> (),
+    };
+    slot
+}
+
+/// Equality-guarded keyed reactive list: skips firing `itemSig` on surviving unchanged items (`Eq a`),
+/// so appending 1 item to a 200-item list updates O(1) nodes with zero churn on prior rows.
+pub def (Live s (List a), Eq a, Eq k, Hash k) => eachEq(
+    items: s,
+    keyOf: a -> k,
+    renderItem: Signal a -> Void
+): View = {
+    let slot = allocNode();
+    let cache: Cell (Map k (Int, Signal a)) = cell mapNew();
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            n.dir <- DirCol;
+            n.align <- AlignStretch;
+            withOwner(n.owner, () -> bindLive(items, list -> {
+                batch(() -> {
+                    let oldMap = @cache;
+                    let oldLen = mapLen(oldMap);
+                    let prevChildren = @n.children;
+                    let prevLen = vecLen(prevChildren);
+                    let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (prevLen > 8) prevLen + 4 else 8);
+                    let nextOrder: Vec Int = vecNew();
+                    let structureChanged = cell false;
+                    let reusedCount = cell 0;
+                    let cur = cell list;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(item, rest) -> {
+                                cur <- rest;
+                                let k = keyOf(item);
+                                match mapGet(oldMap, k) {
+                                    Some((nid, itemSig)) -> {
+                                        let _ = setEq(itemSig, item);
+                                        mapInsert(nextMap, k, (nid, itemSig));
+                                        reusedCount <- @reusedCount + 1;
+                                        let idx = vecLen(nextOrder);
+                                        if (!(@structureChanged)) {
+                                            if (idx >= prevLen) {
+                                                structureChanged <- true
+                                            } else match vecGet(prevChildren, idx) {
+                                                Some(pid) if (pid == nid) -> (),
+                                                _ -> structureChanged <- true,
+                                            }
+                                        };
+                                        vecPush(nextOrder, nid)
+                                    },
+                                    None -> {
+                                        structureChanged <- true;
+                                        let itemOwn = ownerNew();
+                                        let nid = treeAddChild(slot.tree, slot.id, itemOwn);
+                                        match treeGet(slot.tree, nid) {
+                                            Some(itemNode) -> {
+                                                itemNode.dir <- DirCol;
+                                                itemNode.align <- AlignStretch
+                                            },
+                                            None -> (),
+                                        };
+                                        let itemSig = signal(item);
+                                        untracked(() -> withBuildScope(slot.tree, nid, itemOwn, () -> renderItem(itemSig)));
+                                        mapInsert(nextMap, k, (nid, itemSig));
+                                        vecPush(nextOrder, nid)
+                                    },
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    if (@reusedCount < oldLen) {
+                        let oldEntries = mapEntries(oldMap);
+                        let ne = vecLen(oldEntries);
+                        let ei = cell 0;
+                        while (@ei < ne) {
+                            match vecGet(oldEntries, @ei) {
+                                Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
+                                    Some(_) -> (),
+                                    None -> {
+                                        structureChanged <- true;
+                                        treeDisposeNode(slot.tree, oldId)
+                                    },
+                                },
+                                None -> (),
+                            };
+                            ei <- @ei + 1
+                        }
+                    };
+                    if (vecLen(nextOrder) != prevLen) {
+                        structureChanged <- true
+                    };
+                    cache <- nextMap;
+                    if (@structureChanged) {
+                        treeSetChildren(slot.tree, slot.id, nextOrder)
+                    }
+                })
             }))
         },
         None -> (),
@@ -628,9 +756,16 @@ pub def (Live s (Vec a)) => virtualList(
         };
         ()
     });
+    let lastBucket = cell (-1);
     withNode(scView, (n: Node) -> {
         n.isVirtualScroll <- true;
-        n.onScrollChange <- Some((_, sy) -> set(scrollYSig, sy));
+        n.onScrollChange <- Some((_, sy) -> {
+            let bucket = floatToInt(sy / rowH);
+            if (bucket != @lastBucket) {
+                lastBucket <- bucket;
+                set(scrollYSig, sy)
+            }
+        });
         n.onInnerHeightChange <- Some(h -> {
             if (h > 1.0 && absFloat(peek(vpHSig) - h) > 0.5) {
                 set(vpHSig, h)
@@ -1475,7 +1610,7 @@ pub def canvas(draw: (Painter, Rect) -> Void): View = {
 /// Attach a custom GPU paint callback `(Painter, Rect) -> Void` onto any `View`.
 pub def onPaint(draw: (Painter, Rect) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
     n.customPaint <- Some(draw);
-    markPaintDirty(v.tree)
+    markNodePaintDirty(v.tree, v.id)
 })
 
 /// Attach hover enter/leave handler.

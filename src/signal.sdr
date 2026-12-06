@@ -4,6 +4,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
+use std.map.{Map, mapWithCapacity, mapContains, mapInsert}
 use carafe.geom.{Vec2, Rect, Edges}
 use carafe.color.Color
 
@@ -32,6 +33,7 @@ pub opaque data Signal a {
     id: Int,
     value: Cell a,
     subs: Cell (Vec EffectNode),
+    subIds: Cell (Option (Map Int Bool)),
 }
 
 /// Read-only derived reactive signal automatically kept in sync with its dependencies.
@@ -44,7 +46,9 @@ def rtNextId: Cell Int = cell 1
 def rtObserver: Cell (Option EffectNode) = cell None
 def rtOwner: Cell (Option Owner) = cell None
 def rtBatchDepth: Cell Int = cell 0
+def rtBatchDirty: Cell Bool = cell false
 def rtPending: Cell (Vec EffectNode) = cell vecNew()
+def rtPendingAlt: Cell (Vec EffectNode) = cell vecNew()
 def rtDirtyHook: Cell (Option (() -> Void)) = cell None
 
 def freshId(): Int = {
@@ -155,7 +159,10 @@ def flushPending(): Void = {
         if (n == 0) {
             running <- false
         } else {
-            rtPending <- vecNew();
+            let nextQ = @rtPendingAlt;
+            vecClear(nextQ);
+            rtPending <- nextQ;
+            rtPendingAlt <- q;
             let i = cell 0;
             while (@i < n) {
                 match vecGet(q, @i) {
@@ -166,7 +173,8 @@ def flushPending(): Void = {
                     None -> (),
                 };
                 i <- @i + 1
-            }
+            };
+            vecClear(q)
         }
     }
 }
@@ -178,7 +186,11 @@ pub def batch(body: () -> a): a = {
     let next = @rtBatchDepth - 1;
     rtBatchDepth <- if (next < 0) 0 else next;
     if (@rtBatchDepth == 0) {
-        flushPending()
+        flushPending();
+        if (@rtBatchDirty) {
+            rtBatchDirty <- false;
+            notifyDirty()
+        }
     };
     res
 }
@@ -201,6 +213,7 @@ pub def signal(initial: a): Signal a = Signal {
     id: freshId(),
     value: cell initial,
     subs: cell vecNew(),
+    subIds: cell None,
 }
 
 /// Read a `Signal`, tracking dependency if inside an active `effect` or `memo`.
@@ -209,36 +222,60 @@ pub def get(sig: Signal a): a = {
         Some(obs) -> if (@obs.alive) {
             let subs = @sig.subs;
             let n = vecLen(subs);
-            let i = cell 0;
-            let found = cell false;
-            let dead = cell 0;
-            while (@i < n) {
-                match vecGet(subs, @i) {
-                    Some(e) -> if (@e.alive) {
-                        if (e.id == obs.id) { found <- true }
-                    } else {
-                        dead <- @dead + 1
-                    },
-                    None -> (),
-                };
-                i <- @i + 1
-            };
-            if (@dead >= 8 && @dead * 2 >= n) {
-                let kept = vecNew();
-                let j = cell 0;
-                while (@j < n) {
-                    match vecGet(subs, @j) {
-                        Some(e) if (@e.alive) -> vecPush(kept, e),
-                        _ -> (),
+            match @sig.subIds {
+                Some(idMap) -> {
+                    if (!mapContains(idMap, obs.id)) {
+                        vecPush(subs, obs);
+                        mapInsert(idMap, obs.id, true)
+                    }
+                },
+                None -> {
+                    let i = cell 0;
+                    let found = cell false;
+                    let dead = cell 0;
+                    while (@i < n) {
+                        match vecGet(subs, @i) {
+                            Some(e) -> if (@e.alive) {
+                                if (e.id == obs.id) { found <- true }
+                            } else {
+                                dead <- @dead + 1
+                            },
+                            None -> (),
+                        };
+                        i <- @i + 1
                     };
-                    j <- @j + 1
-                };
-                if (!(@found)) {
-                    vecPush(kept, obs)
-                };
-                sig.subs <- kept
-            } else if (!(@found)) {
-                vecPush(subs, obs)
+                    if (@dead >= 8 && @dead * 2 >= n) {
+                        let kept = vecNew();
+                        let j = cell 0;
+                        while (@j < n) {
+                            match vecGet(subs, @j) {
+                                Some(e) if (@e.alive) -> vecPush(kept, e),
+                                _ -> (),
+                            };
+                            j <- @j + 1
+                        };
+                        if (!(@found)) {
+                            vecPush(kept, obs)
+                        };
+                        sig.subs <- kept;
+                        sig.subIds <- None
+                    } else if (!(@found)) {
+                        vecPush(subs, obs);
+                        if (n + 1 >= 16) {
+                            let m: Map Int Bool = mapWithCapacity(n + 16);
+                            let k = cell 0;
+                            let kn = n + 1;
+                            while (@k < kn) {
+                                match vecGet(subs, @k) {
+                                    Some(e) if (@e.alive) -> mapInsert(m, e.id, true),
+                                    _ -> (),
+                                };
+                                k <- @k + 1
+                            };
+                            sig.subIds <- Some(m)
+                        }
+                    }
+                },
             }
         },
         None -> (),
@@ -281,13 +318,41 @@ pub def set(sig: Signal a, nextVal: a): Void = {
                 };
                 j <- @j + 1
             };
-            sig.subs <- kept
+            sig.subs <- kept;
+            if (vecLen(kept) >= 16) {
+                let m: Map Int Bool = mapWithCapacity(vecLen(kept) + 8);
+                let k = cell 0;
+                let kn = vecLen(kept);
+                while (@k < kn) {
+                    match vecGet(kept, @k) {
+                        Some(e) -> mapInsert(m, e.id, true),
+                        None -> (),
+                    };
+                    k <- @k + 1
+                };
+                sig.subIds <- Some(m)
+            } else {
+                sig.subIds <- None
+            }
         }
     };
     if (@rtBatchDepth == 0) {
-        flushPending()
-    };
-    notifyDirty()
+        flushPending();
+        notifyDirty()
+    } else {
+        rtBatchDirty <- true
+    }
+}
+
+/// Write `nextVal` to `sig` ONLY if it differs from the current value (0 subscribers & 0 redraws on no-op).
+/// Returns `true` if the signal changed.
+pub def (Eq a) => setEq(sig: Signal a, nextVal: a): Bool = {
+    if (peek(sig) == nextVal) {
+        false
+    } else {
+        set(sig, nextVal);
+        true
+    }
 }
 
 /// Update `sig` by transforming its current value (without tracking a read).
@@ -312,19 +377,37 @@ pub def effect(run: () -> Void): Void = {
 
 /// Create a derived read-only `Memo` recomputed whenever its dependencies change.
 pub def memo(compute: () -> a): Memo a = {
-    let initVal = untracked(compute);
-    let s = signal(initVal);
-    let first = cell true;
+    let sigRef: Cell (Option (Signal a)) = cell None;
     effect(() -> {
         let v = compute();
-        if (@first) {
-            first <- false;
-            s.value <- v
-        } else {
-            set(s, v)
+        match @sigRef {
+            None -> sigRef <- Some(signal(v)),
+            Some(s) -> set(s, v),
         }
     });
-    Memo { inner: s }
+    match @sigRef {
+        Some(s) -> Memo { inner: s },
+        None -> Memo { inner: signal(untracked(compute)) },
+    }
+}
+
+/// Equality-guarded `Memo`: downstream subscribers only re-run when the derived value actually changes.
+pub def (Eq a) => memoEq(compute: () -> a): Memo a = {
+    let sigRef: Cell (Option (Signal a)) = cell None;
+    effect(() -> {
+        let v = compute();
+        match @sigRef {
+            None -> sigRef <- Some(signal(v)),
+            Some(s) -> {
+                let _ = setEq(s, v);
+                ()
+            },
+        }
+    });
+    match @sigRef {
+        Some(s) -> Memo { inner: s },
+        None -> Memo { inner: signal(untracked(compute)) },
+    }
 }
 
 /// Read a `Memo`, tracking dependency if inside an active observer.

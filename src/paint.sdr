@@ -27,7 +27,7 @@ use std.option.{Option, Some, None}
 use std.map.{Map, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear}
 use carafe.geom.{
     Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero, edgesTRBL,
-    maxFloat, clampFloat
+    minFloat, maxFloat, clampFloat
 }
 use carafe.color.{Color, colorA, colorR32, colorG32, colorB32, colorA32, scaleAlpha, transparent}
 use carafe.text.{FontSpec, fontFamilyId}
@@ -484,32 +484,38 @@ pub def popClip(p: Painter): Void = {
     if (n > 1) { p.clipLen <- n - 1 }
 }
 
-/// Emit an SDF rounded quad with solid fill and independent 4-side crisp borders.
-pub def drawQuad(
+/// Zero-allocation AABB overlap test against `clip` vertically expanded by `margin`.
+def rectOverlapsCull(sb: Rect, clip: Rect, margin: Float): Bool =
+    sb.w > 0.0 && sb.h > 0.0 && clip.w > 0.0 && clip.h > 0.0
+    && sb.x < clip.x + clip.w && sb.x + sb.w > clip.x
+    && sb.y < clip.y + clip.h + margin && sb.y + sb.h > clip.y - margin
+
+/// Emit an SDF rounded quad with solid fill, independent 4-side crisp borders, and host `flags`.
+/// `flags == -1.0` explicitly tags scrollbar thumbs for GPU uniform compositor scroll.
+pub def drawQuadFlagged(
     p: Painter,
     bounds: Rect,
     fill: Color,
     borderColor: Color,
     borders: Edges,
-    radius: Float
+    radius: Float,
+    flags: Float
 ): Void = {
     let op = currentOpacity(p);
     if (op > 0.001) {
         let effFill = scaleAlpha(fill, op);
-        let effBorder = scaleAlpha(borderColor, op);
         let hasFill = colorA(effFill) > 0;
-        let hasBorder = colorA(effBorder) > 0
-            && (borders.top > 0.0 || borders.right > 0.0 || borders.bottom > 0.0 || borders.left > 0.0);
+        let hasBorderWidth = borders.top > 0.0 || borders.right > 0.0 || borders.bottom > 0.0 || borders.left > 0.0;
+        let effBorder = if (hasBorderWidth) scaleAlpha(borderColor, op) else transparent();
+        let hasBorder = hasBorderWidth && colorA(effBorder) > 0;
         if (hasFill || hasBorder) {
             let clip = currentClip(p);
             if (!rectIsEmpty(clip)) {
                 let xf = currentTransform(p);
                 let sb = transformRect(p, bounds);
                 let margin = @p.cullMarginY;
-                let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
-                let vis = rectIntersect(sb, cullClip);
-                if (!rectIsEmpty(vis)) {
-                    let sBorders = transformEdges(xf, borders);
+                if (rectOverlapsCull(sb, clip, margin)) {
+                    let sBorders = if (hasBorder) transformEdges(xf, borders) else edgesZero();
                     pushOp(p, opQuad());
                     ensureF32(p, 22);
                     let f = @p.f32Buf;
@@ -522,16 +528,23 @@ pub def drawQuad(
                     arraySet(f, o + 5, colorG32(effFill));
                     arraySet(f, o + 6, colorB32(effFill));
                     arraySet(f, o + 7, colorA32(effFill));
-                    arraySet(f, o + 8, colorR32(effBorder));
-                    arraySet(f, o + 9, colorG32(effBorder));
-                    arraySet(f, o + 10, colorB32(effBorder));
-                    arraySet(f, o + 11, colorA32(effBorder));
+                    if (hasBorder) {
+                        arraySet(f, o + 8, colorR32(effBorder));
+                        arraySet(f, o + 9, colorG32(effBorder));
+                        arraySet(f, o + 10, colorB32(effBorder));
+                        arraySet(f, o + 11, colorA32(effBorder))
+                    } else {
+                        arraySet(f, o + 8, 0.0f32);
+                        arraySet(f, o + 9, 0.0f32);
+                        arraySet(f, o + 10, 0.0f32);
+                        arraySet(f, o + 11, 0.0f32)
+                    };
                     arraySet(f, o + 12, floatToF32(sBorders.top));
                     arraySet(f, o + 13, floatToF32(sBorders.right));
                     arraySet(f, o + 14, floatToF32(sBorders.bottom));
                     arraySet(f, o + 15, floatToF32(sBorders.left));
                     arraySet(f, o + 16, floatToF32(radius * xf.scale));
-                    arraySet(f, o + 17, 0.0f32);
+                    arraySet(f, o + 17, floatToF32(flags));
                     arraySet(f, o + 18, floatToF32(clip.x));
                     arraySet(f, o + 19, floatToF32(clip.y));
                     arraySet(f, o + 20, floatToF32(clip.w));
@@ -544,6 +557,16 @@ pub def drawQuad(
     }
 }
 
+/// Emit an SDF rounded quad with solid fill and independent 4-side crisp borders.
+pub def drawQuad(
+    p: Painter,
+    bounds: Rect,
+    fill: Color,
+    borderColor: Color,
+    borders: Edges,
+    radius: Float
+): Void = drawQuadFlagged(p, bounds, fill, borderColor, borders, radius, 0.0)
+
 /// Emit a simple flat solid filled rectangle.
 pub def drawFillRect(p: Painter, bounds: Rect, fill: Color): Void =
     drawQuad(p, bounds, fill, transparent(), edgesZero(), 0.0)
@@ -553,7 +576,7 @@ pub def drawTextRun(
     p: Painter,
     x: Float,
     y: Float,
-    _maxW: Float,
+    maxW: Float,
     font: FontSpec,
     color: Color,
     text: String
@@ -566,32 +589,38 @@ pub def drawTextRun(
             let xf = currentTransform(p);
             let sx = x * xf.scale + xf.tx;
             let sy = y * xf.scale + xf.ty;
-            let sid = internStr(p, text);
-            pushOp(p, opText());
-            ensureF32(p, 12);
-            let f = @p.f32Buf;
-            let o = @p.f32Count;
-            arraySet(f, o + 0, floatToF32(sx));
-            arraySet(f, o + 1, floatToF32(sy));
-            arraySet(f, o + 2, floatToF32(xf.scale));
-            arraySet(f, o + 3, floatToF32(font.size));
-            arraySet(f, o + 4, colorR32(effColor));
-            arraySet(f, o + 5, colorG32(effColor));
-            arraySet(f, o + 6, colorB32(effColor));
-            arraySet(f, o + 7, colorA32(effColor));
-            arraySet(f, o + 8, floatToF32(clip.x));
-            arraySet(f, o + 9, floatToF32(clip.y));
-            arraySet(f, o + 10, floatToF32(clip.w));
-            arraySet(f, o + 11, floatToF32(clip.h));
-            p.f32Count <- o + 12;
-            ensureI32(p, 3);
-            let ib = @p.i32Buf;
-            let io = @p.i32Count;
-            arraySet(ib, io + 0, intToI32(sid));
-            arraySet(ib, io + 1, intToI32(fontFamilyId(font.family)));
-            arraySet(ib, io + 2, intToI32(font.weight));
-            p.i32Count <- io + 3;
-            p.textCount <- @p.textCount + 1
+            let margin = @p.cullMarginY;
+            let estH = (font.size * 1.8 + 4.0) * xf.scale;
+            let inVert = sy + estH >= clip.y - margin && sy <= clip.y + clip.h + margin;
+            let inHoriz = sx < clip.x + clip.w && (maxW <= 0.0 || sx + maxW * xf.scale >= clip.x);
+            if (inVert && inHoriz) {
+                let sid = internStr(p, text);
+                pushOp(p, opText());
+                ensureF32(p, 12);
+                let f = @p.f32Buf;
+                let o = @p.f32Count;
+                arraySet(f, o + 0, floatToF32(sx));
+                arraySet(f, o + 1, floatToF32(sy));
+                arraySet(f, o + 2, floatToF32(xf.scale));
+                arraySet(f, o + 3, floatToF32(font.size));
+                arraySet(f, o + 4, colorR32(effColor));
+                arraySet(f, o + 5, colorG32(effColor));
+                arraySet(f, o + 6, colorB32(effColor));
+                arraySet(f, o + 7, colorA32(effColor));
+                arraySet(f, o + 8, floatToF32(clip.x));
+                arraySet(f, o + 9, floatToF32(clip.y));
+                arraySet(f, o + 10, floatToF32(clip.w));
+                arraySet(f, o + 11, floatToF32(clip.h));
+                p.f32Count <- o + 12;
+                ensureI32(p, 3);
+                let ib = @p.i32Buf;
+                let io = @p.i32Count;
+                arraySet(ib, io + 0, intToI32(sid));
+                arraySet(ib, io + 1, intToI32(fontFamilyId(font.family)));
+                arraySet(ib, io + 2, intToI32(font.weight));
+                p.i32Count <- io + 3;
+                p.textCount <- @p.textCount + 1
+            }
         }
     }
 }
@@ -612,25 +641,37 @@ pub def drawLine(
         let clip = currentClip(p);
         if (!rectIsEmpty(clip) && colorA(effColor) > 0 && thickness > 0.0) {
             let xf = currentTransform(p);
-            pushOp(p, opLine());
-            ensureF32(p, 13);
-            let f = @p.f32Buf;
-            let o = @p.f32Count;
-            arraySet(f, o + 0, floatToF32(x1 * xf.scale + xf.tx));
-            arraySet(f, o + 1, floatToF32(y1 * xf.scale + xf.ty));
-            arraySet(f, o + 2, floatToF32(x2 * xf.scale + xf.tx));
-            arraySet(f, o + 3, floatToF32(y2 * xf.scale + xf.ty));
-            arraySet(f, o + 4, floatToF32(thickness * xf.scale));
-            arraySet(f, o + 5, colorR32(effColor));
-            arraySet(f, o + 6, colorG32(effColor));
-            arraySet(f, o + 7, colorB32(effColor));
-            arraySet(f, o + 8, colorA32(effColor));
-            arraySet(f, o + 9, floatToF32(clip.x));
-            arraySet(f, o + 10, floatToF32(clip.y));
-            arraySet(f, o + 11, floatToF32(clip.w));
-            arraySet(f, o + 12, floatToF32(clip.h));
-            p.f32Count <- o + 13;
-            p.lineCount <- @p.lineCount + 1
+            let sx1 = x1 * xf.scale + xf.tx;
+            let sy1 = y1 * xf.scale + xf.ty;
+            let sx2 = x2 * xf.scale + xf.tx;
+            let sy2 = y2 * xf.scale + xf.ty;
+            let sth = thickness * xf.scale;
+            let margin = @p.cullMarginY;
+            let lx0 = minFloat(sx1, sx2) - sth;
+            let lx1 = maxFloat(sx1, sx2) + sth;
+            let ly0 = minFloat(sy1, sy2) - sth;
+            let ly1 = maxFloat(sy1, sy2) + sth;
+            if (lx0 < clip.x + clip.w && lx1 > clip.x && ly0 < clip.y + clip.h + margin && ly1 > clip.y - margin) {
+                pushOp(p, opLine());
+                ensureF32(p, 13);
+                let f = @p.f32Buf;
+                let o = @p.f32Count;
+                arraySet(f, o + 0, floatToF32(sx1));
+                arraySet(f, o + 1, floatToF32(sy1));
+                arraySet(f, o + 2, floatToF32(sx2));
+                arraySet(f, o + 3, floatToF32(sy2));
+                arraySet(f, o + 4, floatToF32(sth));
+                arraySet(f, o + 5, colorR32(effColor));
+                arraySet(f, o + 6, colorG32(effColor));
+                arraySet(f, o + 7, colorB32(effColor));
+                arraySet(f, o + 8, colorA32(effColor));
+                arraySet(f, o + 9, floatToF32(clip.x));
+                arraySet(f, o + 10, floatToF32(clip.y));
+                arraySet(f, o + 11, floatToF32(clip.w));
+                arraySet(f, o + 12, floatToF32(clip.h));
+                p.f32Count <- o + 13;
+                p.lineCount <- @p.lineCount + 1
+            }
         }
     }
 }
@@ -646,35 +687,35 @@ pub def drawImage(
     let op = currentOpacity(p);
     if (op > 0.001) {
         let clip = currentClip(p);
-        let xf = currentTransform(p);
-        let sb = transformRect(p, bounds);
-        let margin = @p.cullMarginY;
-        let cullClip = if (margin > 0.0) rect(clip.x, clip.y - margin, clip.w, clip.h + margin * 2.0) else clip;
-        let vis = rectIntersect(sb, cullClip);
-        if (!rectIsEmpty(clip) && !rectIsEmpty(vis) && strLen(url) > 0) {
-            let sid = internStr(p, url);
-            pushOp(p, opImage());
-            ensureF32(p, 10);
-            let f = @p.f32Buf;
-            let o = @p.f32Count;
-            arraySet(f, o + 0, floatToF32(sb.x));
-            arraySet(f, o + 1, floatToF32(sb.y));
-            arraySet(f, o + 2, floatToF32(sb.w));
-            arraySet(f, o + 3, floatToF32(sb.h));
-            arraySet(f, o + 4, floatToF32(radius * xf.scale));
-            arraySet(f, o + 5, floatToF32(op));
-            arraySet(f, o + 6, floatToF32(clip.x));
-            arraySet(f, o + 7, floatToF32(clip.y));
-            arraySet(f, o + 8, floatToF32(clip.w));
-            arraySet(f, o + 9, floatToF32(clip.h));
-            p.f32Count <- o + 10;
-            ensureI32(p, 2);
-            let ib = @p.i32Buf;
-            let io = @p.i32Count;
-            arraySet(ib, io + 0, intToI32(sid));
-            arraySet(ib, io + 1, intToI32(fitMode));
-            p.i32Count <- io + 2;
-            p.imageCount <- @p.imageCount + 1
+        if (!rectIsEmpty(clip) && strLen(url) > 0) {
+            let xf = currentTransform(p);
+            let sb = transformRect(p, bounds);
+            let margin = @p.cullMarginY;
+            if (rectOverlapsCull(sb, clip, margin)) {
+                let sid = internStr(p, url);
+                pushOp(p, opImage());
+                ensureF32(p, 10);
+                let f = @p.f32Buf;
+                let o = @p.f32Count;
+                arraySet(f, o + 0, floatToF32(sb.x));
+                arraySet(f, o + 1, floatToF32(sb.y));
+                arraySet(f, o + 2, floatToF32(sb.w));
+                arraySet(f, o + 3, floatToF32(sb.h));
+                arraySet(f, o + 4, floatToF32(radius * xf.scale));
+                arraySet(f, o + 5, floatToF32(op));
+                arraySet(f, o + 6, floatToF32(clip.x));
+                arraySet(f, o + 7, floatToF32(clip.y));
+                arraySet(f, o + 8, floatToF32(clip.w));
+                arraySet(f, o + 9, floatToF32(clip.h));
+                p.f32Count <- o + 10;
+                ensureI32(p, 2);
+                let ib = @p.i32Buf;
+                let io = @p.i32Count;
+                arraySet(ib, io + 0, intToI32(sid));
+                arraySet(ib, io + 1, intToI32(fitMode));
+                p.i32Count <- io + 2;
+                p.imageCount <- @p.imageCount + 1
+            }
         }
     }
 }
