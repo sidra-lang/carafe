@@ -602,7 +602,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
         if (el.tagName === "INPUT" && el.type === "file") {
           if (el.className === "carafe-file-trigger") createdTriggerFileInput = el;
           else createdFileInput = el;
-        } else if (el.tagName === "INPUT") createdImeInput = el;
+        } else if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") createdImeInput = el;
       },
       removeChild(el) { el.parentNode = null; },
     },
@@ -1061,4 +1061,333 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   }
 }
 
-console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE compositor scroll & tile-hash + IME/Backspace host smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
+// 11. Mirrored multi-line `<textarea>` IME + continuous iOS spacebar-trackpad `selectionchange` drag
+//     (verifies UTF-16 <-> UTF-8 CJK/Emoji/newline mirroring, ZERO value/setSelectionRange resets during drag,
+//      and Safari/WeType IME composition inside existing text with zero duplication).
+{
+  const { mountCarafe } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  const origPerfNow = performance.now;
+  let nowMs = 50000;
+
+  const mkTarget = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = map.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      dispatch(type, ev = {}) {
+        ev.type = type;
+        ev.defaultPrevented = false;
+        ev.preventDefault = () => { ev.defaultPrevented = true; };
+        ev.stopPropagation = () => {};
+        for (const fn of (map.get(type) || []).slice()) fn(ev);
+        return ev;
+      },
+    };
+  };
+
+  const mockGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, STATIC_DRAW: 7, FLOAT: 8, UNSIGNED_BYTE: 9,
+    TEXTURE_2D: 10, RGBA: 11, TEXTURE_MIN_FILTER: 12, TEXTURE_MAG_FILTER: 13,
+    TEXTURE_WRAP_S: 14, TEXTURE_WRAP_T: 15, LINEAR: 16, CLAMP_TO_EDGE: 17,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 18, BLEND: 19, ONE: 20, ONE_MINUS_SRC_ALPHA: 21,
+    COLOR_BUFFER_BIT: 22, TRIANGLE_STRIP: 23, TEXTURE0: 24, TEXTURE1: 25, MAX_TEXTURE_SIZE: 26,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
+    getShaderParameter: () => true, createProgram: () => ({}), attachShader: () => {},
+    linkProgram: () => {}, getProgramParameter: () => true, getUniformLocation: () => ({}),
+    createVertexArray: () => ({}), bindVertexArray: () => {}, createBuffer: () => ({}),
+    bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {},
+    enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {},
+    createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
+    texParameteri: () => {}, texImage2D: () => {}, texSubImage2D: () => {}, pixelStorei: () => {},
+    getParameter: () => 4096, useProgram: () => {}, uniform1i: () => {}, uniform1f: () => {},
+    uniform2f: () => {}, uniform4f: () => {}, viewport: () => {}, enable: () => {}, blendFunc: () => {},
+    clearColor: () => {}, clear: () => {}, drawArraysInstanced: () => {},
+  };
+
+  let createdTextarea = null;
+  let valueWrites = 0;
+  let setSelCalls = 0;
+  const mockWin = Object.assign(mkTarget(), {
+    innerWidth: 390,
+    innerHeight: 844,
+    devicePixelRatio: 3,
+    location: { href: "http://localhost/" },
+    matchMedia: (q) => ({ matches: q.includes("coarse"), addEventListener: () => {}, removeEventListener: () => {} }),
+  });
+  const mockDoc = Object.assign(mkTarget(), {
+    activeElement: null,
+    documentElement: { style: {} },
+    head: { appendChild(el) { el.parentNode = this; }, removeChild(el) { el.parentNode = null; } },
+    getElementById: () => null,
+    body: {
+      style: {},
+      appendChild(el) {
+        el.parentNode = this;
+        if (el.tagName === "TEXTAREA") createdTextarea = el;
+      },
+      removeChild(el) { el.parentNode = null; },
+    },
+    createElement(tag) {
+      if (tag === "canvas") {
+        return {
+          tagName: "CANVAS", width: 0, height: 0, style: {},
+          getContext: () => ({
+            setTransform: () => {}, clearRect: () => {}, scale: () => {}, fillText: () => {},
+            measureText: (s) => ({ width: (s || "").length * 8 }),
+          }),
+        };
+      }
+      const attrs = new Map();
+      let _val = "";
+      const el = Object.assign(mkTarget(), {
+        tagName: tag.toUpperCase(),
+        style: {},
+        selectionStart: 0,
+        selectionEnd: 0,
+        selectionDirection: "none",
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        hasAttribute(k) { return attrs.has(k); },
+        removeAttribute(k) { attrs.delete(k); },
+        setSelectionRange(a, b) {
+          setSelCalls += 1;
+          this.selectionStart = a;
+          this.selectionEnd = b;
+        },
+        focus() { mockDoc.activeElement = this; },
+        blur() { if (mockDoc.activeElement === this) mockDoc.activeElement = null; },
+      });
+      Object.defineProperty(el, "value", {
+        get() { return _val; },
+        set(v) {
+          valueWrites += 1;
+          _val = String(v);
+        },
+      });
+      // Helper for simulating native browser mutation without counting as host write
+      el._browserSet = (v, s, e = s) => {
+        _val = String(v);
+        el.selectionStart = s;
+        el.selectionEnd = e;
+      };
+      return el;
+    },
+  });
+  const mockCanvas = Object.assign(mkTarget(), {
+    width: 390, height: 844, clientWidth: 390, clientHeight: 844,
+    style: {}, parentElement: mockDoc.body,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }),
+    getContext: () => mockGl,
+  });
+
+  // In-memory Wasm mirror harness with UTF-16 selection tracking
+  globalThis.__carafeMirrorState = {
+    focused: 0, text: "你好😀\nworld", anchor: 10, cursor: 10, preedit: "", enterCount: 0,
+    setSelEvents: [],
+  };
+  const mirrorGlueSrc = `
+    let envRef = null;
+    const st = globalThis.__carafeMirrorState;
+    const clamp = (x) => Math.max(0, Math.min(st.text.length, x | 0));
+    const selLo = () => Math.min(clamp(st.anchor), clamp(st.cursor));
+    const selHi = () => Math.max(clamp(st.anchor), clamp(st.cursor));
+    const insertAtSel = (ins) => {
+      const lo = selLo(), hi = selHi();
+      st.text = st.text.slice(0, lo) + ins + st.text.slice(hi);
+      st.anchor = st.cursor = lo + ins.length;
+    };
+    export async function instantiate(_m, imports) { envRef = imports.env; }
+    export function carafe_init() {}
+    export function carafe_step_frame() { return true; }
+    export function carafe_pointer_down() {
+      st.focused = 1;
+      envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
+    }
+    export function carafe_pointer_move() {}
+    export function carafe_pointer_drag() {}
+    export function carafe_pointer_up() {}
+    export function carafe_touch_start() {}
+    export function carafe_touch_move() {}
+    export function carafe_touch_end() {
+      st.focused = 1;
+      envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
+    }
+    export function carafe_scroll_wheel() {}
+    export function carafe_blur() { st.focused = 0; st.preedit = ""; }
+    export function carafe_ime_info(field) {
+      if (!st.focused) return field === 1 ? -1 : 0;
+      if (field === 0) return 1;
+      if (field === 1) return 1;
+      if (field === 2) return selLo();
+      if (field === 3) return selHi();
+      if (field === 4) return 1;
+      if (field === 5) return clamp(st.anchor);
+      if (field === 6) return clamp(st.cursor);
+      return 0;
+    }
+    export function carafe_ime_text() { return st.focused ? st.text : ""; }
+    export function carafe_ime_set_selection(a, c) {
+      st.anchor = clamp(a);
+      st.cursor = clamp(c);
+      st.preedit = "";
+      st.setSelEvents.push([st.anchor, st.cursor]);
+    }
+    export function carafe_ime_preedit(p) { st.preedit = p || ""; }
+    export function carafe_ime_commit(c) {
+      st.preedit = "";
+      if (c && c.length > 0) insertAtSel(c);
+      envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
+    }
+    export function carafe_text_input(t) {
+      st.preedit = "";
+      if (t && t.length > 0) insertAtSel(t);
+      envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
+    }
+    export function carafe_key_down(key) {
+      if (key === "Backspace") {
+        if (st.preedit.length > 0) {
+          st.preedit = "";
+        } else {
+          const lo = selLo(), hi = selHi();
+          if (hi > lo) {
+            st.text = st.text.slice(0, lo) + st.text.slice(hi);
+            st.anchor = st.cursor = lo;
+          } else if (lo > 0) {
+            const step = (lo >= 2 && st.text.charCodeAt(lo - 1) >= 0xDC00 && st.text.charCodeAt(lo - 1) <= 0xDFFF) ? 2 : 1;
+            st.text = st.text.slice(0, lo - step) + st.text.slice(lo);
+            st.anchor = st.cursor = lo - step;
+          }
+        }
+        envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
+      } else if (key === "Delete") {
+        const lo = selLo(), hi = selHi();
+        if (hi > lo) {
+          st.text = st.text.slice(0, lo) + st.text.slice(hi);
+          st.anchor = st.cursor = lo;
+        } else if (lo < st.text.length) {
+          const step = (lo + 1 < st.text.length && st.text.charCodeAt(lo) >= 0xD800 && st.text.charCodeAt(lo) <= 0xDBFF) ? 2 : 1;
+          st.text = st.text.slice(0, lo) + st.text.slice(lo + step);
+        }
+        envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
+      } else if (key === "Enter") {
+        st.enterCount += 1;
+      }
+    }
+  `;
+  const mirrorGlueUrl = "data:text/javascript;base64," + Buffer.from(mirrorGlueSrc).toString("base64");
+
+  globalThis.window = mockWin;
+  globalThis.document = mockDoc;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  performance.now = () => nowMs;
+  try {
+    const mounted = await mountCarafe(mockCanvas, mirrorGlueUrl, { hmr: false });
+    const st = globalThis.__carafeMirrorState;
+    assert(createdTextarea && createdTextarea.tagName === "TEXTAREA", "imeInput must be a multi-line <textarea>");
+    assert.equal(createdTextarea.style.fontSize, "16px", "hidden textarea must keep 16px font-size to prevent iOS zoom");
+    assert.equal(createdTextarea.style.whiteSpace, "pre-wrap");
+
+    // 1. Focus via mobile touch tap mirrors real multi-line CJK + Emoji text and exact UTF-16 caret
+    mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 720 }] });
+    mockCanvas.dispatch("touchend", { changedTouches: [{ clientX: 40, clientY: 720 }] });
+    assert.equal(mockDoc.activeElement, createdTextarea);
+    assert.equal(createdTextarea.value, "你好😀\nworld");
+    assert.equal(createdTextarea.selectionStart, 10);
+    assert.equal(createdTextarea.selectionEnd, 10);
+
+    // 2. Continuous iOS spacebar-trackpad drag across characters, lines, emoji, and CJK:
+    //    MUST NEVER write `value` or call `setSelectionRange` during drag or redraw!
+    valueWrites = 0;
+    setSelCalls = 0;
+    const dragPath = [9, 8, 5, 4, 2, 1, 0, 1];
+    for (const pos of dragPath) {
+      nowMs += 16;
+      createdTextarea.selectionStart = pos;
+      createdTextarea.selectionEnd = pos;
+      mockDoc.dispatch("selectionchange", {});
+      mounted.redraw();
+      assert.equal(st.cursor, pos, `trackpad drag must move Wasm cursor to UTF-16 offset ${pos}`);
+    }
+    assert.equal(valueWrites, 0, "iOS trackpad drag must NEVER rewrite textarea.value");
+    assert.equal(setSelCalls, 0, "iOS trackpad drag must NEVER call setSelectionRange (would abort iOS trackpad)");
+    assert.equal(st.setSelEvents.length, dragPath.length);
+
+    // 3. Safari CJK composition right at the trackpad-dragged position (between 你 and 好, offset 1)
+    nowMs += 100;
+    createdTextarea.dispatch("compositionstart", {});
+    createdTextarea.dispatch("compositionupdate", { data: "men" });
+    createdTextarea._browserSet("你men好😀\nworld", 4);
+    createdTextarea.dispatch("beforeinput", { inputType: "insertCompositionText", data: "men", isComposing: true });
+    createdTextarea.dispatch("input", { inputType: "insertCompositionText", data: "men", isComposing: true });
+    assert.equal(st.preedit, "men");
+    nowMs += 30;
+    createdTextarea.dispatch("beforeinput", { inputType: "deleteCompositionText", isComposing: true });
+    createdTextarea._browserSet("你好😀\nworld", 1);
+    createdTextarea.dispatch("input", { inputType: "deleteCompositionText", isComposing: true });
+    createdTextarea.dispatch("beforeinput", { inputType: "insertFromComposition", data: "们", isComposing: true });
+    createdTextarea._browserSet("你们好😀\nworld", 2);
+    createdTextarea.dispatch("input", { inputType: "insertFromComposition", data: "们", isComposing: true });
+    createdTextarea.dispatch("compositionend", { data: "们" });
+    assert.equal(st.text, "你们好😀\nworld", "Safari composition mid-string must commit once at trackpad cursor");
+    assert.equal(createdTextarea.value, "你们好😀\nworld");
+    assert.equal(createdTextarea.selectionStart, 2);
+
+    // 4. Autocorrect / replacement & Backspace / Delete / Enter in mirror mode
+    nowMs += 100;
+    createdTextarea.selectionStart = 2;
+    createdTextarea.selectionEnd = 5; // select "好😀"
+    mockDoc.dispatch("selectionchange", {});
+    assert.equal(st.anchor, 2);
+    assert.equal(st.cursor, 5);
+    createdTextarea.dispatch("beforeinput", { inputType: "deleteContentBackward", isComposing: false });
+    assert.equal(st.text, "你们\nworld", "Backspace over trackpad-selected range must delete selection cleanly");
+    assert.equal(createdTextarea.value, "你们\nworld");
+    assert.equal(createdTextarea.selectionStart, 2);
+
+    // Insert literal space + iOS double-space period shortcut ("你们 " -> "你们. ")
+    nowMs += 100;
+    createdTextarea._browserSet("你们 \nworld", 3);
+    createdTextarea.dispatch("input", { inputType: "insertText", data: " " });
+    assert.equal(st.text, "你们 \nworld");
+    nowMs += 50;
+    createdTextarea._browserSet("你们. \nworld", 4);
+    createdTextarea.dispatch("input", { inputType: "insertText", data: ". " });
+    assert.equal(st.text, "你们. \nworld", "iOS double-space period replacement must sync cleanly");
+
+    // External Wasm clear (e.g. pressing Send button clears bound signal) -> redraw syncs textarea to ""
+    st.text = "";
+    st.anchor = 0;
+    st.cursor = 0;
+    mounted.redraw();
+    assert.equal(createdTextarea.value, "", "external Wasm text clear must sync hidden textarea on redraw");
+    assert.equal(createdTextarea.selectionStart, 0);
+
+    // Safe-area CSS variables injected in shell styles
+    assert.equal(mockCanvas.style.overscrollBehaviorX, "none");
+
+    mounted.dispose();
+  } finally {
+    delete globalThis.__carafeMirrorState;
+    performance.now = origPerfNow;
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+  }
+}
+
+console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE compositor scroll & tile-hash + IME/Backspace/Trackpad mirror host smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);

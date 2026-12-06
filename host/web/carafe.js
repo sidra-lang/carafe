@@ -1204,6 +1204,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         const st = document.createElement("style");
         st.id = "carafe-shell-styles";
         st.textContent = [
+          ":root {",
+          "  --carafe-sat: env(safe-area-inset-top, 0px);",
+          "  --carafe-sar: env(safe-area-inset-right, 0px);",
+          "  --carafe-sab: env(safe-area-inset-bottom, 0px);",
+          "  --carafe-sal: env(safe-area-inset-left, 0px);",
+          "}",
           "html, body {",
           "  margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh;",
           "  overflow: hidden; overscroll-behavior-x: none;",
@@ -1239,6 +1245,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     webkitTouchCallout: "none",
     webkitTapHighlightColor: "transparent",
     touchAction: "none",
+    overscrollBehaviorX: "none",
   });
   addEvt(canvas, "selectstart", (ev) => ev.preventDefault());
   addEvt(canvas, "mousedown", (ev) => ev.preventDefault());
@@ -1265,6 +1272,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let lastKeydownDeleteTs = -1e9;
   let lastBeforeInputDeleteTs = -1e9;
   let lastKeydownEnterTs = -1e9;
+  let lastBeforeInputEnterTs = -1e9;
   let lastComposingBackspaceTs = -1e9;
   let lastSentinelResetTs = -1e9;
   let lastTouchEventTs = -1e9;
@@ -1272,6 +1280,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let pendingTouch = null;
   let isTouchFocused = false;
   let resettingSentinel = false;
+  let syncingIme = false;
+  let mirrorText = "";
+  let mirrorStart = 0;
+  let mirrorEnd = 0;
+  let lastWasmText = "";
+  let lastWasmStart = 0;
+  let lastWasmEnd = 0;
+  let compPrefix = "";
+  let compSuffix = "";
+  let lastSyncedBgColor = -1;
   let comp = null; // Active zero-upload GPU vertex-shader compositor scroll session
   let carriedVbo = null; // Preserved VBO scrollY across consecutive swipe catches without synchronous repaint
   let scrollRaf = 0; // Unified vsync-locked drag + inertia loop (zero frame drops at touchend!)
@@ -1324,6 +1342,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       overflowX: "hidden",
       webkitOverflowScrolling: "touch",
       overscrollBehaviorY: "contain",
+      overscrollBehaviorX: "none",
       zIndex: "2",
       visibility: "hidden",
       pointerEvents: "none",
@@ -1385,6 +1404,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
     nsDiv.addEventListener("scroll", () => {
       if (ns.programmaticScroll || !ns.active) return;
+      if (edgeSwipe && !edgeSwipe.locked) {
+        detachEdgeSwipeListeners();
+        edgeSwipe = null;
+        if (api && typeof api.carafe_edge_swipe_end === "function") {
+          api.carafe_edge_swipe_end(0, true);
+        }
+      }
       ntLastScrollTs = performance.now();
       ntMoved = true;
       cancelNtLong();
@@ -1829,20 +1855,59 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     return true;
   };
 
+  const readSafeAreaInsets = () => {
+    if (typeof window.getComputedStyle !== "function" || !document.documentElement) {
+      return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+    try {
+      const cs = window.getComputedStyle(document.documentElement);
+      return {
+        top: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sat")) || 0)),
+        right: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sar")) || 0)),
+        bottom: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sab")) || 0)),
+        left: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sal")) || 0)),
+      };
+    } catch (_) {
+      return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+  };
+
   const refreshMetrics = () => {
     const vv = window.visualViewport;
-    if (vv && canvas.parentElement === document.body) {
-      const vh = Math.round(vv.height);
-      if (vh > 0 && Math.abs(canvas.clientHeight - vh) > 1) {
-        canvas.style.height = `${vh}px`;
-      }
-      // iOS Safari pans the layout viewport up when the virtual keyboard opens
-      // (visualViewport.offsetTop > 0). Pin the canvas to the visible area so the
-      // app does not slide under the status bar and leave a blank band above the keyboard.
-      const vt = Math.max(0, Math.round(vv.offsetTop));
-      const want = `${vt}px`;
-      if (canvas.style.top !== want) {
-        canvas.style.top = want;
+    if (canvas.parentElement === document.body) {
+      const sa = readSafeAreaInsets();
+      const hasSafeArea = sa.top > 0 || sa.right > 0 || sa.bottom > 0 || sa.left > 0;
+      const baseH = vv ? Math.round(vv.height) : Math.round(window.innerHeight || 0);
+      const baseW = vv ? Math.round(vv.width) : Math.round(window.innerWidth || 0);
+      const vt = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+      const vl = vv ? Math.max(0, Math.round(vv.offsetLeft || 0)) : 0;
+      // When the virtual keyboard is open on iOS standalone PWA, it covers the Home Indicator.
+      const kbOpen = !!(vv && window.innerHeight > 0 && vv.height < window.innerHeight - 100);
+      const effBottom = kbOpen ? 0 : sa.bottom;
+      if (hasSafeArea) {
+        const wantTop = `${vt + sa.top}px`;
+        const wantLeft = `${vl + sa.left}px`;
+        const targetW = Math.max(1, baseW - sa.left - sa.right);
+        const targetH = Math.max(1, baseH - sa.top - effBottom);
+        if (canvas.style.top !== wantTop) canvas.style.top = wantTop;
+        if (canvas.style.left !== wantLeft) canvas.style.left = wantLeft;
+        if (baseW > 0 && Math.abs(canvas.clientWidth - targetW) > 1) {
+          canvas.style.width = `${targetW}px`;
+        }
+        if (baseH > 0 && Math.abs(canvas.clientHeight - targetH) > 1) {
+          canvas.style.height = `${targetH}px`;
+        }
+      } else if (vv) {
+        if (baseH > 0 && Math.abs(canvas.clientHeight - baseH) > 1) {
+          canvas.style.height = `${baseH}px`;
+        }
+        // iOS Safari pans the layout viewport up when the virtual keyboard opens
+        // (visualViewport.offsetTop > 0). Pin the canvas to the visible area so the
+        // app does not slide under the status bar and leave a blank band above the keyboard.
+        const want = `${vt}px`;
+        if (canvas.style.top !== want) {
+          canvas.style.top = want;
+        }
       }
     }
     const r = canvas.getBoundingClientRect();
@@ -1904,6 +1969,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const painted = !!api.carafe_step_frame(curW, curH);
     if (painted && (ns.active || renderer.ovCount === 0)) syncNativeScroller();
     if (painted) syncNativeFilePicker();
+    if (painted) syncImeMirror(false);
     return painted;
   };
 
@@ -1925,13 +1991,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }, opts);
   const glue = await import(glueUrl);
 
-  // Transparent hidden <input> for browser native CJK IME & iOS software keyboard
-  const imeInput = document.createElement("input");
-  imeInput.type = "text";
+  // Transparent hidden <textarea> for native CJK IME, iOS software keyboard & continuous spacebar-trackpad cursor dragging
+  const imeInput = document.createElement("textarea");
   imeInput.autocomplete = "off";
   imeInput.autocapitalize = "off";
   imeInput.autocorrect = "off";
   imeInput.spellcheck = false;
+  imeInput.rows = 1;
+  imeInput.wrap = "soft";
   Object.assign(imeInput.style, {
     position: "fixed",
     opacity: "0",
@@ -1942,18 +2009,30 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     outline: "0",
     padding: "0",
     margin: "0",
+    resize: "none",
+    overflow: "hidden",
     pointerEvents: "none",
     left: "0px",
     top: "0px",
-    width: "1px",
-    height: "1px",
+    width: "20px",
+    height: "24px",
     fontSize: "16px",
+    lineHeight: "22px",
+    fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
+    whiteSpace: "pre-wrap",
+    wordBreak: "break-word",
   });
   document.body.appendChild(imeInput);
 
-  // 2-space sentinel ("  ", caret at 1) keeps a character before & after the caret so
-  // mobile/third-party IMEs (e.g. juxu/Sogou/WeType/Gboard/iOS/macOS NSTextInputClient)
-  // always fire `beforeinput`/`input` on Backspace & Delete, and iOS spacebar-trackpad works cleanly.
+  const hasImeMirrorApi = () => !!(
+    api
+    && typeof api.carafe_ime_info === "function"
+    && typeof api.carafe_ime_text === "function"
+    && typeof api.carafe_ime_set_selection === "function"
+  );
+
+  // Legacy 2-space sentinel ("  ", caret at 1) fallback for older Wasm modules that do not export
+  // `carafe_ime_info`/`carafe_ime_text`/`carafe_ime_set_selection`.
   const DELETE_BACKWARD_TYPES = new Set([
     "deleteContentBackward",
     "deleteCompositionText",
@@ -1979,6 +2058,85 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     resettingSentinel = false;
   };
   const resetTouchSentinel = resetSentinel;
+
+  const extractCompDelta = (val) => {
+    if (!hasImeMirrorApi()) return stripSentinel(val);
+    if (val.startsWith(compPrefix) && val.endsWith(compSuffix)
+      && val.length >= compPrefix.length + compSuffix.length) {
+      return val.slice(compPrefix.length, val.length - compSuffix.length);
+    }
+    let p = 0;
+    const maxP = Math.min(compPrefix.length, val.length);
+    while (p < maxP && val.charCodeAt(p) === compPrefix.charCodeAt(p)) p++;
+    let s = 0;
+    const maxS = Math.min(compSuffix.length, val.length - p);
+    while (s < maxS && val.charCodeAt(val.length - 1 - s) === compSuffix.charCodeAt(compSuffix.length - 1 - s)) s++;
+    return val.slice(p, val.length - s);
+  };
+
+  const diffMirrorChange = (prev, next, prevStart, prevEnd) => {
+    const pStart = Math.max(0, Math.min(prev.length, prevStart | 0));
+    const pEnd = Math.max(pStart, Math.min(prev.length, prevEnd | 0));
+    const prefix = prev.slice(0, pStart);
+    const suffix = prev.slice(pEnd);
+    if (next.startsWith(prefix) && next.endsWith(suffix) && next.length >= prefix.length + suffix.length) {
+      return {
+        delStart: pStart,
+        delEnd: pEnd,
+        inserted: next.slice(prefix.length, next.length - suffix.length),
+      };
+    }
+    let p = 0;
+    const minLen = Math.min(prev.length, next.length);
+    while (p < minLen && prev.charCodeAt(p) === next.charCodeAt(p)) p++;
+    let s = 0;
+    const maxS = Math.min(prev.length - p, next.length - p);
+    while (s < maxS && prev.charCodeAt(prev.length - 1 - s) === next.charCodeAt(next.length - 1 - s)) s++;
+    return {
+      delStart: p,
+      delEnd: prev.length - s,
+      inserted: next.slice(p, next.length - s),
+    };
+  };
+
+  const syncImeMirror = (force) => {
+    if (!api) return;
+    if (!hasImeMirrorApi()) {
+      if (force && !composing) resetSentinel();
+      return;
+    }
+    if (composing || syncingIme) return;
+    if (document.activeElement !== imeInput && !force) return;
+    const focused = api.carafe_ime_info(0) | 0;
+    if (focused !== 1) return;
+    const wText = String(api.carafe_ime_text() || "");
+    const wStart = Math.max(0, Math.min(wText.length, api.carafe_ime_info(2) | 0));
+    const wEnd = Math.max(wStart, Math.min(wText.length, api.carafe_ime_info(3) | 0));
+    // Never touch DOM value/selection when Wasm state is unchanged (keeps iOS trackpad drag uninterrupted).
+    if (!force && wText === lastWasmText && wStart === lastWasmStart && wEnd === lastWasmEnd && imeInput.value === wText) {
+      return;
+    }
+    lastWasmText = wText;
+    lastWasmStart = wStart;
+    lastWasmEnd = wEnd;
+    mirrorText = wText;
+    mirrorStart = wStart;
+    mirrorEnd = wEnd;
+    const curStart = typeof imeInput.selectionStart === "number" ? imeInput.selectionStart : -1;
+    const curEnd = typeof imeInput.selectionEnd === "number" ? imeInput.selectionEnd : -1;
+    if (imeInput.value === wText && curStart === wStart && curEnd === wEnd) {
+      return;
+    }
+    syncingIme = true;
+    try {
+      if (imeInput.value !== wText) {
+        imeInput.value = wText;
+      }
+      try { imeInput.setSelectionRange(wStart, wEnd); } catch (_) {}
+    } finally {
+      syncingIme = false;
+    }
+  };
 
   const sseMap = new Map();
   const timerMap = new Map();
@@ -2312,6 +2470,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_present: (ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor) => {
       if (gen !== instanceGen) return;
       renderer.present(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, curW, curH, curDpr);
+      if (canvas.parentElement === document.body && bgColor !== lastSyncedBgColor) {
+        lastSyncedBgColor = bgColor;
+        const cssBg = cssRgbaFromU32(bgColor);
+        if (document.documentElement && document.documentElement.style) {
+          document.documentElement.style.backgroundColor = cssBg;
+        }
+        if (document.body && document.body.style) {
+          document.body.style.backgroundColor = cssBg;
+        }
+      }
     },
     carafe_host_set_cursor: (cursor) => {
       if (gen !== instanceGen) return;
@@ -2328,7 +2496,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       imeInput.style.left = `${rectLeft + clampedX}px`;
       imeInput.style.top = `${rectTop + clampedY}px`;
       imeInput.style.width = `${Math.max(20, Math.min(curW, w))}px`;
-      imeInput.style.height = `${Math.max(20, Math.min(curH, h))}px`;
+      imeInput.style.height = `${Math.max(24, Math.min(curH, h))}px`;
       const hint = typeof enterKeyHint === "string" ? enterKeyHint : "";
       if (hint) {
         if (typeof imeInput.setAttribute === "function") {
@@ -2345,10 +2513,19 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         imeInput.enterKeyHint = "";
       }
       if (document.activeElement !== imeInput) {
-        imeInput.focus({ preventScroll: true });
+        syncingIme = true;
+        try {
+          imeInput.focus({ preventScroll: true });
+        } finally {
+          syncingIme = false;
+        }
       }
       if (!composing) {
-        resetSentinel();
+        if (hasImeMirrorApi()) {
+          syncImeMirror(true);
+        } else {
+          resetSentinel();
+        }
       }
     },
     carafe_host_blur_ime: () => {
@@ -2364,8 +2541,22 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       }
       lastCompCommitText = "";
       lastInputCommitText = "";
+      mirrorText = "";
+      mirrorStart = 0;
+      mirrorEnd = 0;
+      lastWasmText = "";
+      lastWasmStart = 0;
+      lastWasmEnd = 0;
+      compPrefix = "";
+      compSuffix = "";
       isTouchFocused = false;
-      if (document.activeElement === imeInput) imeInput.blur();
+      syncingIme = true;
+      try {
+        if (hasImeMirrorApi()) imeInput.value = "";
+        if (document.activeElement === imeInput) imeInput.blur();
+      } finally {
+        syncingIme = false;
+      }
     },
     carafe_host_http_send: (reqId, method, url, headersJson, body) => {
       if (gen !== instanceGen) return;
@@ -3135,6 +3326,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     compositionClearedByDelete = false;
     lastCompCommitText = "";
     lastInputCommitText = "";
+    if (hasImeMirrorApi()) {
+      compPrefix = mirrorText.slice(0, mirrorStart);
+      compSuffix = mirrorText.slice(mirrorEnd);
+    }
   });
   addEvt(imeInput, "compositionupdate", (ev) => {
     composing = true;
@@ -3158,22 +3353,25 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     lastNonEmptyPreedit = "";
     const now = performance.now();
     const evData = (ev && ev.data) || "";
-    const domText = stripSentinel(imeInput.value);
+    const domText = extractCompDelta(imeInput.value);
     const recentCompBackspace = (now - lastComposingBackspaceTs) < 80;
+    const isMirror = hasImeMirrorApi();
 
     // Guard 1: If a preceding `input` (`insertText` / `insertFromComposition`) with `isComposing=false`
     // already committed this exact text right before `compositionend`, never commit a second copy.
-    if (evData.length > 0 && domText.length === 0 && evData === lastInputCommitText && (now - lastInputCommitTs) < 80) {
+    if (evData.length > 0
+      && (domText.length === 0 || (isMirror && imeInput.value === mirrorText))
+      && evData === lastInputCommitText && (now - lastInputCommitTs) < 80) {
       lastInputCommitText = "";
       lastCompCommitText = "";
       api.carafe_ime_commit("");
-      resetSentinel();
+      syncImeMirror(true);
       scheduleRedraw();
       return;
     }
 
     // Guard 2: Guard against third-party / WebKit IMEs that emit `compositionend` with stale `ev.data`
-    // (e.g. single letter "a") right after Backspace already emptied the hidden `<input>`.
+    // (e.g. single letter "a") right after Backspace already emptied the composing buffer.
     // In Safari's `deleteCompositionText` -> `compositionend("上")` -> `insertFromComposition("上")` order,
     // `domText` is empty during `compositionend` while `evData` ("上") differs from `prevPreedit` ("hh"),
     // so only suppress when `evData` is empty or matches `prevPreedit`.
@@ -3191,7 +3389,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       lastCompCommitText = "";
     }
     api.carafe_ime_commit(committed);
-    resetSentinel();
+    syncImeMirror(true);
     scheduleRedraw();
   });
   addEvt(imeInput, "blur", () => {
@@ -3214,7 +3412,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const isDeleteFwd = itype === "deleteContentForward" || itype === "deleteWordForward";
     const isEmptyCompInsert = itype === "insertCompositionText" && (!ev.data || ev.data.length === 0);
     const isCompEvent = itype.includes("Composition");
-    const domText = stripSentinel(imeInput.value);
+    const domText = extractCompDelta(imeInput.value);
 
     // Self-heal stuck `composing` state when browser signals composition ended or buffer + preedit are both empty
     if (composing && ((ev && ev.isComposing === false && !isCompEvent)
@@ -3230,7 +3428,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         if (isDeleteBack) {
           ev.preventDefault();
           lastBeforeInputBackspaceTs = performance.now();
-          resetSentinel();
+          syncImeMirror(true);
           return;
         }
       }
@@ -3258,7 +3456,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         api.carafe_key_down("Backspace", false, false);
         scheduleRedraw();
       }
-      resetSentinel();
+      syncImeMirror(true);
     } else if (isDeleteFwd) {
       ev.preventDefault();
       if (now - lastKeydownDeleteTs > 16) {
@@ -3266,25 +3464,31 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         api.carafe_key_down("Delete", false, false);
         scheduleRedraw();
       }
-      resetSentinel();
+      syncImeMirror(true);
     } else if (itype === "insertLineBreak" || itype === "insertParagraph") {
       ev.preventDefault();
       if (now - lastKeydownEnterTs > 50) {
+        lastBeforeInputEnterTs = now;
         api.carafe_key_down("Enter", false, false);
         scheduleRedraw();
       }
-      resetSentinel();
+      syncImeMirror(true);
     }
   });
   addEvt(imeInput, "input", (ev) => {
-    if (resettingSentinel) return;
+    if (resettingSentinel || syncingIme) return;
     const itype = (ev && ev.inputType) || "";
     const val = imeInput.value;
-    const domText = stripSentinel(val);
+    const isMirror = hasImeMirrorApi();
+    const domText = isMirror ? extractCompDelta(val) : stripSentinel(val);
     const now = performance.now();
 
     if (!composing && ev && ev.isComposing === true && itype === "insertCompositionText") {
       composing = true;
+      if (isMirror) {
+        compPrefix = mirrorText.slice(0, mirrorStart);
+        compSuffix = mirrorText.slice(mirrorEnd);
+      }
     }
 
     if (composing) {
@@ -3313,7 +3517,11 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           composing = false;
           compositionClearedByDelete = false;
           lastNonEmptyPreedit = "";
-          if (imeInput.value !== "  ") resetSentinel();
+          if (isMirror) {
+            syncImeMirror(true);
+          } else if (imeInput.value !== "  ") {
+            resetSentinel();
+          }
         }
       } else if (domText.length > 0 && domText !== lastPreedit && (isDel || itype === "insertCompositionText")) {
         lastPreedit = domText;
@@ -3325,8 +3533,96 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       return;
     }
 
-    // Ignore Safari's / third-party IME's trailing `insertFromComposition` or duplicate `insertText`
-    // immediately after `compositionend` already committed the exact same text.
+    if (isMirror) {
+      const evData = (ev && typeof ev.data === "string") ? ev.data : "";
+      const diff = diffMirrorChange(mirrorText, val, mirrorStart, mirrorEnd);
+
+      // Ignore Safari / third-party IME trailing `insertFromComposition` or duplicate `insertText`
+      // immediately after `compositionend` already committed the exact same text.
+      if (itype === "insertFromComposition") {
+        if ((diff.inserted.length === 0 && diff.delStart === diff.delEnd)
+          || ((diff.inserted === lastCompCommitText || evData === lastCompCommitText) && (now - lastCompCommitTs) < 80)) {
+          lastCompCommitText = "";
+          syncImeMirror(true);
+          return;
+        }
+      }
+      if ((itype === "insertText" || itype === "")
+        && lastCompCommitText.length > 0 && (now - lastCompCommitTs) < 80
+        && (diff.inserted === lastCompCommitText || evData === lastCompCommitText || (diff.inserted.length === 0 && val === mirrorText))) {
+        lastCompCommitText = "";
+        syncImeMirror(true);
+        return;
+      }
+
+      if (DELETE_BACKWARD_TYPES.has(itype)) {
+        if (now - lastKeydownBackspaceTs > 16 && now - lastBeforeInputBackspaceTs > 16) {
+          if (diff.delEnd > diff.delStart && !(diff.delStart === mirrorStart && diff.delEnd === mirrorEnd)) {
+            api.carafe_ime_set_selection(diff.delStart, diff.delEnd);
+          }
+          api.carafe_key_down("Backspace", false, false);
+          scheduleRedraw();
+        }
+        syncImeMirror(true);
+        return;
+      }
+      if (itype === "deleteContentForward" || itype === "deleteWordForward") {
+        if (now - lastKeydownDeleteTs > 16 && now - lastBeforeInputDeleteTs > 16) {
+          if (diff.delEnd > diff.delStart && !(diff.delStart === mirrorStart && diff.delEnd === mirrorEnd)) {
+            api.carafe_ime_set_selection(diff.delStart, diff.delEnd);
+          }
+          api.carafe_key_down("Delete", false, false);
+          scheduleRedraw();
+        }
+        syncImeMirror(true);
+        return;
+      }
+      if (itype === "insertLineBreak" || itype === "insertParagraph") {
+        if (now - lastKeydownEnterTs > 50 && now - lastBeforeInputEnterTs > 50) {
+          api.carafe_key_down("Enter", false, false);
+          scheduleRedraw();
+        }
+        syncImeMirror(true);
+        return;
+      }
+
+      if (diff.delStart === diff.delEnd && diff.inserted.length === 0) {
+        syncImeMirror(false);
+        return;
+      }
+      if (diff.inserted.length === 0 && diff.delEnd > diff.delStart) {
+        // Fallback input-only deletion (e.g. mobile keyboards that mutate DOM without `beforeinput`)
+        if (now - lastKeydownBackspaceTs > 16 && now - lastBeforeInputBackspaceTs > 16) {
+          if (diff.delStart === mirrorStart && diff.delEnd === mirrorEnd && mirrorStart < mirrorEnd) {
+            api.carafe_key_down("Backspace", false, false);
+          } else if (diff.delEnd === mirrorStart && diff.delStart === mirrorStart - 1 && mirrorStart === mirrorEnd) {
+            api.carafe_key_down("Backspace", false, false);
+          } else if (diff.delStart === mirrorStart && diff.delEnd === mirrorStart + 1 && mirrorStart === mirrorEnd) {
+            api.carafe_key_down("Delete", false, false);
+          } else {
+            api.carafe_ime_set_selection(diff.delStart, diff.delEnd);
+            api.carafe_key_down("Backspace", false, false);
+          }
+          scheduleRedraw();
+        }
+        syncImeMirror(true);
+        return;
+      }
+
+      if (diff.inserted.length > 0) {
+        if (diff.delStart !== mirrorStart || diff.delEnd !== mirrorEnd) {
+          api.carafe_ime_set_selection(diff.delStart, diff.delEnd);
+        }
+        lastInputCommitText = diff.inserted;
+        lastInputCommitTs = now;
+        api.carafe_text_input(diff.inserted);
+        scheduleRedraw();
+      }
+      syncImeMirror(true);
+      return;
+    }
+
+    // Legacy sentinel mode (when Wasm app does not export mirror APIs)
     if (itype === "insertFromComposition") {
       if (domText.length === 0 || (domText === lastCompCommitText && (now - lastCompCommitTs) < 80)) {
         lastCompCommitText = "";
@@ -3377,9 +3673,28 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     resetSentinel();
   });
 
-  // iOS keyboard spacebar-trackpad cursor sliding via sentinel selectionchange
+  // Continuous iOS keyboard spacebar-trackpad cursor sliding & selection sync:
+  // In mirrored `<textarea>` mode, NEVER mutate `imeInput.value` or call `setSelectionRange`
+  // during drag so iOS keeps the trackpad session alive smoothly across characters & lines!
   addEvt(document, "selectionchange", () => {
-    if (!isTouchFocused || composing || resettingSentinel || document.activeElement !== imeInput) return;
+    if (composing || syncingIme || resettingSentinel || document.activeElement !== imeInput) return;
+    if (hasImeMirrorApi()) {
+      if (imeInput.value !== mirrorText) return;
+      const s = typeof imeInput.selectionStart === "number" ? imeInput.selectionStart : 0;
+      const e = typeof imeInput.selectionEnd === "number" ? imeInput.selectionEnd : s;
+      if (s === mirrorStart && e === mirrorEnd) return;
+      const dir = imeInput.selectionDirection;
+      const anchor = dir === "backward" ? e : s;
+      const cursor = dir === "backward" ? s : e;
+      mirrorStart = s;
+      mirrorEnd = e;
+      lastWasmStart = s;
+      lastWasmEnd = e;
+      api.carafe_ime_set_selection(anchor, cursor);
+      scheduleRedraw();
+      return;
+    }
+    if (!isTouchFocused) return;
     if (performance.now() - lastSentinelResetTs < 80) return;
     if (imeInput.value !== "  ") return;
     if (imeInput.selectionStart !== imeInput.selectionEnd) return;
@@ -3400,6 +3715,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (txt) {
       ev.preventDefault();
       api.carafe_text_input(txt);
+      syncImeMirror(true);
       scheduleRedraw();
     }
   });
@@ -3419,10 +3735,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           lastPreedit = "";
           api.carafe_ime_preedit("");
           scheduleRedraw();
-          if (isPhysicalBackspace && stripSentinel(imeInput.value).length === 0) {
+          if (isPhysicalBackspace && extractCompDelta(imeInput.value).length === 0) {
             ev.preventDefault();
             lastKeydownBackspaceTs = performance.now();
-            resetSentinel();
+            syncImeMirror(true);
             return;
           }
         }
@@ -3453,6 +3769,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       else if (resolvedKey === "Delete") lastKeydownDeleteTs = now;
       else if (resolvedKey === "Enter") lastKeydownEnterTs = now;
       api.carafe_key_down(resolvedKey, ev.shiftKey, cmd);
+      if (document.activeElement === imeInput && hasImeMirrorApi()) {
+        syncImeMirror(true);
+      }
       scheduleRedraw();
     } else if (ev.key.length === 1 && !cmd && !ev.altKey && document.activeElement !== imeInput) {
       api.carafe_text_input(ev.key);
