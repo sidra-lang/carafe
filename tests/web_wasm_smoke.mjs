@@ -312,20 +312,9 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     assert.equal(totalInstances, 4);
     assert.equal(boundOffsets[boundOffsets.length - 1], 3 * 22 * 4, "batch 1 must bind vertexAttribPointer offset at instance 3");
 
-    // Hash invariance: typing outside scroll (outerX changes 10 -> 55) must keep tile hash identical!
-    const h0 = r.computeTileHash(0, 60, 400, 400, 0, 0, 400, 0xFFFFFFFF, 2);
-    r.present(ops, ops.length, mkFrame(0, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
-    const hAfterOuterMut = r.computeTileHash(0, 60, 400, 400, 0, 0, 400, 0xFFFFFFFF, 2);
-    assert.equal(hAfterOuterMut, h0, "mutation outside scroll clip must not invalidate scroll tile hash");
-
-    // Hash invariance across scroll refill (scrollY shifts 0 -> 120, content-space positions unchanged)
+    // Verify `presentCompScroll` renders multi-batch OP_IMAGE scroll frames cleanly without re-uploading VBOs
     r.present(ops, ops.length, mkFrame(120, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
-    const hAfterRefill = r.computeTileHash(0, 60, 400, 400, 120, 0, 400, 0xFFFFFFFF, 2);
-    assert.equal(hAfterRefill, h0, "overlapping tile hash must remain identical across scroll refill");
-
-    // Verify `hasScrollInstances` rejects shifted `a_clip` (ancestor fadeSlideIn offsetY mismatch)
-    assert.equal(r.hasScrollInstances(0, 60, 400, 400), true, "aligned clip must report scroll instances");
-    assert.equal(r.hasScrollInstances(0, 57, 400, 400), false, "shifted clip must reject native tile blitting");
+    assert.equal(r.canCompScroll(false), true, "base layer must support GPU uniform compositor scroll");
 
     // 7. Verify OP_LAYER_META (opcode 5) O(1) base VBO cache hit + white-glyph GPU tinting (zero atlas churn on color changes)
     const layerOps = [5, 1, 2, 1]; // [META, baseQuad, baseText, overlayQuad]
@@ -1394,8 +1383,10 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   }
 }
 
-// 12. Native UIScrollView tile regression for tall iOS viewports (`clipH = 700 > 640`),
-//     bottom `stickToBottom` growth, and ancestor-transform clip mismatch protection.
+// 12. Unified self-rendered mobile GPU touch scroll + onEdgeSwipe + tap-to-focus <textarea>:
+//     Verifies NO native DOM scroll overlay (`.carafe-native-scroll`) is created on coarse touch,
+//     vertical touch drag drives GPU uniform `presentCompScroll` + inertia + overscroll-behavior:none,
+//     full-width right-swipe locks cleanly without triggering tap, and tapping input focuses `<textarea>`.
 {
   const { mountCarafe } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
   const prevWin = globalThis.window;
@@ -1404,6 +1395,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   const prevCaf = globalThis.cancelAnimationFrame;
   const origPerfNow = performance.now;
   let nowMs = 80000;
+  const rafQueue = [];
 
   const mkTarget = () => {
     const map = new Map();
@@ -1429,6 +1421,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     };
   };
 
+  let scrollUniformShifts = [];
   const mockGl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
     ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, STATIC_DRAW: 7, FLOAT: 8, UNSIGNED_BYTE: 9,
@@ -1438,18 +1431,23 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     COLOR_BUFFER_BIT: 22, TRIANGLE_STRIP: 23, TEXTURE0: 24, TEXTURE1: 25, MAX_TEXTURE_SIZE: 26,
     createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
     getShaderParameter: () => true, createProgram: () => ({}), attachShader: () => {},
-    linkProgram: () => {}, getProgramParameter: () => true, getUniformLocation: () => ({}),
+    linkProgram: () => {}, getProgramParameter: () => true,
+    getUniformLocation: (_p, name) => name,
     createVertexArray: () => ({}), bindVertexArray: () => {}, createBuffer: () => ({}),
     bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {},
     enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {},
     createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
     texParameteri: () => {}, texImage2D: () => {}, texSubImage2D: () => {}, pixelStorei: () => {},
     getParameter: () => 4096, useProgram: () => {}, uniform1i: () => {}, uniform1f: () => {},
-    uniform2f: () => {}, uniform4f: () => {}, viewport: () => {}, enable: () => {}, blendFunc: () => {},
+    uniform2f: (loc, x, y) => {
+      if (loc === "u_scrollShift" && Math.abs(x) > 0.01) scrollUniformShifts.push({ dy: x, thumbY: y });
+    },
+    uniform4f: () => {}, viewport: () => {}, enable: () => {}, blendFunc: () => {},
     clearColor: () => {}, clear: () => {}, flush: () => {}, drawArraysInstanced: () => {},
   };
 
   let createdNsDiv = null;
+  let createdImeTa = null;
   const mockWin = Object.assign(mkTarget(), {
     innerWidth: 440,
     innerHeight: 820,
@@ -1467,6 +1465,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
       appendChild(el) {
         el.parentNode = this;
         if (el.className === "carafe-native-scroll") createdNsDiv = el;
+        if (el.tagName === "TEXTAREA") createdImeTa = el;
       },
       removeChild(el) { el.parentNode = null; },
     },
@@ -1477,23 +1476,20 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
           getContext: () => ({
             setTransform: () => {}, clearRect: () => {}, scale: () => {}, fillText: () => {},
             measureText: (s) => ({ width: (s || "").length * 8 }),
-            drawImage: () => {},
-            getImageData: () => ({ data: new Uint8ClampedArray(4) }),
           }),
         };
       }
-      const children = [];
       return Object.assign(mkTarget(), {
         tagName: tag.toUpperCase(),
         className: "",
         style: {},
-        scrollTop: 0,
-        children,
-        appendChild(ch) { ch.parentNode = this; children.push(ch); },
-        removeChild(ch) { ch.parentNode = null; },
-        contains(t) { return t === this || children.some((c) => c === t || (c.contains && c.contains(t))); },
+        value: "",
+        selectionStart: 0,
+        selectionEnd: 0,
         setAttribute() {}, getAttribute: () => null, hasAttribute: () => false, removeAttribute() {},
-        setSelectionRange() {}, focus() {}, blur() {},
+        setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
+        focus() { mockDoc.activeElement = this; },
+        blur() { if (mockDoc.activeElement === this) mockDoc.activeElement = null; },
       });
     },
   });
@@ -1504,111 +1500,153 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     getContext: () => mockGl,
   });
 
-  // Tall iPhone 16 Pro Max scroll container (`clipY=50, clipH=700 > 640`, scrolled to bottom)
-  globalThis.__carafeNativeTileState = {
-    clipY: 50, clipH: 700, scrollY: 1396, maxScrollY: 1396, contentH: 2096,
-    clipShiftY: 0,
+  globalThis.__carafeUnifiedTouchState = {
+    clipY: 50, clipH: 700, scrollY: 400, maxScrollY: 1400, contentH: 2100,
+    wheelDeltas: [], taps: 0, edgePhase: 0, edgeCompleted: 0,
+    focused: 0, text: "hello", cursor: 5,
   };
-  const tileGlueSrc = `
+  const touchGlueSrc = `
     let envRef = null;
-    const st = globalThis.__carafeNativeTileState;
+    const st = globalThis.__carafeUnifiedTouchState;
     export async function instantiate(_m, imports) { envRef = imports.env; }
     export function carafe_init() {}
     export function carafe_step_frame() {
       const ops = new Int32Array([1, 1]);
       const f32s = new Float32Array([
         0, 49, 440, 1, 0.94, 0.94, 0.95, 1, 0,0,0,0, 0,0,0,0, 0,0, 0, 0, 440, 50,
-        16, 120, 408, 60, 0.1, 0.1, 0.1, 1, 0,0,0,0, 0,0,0,0, 0,0, 0, st.clipY + st.clipShiftY, 440, st.clipH,
+        16, 120, 408, 60, 0.1, 0.1, 0.1, 1, 0,0,0,0, 0,0,0,0, 0,0, 0, st.clipY, 440, st.clipH,
       ]);
       const i32s = new Int32Array(0);
       envRef.carafe_host_present(ops, 2, f32s, f32s.length, i32s, 0, [], 0, 0xFFFFFFFF);
       return true;
     }
     export function carafe_scroll_info(field) {
-      if (field < 100) return 0;
-      const f = field - 100;
-      if (f === 0) return 1;
-      if (f === 1) return 0;
-      if (f === 2) return st.clipY;
-      if (f === 3) return 440;
-      if (f === 4) return st.clipH;
-      if (f === 5) return st.scrollY;
-      if (f === 6) return st.maxScrollY;
-      if (f === 7) return st.clipY;
-      if (f === 8) return st.clipH;
-      if (f === 9) return st.contentH;
-      if (f === 10) return 1400;
-      if (f === 11) return 7;
+      if (field >= 100) return 0;
+      if (field === 0) return 1;
+      if (field === 1) return 0;
+      if (field === 2) return st.clipY;
+      if (field === 3) return 440;
+      if (field === 4) return st.clipH;
+      if (field === 5) return st.scrollY;
+      if (field === 6) return st.maxScrollY;
+      if (field === 7) return st.clipY;
+      if (field === 8) return st.clipH;
+      if (field === 9) return st.contentH;
+      if (field === 10) return 1400;
+      if (field === 11) return 7;
       return 0;
     }
-    export function carafe_scroll_wheel() {}
+    export function carafe_scroll_wheel(_x, _y, _dx, dy) {
+      st.wheelDeltas.push(dy);
+      st.scrollY = Math.max(0, Math.min(st.maxScrollY, st.scrollY + dy));
+    }
+    export function carafe_touch_start() {}
+    export function carafe_touch_move() {}
+    export function carafe_touch_end(_x, y) {
+      st.taps += 1;
+      if (y >= 750) {
+        st.focused = 1;
+        envRef.carafe_host_focus_ime(1, st.text, 16, 756, 380, 44, "enter");
+      }
+    }
+    export function carafe_touch_is_scrolling() { return true; }
     export function carafe_pointer_move() {}
     export function carafe_pointer_drag() {}
     export function carafe_pointer_down() {}
     export function carafe_pointer_up() {}
-    export function carafe_touch_start() {}
-    export function carafe_touch_move() {}
-    export function carafe_touch_end() {}
+    export function carafe_edge_swipe_start(x, y) {
+      st.edgePhase = y < 740 ? 1 : 0;
+      st.edgeStartX = x;
+      st.edgeStartY = y;
+      return st.edgePhase;
+    }
+    export function carafe_edge_swipe_move(x, y) {
+      if (st.edgePhase === 1) {
+        const dx = x - st.edgeStartX, dy = y - st.edgeStartY;
+        if (Math.abs(dy) >= 10 && Math.abs(dy) >= Math.abs(dx)) st.edgePhase = 0;
+        else if (dx >= 10 && dx > Math.abs(dy) * 1.45) st.edgePhase = 2;
+      }
+      return st.edgePhase;
+    }
+    export function carafe_edge_swipe_end(_vx, cancelled) {
+      const locked = st.edgePhase === 2;
+      st.edgePhase = 0;
+      if (locked && !cancelled) st.edgeCompleted += 1;
+      return locked;
+    }
+    export function carafe_ime_info(f) {
+      if (!st.focused) return f === 1 ? -1 : 0;
+      if (f === 0 || f === 1 || f === 4) return 1;
+      if (f === 2 || f === 3 || f === 5 || f === 6) return st.cursor;
+      return 0;
+    }
+    export function carafe_ime_text() { return st.focused ? st.text : ""; }
+    export function carafe_ime_set_selection(_a, c) { st.cursor = c; }
     export function carafe_key_down() {}
     export function carafe_text_input() {}
     export function carafe_ime_preedit() {}
     export function carafe_ime_commit() {}
-    export function carafe_blur() {}
+    export function carafe_blur() { st.focused = 0; }
   `;
-  const tileGlueUrl = "data:text/javascript;base64," + Buffer.from(tileGlueSrc).toString("base64");
+  const touchGlueUrl = "data:text/javascript;base64," + Buffer.from(touchGlueSrc).toString("base64");
 
   globalThis.window = mockWin;
   globalThis.document = mockDoc;
-  globalThis.requestAnimationFrame = () => 1;
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
   globalThis.cancelAnimationFrame = () => {};
   performance.now = () => nowMs;
+  const flushRafs = (steps = 4) => {
+    for (let i = 0; i < steps && rafQueue.length > 0; i++) {
+      nowMs += 16;
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const fn of batch) fn(nowMs);
+    }
+  };
   try {
-    const mounted = await mountCarafe(mockCanvas, tileGlueUrl, { hmr: false });
-    const st = globalThis.__carafeNativeTileState;
-    assert(createdNsDiv, "coarse touch must create native scroll layer");
-    assert.equal(createdNsDiv.style.visibility, "visible", "settled tall scroll viewport must activate native scroller");
+    const mounted = await mountCarafe(mockCanvas, touchGlueUrl, { hmr: false });
+    const st = globalThis.__carafeUnifiedTouchState;
 
-    const sizer = createdNsDiv.children[0];
-    const checkCoverage = (scrollTop, clipH) => {
-      const visibleTiles = sizer.children.filter((c) => c.style.display === "block").map((c) => {
-        const m = /translate3d\(0,\s*([0-9.-]+)px,\s*0\)/.exec(c.style.transform || "");
-        const y0 = m ? parseFloat(m[1]) : 0;
-        const h = parseFloat(c.style.height || "0");
-        return { y0, y1: y0 + h };
-      }).sort((a, b) => a.y0 - b.y0);
-      assert(visibleTiles.length >= 1, "at least one tile must be visible");
-      assert(visibleTiles[0].y0 <= scrollTop + 1, `top of tiles (${visibleTiles[0].y0}) must cover scrollTop (${scrollTop})`);
-      const last = visibleTiles[visibleTiles.length - 1];
-      assert(last.y1 >= scrollTop + clipH - 1, `bottom of tiles (${last.y1}) must cover scrollTop+clipH (${scrollTop + clipH})`);
-      for (let i = 1; i < visibleTiles.length; i++) {
-        assert(Math.abs(visibleTiles[i].y0 - visibleTiles[i - 1].y1) <= 1, "tiles must be contiguous");
-      }
-    };
-    checkCoverage(1396, 700);
+    // 1. No native DOM scroll overlay is created even on coarse touch; canvas enforces touchAction/overscroll
+    assert.equal(createdNsDiv, null, "unified self-rendered host must NOT create .carafe-native-scroll DOM overlay");
+    assert.equal(mockCanvas.style.touchAction, "none");
+    assert.equal(mockCanvas.style.overscrollBehavior, "none");
+    assert.equal(mockCanvas.style.overscrollBehaviorX, "none");
 
-    // Dynamic `stickToBottom` growth (e.g. `Loom Thinking...` mounts -> +90px)
-    st.contentH = 2186;
-    st.maxScrollY = 1486;
-    st.scrollY = 1486;
-    mounted.redraw();
-    assert.equal(createdNsDiv.style.visibility, "visible");
-    assert.equal(createdNsDiv.scrollTop, 1486);
-    checkCoverage(1486, 700);
+    // 2. Vertical touch drag on canvas yields onEdgeSwipe and drives GPU uniform scroll + inertia
+    mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 200, clientY: 400 }] });
+    mockCanvas.dispatch("touchstart", { touches: [{ clientX: 200, clientY: 400 }] });
+    nowMs += 16;
+    mockWin.dispatch("touchmove", { target: mockCanvas, touches: [{ clientX: 202, clientY: 360 }] });
+    mockCanvas.dispatch("touchmove", { touches: [{ clientX: 202, clientY: 360 }] });
+    flushRafs(2);
+    assert(scrollUniformShifts.length > 0, "vertical touch drag must drive GPU u_scrollShift uniform scroll");
+    assert.equal(st.edgeCompleted, 0, "vertical touch drag must yield onEdgeSwipe");
+    nowMs += 16;
+    mockCanvas.dispatch("touchend", { changedTouches: [{ clientX: 202, clientY: 320 }] });
+    flushRafs(6);
+    assert.equal(st.taps, 0, "vertical touch scroll must not trigger tap");
 
-    // Mid-`fadeSlideIn` shifted `a_clip` (`clipShiftY = +2.1`) MUST reject tile blitting & hide `nsDiv`
-    st.clipShiftY = 2.1;
-    mounted.redraw();
-    assert.equal(createdNsDiv.style.visibility, "hidden", "shifted a_clip must hide native scroller instead of blitting corrupted tiles");
+    // 3. Full-width right-swipe on canvas locks onEdgeSwipe cleanly and suppresses canvas tap
+    mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 180, clientY: 300 }] });
+    mockCanvas.dispatch("touchstart", { touches: [{ clientX: 180, clientY: 300 }] });
+    nowMs += 16;
+    const swMove = mockWin.dispatch("touchmove", { target: mockCanvas, touches: [{ clientX: 240, clientY: 302 }] });
+    assert.equal(swMove.defaultPrevented, true, "locked horizontal edge-swipe must preventDefault");
+    nowMs += 16;
+    const swEnd = mockWin.dispatch("touchend", { target: mockCanvas, changedTouches: [{ clientX: 310, clientY: 304 }] });
+    assert.equal(swEnd.defaultPrevented, true, "locked horizontal edge-swipe end must suppress tap");
+    assert.equal(st.edgeCompleted, 1, "full-width right-swipe must complete onEdgeSwipe");
 
-    // Once settled (`clipShiftY = 0`), native scroller cleanly re-activates with full coverage
-    st.clipShiftY = 0;
-    mounted.redraw();
-    assert.equal(createdNsDiv.style.visibility, "visible");
-    checkCoverage(1486, 700);
+    // 4. Direct tap on composer input synchronously focuses mirrored <textarea> inside touchend
+    mockCanvas.dispatch("touchstart", { touches: [{ clientX: 120, clientY: 770 }] });
+    mockCanvas.dispatch("touchend", { changedTouches: [{ clientX: 120, clientY: 770 }] });
+    assert.equal(mockDoc.activeElement, createdImeTa, "tapping input on canvas must synchronously focus hidden <textarea>");
+    assert.equal(createdImeTa.value, "hello");
+    assert.equal(createdImeTa.selectionStart, 5);
 
     mounted.dispose();
   } finally {
-    delete globalThis.__carafeNativeTileState;
+    delete globalThis.__carafeUnifiedTouchState;
     performance.now = origPerfNow;
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
@@ -1617,4 +1655,4 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
   }
 }
 
-console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE compositor scroll & tile-hash + IME/Backspace/Trackpad mirror + tall native tile guard smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
+console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE GPU scroll + IME/Backspace/Trackpad mirror + unified mobile touch smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);
