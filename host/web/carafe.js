@@ -1907,12 +1907,28 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       resolve(idx >= 0 ? res.slice(idx + 1) : res);
     };
     reader.onerror = () => reject(new Error("failed to read file"));
+    reader.onabort = () => reject(new Error("file read aborted"));
     reader.readAsDataURL(file);
   });
 
+  let nextFileBatchId = 1;
   const deliverBrowserFiles = async (fileList, maxBytes, expectedGen, deliverFn) => {
+    const arr = Array.from(fileList || []);
+    if (arr.length === 0 || disposed || expectedGen !== instanceGen || !api) return;
     const limit = maxBytes > 0 ? maxBytes : DEFAULT_MAX_FILE_BYTES;
-    for (const file of Array.from(fileList || [])) {
+    const hasBatchApi = typeof api.carafe_on_file_batch_start === "function"
+      && typeof api.carafe_on_file_batch_item === "function";
+    const batchId = hasBatchApi ? (nextFileBatchId++) : 0;
+    // Notify Wasm SYNCHRONOUSLY before the first `await readFileAsBase64` so apps bind the
+    // target session and block premature sends immediately on drop/change (even during slow disk reads).
+    if (hasBatchApi) {
+      api.carafe_on_file_batch_start(batchId, arr.length);
+      scheduleRedraw();
+    }
+    const emit = hasBatchApi
+      ? (name, mime, size, b64, err) => api.carafe_on_file_batch_item(batchId, name, mime, size, b64, err)
+      : deliverFn;
+    for (const file of arr) {
       if (disposed || expectedGen !== instanceGen || !api) return;
       const fname = (file && file.name) || "";
       const fmime = (file && file.type) || "";
@@ -1920,18 +1936,18 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (file && file.size > limit) {
         const mb = (file.size / (1024 * 1024)).toFixed(1);
         const limMb = Math.max(1, Math.round(limit / (1024 * 1024)));
-        deliverFn(fname, fmime, fsize, "", `${fname} is too large (${mb} MB; max ${limMb} MB)`);
+        emit(fname, fmime, fsize, "", `${fname} is too large (${mb} MB; max ${limMb} MB)`);
         scheduleRedraw();
         continue;
       }
       try {
         const b64 = await readFileAsBase64(file);
         if (disposed || expectedGen !== instanceGen || !api) return;
-        deliverFn(fname, fmime, fsize, b64, "");
+        emit(fname, fmime, fsize, b64, "");
         scheduleRedraw();
       } catch (err) {
         if (disposed || expectedGen !== instanceGen || !api) return;
-        deliverFn(fname, fmime, fsize, "", String((err && err.message) || err || "failed to read file"));
+        emit(fname, fmime, fsize, "", String((err && err.message) || err || "failed to read file"));
         scheduleRedraw();
       }
     }
@@ -1943,7 +1959,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const reqId = activeFilePickReqId;
     const maxBytes = activeFilePickMaxBytes;
     const gen = instanceGen;
-    if (files && files.length > 0 && api && typeof api.carafe_on_file_picked === "function") {
+    if (files && files.length > 0 && api
+        && (typeof api.carafe_on_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function")) {
       deliverBrowserFiles(files, maxBytes, gen, (name, mime, size, b64, err) => {
         api.carafe_on_file_picked(reqId, name, mime, size, b64, err);
       });
@@ -2082,7 +2099,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const maxBytes = triggerFileMaxBytes;
     const gen = instanceGen;
     triggerFileInput.value = "";
-    if (files.length > 0 && nid >= 0 && api && typeof api.carafe_on_node_file_picked === "function") {
+    if (files.length > 0 && nid >= 0 && api
+        && (typeof api.carafe_on_node_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function")) {
       deliverBrowserFiles(files, maxBytes, gen, (name, mime, size, b64, err) => {
         api.carafe_on_node_file_picked(nid, name, mime, size, b64, err);
       });
@@ -2124,7 +2142,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
     const files = ev && ev.dataTransfer && ev.dataTransfer.files;
     const gen = instanceGen;
-    if (files && files.length > 0 && api && typeof api.carafe_on_file_dropped === "function") {
+    if (files && files.length > 0 && api
+        && (typeof api.carafe_on_file_dropped === "function" || typeof api.carafe_on_file_batch_item === "function")) {
       deliverBrowserFiles(files, fileDropMaxBytes, gen, (name, mime, size, b64, err) => {
         api.carafe_on_file_dropped(name, mime, size, b64, err);
       });
