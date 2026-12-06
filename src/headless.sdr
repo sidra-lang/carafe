@@ -4,11 +4,11 @@
 // keyboard shortcuts (Cmd+C/X/V/Z/Shift+Z/A), multi-line TextArea + selectable text + CJK IME + RichText links.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use carafe.geom.{
     Rect, CursorKind, CursorDefault, CursorPointer, CursorText,
     EnterKeyHint, SwipeEdge, EdgeLeft, EdgeRight, EdgeSwipeEvent, SwipeMove, SwipeEnd,
-    rectZero, rectContains, maxFloat, clampFloat, absFloat
+    rectZero, rectContains, minFloat, maxFloat, clampFloat, absFloat
 }
 use carafe.color.colorA
 use carafe.text.{
@@ -22,8 +22,9 @@ use carafe.text.{
     editSelectAll, editSetPreedit, editCommitPreedit
 }
 use carafe.flex.{
-    UiTree, Node, treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
-    richHitTestPoint, nodeLineHeight, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty
+    UiTree, Node, SelMenuActionKind, SelActCopy, SelActAll, SelActCut, SelActPaste, SelActCustom,
+    treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
+    richHitTestPoint, nodeLineHeight, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty
 }
 use carafe.async.{copyText, pasteText, openUrl, pickFiles}
 
@@ -110,6 +111,14 @@ pub def imeEffectForFocus(tree: UiTree): HostEffect = match treeGet(tree, @tree.
     },
     _ -> EffBlurIme,
 }
+
+def flushPendingFocusIme(tree: UiTree, fallback: HostEffect): HostEffect =
+    if (@tree.pendingFocusIme) {
+        tree.pendingFocusIme <- false;
+        imeEffectForFocus(tree)
+    } else {
+        fallback
+    }
 
 def textByteAtPoint(tree: UiTree, n: Node, x: Float, y: Float): Int = {
     let inner = @n.innerRect;
@@ -217,10 +226,7 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
             }
         };
         let overOverlay = @tree.selectionCopyNodeId >= 0 && (
-            rectContains(@tree.selectionCopyRect, x, y)
-            || rectContains(@tree.selectionAllRect, x, y)
-            || rectContains(@tree.selectionCutRect, x, y)
-            || rectContains(@tree.selectionPasteRect, x, y)
+            pointInSelectionToolbar(tree, x, y)
             || rectContains(@tree.selStartHandleRect, x, y)
             || rectContains(@tree.selEndHandleRect, x, y)
             || rectContains(@tree.caretHandleRect, x, y)
@@ -257,13 +263,26 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
     }
 }
 
+def hitSelectionMenuIndex(tree: UiTree, x: Float, y: Float): Int = {
+    if (@tree.selectionCopyNodeId < 0) -1
+    else {
+        let items = tree.selMenuItems;
+        let len = vecLen(items);
+        let i = cell 0;
+        let found = cell (-1);
+        while (@i < len && @found < 0) {
+            match vecGet(items, @i) {
+                Some(it) if (rectContains(it.itemHitRect, x, y)) -> found <- @i,
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
 def pointInSelectionToolbar(tree: UiTree, x: Float, y: Float): Bool =
-    @tree.selectionCopyNodeId >= 0 && (
-        rectContains(@tree.selectionCopyRect, x, y)
-        || rectContains(@tree.selectionAllRect, x, y)
-        || rectContains(@tree.selectionCutRect, x, y)
-        || rectContains(@tree.selectionPasteRect, x, y)
-    )
+    hitSelectionMenuIndex(tree, x, y) >= 0
 
 def clearNodeSelection(tree: UiTree, nid: Int): Void = {
     if (nid >= 0) {
@@ -291,89 +310,126 @@ def clearSelectionOverlays(tree: UiTree): Void = {
     tree.selStartHandleRect <- rectZero();
     tree.selEndHandleRect <- rectZero();
     tree.caretHandleRect <- rectZero();
+    tree.selMenuRect <- rectZero();
+    vecClear(tree.selMenuItems);
+    tree.selectionBarPressedIdx <- -1;
     tree.selectionCopyNodeId <- -1;
-    tree.caretToolbarVisible <- false
+    tree.caretToolbarVisible <- false;
+    tree.desktopSelMenuVisible <- false;
+    tree.longPressPendingMove <- false
 }
 
-def tryHandleSelectionToolbar(tree: UiTree, x: Float, y: Float): Bool = {
+def executeSelectionMenuItem(tree: UiTree, idx: Int): HostEffect = {
     let nid = @tree.selectionCopyNodeId;
-    if (nid < 0) false
-    else if (rectContains(@tree.selectionCopyRect, x, y)) {
-        match treeGet(tree, nid) {
-            Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
-                let e = editClamp(@sn.editState);
-                let sel = editSelected(e);
-                if (strLen(sel) > 0) { copyText(sel) };
-                if (!(@sn.isTextInput)) {
-                    sn.editState <- editSetCursor(e, e.cursor, false)
-                } else {
-                    sn.editState <- editSetCursor(e, e.cursor, false)
-                }
-            },
-            _ -> (),
-        };
-        clearSelectionOverlays(tree);
-        tree.dragMode <- 0;
-        tree.dragNodeId <- -1;
-        tree.pressedId <- -1;
-        markPaintDirty(tree);
-        true
-    } else if (rectContains(@tree.selectionAllRect, x, y)) {
-        match treeGet(tree, nid) {
-            Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
-                sn.editState <- editSelectAll(@sn.editState);
-                tree.focusedId <- nid;
-                tree.caretToolbarVisible <- false
-            },
-            _ -> (),
-        };
-        tree.dragMode <- 0;
-        tree.dragNodeId <- -1;
-        tree.pressedId <- -1;
-        markPaintDirty(tree);
-        true
-    } else if (rectContains(@tree.selectionCutRect, x, y)) {
-        match treeGet(tree, nid) {
-            Some(sn) if (@sn.alive && @sn.isTextInput) -> {
-                let e = editClamp(@sn.editState);
-                let sel = editSelected(e);
-                if (strLen(sel) > 0) {
-                    copyText(sel);
-                    applyEditAndNotify(tree, sn, editDeleteSelection(e))
-                }
-            },
-            _ -> (),
-        };
-        tree.caretToolbarVisible <- false;
-        tree.dragMode <- 0;
-        tree.dragNodeId <- -1;
-        tree.pressedId <- -1;
-        markPaintDirty(tree);
-        true
-    } else if (rectContains(@tree.selectionPasteRect, x, y)) {
-        let targetId = nid;
-        let targetGen = match treeGet(tree, nid) {
-            Some(sn) -> @sn.gen,
-            None -> -1,
-        };
-        pasteText(pasted -> {
-            if (strLen(pasted) > 0) {
-                match treeGetGen(tree, targetId, targetGen) {
-                    Some(tn) if (@tn.isTextInput) ->
-                        applyEditAndNotify(tree, tn, editInsert(@tn.editState, pasted)),
+    if (nid < 0 || idx < 0) {
+        EffNone
+    } else match vecGet(tree.selMenuItems, idx) {
+        Some(item) -> match item.itemKind {
+            SelActCopy -> {
+                match treeGet(tree, nid) {
+                    Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
+                        let e = editClamp(@sn.editState);
+                        let sel = editSelected(e);
+                        if (strLen(sel) > 0) { copyText(sel) };
+                        sn.editState <- editSetCursor(e, e.cursor, false)
+                    },
                     _ -> (),
-                }
-            }
-        });
-        tree.caretToolbarVisible <- false;
-        tree.dragMode <- 0;
-        tree.dragNodeId <- -1;
-        tree.pressedId <- -1;
-        markPaintDirty(tree);
-        true
-    } else {
-        false
+                };
+                clearSelectionOverlays(tree);
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1;
+                tree.pressedId <- -1;
+                markPaintDirty(tree);
+                flushPendingFocusIme(tree, EffNone)
+            },
+            SelActAll -> {
+                match treeGet(tree, nid) {
+                    Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) -> {
+                        sn.editState <- editSelectAll(@sn.editState);
+                        tree.focusedId <- nid;
+                        tree.caretToolbarVisible <- false
+                    },
+                    _ -> (),
+                };
+                tree.selectionBarPressedIdx <- -1;
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1;
+                tree.pressedId <- -1;
+                markPaintDirty(tree);
+                flushPendingFocusIme(tree, EffNone)
+            },
+            SelActCut -> {
+                match treeGet(tree, nid) {
+                    Some(sn) if (@sn.alive && @sn.isTextInput) -> {
+                        let e = editClamp(@sn.editState);
+                        let sel = editSelected(e);
+                        if (strLen(sel) > 0) {
+                            copyText(sel);
+                            applyEditAndNotify(tree, sn, editDeleteSelection(e))
+                        }
+                    },
+                    _ -> (),
+                };
+                tree.caretToolbarVisible <- false;
+                tree.selectionBarPressedIdx <- -1;
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1;
+                tree.pressedId <- -1;
+                markPaintDirty(tree);
+                flushPendingFocusIme(tree, EffNone)
+            },
+            SelActPaste -> {
+                let targetId = nid;
+                let targetGen = match treeGet(tree, nid) {
+                    Some(sn) -> @sn.gen,
+                    None -> -1,
+                };
+                pasteText(pasted -> {
+                    if (strLen(pasted) > 0) {
+                        match treeGetGen(tree, targetId, targetGen) {
+                            Some(tn) if (@tn.isTextInput) ->
+                                applyEditAndNotify(tree, tn, editInsert(@tn.editState, pasted)),
+                            _ -> (),
+                        }
+                    }
+                });
+                tree.caretToolbarVisible <- false;
+                tree.selectionBarPressedIdx <- -1;
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1;
+                tree.pressedId <- -1;
+                markPaintDirty(tree);
+                flushPendingFocusIme(tree, EffNone)
+            },
+            SelActCustom(act) -> {
+                let selectedText = match treeGet(tree, nid) {
+                    Some(sn) if (@sn.alive && (@sn.selectable || @sn.isTextInput)) ->
+                        editSelected(editClamp(@sn.editState)),
+                    _ -> "",
+                };
+                tree.selectionBarPressedIdx <- -1;
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1;
+                tree.pressedId <- -1;
+                if (!act.keepSelection) {
+                    clearNodeSelection(tree, nid);
+                    clearSelectionOverlays(tree)
+                };
+                if (strLen(selectedText) > 0) {
+                    (act.onTrigger)(selectedText)
+                };
+                markPaintDirty(tree);
+                flushPendingFocusIme(tree, EffNone)
+            },
+        },
+        None -> EffNone,
     }
+}
+
+def dist2(x1: Float, y1: Float, x2: Float, y2: Float): Float = {
+    let dx = x1 - x2;
+    let dy = y1 - y2;
+    dx * dx + dy * dy
 }
 
 def tryArmHandleDrag(tree: UiTree, x: Float, y: Float): Bool = {
@@ -381,30 +437,59 @@ def tryArmHandleDrag(tree: UiTree, x: Float, y: Float): Bool = {
     match treeGet(tree, fid) {
         Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
             let e = editClamp(@n.editState);
-            if (editHasSelection(e) && rectContains(@tree.selStartHandleRect, x, y)) {
-                let (lo, hi) = editSelRange(e);
-                n.editState <- editSetRange(e, hi, lo);
-                tree.dragMode <- 5;
-                tree.dragNodeId <- fid;
-                tree.dragStartY <- 8.0;
-                tree.touchMoved <- true;
-                tree.caretToolbarVisible <- false;
-                markPaintDirty(tree);
-                true
-            } else if (editHasSelection(e) && rectContains(@tree.selEndHandleRect, x, y)) {
-                let (lo, hi) = editSelRange(e);
-                n.editState <- editSetRange(e, lo, hi);
-                tree.dragMode <- 6;
-                tree.dragNodeId <- fid;
-                tree.dragStartY <- -8.0;
-                tree.touchMoved <- true;
-                tree.caretToolbarVisible <- false;
-                markPaintDirty(tree);
-                true
-            } else if (@n.isTextInput && !editHasSelection(e) && rectContains(@tree.caretHandleRect, x, y)) {
+            if (editHasSelection(e)) {
+                let hitStart = rectContains(@tree.selStartHandleRect, x, y);
+                let hitEnd = rectContains(@tree.selEndHandleRect, x, y);
+                let pickStart = if (hitStart && hitEnd) {
+                    let ds = minFloat(
+                        dist2(x, y, @tree.selStartKnobCenterX, @tree.selStartKnobCenterY),
+                        dist2(x, y, @tree.selStartBarX, @tree.selStartBarMidY)
+                    );
+                    let de = minFloat(
+                        dist2(x, y, @tree.selEndKnobCenterX, @tree.selEndKnobCenterY),
+                        dist2(x, y, @tree.selEndBarX, @tree.selEndBarMidY)
+                    );
+                    ds <= de
+                } else hitStart;
+                if (pickStart) {
+                    let (lo, hi) = editSelRange(e);
+                    n.editState <- editSetRange(e, hi, lo);
+                    tree.dragMode <- 5;
+                    tree.dragNodeId <- fid;
+                    tree.dragGrabOffX <- @tree.selStartBarX - x;
+                    tree.dragGrabOffY <- @tree.selStartBarMidY - y;
+                    tree.dragLastX <- x;
+                    tree.dragLastY <- y;
+                    tree.longPressPendingMove <- false;
+                    tree.touchMoved <- true;
+                    tree.caretToolbarVisible <- false;
+                    markPaintDirty(tree);
+                    true
+                } else if (hitEnd) {
+                    let (lo, hi) = editSelRange(e);
+                    n.editState <- editSetRange(e, lo, hi);
+                    tree.dragMode <- 6;
+                    tree.dragNodeId <- fid;
+                    tree.dragGrabOffX <- @tree.selEndBarX - x;
+                    tree.dragGrabOffY <- @tree.selEndBarMidY - y;
+                    tree.dragLastX <- x;
+                    tree.dragLastY <- y;
+                    tree.longPressPendingMove <- false;
+                    tree.touchMoved <- true;
+                    tree.caretToolbarVisible <- false;
+                    markPaintDirty(tree);
+                    true
+                } else {
+                    false
+                }
+            } else if (@n.isTextInput && rectContains(@tree.caretHandleRect, x, y)) {
                 tree.dragMode <- 7;
                 tree.dragNodeId <- fid;
-                tree.dragStartY <- -16.0;
+                tree.dragGrabOffX <- @tree.caretBarX - x;
+                tree.dragGrabOffY <- @tree.caretBarMidY - y;
+                tree.dragLastX <- x;
+                tree.dragLastY <- y;
+                tree.longPressPendingMove <- false;
                 tree.touchMoved <- true;
                 tree.caretToolbarVisible <- false;
                 markPaintDirty(tree);
@@ -417,31 +502,42 @@ def tryArmHandleDrag(tree: UiTree, x: Float, y: Float): Bool = {
     }
 }
 
-def updateHandleDrag(tree: UiTree, mode: Int, did: Int, x: Float, y: Float): Void = match treeGet(tree, did) {
-    Some(n) if (@n.alive && (@n.isTextInput || @n.selectable)) -> {
-        let yOff = @tree.dragStartY;
-        if (mode == 5 || mode == 6) {
-            let rawPos = textByteAtPoint(tree, n, x, y + yOff);
-            let e = editClamp(@n.editState);
-            let anch = e.anchor;
-            let pos = if (rawPos == anch && strLen(e.text) > 0) {
-                if (mode == 5) {
-                    if (anch > 0) utf8Prev(e.text, anch) else utf8Next(e.text, anch)
-                } else {
-                    if (anch < strLen(e.text)) utf8Next(e.text, anch) else utf8Prev(e.text, anch)
-                }
-            } else rawPos;
-            n.editState <- editSetCursor(e, pos, true);
-            ensureCaretVisible(tree, n);
-            markPaintDirty(tree)
-        } else if (mode == 7 && @n.isTextInput) {
-            let pos = textByteAtPoint(tree, n, x, y + yOff);
-            n.editState <- editSetCursor(@n.editState, pos, false);
-            ensureCaretVisible(tree, n);
-            markPaintDirty(tree)
-        }
-    },
-    _ -> (),
+def updateHandleDrag(tree: UiTree, mode: Int, did: Int, x: Float, y: Float): Void = {
+    tree.dragLastX <- x;
+    tree.dragLastY <- y;
+    match treeGet(tree, did) {
+        Some(n) if (@n.alive && (@n.isTextInput || @n.selectable)) -> {
+            let gx = x + @tree.dragGrabOffX;
+            let gy = y + @tree.dragGrabOffY;
+            if (mode == 5 || mode == 6) {
+                let rawPos = textByteAtPoint(tree, n, gx, gy);
+                let e = editClamp(@n.editState);
+                let anch = e.anchor;
+                let pos = if (rawPos == anch && strLen(e.text) > 0) {
+                    if (mode == 5) {
+                        if (anch > 0) utf8Prev(e.text, anch) else utf8Next(e.text, anch)
+                    } else {
+                        if (anch < strLen(e.text)) utf8Next(e.text, anch) else utf8Prev(e.text, anch)
+                    }
+                } else rawPos;
+                // Smoothly swap active handle mode when crossing past anchor so enlarged knob & loupe stay continuous
+                if (mode == 5 && pos > anch) {
+                    tree.dragMode <- 6
+                } else if (mode == 6 && pos < anch) {
+                    tree.dragMode <- 5
+                };
+                n.editState <- editSetCursor(e, pos, true);
+                ensureCaretVisible(tree, n);
+                markPaintDirty(tree)
+            } else if (mode == 7 && @n.isTextInput) {
+                let pos = textByteAtPoint(tree, n, gx, gy);
+                n.editState <- editSetCursor(@n.editState, pos, false);
+                ensureCaretVisible(tree, n);
+                markPaintDirty(tree)
+            }
+        },
+        _ -> (),
+    }
 }
 
 /// Handle pointer drag movement at `(x, y)` while button is held down.
@@ -482,6 +578,13 @@ pub def handlePointerDrag(tree: UiTree, x: Float, y: Float): Void = {
         }
     } else if (mode == 5 || mode == 6 || mode == 7) {
         updateHandleDrag(tree, mode, did, x, y)
+    } else if (mode == 8) {
+        let pIdx = @tree.selectionBarPressedIdx;
+        if (pIdx >= 0 && hitSelectionMenuIndex(tree, x, y) != pIdx) {
+            tree.selectionBarPressedIdx <- -1;
+            tree.touchMoved <- true;
+            markPaintDirty(tree)
+        }
     }
 }
 
@@ -489,8 +592,14 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool): Host
     if (!fromTouch) {
         tree.touchInputMode <- false
     };
-    // 0. Check floating selection toolbar (`Copy` / `All` / `Cut` / `Paste`) & handles first
-    if (tryHandleSelectionToolbar(tree, x, y)) {
+    // 0. Check floating selection menu (arms pressed state; executes on release) & handles first
+    let menuHit = hitSelectionMenuIndex(tree, x, y);
+    if (menuHit >= 0) {
+        tree.dragMode <- 8;
+        tree.dragNodeId <- @tree.selectionCopyNodeId;
+        tree.selectionBarPressedIdx <- menuHit;
+        tree.touchMoved <- false;
+        markPaintDirty(tree);
         EffNone
     } else if (tryArmHandleDrag(tree, x, y)) {
         EffNone
@@ -500,6 +609,9 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool): Host
     tree.dragNodeId <- -1;
     tree.dragStartX <- x;
     tree.dragStartY <- y;
+    tree.selectionBarPressedIdx <- -1;
+    tree.desktopSelMenuVisible <- false;
+    tree.longPressPendingMove <- false;
     tree.caretToolbarVisible <- false;
 
     // 1. Check scrollbar thumb/track drag first
@@ -581,16 +693,45 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool): Host
 pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect =
     pointerDownInternal(tree, x, y, false)
 
-/// Handle pointer release at `(x, y)`; ends drag or triggers `onClick`.
+/// Handle pointer release at `(x, y)`; ends drag, executes selection menu press, or triggers `onClick`.
 pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
     let wasDrag = @tree.dragMode;
+    let wasDragNode = @tree.dragNodeId;
+    let pMenuIdx = @tree.selectionBarPressedIdx;
     tree.dragMode <- 0;
     tree.dragNodeId <- -1;
+    tree.selectionBarPressedIdx <- -1;
 
     let pressed = @tree.pressedId;
     tree.pressedId <- -1;
-    if (wasDrag == 5 || wasDrag == 6 || wasDrag == 7) {
+    if (wasDrag == 8) {
         markPaintDirty(tree);
+        if (pMenuIdx >= 0 && hitSelectionMenuIndex(tree, x, y) == pMenuIdx) {
+            executeSelectionMenuItem(tree, pMenuIdx)
+        } else {
+            EffNone
+        }
+    } else if (wasDrag == 5 || wasDrag == 6 || wasDrag == 7) {
+        tree.longPressPendingMove <- false;
+        markPaintDirty(tree);
+        EffNone
+    } else if (wasDrag == 2) {
+        // Desktop mouse drag-selection release: show floating action bar only when custom `selectionActions` exist
+        match treeGet(tree, wasDragNode) {
+            Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
+                if (editHasSelection(editClamp(@n.editState))) {
+                    let hasCustom = match resolveSelectionActions(tree, n.id) {
+                        Cons(_, _) -> true,
+                        Nil -> false,
+                    };
+                    if (hasCustom) {
+                        tree.desktopSelMenuVisible <- true;
+                        markPaintDirty(tree)
+                    }
+                }
+            },
+            _ -> (),
+        };
         EffNone
     } else if (pressed >= 0 && wasDrag != 1 && wasDrag != 3) {
         let rawHit = hitTest(tree, x, y);
@@ -623,7 +764,7 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
             }
         };
         markPaintDirty(tree);
-        EffNone
+        flushPendingFocusIme(tree, EffNone)
     } else {
         EffNone
     }
@@ -635,14 +776,22 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
 pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
     tree.touchInputMode <- true;
     tree.touchMoved <- false;
+    tree.touchScrolling <- false;
+    tree.longPressPendingMove <- false;
+    tree.selectionBarPressedIdx <- -1;
     tree.dragStartX <- x;
     tree.dragStartY <- y;
+    tree.dragLastX <- x;
+    tree.dragLastY <- y;
     tree.dragScrollXNodeId <- -1;
     tree.dragScrollYNodeId <- -1;
     tree.dragAxisLock <- 0;
-    if (pointInSelectionToolbar(tree, x, y)) {
+    let menuHit = hitSelectionMenuIndex(tree, x, y);
+    if (menuHit >= 0) {
         tree.dragMode <- 8;
         tree.dragNodeId <- @tree.selectionCopyNodeId;
+        tree.selectionBarPressedIdx <- menuHit;
+        markPaintDirty(tree);
         EffNone
     } else if (tryArmHandleDrag(tree, x, y)) {
         EffNone
@@ -677,18 +826,50 @@ pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
 pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
     let mode = @tree.dragMode;
     if (mode == 5 || mode == 6 || mode == 7) {
-        updateHandleDrag(tree, mode, @tree.dragNodeId, x, y)
+        if (@tree.longPressPendingMove) {
+            let dx = x - @tree.dragStartX;
+            let dy = y - @tree.dragStartY;
+            if (dx * dx + dy * dy > 36.0) {
+                tree.longPressPendingMove <- false;
+                // Choose natural drag side based on initial drag direction from the long-pressed word
+                if (mode == 6) {
+                    match treeGet(tree, @tree.dragNodeId) {
+                        Some(n) if (@n.alive && (@n.selectable || @n.isTextInput)) -> {
+                            let e = editClamp(@n.editState);
+                            let (lo, hi) = editSelRange(e);
+                            let rawPos = textByteAtPoint(tree, n, x, y);
+                            if (rawPos < lo) {
+                                n.editState <- editSetRange(e, hi, lo);
+                                tree.dragMode <- 5
+                            } else {
+                                n.editState <- editSetRange(e, lo, hi);
+                                tree.dragMode <- 6
+                            }
+                        },
+                        _ -> (),
+                    }
+                };
+                updateHandleDrag(tree, @tree.dragMode, @tree.dragNodeId, x, y)
+            }
+        } else {
+            updateHandleDrag(tree, mode, @tree.dragNodeId, x, y)
+        }
     } else if (mode == 8) {
-        let dx = x - @tree.dragStartX;
-        let dy = y - @tree.dragStartY;
-        if (absFloat(dx) > 10.0 || absFloat(dy) > 10.0) {
-            tree.touchMoved <- true
+        let pIdx = @tree.selectionBarPressedIdx;
+        if (pIdx >= 0 && hitSelectionMenuIndex(tree, x, y) != pIdx) {
+            tree.selectionBarPressedIdx <- -1;
+            tree.touchMoved <- true;
+            markPaintDirty(tree)
         }
     } else {
         let dx = x - @tree.dragStartX;
         let dy = y - @tree.dragStartY;
         if (!(@tree.touchMoved) && (absFloat(dx) > 4.0 || absFloat(dy) > 4.0)) {
             tree.touchMoved <- true;
+            if (mode == 4) {
+                tree.touchScrolling <- true;
+                markPaintDirty(tree)
+            };
             // Lock scroll axis once intent is clear when both nested X and outer Y scrollers exist
             if (mode == 4 && @tree.dragAxisLock == 0) {
                 let scX = @tree.dragScrollXNodeId;
@@ -750,38 +931,50 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
 pub def handleTouchEnd(tree: UiTree, x: Float, y: Float): HostEffect = {
     let moved = @tree.touchMoved;
     let wasDrag = @tree.dragMode;
+    let pMenuIdx = @tree.selectionBarPressedIdx;
+    let wasScrolling = @tree.touchScrolling;
     tree.dragMode <- 0;
     tree.dragNodeId <- -1;
     tree.dragScrollXNodeId <- -1;
     tree.dragScrollYNodeId <- -1;
     tree.dragAxisLock <- 0;
+    tree.selectionBarPressedIdx <- -1;
+    tree.longPressPendingMove <- false;
+    tree.touchScrolling <- false;
     tree.touchMoved <- false;
     if (wasDrag == 5 || wasDrag == 6 || wasDrag == 7) {
         markPaintDirty(tree);
         EffNone
     } else if (wasDrag == 8) {
-        if (!moved) {
-            let _ = tryHandleSelectionToolbar(tree, x, y);
-            ()
-        };
-        EffNone
+        markPaintDirty(tree);
+        if (pMenuIdx >= 0 && hitSelectionMenuIndex(tree, x, y) == pMenuIdx) {
+            executeSelectionMenuItem(tree, pMenuIdx)
+        } else {
+            EffNone
+        }
     } else if (!moved) {
         let eff = pointerDownInternal(tree, x, y, true);
-        let _ = handlePointerUp(tree, x, y);
-        eff
+        let upEff = handlePointerUp(tree, x, y);
+        let chosen = match upEff { EffNone -> eff, _ -> upEff };
+        flushPendingFocusIme(tree, chosen)
     } else {
+        if (wasScrolling) {
+            markPaintDirty(tree)
+        };
         EffNone
     }
 }
 
 /// Mobile / touch long-press at `(x, y)`: selects word/clause with draggable handles on selectable text,
 /// or enters live caret-scrub mode (with Paste/All toolbar on lift) inside `TextInput` / `TextArea`.
+/// Suppresses loupe until the finger moves > 6px so stationary long-press feels calm and native.
 pub def handleTouchLongPress(tree: UiTree, x: Float, y: Float): HostEffect = {
     let dm = @tree.dragMode;
     if (dm == 5 || dm == 6 || dm == 7 || dm == 8) {
         EffNone
     } else {
         tree.touchInputMode <- true;
+        tree.touchScrolling <- false;
         let rawHit = hitTest(tree, x, y);
         let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
         match treeGet(tree, target) {
@@ -797,7 +990,13 @@ pub def handleTouchLongPress(tree: UiTree, x: Float, y: Float): HostEffect = {
                 tree.caretToolbarVisible <- true;
                 tree.dragMode <- 7;
                 tree.dragNodeId <- target;
-                tree.dragStartY <- 0.0;
+                tree.dragStartX <- x;
+                tree.dragStartY <- y;
+                tree.dragLastX <- x;
+                tree.dragLastY <- y;
+                tree.dragGrabOffX <- 0.0;
+                tree.dragGrabOffY <- 0.0;
+                tree.longPressPendingMove <- true;
                 tree.touchMoved <- true;
                 markPaintDirty(tree);
                 imeEffectForFocus(tree)
@@ -813,7 +1012,13 @@ pub def handleTouchLongPress(tree: UiTree, x: Float, y: Float): HostEffect = {
                 tree.caretToolbarVisible <- false;
                 tree.dragMode <- 6;
                 tree.dragNodeId <- target;
-                tree.dragStartY <- 0.0;
+                tree.dragStartX <- x;
+                tree.dragStartY <- y;
+                tree.dragLastX <- x;
+                tree.dragLastY <- y;
+                tree.dragGrabOffX <- 0.0;
+                tree.dragGrabOffY <- 0.0;
+                tree.longPressPendingMove <- true;
                 tree.touchMoved <- true;
                 markPaintDirty(tree);
                 EffNone
@@ -824,7 +1029,8 @@ pub def handleTouchLongPress(tree: UiTree, x: Float, y: Float): HostEffect = {
 }
 
 /// Double-tap / double-click at `(x, y)`: selects the word/clause at `(x, y)` on selectable text or inputs.
-/// Preserves current `touchInputMode` (true on touch double-tap -> shows handles/bar; false on desktop dblclick -> clean selection only).
+/// Preserves current `touchInputMode` (true on touch double-tap -> shows handles/bar; false on desktop dblclick -> clean selection,
+/// or floating action bar if node/ancestor configures custom `selectionActions`).
 pub def handleTouchDoubleTap(tree: UiTree, x: Float, y: Float): HostEffect = {
     let rawHit = hitTest(tree, x, y);
     let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
@@ -838,12 +1044,98 @@ pub def handleTouchDoubleTap(tree: UiTree, x: Float, y: Float): HostEffect = {
             let pos = textByteAtPoint(tree, n, x, y);
             n.editState <- editSelectWordAt(@n.editState, pos);
             tree.caretToolbarVisible <- false;
+            tree.longPressPendingMove <- false;
             tree.dragMode <- 0;
             tree.dragNodeId <- -1;
+            if (!(@tree.touchInputMode) && !(@n.isTextInput) && editHasSelection(editClamp(@n.editState))) {
+                let hasCustom = match resolveSelectionActions(tree, target) {
+                    Cons(_, _) -> true,
+                    Nil -> false,
+                };
+                tree.desktopSelMenuVisible <- hasCustom
+            } else {
+                tree.desktopSelMenuVisible <- false
+            };
             markPaintDirty(tree);
             if (@n.isTextInput) imeEffectForFocus(tree) else EffNone
         },
         _ -> EffNone,
+    }
+}
+
+/// Step edge auto-scrolling while actively dragging a selection or caret handle near the top/bottom
+/// `44px` hot zone of its enclosing vertical `scrollBox` (or `24px` inside a multiline `textArea`).
+/// Returns `true` if scroll offset advanced and selection updated.
+pub def handleEdgeAutoScroll(tree: UiTree, dtMs: Float): Bool = {
+    let mode = @tree.dragMode;
+    let did = @tree.dragNodeId;
+    if ((mode != 5 && mode != 6 && mode != 7) || @tree.longPressPendingMove || dtMs <= 0.0 || did < 0) {
+        false
+    } else {
+        let clampedDt = minFloat(50.0, dtMs);
+        let lx = @tree.dragLastX;
+        let ly = @tree.dragLastY;
+        let scrolled = cell false;
+        // 1. Check multiline TextArea internal scroll first
+        match treeGet(tree, did) {
+            Some(tn) if (@tn.alive && @tn.isTextInput && @tn.multiline) -> {
+                let ir = @tn.innerRect;
+                let maxSy = maxFloat(0.0, @tn.contentH - ir.h);
+                if (maxSy > 0.5) {
+                    let zone = minFloat(24.0, ir.h * 0.30);
+                    if (ly < ir.y + zone && @tn.inputScrollY > 0.0) {
+                        let depth = clampFloat(0.0, 1.0, (ir.y + zone - ly) / maxFloat(1.0, zone));
+                        let step = (100.0 + depth * depth * 320.0) * (clampedDt / 1000.0);
+                        tn.inputScrollY <- maxFloat(0.0, @tn.inputScrollY - step);
+                        scrolled <- true
+                    } else if (ly > ir.y + ir.h - zone && @tn.inputScrollY < maxSy) {
+                        let depth = clampFloat(0.0, 1.0, (ly - (ir.y + ir.h - zone)) / maxFloat(1.0, zone));
+                        let step = (100.0 + depth * depth * 320.0) * (clampedDt / 1000.0);
+                        tn.inputScrollY <- minFloat(maxSy, @tn.inputScrollY + step);
+                        scrolled <- true
+                    }
+                }
+            },
+            _ -> (),
+        };
+        // 2. Enclosing vertical scrollBox 44px top/bottom auto-scroll hot zone
+        if (!(@scrolled)) {
+            let scId = findScrollAncestorY(tree, did);
+            match treeGet(tree, scId) {
+                Some(sc) if (@sc.alive && @sc.scrollable) -> {
+                    let r = @sc.layoutRect;
+                    let zone = minFloat(44.0, r.h * 0.25);
+                    if (ly < r.y + zone) {
+                        let depth = clampFloat(0.0, 1.0, (r.y + zone - ly) / maxFloat(1.0, zone));
+                        let step = (120.0 + depth * depth * 420.0) * (clampedDt / 1000.0);
+                        if (setScrollOffset(tree, sc, @sc.scrollX, @sc.scrollY - step)) {
+                            scrolled <- true
+                        }
+                    } else if (ly > r.y + r.h - zone) {
+                        let depth = clampFloat(0.0, 1.0, (ly - (r.y + r.h - zone)) / maxFloat(1.0, zone));
+                        let step = (120.0 + depth * depth * 420.0) * (clampedDt / 1000.0);
+                        if (setScrollOffset(tree, sc, @sc.scrollX, @sc.scrollY + step)) {
+                            scrolled <- true
+                        }
+                    }
+                },
+                _ -> (),
+            }
+        };
+        if (@scrolled) {
+            updateHandleDrag(tree, @tree.dragMode, did, lx, ly);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Toggle transient touch-scrolling state (hides floating edit menu while scroll/inertia is in flight).
+pub def handleSetTouchScrolling(tree: UiTree, active: Bool): Void = {
+    if (@tree.touchScrolling != active) {
+        tree.touchScrolling <- active;
+        markPaintDirty(tree)
     }
 }
 
@@ -941,6 +1233,7 @@ pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEf
             None -> {
                 if (@tree.focusedId >= 0) {
                     clearNodeSelection(tree, @tree.focusedId);
+                    clearSelectionOverlays(tree);
                     tree.focusedId <- -1;
                     markPaintDirty(tree);
                     EffBlurIme
@@ -1174,7 +1467,8 @@ pub def handleBlur(tree: UiTree): Void = {
     tree.dragNodeId <- -1;
     tree.edgeSwipePhase <- 0;
     tree.edgeSwipeNodeId <- -1;
-    tree.caretToolbarVisible <- false;
+    tree.touchScrolling <- false;
+    clearSelectionOverlays(tree);
     if (@tree.focusedId >= 0) {
         clearNodeSelection(tree, @tree.focusedId);
         match treeGet(tree, @tree.focusedId) {

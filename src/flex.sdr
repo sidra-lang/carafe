@@ -47,6 +47,44 @@ pub data RichRun {
     endByte: Int,
 }
 
+/// Custom action item displayed in the floating selection edit menu when text is selected.
+pub data SelectionAction {
+    actionLabel: String,
+    keepSelection: Bool,
+    onTrigger: String -> Void,
+}
+
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedText)` and dismisses the selection.
+pub def selectionAction(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
+    actionLabel: label,
+    keepSelection: false,
+    onTrigger: onTrigger,
+}
+
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedText)` while preserving the active selection.
+pub def selectionActionKeep(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
+    actionLabel: label,
+    keepSelection: true,
+    onTrigger: onTrigger,
+}
+
+/// Internal dispatch tag for an item in the laid-out floating selection edit menu.
+pub data SelMenuActionKind {
+    SelActCopy,
+    SelActAll,
+    SelActCut,
+    SelActPaste,
+    SelActCustom(SelectionAction),
+}
+
+/// Single laid-out button in the floating selection edit menu.
+pub data SelMenuItem {
+    itemLabel: String,
+    itemRect: Rect,
+    itemHitRect: Rect,
+    itemKind: SelMenuActionKind,
+}
+
 /// Stable index into `UiTree`'s retained node arena.
 pub data NodeId : Eq {
     NodeId(Int),
@@ -134,6 +172,8 @@ pub data Node {
     placeholder: Cell String,
     placeholderColor: Cell Color,
     selectionColor: Cell Color,
+    selectionHandleColor: Cell Color,
+    selectionActions: Cell (List SelectionAction),
     caretColor: Cell Color,
     editState: Cell TextEdit,
     onEditChange: Cell (Option (String -> Void)),
@@ -226,14 +266,37 @@ pub data UiTree {
     dragAxisLock: Cell Int,
     dragStartX: Cell Float,
     dragStartY: Cell Float,
+    dragGrabOffX: Cell Float,
+    dragGrabOffY: Cell Float,
+    dragLastX: Cell Float,
+    dragLastY: Cell Float,
     dragInitScrollX: Cell Float,
     dragInitScrollY: Cell Float,
     touchMoved: Cell Bool,
     touchInputMode: Cell Bool,
+    touchScrolling: Cell Bool,
+    longPressPendingMove: Cell Bool,
+    desktopSelMenuVisible: Cell Bool,
+    pendingFocusIme: Cell Bool,
     caretToolbarVisible: Cell Bool,
     selStartHandleRect: Cell Rect,
     selEndHandleRect: Cell Rect,
     caretHandleRect: Cell Rect,
+    selStartKnobCenterX: Cell Float,
+    selStartKnobCenterY: Cell Float,
+    selStartBarX: Cell Float,
+    selStartBarMidY: Cell Float,
+    selEndKnobCenterX: Cell Float,
+    selEndKnobCenterY: Cell Float,
+    selEndBarX: Cell Float,
+    selEndBarMidY: Cell Float,
+    caretKnobCenterX: Cell Float,
+    caretKnobCenterY: Cell Float,
+    caretBarX: Cell Float,
+    caretBarMidY: Cell Float,
+    selMenuItems: Vec SelMenuItem,
+    selMenuRect: Cell Rect,
+    selectionBarPressedIdx: Cell Int,
     selectionCopyRect: Cell Rect,
     selectionAllRect: Cell Rect,
     selectionCutRect: Cell Rect,
@@ -327,8 +390,10 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     inputScrollY: cell 0.0,
     placeholder: cell "",
     placeholderColor: cell colorFromRaw(0x9CA3AFFF),
-    selectionColor: cell colorFromRaw(0x2563EB44),
-    caretColor: cell colorFromRaw(0x2563EBFF),
+    selectionColor: cell colorFromRaw(0x007AFF33),
+    selectionHandleColor: cell transparent(),
+    selectionActions: cell Nil,
+    caretColor: cell colorFromRaw(0x007AFFFF),
     editState: cell editNew(""),
     onEditChange: cell None,
     onEditSubmit: cell None,
@@ -428,14 +493,37 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         dragAxisLock: cell 0,
         dragStartX: cell 0.0,
         dragStartY: cell 0.0,
+        dragGrabOffX: cell 0.0,
+        dragGrabOffY: cell 0.0,
+        dragLastX: cell 0.0,
+        dragLastY: cell 0.0,
         dragInitScrollX: cell 0.0,
         dragInitScrollY: cell 0.0,
         touchMoved: cell false,
         touchInputMode: cell false,
+        touchScrolling: cell false,
+        longPressPendingMove: cell false,
+        desktopSelMenuVisible: cell false,
+        pendingFocusIme: cell false,
         caretToolbarVisible: cell false,
         selStartHandleRect: cell rectZero(),
         selEndHandleRect: cell rectZero(),
         caretHandleRect: cell rectZero(),
+        selStartKnobCenterX: cell 0.0,
+        selStartKnobCenterY: cell 0.0,
+        selStartBarX: cell 0.0,
+        selStartBarMidY: cell 0.0,
+        selEndKnobCenterX: cell 0.0,
+        selEndKnobCenterY: cell 0.0,
+        selEndBarX: cell 0.0,
+        selEndBarMidY: cell 0.0,
+        caretKnobCenterX: cell 0.0,
+        caretKnobCenterY: cell 0.0,
+        caretBarX: cell 0.0,
+        caretBarMidY: cell 0.0,
+        selMenuItems: vecNew(),
+        selMenuRect: cell rectZero(),
+        selectionBarPressedIdx: cell (-1),
         selectionCopyRect: cell rectZero(),
         selectionAllRect: cell rectZero(),
         selectionCutRect: cell rectZero(),
@@ -1865,6 +1953,81 @@ pub def auditScrollFaults(tree: UiTree): Vec String = {
 // Retained Tree Painter (Batched 4-Primitive GPU Command Emission)
 // ============================================================================
 
+/// Walk up the ancestor chain from `nodeId` to resolve inherited `selectionActions`.
+pub def resolveSelectionActions(tree: UiTree, nodeId: Int): List SelectionAction = {
+    let cur = cell nodeId;
+    let found: Cell (List SelectionAction) = cell Nil;
+    let done = cell false;
+    while (@cur >= 0 && !(@done)) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                match @n.selectionActions {
+                    Cons(_, _) -> {
+                        found <- @n.selectionActions;
+                        done <- true
+                    },
+                    Nil -> cur <- @n.parent,
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+/// Vertical inset from line top/bottom so selection highlights fit glyph rhythm cleanly.
+def selectionLineInset(fontSize: Float, lh: Float): Float = {
+    let targetH = minFloat(lh, maxFloat(fontSize * 1.32, lh - 2.4));
+    maxFloat(0.0, (lh - targetH) * 0.5)
+}
+
+/// Resolve effective selection fill color (respects explicit `node.selectionColor`; auto-adapts default light blue in dark mode).
+def effectiveSelectionColor(tree: UiTree, n: Node): Color = {
+    let raw = @n.selectionColor;
+    if (treeIsDark(tree) && raw == colorFromRaw(0x007AFF33)) {
+        colorFromRaw(0x0A84FF47)
+    } else {
+        raw
+    }
+}
+
+/// Paint one horizontal band of a text selection without alpha double-blending:
+/// - `isFirst && isLast` (single line): 3.0px rounded corners, glyph-fitted height, ±1.25px horizontal micro-expansion.
+/// - `isFirst` (top of multi-line): 3.0px rounded top corners, flat bottom flush at `rowY + lh`.
+/// - middle line: flat top & bottom spanning exact `[rowY, rowY + lh]` (zero horizontal seam).
+/// - `isLast` (bottom of multi-line): flat top flush at `rowY`, 3.0px rounded bottom corners.
+def paintSelectionBand(
+    p: Painter,
+    sx: Float,
+    ex: Float,
+    rowY: Float,
+    lh: Float,
+    vInset: Float,
+    isFirst: Bool,
+    isLast: Bool,
+    selCol: Color
+): Void = {
+    let x0 = sx - 1.25;
+    let w = maxFloat(4.0, (ex - sx) + 2.5);
+    if (isFirst && isLast) {
+        let h = maxFloat(4.0, lh - vInset * 2.0);
+        drawQuad(p, rect(x0, rowY + vInset, w, h), selCol, transparent(), edgesZero(), 3.0)
+    } else if (isFirst) {
+        let y0 = rowY + vInset;
+        let h0 = maxFloat(4.0, lh - vInset);
+        pushClip(p, rect(x0, y0, w, h0));
+        drawQuad(p, rect(x0, y0, w, h0 + 4.0), selCol, transparent(), edgesZero(), 3.0);
+        popClip(p)
+    } else if (isLast) {
+        let hN = maxFloat(4.0, lh - vInset);
+        pushClip(p, rect(x0, rowY, w, hN));
+        drawQuad(p, rect(x0, rowY - 4.0, w, hN + 4.0), selCol, transparent(), edgesZero(), 3.0);
+        popClip(p)
+    } else {
+        drawFillRect(p, rect(x0, rowY, w, lh), selCol)
+    }
+}
+
 def paintSelectionRects(
     tree: UiTree,
     p: Painter,
@@ -1878,21 +2041,36 @@ def paintSelectionRects(
     selCol: Color
 ): Void = {
     let nl = vecLen(lines);
-    let i = cell 0;
-    while (@i < nl) {
-        match vecGet(lines, @i) {
-            Some(vl) -> {
-                if (hi > vl.startByte && lo < vl.endByte) {
+    let firstHit = cell (-1);
+    let lastHit = cell (-1);
+    let k = cell 0;
+    while (@k < nl) {
+        match vecGet(lines, @k) {
+            Some(vl) if (hi > vl.startByte && lo < vl.endByte) -> {
+                if (@firstHit < 0) { firstHit <- @k };
+                lastHit <- @k
+            },
+            _ -> (),
+        };
+        k <- @k + 1
+    };
+    if (@firstHit >= 0) {
+        let vInset = selectionLineInset(f.size, lh);
+        let i = cell @firstHit;
+        while (@i <= @lastHit) {
+            match vecGet(lines, @i) {
+                Some(vl) if (hi > vl.startByte && lo < vl.endByte) -> {
                     let s0 = if (lo > vl.startByte) lo - vl.startByte else 0;
                     let s1 = if (hi < vl.endByte) hi - vl.startByte else strLen(vl.text);
                     let sx = baseX + measureText(tree.measurer, f, strSlice(vl.text, 0, s0));
                     let ex = baseX + measureText(tree.measurer, f, strSlice(vl.text, 0, s1));
-                    drawFillRect(p, rect(sx, baseY + intToFloat(@i) * lh, maxFloat(3.0, ex - sx), lh), selCol)
-                }
-            },
-            None -> (),
-        };
-        i <- @i + 1
+                    let rowY = baseY + intToFloat(@i) * lh;
+                    paintSelectionBand(p, sx, ex, rowY, lh, vInset, @i == @firstHit, @i == @lastHit, selCol)
+                },
+                _ -> (),
+            };
+            i <- @i + 1
+        }
     }
 }
 
@@ -1999,8 +2177,10 @@ def paintRichSelectionRects(
 ): Void = {
     let base = @n.font;
     let lh = nodeLineHeight(n);
+    let vInset = selectionLineInset(base.size, lh);
     let runs = @n.richRuns;
     let nr = vecLen(runs);
+    let rowBands: Vec (Int, Float, Float) = vecNew();
     let activeRow = cell (-1);
     let minX = cell 0.0;
     let maxX = cell 0.0;
@@ -2018,7 +2198,7 @@ def paintRichSelectionRects(
                           else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, s1));
                 if (@activeRow != run.lineIdx) {
                     if (@activeRow >= 0) {
-                        drawFillRect(p, rect(inner.x + @minX, inner.y + intToFloat(@activeRow) * lh, maxFloat(3.0, @maxX - @minX), lh), selCol)
+                        vecPush(rowBands, (@activeRow, @minX, @maxX))
                     };
                     activeRow <- run.lineIdx;
                     minX <- rx0;
@@ -2033,7 +2213,19 @@ def paintRichSelectionRects(
         i <- @i + 1
     };
     if (@activeRow >= 0) {
-        drawFillRect(p, rect(inner.x + @minX, inner.y + intToFloat(@activeRow) * lh, maxFloat(3.0, @maxX - @minX), lh), selCol)
+        vecPush(rowBands, (@activeRow, @minX, @maxX))
+    };
+    let nb = vecLen(rowBands);
+    let bi = cell 0;
+    while (@bi < nb) {
+        match vecGet(rowBands, @bi) {
+            Some((rIdx, x0, x1)) -> {
+                let rowY = inner.y + intToFloat(rIdx) * lh;
+                paintSelectionBand(p, inner.x + x0, inner.x + x1, rowY, lh, vInset, @bi == 0, @bi == nb - 1, selCol)
+            },
+            None -> (),
+        };
+        bi <- @bi + 1
     }
 }
 
@@ -2071,7 +2263,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
         let e = editClamp(@n.editState);
         if (editHasSelection(e)) {
             let (lo, hi) = editSelRange(e);
-            paintRichSelectionRects(tree, p, n, inner, lo, hi, @n.selectionColor)
+            paintRichSelectionRects(tree, p, n, inner, lo, hi, effectiveSelectionColor(tree, n))
         }
     };
     // Pass 3: text runs + link underlines (culled vertically with conservative ±lh margin)
@@ -2216,7 +2408,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 } else {
                     if (isFocus && editHasSelection(e)) {
                         let (lo, hi) = editSelRange(e);
-                        paintSelectionRects(tree, p, f, lh, lines, inner.x, baseY, lo, hi, @n.selectionColor)
+                        paintSelectionRects(tree, p, f, lh, lines, inner.x, baseY, lo, hi, effectiveSelectionColor(tree, n))
                     };
                     let nl = vecLen(lines);
                     let inClip = currentClip(p);
@@ -2255,7 +2447,8 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                         let (lo, hi) = editSelRange(e);
                         let sx = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, lo));
                         let ex = inner.x + measureText(tree.measurer, f, strSlice(e.text, 0, hi));
-                        drawFillRect(p, rect(sx, ty, maxFloat(2.0, ex - sx), lh), @n.selectionColor)
+                        let vInset = selectionLineInset(f.size, lh);
+                        paintSelectionBand(p, sx, ex, ty, lh, vInset, true, true, effectiveSelectionColor(tree, n))
                     };
                     drawTextRun(p, inner.x, textY, inner.w, f, @n.textColor, disp);
                     if (isFocus && strLen(e.preedit) > 0) {
@@ -2284,7 +2477,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Void = match treeGet(tree, id)
                 let e = editClamp(@n.editState);
                 if (editHasSelection(e)) {
                     let (lo, hi) = editSelRange(e);
-                    paintSelectionRects(tree, p, f, lh, lines, inner.x, startY, lo, hi, @n.selectionColor)
+                    paintSelectionRects(tree, p, f, lh, lines, inner.x, startY, lo, hi, effectiveSelectionColor(tree, n))
                 }
             };
             let xf = currentTransform(p);
@@ -2404,6 +2597,34 @@ def nodeEffectiveClip(tree: UiTree, id: Int): Rect = {
     @clipR
 }
 
+/// Compute handle clip bounds: strictly clips against vertical `scrollable` ancestors (so handles never
+/// cover top headers or bottom composers), while tolerating vertical lollipop overhang on inner `clip`
+/// cards or horizontal-only `scrollBoxX` containers (preventing line-1 knob slicing).
+def nodeHandleClip(tree: UiTree, id: Int): Rect = {
+    let vp = rect(0.0, 0.0, @tree.viewportW, @tree.viewportH);
+    let clipR = cell vp;
+    let cur = cell match treeGet(tree, id) {
+        Some(n) -> @n.parent,
+        None -> -1,
+    };
+    while (@cur >= 0) {
+        match treeGet(tree, @cur) {
+            Some(anc) -> {
+                if (@anc.scrollable) {
+                    clipR <- rectIntersect(@clipR, @anc.layoutRect)
+                } else if (@anc.scrollXEnabled) {
+                    let ar = @anc.layoutRect;
+                    let horizSoft = rect(ar.x, ar.y - 16.0, ar.w, ar.h + 32.0);
+                    clipR <- rectIntersect(@clipR, horizSoft)
+                };
+                cur <- @anc.parent
+            },
+            None -> cur <- -1,
+        }
+    };
+    @clipR
+}
+
 def treeIsDark(tree: UiTree): Bool = {
     let bg = @tree.bgColor;
     (colorR(bg) + colorG(bg) + colorB(bg)) < 384
@@ -2427,40 +2648,222 @@ def drawCenteredBarLabel(
     drawTextRun(p, tx, ty, bw, font, inkCol, label)
 }
 
-/// Paint a crisp, theme-aware flat floating cursor loupe pill above the active dragged caret/selection boundary.
-def paintCursorLoupe(tree: UiTree, p: Painter, n: Node, ax: Float, ay: Float, bytePos: Int): Void = {
-    let e = editClamp(@n.editState);
-    let (beforeTxt, afterTxt) = editSnippetAround(e.text, bytePos, 5);
-    let lf = FontSpec { family: FontSans, size: 12.5, weight: 500 };
-    let lh = lineHeightOf(lf);
-    let bw = measureText(tree.measurer, lf, beforeTxt);
-    let aw = measureText(tree.measurer, lf, afterTxt);
-    let padX = 10.0;
-    let pillW = maxFloat(48.0, bw + aw + padX * 2.0 + 5.0);
-    let pillH = 28.0;
-    let vpW = @tree.viewportW;
-    let px = clampFloat(8.0, maxFloat(8.0, vpW - pillW - 8.0), ax - pillW * 0.5);
-    let py = maxFloat(8.0, ay - pillH - 16.0);
-    let dark = treeIsDark(tree);
-    let barBg = colorFromRaw(if (dark) 0x232320FF else 0xFFFFFFFF);
-    let barBorder = colorFromRaw(if (dark) 0x3F3F3BFF else 0xD4D4CEFF);
-    let inkMain = colorFromRaw(if (dark) 0xF4F4F0FF else 0x18181BFF);
-    let inkSub = colorFromRaw(if (dark) 0xA1A19AFF else 0x71717AFF);
-    let caretCol = colorFromRaw(if (dark) 0x60A5FAFF else 0x2563EBFF);
-    drawQuad(p, rect(px, py, pillW, pillH), barBg, barBorder, edgesAll(1.0), 7.0);
-    let textX = px + padX;
-    let textY = lineTextY(py + (pillH - lh) * 0.5, lh, lf);
-    if (strLen(beforeTxt) > 0) {
-        drawTextRun(p, textX, textY, bw + 4.0, lf, inkMain, beforeTxt)
-    };
-    let caretX = textX + bw + 1.5;
-    drawFillRect(p, rect(caretX, py + 6.0, 1.5, pillH - 12.0), caretCol);
-    if (strLen(afterTxt) > 0) {
-        drawTextRun(p, caretX + 3.5, textY, aw + 4.0, lf, inkSub, afterTxt)
+/// Draw a crisp, subpixel-stepped iOS pointer beak seamlessly bridging a menu capsule or loupe.
+/// `baseY` sits on the capsule's bottom edge (`pointDown == true`) or top edge (`pointDown == false`).
+def drawMenuBeak(
+    p: Painter,
+    tipX: Float,
+    baseY: Float,
+    pointDown: Bool,
+    beakW: Float,
+    beakH: Float,
+    fillCol: Color,
+    borderCol: Color
+): Void = {
+    let halfBase = beakW * 0.5;
+    // Erase the capsule's 1px edge line across the beak base so interior merges seamlessly
+    let seamY = if (pointDown) baseY - 1.25 else baseY - 0.25;
+    drawFillRect(p, rect(tipX - (halfBase - 0.6), seamY, maxFloat(2.0, beakW - 1.2), 1.5), fillCol);
+    let steps = if (beakH >= 5.5) 18 else 12;
+    let stepH = beakH / intToFloat(steps);
+    let k = cell 0;
+    while (@k < steps) {
+        let frac = (intToFloat(@k) + 0.5) / intToFloat(steps);
+        let outerHalf = (1.0 - frac) * (halfBase + 0.5);
+        let innerHalf = maxFloat(0.0, outerHalf - 1.35);
+        let sy = if (pointDown) baseY + intToFloat(@k) * stepH
+                 else baseY - intToFloat(@k + 1) * stepH;
+        drawFillRect(p, rect(tipX - outerHalf, sy, maxFloat(1.0, outerHalf * 2.0), stepH + 0.16), borderCol);
+        if (innerHalf > 0.15) {
+            drawFillRect(p, rect(tipX - innerHalf, sy, innerHalf * 2.0, stepH + 0.16), fillCol)
+        };
+        k <- @k + 1
     }
 }
 
-/// Paint ancestor-clipped touch selection handles, editable caret drag handle, loupe, and refined flat floating bar.
+/// Paint an iOS 17-style floating cursor loupe capsule above the actively dragged handle/caret.
+def paintCursorLoupe(tree: UiTree, p: Painter, n: Node, ax: Float, ay: Float, bytePos: Int, handleCol: Color): Void = {
+    let e = editClamp(@n.editState);
+    let (beforeTxt, afterTxt) = editSnippetAround(e.text, bytePos, 8);
+    let lf = FontSpec { family: FontSans, size: 14.5, weight: 500 };
+    let lh = lineHeightOf(lf);
+    let bw = measureText(tree.measurer, lf, beforeTxt);
+    let aw = measureText(tree.measurer, lf, afterTxt);
+    let padX = 14.0;
+    let pillW = maxFloat(68.0, minFloat(@tree.viewportW - 16.0, bw + aw + padX * 2.0 + 7.0));
+    let pillH = 36.0;
+    let vpW = @tree.viewportW;
+    let px = clampFloat(8.0, maxFloat(8.0, vpW - pillW - 8.0), ax - pillW * 0.5);
+    let py = maxFloat(8.0, ay - pillH - 28.0);
+    let dark = treeIsDark(tree);
+    let barBg = colorFromRaw(if (dark) 0x2C2C2EFF else 0xFFFFFFFF);
+    let barBorder = colorFromRaw(if (dark) 0x48484AFF else 0xD1D1D6FF);
+    let inkMain = colorFromRaw(if (dark) 0xF5F5F7FF else 0x1C1C1EFF);
+    let inkSub = colorFromRaw(if (dark) 0xAEAEB2FF else 0x6E6E73FF);
+    if (!dark) {
+        drawQuad(p, rect(px - 1.0, py - 1.0, pillW + 2.0, pillH + 2.0), transparent(), colorFromRaw(0x0000000F), edgesAll(1.0), 19.0)
+    };
+    drawQuad(p, rect(px, py, pillW, pillH), barBg, barBorder, edgesAll(1.0), 18.0);
+    let tipX = clampFloat(px + 20.0, px + pillW - 20.0, ax);
+    drawMenuBeak(p, tipX, py + pillH, true, 8.0, 4.0, barBg, barBorder);
+    let contentW = bw + aw + 6.0;
+    let textX = px + maxFloat(padX, (pillW - contentW) * 0.5);
+    let textY = lineTextY(py + (pillH - lh) * 0.5, lh, lf);
+    pushClip(p, rect(px + 6.0, py + 1.0, maxFloat(4.0, pillW - 12.0), pillH - 2.0));
+    if (strLen(beforeTxt) > 0) {
+        drawTextRun(p, textX, textY, bw + 4.0, lf, inkMain, beforeTxt)
+    };
+    let caretX = textX + bw + 2.0;
+    drawQuad(p, rect(caretX, py + 8.0, 2.0, pillH - 16.0), handleCol, transparent(), edgesZero(), 1.0);
+    if (strLen(afterTxt) > 0) {
+        drawTextRun(p, caretX + 4.0, textY, aw + 4.0, lf, inkSub, afterTxt)
+    };
+    popClip(p)
+}
+
+/// Paint an iOS `UIEditMenuInteraction`-style floating edit menu with dynamic widths, pressed
+/// highlight, 1px hairline dividers, and a crisp directional pointer beak.
+def paintFloatingEditMenu(
+    tree: UiTree,
+    p: Painter,
+    specs: Vec (String, SelMenuActionKind),
+    anchorTopX: Float,
+    anchorBotX: Float,
+    topClearY: Float,
+    botClearY: Float,
+    clipRect: Rect,
+    dark: Bool
+): Void = {
+    let count = vecLen(specs);
+    if (count > 0) {
+        let barFont = FontSpec { family: FontSans, size: 13.5, weight: 500 };
+        let barH = 38.0;
+        let barRadius = 10.0;
+        let beakH = 6.0;
+        let vpW = @tree.viewportW;
+        let vpH = @tree.viewportH;
+        let maxBarW = maxFloat(120.0, vpW - 16.0);
+
+        // Measure dynamic widths (14px horizontal padding each side, 52px minimum width)
+        let widths: Vec Float = vecNew();
+        let sumW = cell 0.0;
+        let i = cell 0;
+        while (@i < count) {
+            match vecGet(specs, @i) {
+                Some((lbl, _)) -> {
+                    let tw = measureText(tree.measurer, barFont, lbl);
+                    let iw = maxFloat(52.0, tw + 28.0);
+                    vecPush(widths, iw);
+                    sumW <- @sumW + iw
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+
+        // Compact padding gracefully on narrow viewports so all items remain inside screen bounds
+        let barW = if (@sumW > maxBarW && @sumW > 1.0) {
+            let scaleW = maxBarW / @sumW;
+            let k = cell 0;
+            while (@k < count) {
+                match vecGet(widths, @k) {
+                    Some(w0) -> vecSet(widths, @k, w0 * scaleW),
+                    None -> (),
+                };
+                k <- @k + 1
+            };
+            maxBarW
+        } else {
+            @sumW
+        };
+
+        // Position vertically: prefer above selection avoiding top lollipop; flip below near top bar
+        let minBy = maxFloat(8.0, clipRect.y + 6.0);
+        let maxBy = maxFloat(minBy, minFloat(vpH - barH - 8.0, clipRect.y + clipRect.h - barH - 6.0));
+        let aboveY = topClearY - beakH - 10.0 - barH;
+        let belowY = botClearY + beakH + 10.0;
+        let placeAbove = if (aboveY >= minBy) {
+            true
+        } else if (belowY <= maxBy) {
+            false
+        } else if (aboveY >= 8.0) {
+            true
+        } else {
+            false
+        };
+        let by = if (placeAbove) {
+            clampFloat(8.0, maxFloat(8.0, vpH - barH - 8.0), aboveY)
+        } else {
+            clampFloat(8.0, maxFloat(8.0, vpH - barH - 8.0), belowY)
+        };
+        let anchorX = if (placeAbove) anchorTopX else anchorBotX;
+        let minBx = maxFloat(8.0, clipRect.x + 8.0);
+        let maxBx = maxFloat(minBx, minFloat(vpW - barW - 8.0, clipRect.x + clipRect.w - barW - 8.0));
+        let bx = clampFloat(minBx, maxBx, anchorX - barW * 0.5);
+
+        let barBg = colorFromRaw(if (dark) 0x2C2C2EFF else 0xFFFFFFFF);
+        let barBorder = colorFromRaw(if (dark) 0x48484AFF else 0xD1D1D6FF);
+        let barDiv = colorFromRaw(if (dark) 0x3A3A3CFF else 0xE5E5EAFF);
+        let barInk = colorFromRaw(if (dark) 0xF5F5F7FF else 0x1C1C1EFF);
+        let pressBg = colorFromRaw(if (dark) 0xFFFFFF24 else 0x00000014);
+
+        // Subtle outer 1px halo in light mode for crisp iOS floating separation (zero blur)
+        if (!dark) {
+            drawQuad(p, rect(bx - 1.0, by - 1.0, barW + 2.0, barH + 2.0), transparent(), colorFromRaw(0x0000000F), edgesAll(1.0), barRadius + 1.0)
+        };
+        // Main capsule surface + 1px border
+        drawQuad(p, rect(bx, by, barW, barH), barBg, barBorder, edgesAll(1.0), barRadius);
+
+        // Pressed highlight, dividers, labels, and hit-rect registration
+        let pressedIdx = @tree.selectionBarPressedIdx;
+        let curX = cell bx;
+        let j = cell 0;
+        while (@j < count) {
+            match (vecGet(specs, @j), vecGet(widths, @j)) {
+                (Some((lbl, kind)), Some(iw)) -> {
+                    let ix = @curX;
+                    if (pressedIdx == @j) {
+                        let clipL = if (@j == 0) ix + 1.0 else ix;
+                        let clipR = if (@j == count - 1) ix + iw - 1.0 else ix + iw;
+                        pushClip(p, rect(clipL, by + 1.0, maxFloat(1.0, clipR - clipL), barH - 2.0));
+                        drawQuad(p, rect(bx + 1.0, by + 1.0, barW - 2.0, barH - 2.0), pressBg, transparent(), edgesZero(), barRadius - 1.0);
+                        popClip(p)
+                    };
+                    if (@j > 0) {
+                        drawLine(p, ix, by + 7.0, ix, by + barH - 7.0, 1.0, barDiv)
+                    };
+                    drawCenteredBarLabel(tree, p, ix, by, iw, barH, barFont, barInk, lbl);
+                    let itemRect = rect(ix, by, iw, barH);
+                    let hitR = rect(ix, by - 4.0, iw, barH + 8.0);
+                    vecPush(tree.selMenuItems, SelMenuItem {
+                        itemLabel: lbl,
+                        itemRect: itemRect,
+                        itemHitRect: hitR,
+                        itemKind: kind,
+                    });
+                    match kind {
+                        SelActCopy -> tree.selectionCopyRect <- hitR,
+                        SelActAll -> tree.selectionAllRect <- hitR,
+                        SelActCut -> tree.selectionCutRect <- hitR,
+                        SelActPaste -> tree.selectionPasteRect <- hitR,
+                        SelActCustom(_) -> (),
+                    };
+                    curX <- ix + iw
+                },
+                _ -> (),
+            };
+            j <- @j + 1
+        };
+
+        // Crisp 12x6px directional pointer beak clamped inside corner safe zone
+        let tipX = clampFloat(bx + 16.0, bx + barW - 16.0, anchorX);
+        drawMenuBeak(p, tipX, if (placeAbove) by + barH else by, placeAbove, 12.0, beakH, barBg, barBorder);
+        tree.selMenuRect <- rect(bx, by, barW, barH)
+    }
+}
+
+/// Paint ancestor-clipped iOS-native lollipop selection handles, editable caret drag handle,
+/// iOS 17 cursor loupe, and `UIEditMenuInteraction` floating menu (with custom `SelectionAction`s).
 def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
     tree.selStartHandleRect <- rectZero();
     tree.selEndHandleRect <- rectZero();
@@ -2469,99 +2872,116 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
     tree.selectionAllRect <- rectZero();
     tree.selectionCutRect <- rectZero();
     tree.selectionPasteRect <- rectZero();
+    tree.selMenuRect <- rectZero();
+    vecClear(tree.selMenuItems);
     tree.selectionCopyNodeId <- -1;
 
     match treeGet(tree, @tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
             let e = editClamp(@n.editState);
-            let vpW = @tree.viewportW;
             let effClip = nodeEffectiveClip(tree, n.id);
+            let handleClip = nodeHandleClip(tree, n.id);
             let clipTop = effClip.y;
             let clipBot = effClip.y + effClip.h;
             let dm = @tree.dragMode;
             let dark = treeIsDark(tree);
-            let handleCol = @n.caretColor;
-            let handleRing = colorFromRaw(if (dark) 0x181816FF else 0xFFFFFFFF);
-            let barBg = colorFromRaw(if (dark) 0x232320FF else 0xFFFFFFFF);
-            let barBorder = colorFromRaw(if (dark) 0x3F3F3BFF else 0xD4D4CEFF);
-            let barDiv = colorFromRaw(if (dark) 0x383834FF else 0xE8E8E3FF);
-            let barInk = colorFromRaw(if (dark) 0xF4F4F0FF else 0x18181BFF);
-            let barFont = FontSpec { family: FontSans, size: 12.5, weight: 500 };
+            let handleCol = if (colorA(@n.selectionHandleColor) > 0) @n.selectionHandleColor
+                            else colorFromRaw(if (dark) 0x0A84FFFF else 0x007AFFFF);
 
-            if (editHasSelection(e) && (@tree.touchInputMode || dm == 5 || dm == 6)) {
+            let customActs = if (!(@n.isTextInput)) resolveSelectionActions(tree, n.id) else Nil;
+            let hasCustomActs = match customActs { Cons(_, _) -> true, Nil -> false };
+            let isTouchSel = @tree.touchInputMode || dm == 5 || dm == 6;
+            let isDesktopCustomSel = !isTouchSel && dm == 0 && hasCustomActs && @tree.desktopSelMenuVisible;
+
+            if (editHasSelection(e) && (isTouchSel || isDesktopCustomSel)) {
                 let (lo, hi) = editSelRange(e);
                 let (sx, sy, lh) = textByteScreenPosAt(tree, n, lo, false);
                 let (ex, ey, _) = textByteScreenPosAt(tree, n, hi, true);
-                let startVis = sy + lh > clipTop + 2.0 && sy < clipBot - 2.0;
-                let endVis = ey + lh > clipTop + 2.0 && ey < clipBot - 2.0;
-                let spanOverlaps = ey + lh > clipTop + 2.0 && sy < clipBot - 2.0;
+                let singleLine = absFloat(sy - ey) < 1.0;
+                let vInset = selectionLineInset((@n.font).size, lh);
+                let startTop = sy + vInset;
+                let startBot = if (singleLine) sy + lh - vInset else sy + lh;
+                let endTop = if (singleLine) ey + vInset else ey;
+                let endBot = ey + lh - vInset;
+                let startVis = startBot > handleClip.y + 1.0 && startTop < handleClip.y + handleClip.h - 1.0;
+                let endVis = endBot > handleClip.y + 1.0 && endTop < handleClip.y + handleClip.h - 1.0;
+                let spanOverlaps = endBot > clipTop + 2.0 && startTop < clipBot - 2.0;
+
                 if (spanOverlaps && !rectIsEmpty(effClip)) {
                     tree.selectionCopyNodeId <- n.id;
 
-                    // Clip selection handles strictly to ancestor scroll/clip bounds so they never bleed over headers or composer
-                    pushClip(p, effClip);
-                    let knob = 9.0;
-                    if (startVis) {
-                        drawFillRect(p, rect(sx - 0.75, sy, 1.5, lh), handleCol);
-                        drawQuad(p, rect(sx - knob * 0.5, sy - knob + 1.0, knob, knob), handleCol, handleRing, edgesAll(1.5), knob * 0.5);
-                        tree.selStartHandleRect <- rectIntersect(rect(sx - 22.0, sy - 22.0, 44.0, lh + 26.0), effClip)
-                    };
-                    if (endVis) {
-                        drawFillRect(p, rect(ex - 0.75, ey, 1.5, lh), handleCol);
-                        drawQuad(p, rect(ex - knob * 0.5, ey + lh - 1.0, knob, knob), handleCol, handleRing, edgesAll(1.5), knob * 0.5);
-                        tree.selEndHandleRect <- rectIntersect(rect(ex - 22.0, ey - 4.0, 44.0, lh + 26.0), effClip)
-                    };
-                    popClip(p);
-
-                    if (dm == 5 || dm == 6) {
-                        let (lx, ly, _) = textByteScreenPosAt(tree, n, e.cursor, dm == 6);
-                        paintCursorLoupe(tree, p, n, lx, ly, e.cursor)
-                    } else if (@n.isTextInput) {
-                        // Refined flat editable toolbar: [ Cut | Copy | Paste | All ]
-                        let cutW = 48.0;
-                        let copyW = 56.0;
-                        let pasteW = 56.0;
-                        let allW = 44.0;
-                        let barW = cutW + copyW + pasteW + allW;
-                        let barH = 30.0;
-                        let midX = (sx + ex) * 0.5;
-                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), midX - barW * 0.5);
-                        let rawY = sy - barH - 12.0;
-                        let by = if (rawY >= 8.0) rawY else clampFloat(8.0, maxFloat(8.0, @tree.viewportH - barH - 8.0), ey + lh + 14.0);
-                        drawQuad(p, rect(bx, by, barW, barH), barBg, barBorder, edgesAll(1.0), 7.0);
-                        drawLine(p, bx + cutW, by + 7.0, bx + cutW, by + barH - 7.0, 1.0, barDiv);
-                        drawLine(p, bx + cutW + copyW, by + 7.0, bx + cutW + copyW, by + barH - 7.0, 1.0, barDiv);
-                        drawLine(p, bx + cutW + copyW + pasteW, by + 7.0, bx + cutW + copyW + pasteW, by + barH - 7.0, 1.0, barDiv);
-                        drawCenteredBarLabel(tree, p, bx, by, cutW, barH, barFont, barInk, "Cut");
-                        drawCenteredBarLabel(tree, p, bx + cutW, by, copyW, barH, barFont, barInk, "Copy");
-                        drawCenteredBarLabel(tree, p, bx + cutW + copyW, by, pasteW, barH, barFont, barInk, "Paste");
-                        drawCenteredBarLabel(tree, p, bx + cutW + copyW + pasteW, by, allW, barH, barFont, barInk, "All");
-                        tree.selectionCutRect <- rect(bx, by - 4.0, cutW, barH + 8.0);
-                        tree.selectionCopyRect <- rect(bx + cutW, by - 4.0, copyW, barH + 8.0);
-                        tree.selectionPasteRect <- rect(bx + cutW + copyW, by - 4.0, pasteW, barH + 8.0);
-                        tree.selectionAllRect <- rect(bx + cutW + copyW + pasteW, by - 4.0, allW, barH + 8.0)
-                    } else {
-                        // Refined flat read-only toolbar: [ Copy | All ] clamped inside effective clip bounds
-                        let copyW = 58.0;
-                        let allW = 46.0;
-                        let barW = copyW + allW;
-                        let barH = 30.0;
-                        let visTopY = maxFloat(clipTop, sy);
-                        let visBotY = minFloat(clipBot, ey + lh);
-                        let bx = clampFloat(effClip.x + 8.0, maxFloat(effClip.x + 8.0, effClip.x + effClip.w - barW - 8.0), (sx + ex) * 0.5 - barW * 0.5);
-                        let minBy = clipTop + 6.0;
-                        let maxBy = maxFloat(minBy, clipBot - barH - 6.0);
-                        let by = if (visTopY - barH - 12.0 >= minBy) {
-                            clampFloat(minBy, maxBy, visTopY - barH - 12.0)
-                        } else {
-                            clampFloat(minBy, maxBy, visBotY + 12.0)
+                    // 1. iOS-native solid lollipop grabber handles (touch mode only)
+                    if (isTouchSel && !rectIsEmpty(handleClip)) {
+                        pushClip(p, handleClip);
+                        let dStart = if (dm == 5) 12.5 else 11.0;
+                        let dEnd = if (dm == 6) 12.5 else 11.0;
+                        if (startVis) {
+                            let stemH = maxFloat(4.0, startBot - startTop);
+                            let knobY = startTop - dStart + 1.5;
+                            drawFillRect(p, rect(sx - 1.0, startTop, 2.0, stemH), handleCol);
+                            drawQuad(p, rect(sx - dStart * 0.5, knobY, dStart, dStart), handleCol, transparent(), edgesZero(), dStart * 0.5);
+                            tree.selStartBarX <- sx;
+                            tree.selStartBarMidY <- (startTop + startBot) * 0.5;
+                            tree.selStartKnobCenterX <- sx;
+                            tree.selStartKnobCenterY <- knobY + dStart * 0.5;
+                            tree.selStartHandleRect <- rectIntersect(rect(sx - 24.0, knobY - 14.0, 48.0, stemH + dStart + 18.0), handleClip)
                         };
-                        drawQuad(p, rect(bx, by, barW, barH), barBg, barBorder, edgesAll(1.0), 7.0);
-                        drawLine(p, bx + copyW, by + 7.0, bx + copyW, by + barH - 7.0, 1.0, barDiv);
-                        drawCenteredBarLabel(tree, p, bx, by, copyW, barH, barFont, barInk, "Copy");
-                        drawCenteredBarLabel(tree, p, bx + copyW, by, allW, barH, barFont, barInk, "All");
-                        tree.selectionCopyRect <- rect(bx, by - 4.0, copyW, barH + 8.0);
-                        tree.selectionAllRect <- rect(bx + copyW, by - 4.0, allW, barH + 8.0)
+                        if (endVis) {
+                            let stemH = maxFloat(4.0, endBot - endTop);
+                            let knobY = endBot - 1.5;
+                            drawFillRect(p, rect(ex - 1.0, endTop, 2.0, stemH), handleCol);
+                            drawQuad(p, rect(ex - dEnd * 0.5, knobY, dEnd, dEnd), handleCol, transparent(), edgesZero(), dEnd * 0.5);
+                            tree.selEndBarX <- ex;
+                            tree.selEndBarMidY <- (endTop + endBot) * 0.5;
+                            tree.selEndKnobCenterX <- ex;
+                            tree.selEndKnobCenterY <- knobY + dEnd * 0.5;
+                            tree.selEndHandleRect <- rectIntersect(rect(ex - 24.0, endTop - 6.0, 48.0, stemH + dEnd + 18.0), handleClip)
+                        };
+                        popClip(p)
+                    };
+
+                    // 2. Cursor loupe (only while actively dragging a handle past deadzone) or floating edit menu
+                    if (dm == 5 || dm == 6) {
+                        if (!(@tree.longPressPendingMove)) {
+                            let (lx, ly, _) = textByteScreenPosAt(tree, n, e.cursor, dm == 6);
+                            paintCursorLoupe(tree, p, n, lx, ly, e.cursor, handleCol)
+                        }
+                    } else if (!(@tree.touchScrolling)) {
+                        let specs: Vec (String, SelMenuActionKind) = vecNew();
+                        if (@n.isTextInput) {
+                            vecPush(specs, ("Cut", SelActCut));
+                            vecPush(specs, ("Copy", SelActCopy));
+                            vecPush(specs, ("Paste", SelActPaste));
+                            vecPush(specs, ("All", SelActAll))
+                        } else {
+                            let curA = cell customActs;
+                            while (match @curA { Cons(_, _) -> true, Nil -> false }) {
+                                match @curA {
+                                    Cons(act, rest) -> {
+                                        vecPush(specs, (act.actionLabel, SelActCustom(act)));
+                                        curA <- rest
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            vecPush(specs, ("Copy", SelActCopy));
+                            if (isTouchSel) {
+                                vecPush(specs, ("All", SelActAll))
+                            }
+                        };
+                        let knobClear = if (isTouchSel) 11.0 else 0.0;
+                        let visTopY = maxFloat(clipTop, startTop);
+                        let visBotY = minFloat(clipBot, endBot);
+                        let inner = @n.innerRect;
+                        let topMidX = if (singleLine) (sx + ex) * 0.5 else (sx + (inner.x + inner.w)) * 0.5;
+                        let botMidX = if (singleLine) (sx + ex) * 0.5 else (inner.x + ex) * 0.5;
+                        let menuClip = if (@n.isTextInput) rect(0.0, 0.0, @tree.viewportW, @tree.viewportH) else effClip;
+                        paintFloatingEditMenu(
+                            tree, p, specs,
+                            topMidX, botMidX,
+                            visTopY - knobClear, visBotY + knobClear,
+                            menuClip, dark
+                        )
                     }
                 }
             } else if (@n.isTextInput && !editHasSelection(e) && (@tree.touchInputMode || dm == 7)) {
@@ -2570,35 +2990,37 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                 let inView = cy + lh > clipTop && cy < clipBot && !rectIsEmpty(effClip);
                 if (inView) {
                     tree.selectionCopyNodeId <- n.id;
-                    // Like iOS, a plain blinking caret shows no knob: the handle is only drawn once the
-                    // caret is tapped (Paste/All bar shown) or while it is dragged. Its touch target
-                    // stays active below the caret so dragging still works.
+                    let dCaret = if (dm == 7) 12.5 else 11.0;
+                    let vInset = selectionLineInset((@n.font).size, lh);
+                    let caretBot = cy + lh - vInset;
                     if (dm == 7 || @tree.caretToolbarVisible) {
-                        let knob = 12.0;
-                        drawFillRect(p, rect(cx + 0.25, cy + lh - 1.0, 1.5, 4.0), handleCol);
-                        drawQuad(p, rect(cx + 1.0 - knob * 0.5, cy + lh + 2.0, knob, knob), handleCol, handleRing, edgesAll(1.5), knob * 0.5)
+                        let knobY = caretBot - 1.5;
+                        drawFillRect(p, rect(cx - 1.0, cy + vInset, 2.0, maxFloat(4.0, lh - vInset * 2.0)), handleCol);
+                        drawQuad(p, rect(cx - dCaret * 0.5, knobY, dCaret, dCaret), handleCol, transparent(), edgesZero(), dCaret * 0.5)
                     };
-                    tree.caretHandleRect <- rect(cx - 24.0, cy + lh - 6.0, 48.0, 34.0);
+                    tree.caretBarX <- cx;
+                    tree.caretBarMidY <- cy + lh * 0.5;
+                    tree.caretKnobCenterX <- cx;
+                    tree.caretKnobCenterY <- caretBot - 1.5 + dCaret * 0.5;
+                    tree.caretHandleRect <- rect(cx - 24.0, cy + lh - 8.0, 48.0, 36.0);
 
                     if (dm == 7) {
-                        paintCursorLoupe(tree, p, n, cx, cy, e.cursor)
-                    } else if (@tree.caretToolbarVisible) {
-                        let hasTxt = strLen(e.text) > 0;
-                        let pasteW = 58.0;
-                        let allW = if (hasTxt) 46.0 else 0.0;
-                        let barW = pasteW + allW;
-                        let barH = 30.0;
-                        let bx = clampFloat(8.0, maxFloat(8.0, vpW - barW - 8.0), cx - barW * 0.5);
-                        let by = if (cy >= barH + 12.0) cy - barH - 10.0
-                                 else clampFloat(8.0, maxFloat(8.0, @tree.viewportH - barH - 8.0), cy + lh + 20.0);
-                        drawQuad(p, rect(bx, by, barW, barH), barBg, barBorder, edgesAll(1.0), 7.0);
-                        drawCenteredBarLabel(tree, p, bx, by, pasteW, barH, barFont, barInk, "Paste");
-                        tree.selectionPasteRect <- rect(bx, by - 4.0, pasteW, barH + 8.0);
-                        if (hasTxt) {
-                            drawLine(p, bx + pasteW, by + 7.0, bx + pasteW, by + barH - 7.0, 1.0, barDiv);
-                            drawCenteredBarLabel(tree, p, bx + pasteW, by, allW, barH, barFont, barInk, "All");
-                            tree.selectionAllRect <- rect(bx + pasteW, by - 4.0, allW, barH + 8.0)
+                        if (!(@tree.longPressPendingMove)) {
+                            paintCursorLoupe(tree, p, n, cx, cy, e.cursor, handleCol)
                         }
+                    } else if (@tree.caretToolbarVisible && !(@tree.touchScrolling)) {
+                        let specs: Vec (String, SelMenuActionKind) = vecNew();
+                        vecPush(specs, ("Paste", SelActPaste));
+                        if (strLen(e.text) > 0) {
+                            vecPush(specs, ("All", SelActAll))
+                        };
+                        let menuClip = rect(0.0, 0.0, @tree.viewportW, @tree.viewportH);
+                        paintFloatingEditMenu(
+                            tree, p, specs,
+                            cx, cx,
+                            cy, caretBot + dCaret,
+                            menuClip, dark
+                        )
                     }
                 }
             }

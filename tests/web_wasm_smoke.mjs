@@ -96,6 +96,12 @@ assert.equal(typeof glue.carafe_scroll_info, "function", "expected carafe_scroll
 assert.equal(typeof glue.carafe_touch_long_press, "function", "expected carafe_touch_long_press export");
 assert.equal(typeof glue.carafe_touch_double_tap, "function", "expected carafe_touch_double_tap export");
 assert.equal(typeof glue.carafe_touch_is_scrolling, "function", "expected carafe_touch_is_scrolling export");
+assert.equal(typeof glue.carafe_touch_mode, "function", "expected carafe_touch_mode export");
+assert.equal(typeof glue.carafe_edge_auto_scroll, "function", "expected carafe_edge_auto_scroll export");
+assert.equal(typeof glue.carafe_set_touch_scrolling, "function", "expected carafe_set_touch_scrolling export");
+assert.equal(glue.carafe_touch_mode(), 0, "idle touch mode must be 0");
+assert.equal(glue.carafe_edge_auto_scroll(16.0), false, "edge auto-scroll must be inactive when idle");
+glue.carafe_set_touch_scrolling(false);
 assert.equal(glue.carafe_scroll_info(100), 0, "virtualList must not advertise ±1400px native tile overscan");
 
 // Stateful WasmGC HMR round-trip: save snapshot -> dispose -> instantiate fresh Wasm -> restore -> verify state survived
