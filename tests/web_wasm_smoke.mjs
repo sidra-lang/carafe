@@ -321,12 +321,12 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     assert.equal(totalInstances, 4);
     assert.equal(boundOffsets[boundOffsets.length - 1], 3 * 22 * 4, "batch 1 must bind vertexAttribPointer offset at instance 3");
 
-    // Regression: identical physical-pixel presentCompScroll MUST skip BEFORE gl.clear()
-    // so WebGL's preserveDrawingBuffer:false backbuffer is never wiped to white!
+    // Regression: every presentCompScroll call MUST clear and draw cleanly
+    // (never skip a preserveDrawingBuffer:false rAF frame, which causes flicker on WebKit/iOS!)
     drawCalls = 0; clearCalls = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 400, -40.02, 40, 800, 60, 400, 1200, false), true);
-    assert.equal(clearCalls, 0, "skipped duplicate presentCompScroll must NOT call gl.clear()");
-    assert.equal(drawCalls, 0, "skipped duplicate presentCompScroll must NOT call drawArraysInstanced");
+    assert.equal(clearCalls, 1, "consecutive presentCompScroll must still clear once");
+    assert.equal(drawCalls, 2, "consecutive presentCompScroll must still replay both image batches");
 
     // Verify `presentCompScroll` renders multi-batch OP_IMAGE scroll frames cleanly without re-uploading VBOs
     r.present(ops, ops.length, mkFrame(120, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
@@ -1753,8 +1753,8 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
         };
         const { CarafeWebGLRenderer } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
         const r2 = new CarafeWebGLRenderer({ width: 0, height: 0, getContext: () => mockGl2 }, null);
-        // First frame with long monochrome streaming text: zero double-clear on startup!
-        const longLine = "Streaming token word reuse keeps the glyph atlas warm and avoids full-line churn";
+        // First frame with ultra-long (>180 char) monochrome line: zero double-clear on startup, splits cleanly!
+        const longLine = "Streaming token word reuse keeps the glyph atlas warm and avoids full-line churn across very long single-line code or JSON payloads that would otherwise exceed the 4K atlas texture width on 3x Retina mobile displays";
         r2.present(
           new Int32Array([2]), 1,
           new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12,
@@ -1763,20 +1763,29 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
         );
         assert.equal(clears, 1, "startup first frame must allocate atlas page 0 only once (zero double-clear)");
         const rAfter1 = r2.atlasRasterizations;
-        // Appending 1 word to the same streaming line must reuse all prior word chunks (<= 2 new rasters)!
+        // Appending 1 word to the same ultra-long line reuses the cached leading segment!
         r2.present(
           new Int32Array([2]), 1,
           new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12,
           new Int32Array([0, 0, 400]), 3,
           [longLine + " forever"], 1, 0xffffffff, 400, 600, 2.0
         );
-        assert(r2.atlasRasterizations - rAfter1 <= 2, "streaming line append must reuse cached word chunks");
-        // Identical physical-pixel snapped presentCompScroll must skip redundant WebGL draw
+        assert(r2.atlasRasterizations - rAfter1 <= 2, "ultra-long line append must reuse cached leading chunk");
+        // Normal wrapped line (<180 chars) stays 1 single atlas rasterization (no refill chunk storm!)
+        const rBeforeNorm = r2.atlasRasterizations;
+        r2.present(
+          new Int32Array([2]), 1,
+          new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12,
+          new Int32Array([0, 0, 400]), 3,
+          ["A normal wrapped prose line in chat transcripts stays a single cached atlas quad."], 1, 0xffffffff, 400, 600, 2.0
+        );
+        assert.equal(r2.atlasRasterizations - rBeforeNorm, 1, "normal wrapped line must emit 1 single atlas entry");
+        // Consecutive presentCompScroll frames always emit clear + draw (zero WebKit skipped-frame flicker)
         draws = 0;
         r2.presentCompScroll(0, 0, 400, 600, -10.02, 10.02, 500, 0, 600, 1100, false, false);
         assert.equal(draws, 1, "first presentCompScroll draws once");
         r2.presentCompScroll(0, 0, 400, 600, -10.08, 10.08, 500, 0, 600, 1100, false, false);
-        assert.equal(draws, 1, "sub-physical-pixel presentCompScroll must skip redundant GPU redraw");
+        assert.equal(draws, 2, "consecutive presentCompScroll always draws cleanly without skipping");
         r2.dispose();
       } finally {
         globalThis.document = prevDoc;
