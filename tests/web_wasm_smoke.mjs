@@ -1554,12 +1554,14 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     clipY: 50, clipH: 700, scrollY: 400, maxScrollY: 1400, contentH: 2100,
     wheelDeltas: [], taps: 0, edgePhase: 0, edgeCompleted: 0,
     focused: 0, text: "hello", cursor: 5,
+    initOrder: [], keyDowns: [], textInputs: [], clipboardReads: 0,
   };
   const touchGlueSrc = `
     let envRef = null;
     const st = globalThis.__carafeUnifiedTouchState;
     export async function instantiate(_m, imports) { envRef = imports.env; }
-    export function carafe_init() {}
+    export function carafe_hmr_restore(snap) { st.initOrder.push("restore:" + snap); return true; }
+    export function carafe_init() { st.initOrder.push("init"); }
     export function carafe_step_frame() {
       const ops = new Int32Array([1, 1]);
       const f32s = new Float32Array([
@@ -1632,8 +1634,23 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     }
     export function carafe_ime_text() { return st.focused ? st.text : ""; }
     export function carafe_ime_set_selection(_a, c) { st.cursor = c; }
-    export function carafe_key_down() {}
-    export function carafe_text_input() {}
+    export function carafe_key_down(key, shift, cmd) {
+      st.keyDowns.push({ key, shift, cmd });
+      if (cmd && (key === "v" || key === "V")) {
+        st.clipboardReads += 1;
+        envRef.carafe_host_clipboard_read();
+      }
+    }
+    export function carafe_text_input(txt) {
+      st.textInputs.push(txt);
+      st.text += txt;
+      st.cursor = st.text.length;
+    }
+    export function carafe_on_clipboard(txt) {
+      st.textInputs.push("clip:" + txt);
+      st.text += txt;
+      st.cursor = st.text.length;
+    }
     export function carafe_ime_preedit() {}
     export function carafe_ime_commit() {}
     export function carafe_blur() { st.focused = 0; }
@@ -1653,8 +1670,14 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     }
   };
   try {
-    const mounted = await mountCarafe(mockCanvas, touchGlueUrl, { hmr: false });
+    const mounted = await mountCarafe(mockCanvas, touchGlueUrl, {
+      hmr: false,
+      initialSnapshot: JSON.stringify({ "loom.darkMode": "1" }),
+    });
     const st = globalThis.__carafeUnifiedTouchState;
+
+    // 0. initialSnapshot restores persisted preferences BEFORE carafe_init runs
+    assert.deepEqual(st.initOrder, ['restore:{"loom.darkMode":"1"}', "init"], "initialSnapshot must hydrate before carafe_init");
 
     // 1. No native DOM scroll overlay is created even on coarse touch; canvas enforces touchAction/overscroll
     assert.equal(createdNsDiv, null, "unified self-rendered host must NOT create .carafe-native-scroll DOM overlay");
@@ -1693,6 +1716,17 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     assert.equal(mockDoc.activeElement, createdImeTa, "tapping input on canvas must synchronously focus hidden <textarea>");
     assert.equal(createdImeTa.value, "hello");
     assert.equal(createdImeTa.selectionStart, 5);
+
+    // 5. Regression: Cmd/Ctrl+V followed by browser native `paste` inserts text EXACTLY ONCE (no double-paste!)
+    const kdPaste = mockWin.dispatch("keydown", { key: "v", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false });
+    assert.equal(kdPaste.defaultPrevented, false, "Cmd+V keydown must NOT preventDefault so browser fires native paste");
+    assert.equal(st.clipboardReads, 0, "Cmd+V keydown must NOT trigger async carafe_host_clipboard_read on Web");
+    const nativePaste = mockWin.dispatch("paste", {
+      clipboardData: { getData: (t) => (t === "text/plain" || t === "text") ? "loomPaste" : "" },
+    });
+    assert.equal(nativePaste.defaultPrevented, true, "native paste handler must preventDefault to avoid duplicate textarea input");
+    assert.deepEqual(st.textInputs, ["loomPaste"], "Cmd+V + native paste must insert clipboard text exactly once");
+    assert.equal(st.text, "helloloomPaste");
 
     mounted.dispose();
   } finally {
