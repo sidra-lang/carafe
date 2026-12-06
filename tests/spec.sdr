@@ -19,10 +19,11 @@ use carafe.{
     Color, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
     Motion, Instant, LoopRepeat, LoopPingPong,
-    tween, easeOut, easeInOut, linear, delay, spring, springSnappy, springGentle, springBouncy,
+    tween, easeOut, easeInOut, linear, delay, spring, motionSpring, springSnappy, springGentle, springBouncy,
     evalEase, reducedMotion, setReducedMotion,
-    animValue, animate, animateWith, animLoop, animLoopFps,
-    getAnim, peekAnim, isAnimating, animTo, animToThen, animSnap, animFling,
+    animValue, animate, animateWith, animLoop, animLoopFps, animResetClock,
+    getAnim, peekAnim, animVelocity, isAnimating, animTo, animToThen, animSnap, animFling,
+    projectLanding, snapDetent,
     scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     focusController, bindFocus, focusInput, focusInputEnd,
     SelectionAction, selectionAction, selectionActionKeep,
@@ -30,7 +31,7 @@ use carafe.{
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     opacity, offset, offsetX, offsetY, scale, pointerEvents,
-    bg, border, radius, size, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, testId,
+    bg, border, radius, size, bold, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, testId,
     theme, setDarkTheme,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
     SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanLink,
@@ -73,9 +74,12 @@ use carafe.{
     testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll
 }
 use carafe.scroll.{
-    rubberBand, stepEdgeSpring, stepInertiaVelocity, stackFlickVelocity,
+    rubberBand, stepEdgeSpring, stepInertiaVelocity, stepInertiaDelta, stackFlickVelocity,
     computeScrollThumbY, isDoubleTap
 }
+use carafe.geom.{absFloat}
+use carafe.anim.{animTick, animHasActive, animInstallClock}
+use carafe.paint.{painterSegCacheHits, painterVisualHash, frameVisualHash}
 
 data DemoTab : Eq, Choice {
     Overview,
@@ -3033,6 +3037,208 @@ def testPureSidraScrollPhysicsAndGestures(): Void = {
     printLn("[PASS] pure-Sidra scroll physics, 120Hz GPU compositor fast-path, 380ms long-press, double-tap & edge-swipe velocity")
 }
 
+def testInvarParityPhysicsPaintCacheAndPacing(): Void = {
+    // 1. Closed-form analytical spring: bit-identical 60Hz vs 120Hz across under/critical/overdamped
+    let testSpringParity = (mCfg: Motion) -> {
+        let clk60 = cell 1000.0;
+        animInstallClock(() -> @clk60);
+        setReducedMotion(false);
+        let a60 = animValue(0.0);
+        animTo(a60, 100.0, mCfg);
+        let i = cell 0;
+        while (@i < 12) {
+            clk60 <- 1000.0 + intToFloat(@i + 1) * (1000.0 / 60.0);
+            let _ = animTick(@clk60);
+            i <- @i + 1
+        };
+        let v60 = peekAnim(a60);
+        let vel60 = (animVelocity(a60)).c0;
+
+        let clk120 = cell 1000.0;
+        animInstallClock(() -> @clk120);
+        let a120 = animValue(0.0);
+        animTo(a120, 100.0, mCfg);
+        let j = cell 0;
+        while (@j < 24) {
+            clk120 <- 1000.0 + intToFloat(@j + 1) * (1000.0 / 120.0);
+            let _ = animTick(@clk120);
+            j <- @j + 1
+        };
+        let v120 = peekAnim(a120);
+        let vel120 = (animVelocity(a120)).c0;
+        assert(absFloat(v60 - v120) < 0.000001);
+        assert(absFloat(vel60 - vel120) < 0.0001);
+        assert(v60 > 10.0)
+    };
+    testSpringParity(spring(320.0, 20.0));
+    testSpringParity(spring(400.0, 40.0));
+    testSpringParity(spring(200.0, 40.0));
+
+    // 2. motionSpring(visualSec, bounce) settles cleanly
+    let clk2 = cell 1000.0;
+    animInstallClock(() -> @clk2);
+    let msAnim = animValue(0.0);
+    animTo(msAnim, 200.0, motionSpring(0.22, 0.15));
+    clk2 <- 1080.0;
+    let _ = animTick(@clk2);
+    let midMs = peekAnim(msAnim);
+    assert(midMs > 40.0 && midMs < 240.0);
+    let msStep = cell 0;
+    while (@msStep < 30) {
+        clk2 <- @clk2 + 50.0;
+        let _ = animTick(@clk2);
+        msStep <- @msStep + 1
+    };
+    assert(absFloat(peekAnim(msAnim) - 200.0) < 0.01);
+    assert(!isAnimating(msAnim));
+
+    // 3. Tween -> Spring mid-flight interruption preserves continuous velocity (no stall!)
+    let clk3 = cell 1000.0;
+    animInstallClock(() -> @clk3);
+    let tw = animValue(0.0);
+    animTo(tw, 200.0, tween(400.0, CubicOut));
+    clk3 <- 1060.0;
+    let _ = animTick(@clk3);
+    clk3 <- 1120.0;
+    let _ = animTick(@clk3);
+    let vTween = (animVelocity(tw)).c0;
+    assert(vTween > 200.0);
+    animTo(tw, 300.0, springSnappy());
+    assert((animVelocity(tw)).c0 > 200.0);
+    clk3 <- 1136.0;
+    let _ = animTick(@clk3);
+    assert(peekAnim(tw) > 100.0);
+    let twStep = cell 0;
+    while (@twStep < 40) {
+        clk3 <- @clk3 + 50.0;
+        let _ = animTick(@clk3);
+        twStep <- @twStep + 1
+    };
+    assert(absFloat(peekAnim(tw) - 300.0) < 0.01);
+
+    // 4. Closed-form gesture projection (`projectLanding` & `snapDetent`)
+    let landPos = projectLanding(100.0, 1000.0);
+    assert(landPos > 590.0 && landPos < 610.0);
+    let detents: Vec Float = vecNew();
+    vecPush(detents, 0.0);
+    vecPush(detents, 320.0);
+    vecPush(detents, 640.0);
+    assert(snapDetent(100.0, 1000.0, detents) == Some(2));
+    assert(snapDetent(100.0, 0.0, detents) == Some(0));
+    assert(snapDetent(200.0, 0.0, detents) == Some(1));
+
+    // 5. Analytical edge-spring stability at large dt & exact 60Hz vs 120Hz inertia displacement parity
+    let (ey1, ev1, _es1) = stepEdgeSpring(-80.0, 0.0, -0.4, 32.0);
+    assert(ey1 <= 0.0 && ey1 > -120.0);
+    let (ey2, _ev2, _es2) = stepEdgeSpring(ey1, 0.0, ev1, 50.0);
+    assert(ey2 <= 0.01);
+
+    let y60 = cell 0.0;
+    let v60i = cell 1.8;
+    let k = cell 0;
+    while (@k < 15) {
+        y60 <- @y60 + stepInertiaDelta(@v60i, 16.0);
+        v60i <- stepInertiaVelocity(@v60i, 16.0);
+        k <- @k + 1
+    };
+    let y120 = cell 0.0;
+    let v120i = cell 1.8;
+    let m = cell 0;
+    while (@m < 30) {
+        y120 <- @y120 + stepInertiaDelta(@v120i, 8.0);
+        v120i <- stepInertiaVelocity(@v120i, 8.0);
+        m <- @m + 1
+    };
+    assert(absFloat(@y60 - @y120) < 0.0001);
+    assert(absFloat(@v60i - @v120i) < 0.0001);
+
+    // 6. Full-rate scroll pacing overrides slow ambient animLoopFps
+    let loopOn = signal(true);
+    let sc = scrollController();
+    let tPace = testerNew(400.0, 400.0, () -> {
+        let pulse = animLoopFps(loopOn, 1000.0, LoopPingPong, Linear, 15.0);
+        let _ = col(() -> {
+            let _ = emptyBox() |> width(20.0) |> height(20.0) |> opacity(pulse);
+            let _ = scrollBox(() -> {
+                let idx = cell 0;
+                while (@idx < 30) {
+                    let _ = text("row " + intToStr(@idx)) |> height(36.0);
+                    idx <- @idx + 1
+                };
+                ()
+            }) |> bindScroll(sc) |> fill |> testId("pace-scroll");
+            ()
+        }) |> fill;
+        ()
+    });
+    assert(runtimeAnimStepMs(tPace.rt) > 50.0);
+    let psb = testerBounds(tPace, "pace-scroll");
+    testerAdvanceMs(tPace, 20);
+    runtimeTouchStart(tPace.rt, psb.x + 80.0, psb.y + 200.0);
+    testerAdvanceMs(tPace, 8);
+    runtimeTouchMove(tPace.rt, psb.x + 80.0, psb.y + 160.0);
+    let _ = testerStep(tPace);
+    assert(runtimeAnimStepMs(tPace.rt) == 0.0);
+    runtimeTouchEnd(tPace.rt, psb.x + 80.0, psb.y + 160.0);
+    loopOn := false;
+    let settleStep = cell 0;
+    while (@settleStep < 250) {
+        testerAdvanceMs(tPace, 16);
+        let _ = testerStep(tPace);
+        settleStep <- @settleStep + 1
+    };
+
+    // 7. Pure-Sidra subtree PaintSegment cache hits + exact invalidation + identical-frame skip
+    let badgeTick = signal(0);
+    let cardTitle = signal("Static Card Title");
+    let tCache = testerNew(600.0, 480.0, () -> {
+        let _ = col(() -> {
+            let _ = row(() -> {
+                let _ = text(memo(() -> "Tick " + intToStr(get(badgeTick)))) |> testId("dyn-tick");
+                ()
+            }) |> pad(8.0);
+            let _ = col(() -> {
+                let _ = text(cardTitle) |> bold |> testId("cached-title");
+                let _ = emptyBox() |> width(200.0) |> height(24.0) |> bg(rgba(40, 80, 140, 255)) |> radius(4.0);
+                let _ = emptyBox() |> width(180.0) |> height(24.0) |> bg(rgba(50, 90, 150, 255)) |> radius(4.0);
+                let _ = text("line A");
+                let _ = text("line B");
+                let _ = text("line C");
+                let _ = text("line D");
+                ()
+            }) |> pad(12.0) |> gap(6.0) |> bg(rgba(240, 240, 240, 255)) |> radius(6.0) |> testId("cached-card");
+            ()
+        }) |> fill |> pad(16.0) |> gap(12.0);
+        ()
+    });
+    // First mutate sibling -> cached card subtree MUST replay via PaintSegment cache
+    badgeTick := 1;
+    let _ = testerStep(tCache);
+    assert(painterSegCacheHits(tCache.rt.painter) > 0);
+    assert(painterVisualHash(tCache.rt.painter) == frameVisualHash(testerFrame(tCache)));
+    assert(testerHasDrawnText(tCache, "Tick 1"));
+    assert(testerHasDrawnText(tCache, "Static Card Title"));
+
+    // Now mutate inside cached subtree -> cache MUST invalidate and emit updated text
+    cardTitle := "Updated Card Title";
+    let _ = testerStep(tCache);
+    assert(testerHasDrawnText(tCache, "Updated Card Title"));
+    assert(!testerHasDrawnText(tCache, "Static Card Title"));
+
+    // Identical-frame skip: forcing paintDirty with identical visual output skips host present
+    let presentsBefore = testerPresentCount(tCache);
+    let skipsBefore = @(tCache.rt.sameFrameSkipCount);
+    tCache.rt.tree.paintDirty <- true;
+    tCache.rt.tree.rootPaintDirty <- true;
+    tCache.rt.dirty <- true;
+    let didStep = testerStep(tCache);
+    assert(!didStep);
+    assert(testerPresentCount(tCache) == presentsBefore);
+    assert(@(tCache.rt.sameFrameSkipCount) == skipsBefore + 1);
+
+    printLn("[PASS] closed-form springs/scroll, 60/120Hz parity, subtree PaintSegment cache, identical-frame skip & adaptive pacing")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -3059,5 +3265,6 @@ def main(): Void = {
     testIosNativeSelectionGesturesAndActions();
     testExtremePerfAndPowerInvariants();
     testPureSidraScrollPhysicsAndGestures();
+    testInvarParityPhysicsPaintCacheAndPacing();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

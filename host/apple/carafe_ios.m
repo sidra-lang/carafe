@@ -10,10 +10,13 @@
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
+    BOOL _presentedScrollThisStep;
     BOOL _inited;
     CGFloat _lastDpr;
+    float _lastPacedHz;
 }
 - (void)redrawIfDirty:(BOOL)force;
+- (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
 @end
@@ -33,6 +36,15 @@ static void carafe_platform_schedule_redraw(void) {
         atomic_store(&g_ios_redraw_pending, false);
         if (g_ios_view) [g_ios_view wakeDisplayLink];
     });
+}
+
+static int32_t carafe_platform_present_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay
+) {
+    if (!g_ios_view) return 0;
+    return [g_ios_view presentCompScrollClipX:clipX clipY:clipY clipW:clipW clipH:clipH
+                                       deltaY:deltaY thumbY:thumbY inOverlay:inOverlay];
 }
 
 int32_t carafe_host_reduced_motion(void) {
@@ -88,6 +100,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     ml.framebufferOnly = YES;
     if (dev) _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _inited = NO;
+    _lastPacedHz = -1.0f;
     return self;
 }
 
@@ -110,6 +123,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     [super didMoveToWindow];
     if (self.window && !_displayLink) {
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+        _lastPacedHz = 0.0f;
         _displayLink.paused = !_needsFrame;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
@@ -118,6 +133,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)wakeDisplayLink {
     _needsFrame = YES;
     if (_displayLink) {
+        carafe_update_display_link_rate(_displayLink, &_lastPacedHz);
         if (_displayLink.paused) _displayLink.paused = NO;
     } else {
         bool expected = false;
@@ -133,9 +149,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)onDisplayLink:(CADisplayLink *)link {
     _needsFrame = NO;
     [self redrawIfDirty:NO];
-    if (!_needsFrame) {
-        link.paused = YES;
-    }
+    if (_needsFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
+    else link.paused = YES;
 }
 
 - (BOOL)canBecomeFirstResponder { return YES; }
@@ -143,6 +158,28 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     [self redrawIfDirty:YES];
+}
+
+- (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
+                           deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv {
+    CGSize sz = self.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0 || !_renderer || ![_renderer canCompScroll:(inOv != 0)]) return 0;
+    CGFloat dpr = self.window.screen.scale > 0 ? self.window.screen.scale : [UIScreen mainScreen].scale;
+    if (dpr < 1.0) dpr = 2.0;
+    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
+    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
+    if (fabs(ml.contentsScale - dpr) > 0.01) ml.contentsScale = dpr;
+    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) ml.drawableSize = wantSize;
+    _lastDpr = dpr;
+    id<CAMetalDrawable> drawable = [ml nextDrawable];
+    if (!drawable) return 0;
+    if ([_renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
+                                         clipX:cx clipY:cy clipW:cw clipH:ch
+                                        deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
+        _presentedScrollThisStep = YES;
+        return 1;
+    }
+    return 0;
 }
 
 - (void)redrawIfDirty:(BOOL)force {
@@ -157,18 +194,16 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     }
 
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
+    _presentedScrollThisStep = NO;
     uint8_t changed = carafe_step_frame((double)sz.width, (double)sz.height, NULL);
+    if (_presentedScrollThisStep) return;
     if (!changed && !force && !dprChanged) return;
     if (!_renderer) return;
 
     CAMetalLayer *ml = (CAMetalLayer *)self.layer;
     CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(ml.contentsScale - dpr) > 0.01) {
-        ml.contentsScale = dpr;
-    }
-    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) {
-        ml.drawableSize = wantSize;
-    }
+    if (fabs(ml.contentsScale - dpr) > 0.01) ml.contentsScale = dpr;
+    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) ml.drawableSize = wantSize;
     _lastDpr = dpr;
 
     id<CAMetalDrawable> drawable = [ml nextDrawable];
@@ -182,15 +217,18 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!t) return;
     CGPoint p = [t locationInView:self];
     carafe_touch_start((double)p.x, (double)p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
     UITouch *t = [touches anyObject];
     if (!t) return;
-    CGPoint p = [t locationInView:self];
-    carafe_touch_move((double)p.x, (double)p.y, NULL);
+    NSArray<UITouch *> *coalesced = [event coalescedTouchesForTouch:t];
+    if (coalesced.count == 0) coalesced = @[t];
+    for (UITouch *ct in coalesced) {
+        CGPoint p = [ct locationInView:self];
+        carafe_touch_move((double)p.x, (double)p.y, NULL);
+    }
     carafe_platform_schedule_redraw();
 }
 
@@ -200,7 +238,13 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!t) return;
     CGPoint p = [t locationInView:self];
     carafe_touch_end((double)p.x, (double)p.y, NULL);
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)touches; (void)event;
+    carafe_touch_cancel(NULL);
+    carafe_platform_schedule_redraw();
 }
 
 // UIKeyInput for iOS system & CJK keyboards

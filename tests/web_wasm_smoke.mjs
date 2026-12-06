@@ -520,6 +520,7 @@ assert(lastStrs.includes("tick 1s"));
         16, 120, 408, 60, 0.1,0.1,0.1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,50,440,700,
       ]);
       envRef.carafe_host_present(ops, 2, f32s, f32s.length, new Int32Array(0), 0, [], 0, 0xFFFFFFFF);
+      if (st.animStepMs > 0) envRef.carafe_host_request_redraw();
       return true;
     }
     export function carafe_pointer_move() {}
@@ -576,6 +577,7 @@ assert(lastStrs.includes("tick 1s"));
     }
     export function carafe_on_file_batch_start(batchId, count) { st.fileBatches.push({ batchId, count }); }
     export function carafe_on_file_batch_item(batchId, name, mime, size, b64, err) { st.fileItems.push({ batchId, name, mime, size, b64, err }); }
+    export function carafe_anim_step_ms() { return st.animStepMs || 0; }
     export function carafe_blur() { st.focused = 0; }
   `;
   const testGlueUrl = "data:text/javascript;base64," + Buffer.from(glueSrc).toString("base64");
@@ -699,6 +701,31 @@ assert(lastStrs.includes("tick 1s"));
       assert(st.fileItems[1].err.length > 0);
     } finally {
       globalThis.FileReader = prevFR;
+    }
+
+    // Adaptive vsync pacing: ambient loop (`animStepMs > 1.5*frameMs`) defers rAF via setTimeout,
+    // while user input immediately cancels the pace timer and schedules next-vsync rAF.
+    const prevSetTimeout = globalThis.setTimeout, prevClearTimeout = globalThis.clearTimeout;
+    const paceTimers = [];
+    let clearedPace = 0;
+    globalThis.setTimeout = (fn, ms) => { const id = paceTimers.length + 1; paceTimers.push({ id, fn, ms, active: true }); return id; };
+    globalThis.clearTimeout = (id) => { const t = paceTimers.find((x) => x.id === id); if (t && t.active) { t.active = false; clearedPace++; } };
+    try {
+      flushRaf();
+      st.animStepMs = 66.67;
+      mounted.redraw();
+      assert.equal(rafQueue.length, 0, "paced ambient loop must defer rAF via timer");
+      assert.equal(paceTimers.length, 1);
+      assert(paceTimers[0].ms >= 35 && paceTimers[0].ms <= 50, `expected ~42ms vsync lead wait, got ${paceTimers[0].ms}`);
+      // User pointerdown cancels paceTimer and wakes next rAF immediately
+      nowMs += 1000;
+      mockCanvas.dispatch("pointerdown", { clientX: 20, clientY: 20, pointerType: "mouse" });
+      assert.equal(clearedPace, 1, "user input must cancel pending pace timer");
+      assert.equal(rafQueue.length, 1, "user input must wake next-vsync rAF immediately");
+      st.animStepMs = 0;
+    } finally {
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
     }
 
     mounted.dispose();
