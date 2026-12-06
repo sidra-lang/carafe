@@ -189,6 +189,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
 // and content-space tile hash invariance across unrelated mutations & scroll refills.
 {
   let drawCalls = 0;
+  let clearCalls = 0;
   let totalInstances = 0;
   const boundOffsets = [];
   const boundImgTexs = [];
@@ -252,7 +253,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     enable: () => {},
     blendFunc: () => {},
     clearColor: () => {},
-    clear: () => {},
+    clear: () => { clearCalls += 1; },
     drawArraysInstanced: (_m, _f, _c, insts) => {
       drawCalls += 1;
       totalInstances += insts;
@@ -313,11 +314,19 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     assert.equal(totalInstances, 4);
 
     // Replay compositor scroll across all batches
-    drawCalls = 0; totalInstances = 0; boundOffsets.length = 0;
+    drawCalls = 0; clearCalls = 0; totalInstances = 0; boundOffsets.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 400, -40, 40, 800, 60, 400, 1200, false), true);
+    assert.equal(clearCalls, 1, "first presentCompScroll must clear once");
     assert.equal(drawCalls, 2, "presentCompScroll must replay both image batches");
     assert.equal(totalInstances, 4);
     assert.equal(boundOffsets[boundOffsets.length - 1], 3 * 22 * 4, "batch 1 must bind vertexAttribPointer offset at instance 3");
+
+    // Regression: identical physical-pixel presentCompScroll MUST skip BEFORE gl.clear()
+    // so WebGL's preserveDrawingBuffer:false backbuffer is never wiped to white!
+    drawCalls = 0; clearCalls = 0;
+    assert.equal(r.presentCompScroll(0, 60, 400, 400, -40.02, 40, 800, 60, 400, 1200, false), true);
+    assert.equal(clearCalls, 0, "skipped duplicate presentCompScroll must NOT call gl.clear()");
+    assert.equal(drawCalls, 0, "skipped duplicate presentCompScroll must NOT call drawArraysInstanced");
 
     // Verify `presentCompScroll` renders multi-batch OP_IMAGE scroll frames cleanly without re-uploading VBOs
     r.present(ops, ops.length, mkFrame(120, 55), 64, i32s, i32s.length, strs, strs.length, 0xFFFFFFFF, 400, 600, 2);
