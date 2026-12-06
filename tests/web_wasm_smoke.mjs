@@ -1555,13 +1555,23 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     wheelDeltas: [], taps: 0, edgePhase: 0, edgeCompleted: 0,
     focused: 0, text: "hello", cursor: 5,
     initOrder: [], keyDowns: [], textInputs: [], clipboardReads: 0,
+    fileBatches: [], fileItems: [],
   };
   const touchGlueSrc = `
     let envRef = null;
     const st = globalThis.__carafeUnifiedTouchState;
     export async function instantiate(_m, imports) { envRef = imports.env; }
     export function carafe_hmr_restore(snap) { st.initOrder.push("restore:" + snap); return true; }
-    export function carafe_init() { st.initOrder.push("init"); }
+    export function carafe_init() {
+      st.initOrder.push("init");
+      envRef.carafe_host_set_file_drop(1, 1024 * 1024);
+    }
+    export function carafe_on_file_batch_start(batchId, count) {
+      st.fileBatches.push({ batchId, count });
+    }
+    export function carafe_on_file_batch_item(batchId, name, mime, size, b64, err) {
+      st.fileItems.push({ batchId, name, mime, size, b64, err });
+    }
     export function carafe_step_frame() {
       const ops = new Int32Array([1, 1]);
       const f32s = new Float32Array([
@@ -1727,6 +1737,50 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     assert.equal(nativePaste.defaultPrevented, true, "native paste handler must preventDefault to avoid duplicate textarea input");
     assert.deepEqual(st.textInputs, ["loomPaste"], "Cmd+V + native paste must insert clipboard text exactly once");
     assert.equal(st.text, "helloloomPaste");
+
+    // 6. Regression: drop notifies carafe_on_file_batch_start SYNCHRONOUSLY before FileReader resolves,
+    //    and delivers both resolved files & read errors to carafe_on_file_batch_item with the same batchId!
+    const prevFileReader = globalThis.FileReader;
+    const pendingReaders = [];
+    globalThis.FileReader = class MockFileReader {
+      readAsDataURL(f) {
+        pendingReaders.push({ reader: this, file: f });
+      }
+    };
+    try {
+      mockWin.dispatch("drop", {
+        dataTransfer: {
+          types: ["Files"],
+          files: [
+            { name: "delayed.pdf", type: "application/pdf", size: 120 },
+            { name: "broken.bin", type: "application/octet-stream", size: 64 },
+          ],
+        },
+      });
+      assert.equal(st.fileBatches.length, 1, "drop must call carafe_on_file_batch_start synchronously");
+      assert.equal(st.fileBatches[0].count, 2);
+      assert.equal(st.fileItems.length, 0, "no file items delivered while FileReader is still pending");
+      assert.equal(pendingReaders.length, 1, "first FileReader started");
+      pendingReaders[0].reader.result = "data:application/pdf;base64,JVBERi0=";
+      pendingReaders[0].reader.onload();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(st.fileItems.length, 1);
+      assert.equal(st.fileItems[0].batchId, st.fileBatches[0].batchId);
+      assert.equal(st.fileItems[0].name, "delayed.pdf");
+      assert.equal(st.fileItems[0].b64, "JVBERi0=");
+      assert.equal(st.fileItems[0].err, "");
+      assert.equal(pendingReaders.length, 2, "second FileReader started");
+      pendingReaders[1].reader.onerror();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(st.fileItems.length, 2);
+      assert.equal(st.fileItems[1].batchId, st.fileBatches[0].batchId);
+      assert.equal(st.fileItems[1].name, "broken.bin");
+      assert(st.fileItems[1].err.length > 0, "read error must emit non-empty err to release batch slot");
+    } finally {
+      globalThis.FileReader = prevFileReader;
+    }
 
     mounted.dispose();
   } finally {
