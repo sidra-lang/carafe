@@ -1025,7 +1025,7 @@ static inline void carafe_push_uber(
                     if (e) {
                         UberInstCPU gi;
                         memset(&gi, 0, sizeof(gi));
-                        float lh = sz * 1.58f;
+                        float lh = sz * 1.60f;
                         float yOff = (lh - e.logicalH) * 0.5f * tScale;
                         gi.bounds[0] = tx; gi.bounds[1] = ty + yOff;
                         gi.bounds[2] = e.logicalW * tScale; gi.bounds[3] = e.logicalH * tScale;
