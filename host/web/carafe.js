@@ -292,7 +292,6 @@ export class CarafeWebGLRenderer {
     this.lastCount = 0;
     this.cachedBaseGen = -1;
     this.cachedBaseAtlasGen = -1;
-    this.lastCompSig = "";
 
     // Triple-buffered overlay-layer VBO ring (zero GPU-CPU buffer contention during 60/120Hz animations)
     this.ovRing = [
@@ -789,24 +788,24 @@ export class CarafeWebGLRenderer {
             len += 22;
             return e.adv;
           };
-          // Split long monochrome lines at space boundaries (or 64-char segments for unspaced code)
-          // so streaming tokens & typing reuse >90% cached word entries and >1364px lines never clip out.
-          if (fullStr && fullStr.length > 28 && !hasSurrogatePair(fullStr)) {
+          // Only split ultra-long monochrome lines (>180 chars) so normal wrapped UI/chat lines stay
+          // 1 cached atlas quad (zero refill upload storms or kerning seams) while >1364px lines never clip out.
+          if (fullStr && fullStr.length > 180 && !hasSurrogatePair(fullStr)) {
             let pos = 0;
             let curX = tx;
             const flen = fullStr.length;
             while (pos < flen) {
-              let end = Math.min(flen, pos + 20);
+              let end = Math.min(flen, pos + 120);
               if (end < flen) {
                 const sp = fullStr.indexOf(" ", end);
-                if (sp !== -1 && sp - pos <= 40) {
+                if (sp !== -1 && sp - pos <= 150) {
                   end = sp + 1;
                 } else {
                   const prevSp = fullStr.lastIndexOf(" ", end);
                   if (prevSp > pos) end = prevSp + 1;
                 }
               }
-              if (end <= pos) end = Math.min(flen, pos + 20);
+              if (end <= pos) end = Math.min(flen, pos + 120);
               const chunk = fullStr.slice(pos, end);
               const adv = emitTextChunk(chunk, curX);
               curX += adv * tScale;
@@ -889,7 +888,6 @@ export class CarafeWebGLRenderer {
   }
 
   present(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, w, h, dpr) {
-    this.lastCompSig = "";
     const gl = this.gl;
     const pxW = Math.max(1, Math.round(w * dpr));
     const pxH = Math.max(1, Math.round(h * dpr));
@@ -1067,12 +1065,7 @@ export class CarafeWebGLRenderer {
     const snappedDeltaY = Math.round(deltaY * dpr) * invDpr;
     const snappedThumbY = thumbY > -9000.0 ? (Math.round(thumbY * dpr) * invDpr) : thumbY;
 
-    // Skip redundant full-screen HiDPI clear + draw BEFORE touching WebGL (`gl.clear` before an early
-    // return would wipe WebGL's `preserveDrawingBuffer: false` backbuffer to blank background!).
-    const compSig = `${inOverlay ? 1 : 0}:${clipX}:${clipY}:${clipW}:${clipH}:${snappedDeltaY}:${snappedThumbY}`;
-    if (this.lastCompSig === compSig) return true;
-    this.lastCompSig = compSig;
-
+    // Always emit clear + instanced draw (never skip a WebGL2 preserveDrawingBuffer:false rAF frame).
     const gl = this.gl;
     const pxW = Math.max(1, Math.round(w * dpr));
     const pxH = Math.max(1, Math.round(h * dpr));
@@ -1331,7 +1324,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let api = null;
   let rafScheduled = false;
   let rafId = 0;
-  let animSleepTimer = null;
   let isHidden = typeof document !== "undefined" && !!document.hidden;
   let dirtyWhileHidden = false;
   let metricsDirty = false;
@@ -1436,7 +1428,19 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (doRepaint) {
       carriedVbo = null;
       deferredRedrawWhileScrolling = false;
-      api.carafe_step_frame(curW, curH);
+      const painted = !!api.carafe_step_frame(curW, curH);
+      // If Wasm scrollY was already at `clamped` (e.g. rubber-band bounce at scroll bottom),
+      // `carafe_step_frame` returns false; explicitly present the settled `clamped` frame so
+      // the canvas never stays stuck at an overscrolled `renderedY`.
+      if (!painted && Math.abs(clamped - c.renderedY) > 0.01 && renderer.canCompScroll(!!c.inOverlay)) {
+        renderer.presentCompScroll(
+          c.clipX, c.clipY, c.clipW, c.clipH,
+          -(clamped - c.vboScrollY), clamped, c.maxScrollY,
+          c.innerY, c.innerH, c.contentH,
+          false,
+          !!c.inOverlay
+        );
+      }
       syncNativeFilePicker();
       syncImeMirror(false);
     } else if (preserveVbo) {
@@ -1462,13 +1466,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // Render `visualScrollY` (may include rubber-band overscroll outside `[0, maxScrollY]`) via GPU uniform.
   const applyCompScrollY = (visualScrollY) => {
     if (!comp || !api) return false;
-    if (Math.abs(visualScrollY - comp.renderedY) < 0.04) return false;
     comp.curScrollY = visualScrollY;
+    if (Math.abs(visualScrollY - comp.renderedY) < 0.04) return false;
     comp.renderedY = visualScrollY;
     const clampedY = Math.max(0, Math.min(comp.maxScrollY, visualScrollY));
     const deltaFromVbo = -(visualScrollY - comp.vboScrollY);
     const refillAt = Math.max(160, comp.overscanY * 0.80);
-    if (Math.abs(clampedY - comp.vboScrollY) < refillAt || visualScrollY < 0 || visualScrollY > comp.maxScrollY) {
+    if (Math.abs(clampedY - comp.vboScrollY) < refillAt) {
       return renderer.presentCompScroll(
         comp.clipX, comp.clipY, comp.clipW, comp.clipH,
         deltaFromVbo, clampedY, comp.maxScrollY,
@@ -1477,7 +1481,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         !!comp.inOverlay
       );
     }
-    // Crossed overscan window: single Wasm sync to refill fresh GPU VBO
+    // Crossed overscan window (even on the frame fast inertia hits top/bottom edge):
+    // single Wasm sync to refill fresh GPU VBO, then immediately apply any rubber-band offset
+    // in the same rAF turn so edge bounce never flashes missing content or snaps for 1 frame.
     syncScrollOffsetToWasm(comp, clampedY);
     const painted = !!api.carafe_step_frame(curW, curH);
     if (painted) {
@@ -1490,6 +1496,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         deferredRedrawWhileScrolling = false;
         scheduleRedraw();
       }
+    } else if (Math.abs(visualScrollY - clampedY) > 0.05) {
+      renderer.presentCompScroll(
+        comp.clipX, comp.clipY, comp.clipW, comp.clipH,
+        -(visualScrollY - comp.vboScrollY), clampedY, comp.maxScrollY,
+        comp.innerY, comp.innerH, comp.contentH,
+        false,
+        !!comp.inOverlay
+      );
     }
     return true;
   };
@@ -1558,13 +1572,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
   refreshMetrics();
 
-  const clearAnimSleepTimer = () => {
-    if (animSleepTimer) {
-      clearTimeout(animSleepTimer);
-      animSleepTimer = null;
-    }
-  };
-
   const redraw = () => {
     if (!api) return false;
     if (metricsDirty) {
@@ -1627,8 +1634,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     return painted;
   };
 
-  let inStepFrame = false;
-  const scheduleRedraw = (fromAnimTick = false) => {
+  const scheduleRedraw = () => {
     if (disposed || !api) return;
     if (isHidden) {
       dirtyWhileHidden = true;
@@ -1640,21 +1646,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       deferredRedrawWhileScrolling = true;
       return;
     }
-    // Low-power paced animation sleep: when ONLY throttled `animLoopFps` drivers are running,
-    // sleep for `stepMs` before requesting the next vsync so 120Hz LTPO displays drop refresh rate.
-    if (fromAnimTick && typeof api.carafe_anim_step_ms === "function") {
-      const stepMs = api.carafe_anim_step_ms();
-      if (stepMs > 20) {
-        if (!rafScheduled && !animSleepTimer) {
-          animSleepTimer = setTimeout(() => {
-            animSleepTimer = null;
-            scheduleRedraw(false);
-          }, Math.round(stepMs));
-        }
-        return;
-      }
-    }
-    clearAnimSleepTimer();
     if (rafScheduled) return;
     rafScheduled = true;
     rafId = requestAnimationFrame(() => {
@@ -1665,12 +1656,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           deferredRedrawWhileScrolling = true;
           return;
         }
-        inStepFrame = true;
-        try {
-          redraw();
-        } finally {
-          inStepFrame = false;
-        }
+        redraw();
       }
     });
   };
@@ -2381,7 +2367,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     },
     carafe_host_request_redraw: () => {
       if (gen !== instanceGen) return;
-      scheduleRedraw(inStepFrame);
+      scheduleRedraw();
     },
     carafe_host_reduced_motion: () => {
       if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -2663,9 +2649,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           const nextVelSec = velPxSec + acc * dtSec;
           const nextY = yCur + nextVelSec * dtSec;
           comp.velY = nextVelSec * 0.001;
-          if (((overTop && nextY >= 0) || (overBot && nextY <= comp.maxScrollY))
-            && Math.abs(comp.velY) < 0.08
-            || (Math.abs(nextY - target) < 0.35 && Math.abs(comp.velY) < 0.02)) {
+          if ((overTop && nextY >= 0) || (overBot && nextY <= comp.maxScrollY)
+            || (Math.abs(nextY - target) < 0.45 && Math.abs(comp.velY) < 0.035)) {
             comp.curScrollY = target;
             scrollRaf = 0;
             flushCompScroll(true);
@@ -3736,7 +3721,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (isHidden) {
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         rafScheduled = false;
-        clearAnimSleepTimer();
         stopScrollLoop();
         stopEdgeAutoScroll();
         if (momentumRaf) { cancelAnimationFrame(momentumRaf); momentumRaf = 0; }
@@ -3745,10 +3729,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           api.carafe_reset_anim_clock();
         }
         metricsDirty = true;
-        if (dirtyWhileHidden || (api && typeof api.carafe_anim_step_ms === "function" && api.carafe_anim_step_ms() >= 0)) {
-          dirtyWhileHidden = false;
-          scheduleRedraw(false);
-        }
+        dirtyWhileHidden = false;
+        scheduleRedraw();
       }
     });
   }
@@ -3756,14 +3738,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     rafScheduled = false;
-    clearAnimSleepTimer();
     stopScrollLoop();
   });
   addEvt(canvas, "webglcontextrestored", () => {
     renderer.cachedBaseGen = -1;
-    renderer.lastCompSig = "";
     renderer.resetAllPages(curDpr);
-    scheduleRedraw(false);
+    scheduleRedraw();
   });
   addEvt(window, "blur", () => {
     composing = false;
@@ -4066,7 +4046,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     instanceGen += 1;
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     rafScheduled = false;
-    clearAnimSleepTimer();
     cancelLongPress();
     stopEdgeAutoScroll();
     clearWheelSettleTimer();
