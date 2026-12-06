@@ -1,0 +1,489 @@
+// Carafe Layer 2 (`carafe.scroll`):
+// Pure-Sidra cross-platform touch gesture recognizer, iOS-grade scroll physics engine
+// (rubber-band overscroll, critically-damped spring return, `0.998^dt` exponential inertia,
+// recency-weighted release velocity, consecutive-flick momentum stacking, 120Hz touch prediction),
+// and zero-upload GPU compositor scroll state machine.
+//
+// Zero host FFI: shared identically by Web (WebGL2 uniform fast-path), iOS/macOS (Metal),
+// and deterministic headless unit tests (`carafe.tester`).
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet, vecClear}
+use std.math.{exp, pow, sqrt}
+use carafe.geom.{minFloat, maxFloat, clampFloat, absFloat}
+
+/// Timestamped pointer/touch sample for velocity estimation.
+pub data TouchSample {
+    x: Float,
+    y: Float,
+    ts: Float,
+}
+
+/// Active phase of the zero-upload GPU compositor scroll session.
+pub data CompPhase : Eq {
+    CompIdle,
+    CompDrag,
+    CompInertia,
+    CompWheel,
+}
+
+/// Active vertical compositor scroll session (tracks overscan window, VBO offset, and physics).
+pub data CompSession {
+    nodeId: Int,
+    nodeGen: Int,
+    inOverlay: Bool,
+    clipX: Float,
+    clipY: Float,
+    clipW: Float,
+    clipH: Float,
+    innerY: Float,
+    innerH: Float,
+    contentH: Float,
+    maxScrollY: Float,
+    overscanY: Float,
+    startScrollY: Cell Float,
+    wasmScrollY: Cell Float,
+    vboScrollY: Cell Float,
+    curScrollY: Cell Float,
+    renderedY: Cell Float,
+    targetScrollY: Cell Float,
+    anchorX: Cell Float,
+    anchorY: Cell Float,
+    startY: Cell Float,
+    moved: Cell Bool,
+    phase: Cell CompPhase,
+    velY: Cell Float,
+}
+
+/// Preserved VBO scroll anchor across consecutive swipe catches without synchronous repaint.
+pub data CarriedVbo {
+    nodeId: Int,
+    nodeGen: Int,
+    inOverlay: Bool,
+    vboScrollY: Float,
+    curScrollY: Float,
+    clipX: Float,
+    clipY: Float,
+    clipW: Float,
+    clipH: Float,
+}
+
+/// Non-compositor fallback inertia state (horizontal `scrollBoxX`, `virtualList`, or non-uniform hosts).
+pub data FallbackInertia {
+    active: Cell Bool,
+    anchorX: Cell Float,
+    anchorY: Cell Float,
+    vx: Cell Float,
+    vy: Cell Float,
+    prevTs: Cell Float,
+}
+
+/// Complete per-Runtime scroll physics, gesture timing, and GPU compositor controller.
+pub data ScrollEngine {
+    comp: Cell (Option CompSession),
+    carriedVbo: Cell (Option CarriedVbo),
+    fallback: FallbackInertia,
+    frameDtMs: Cell Float,
+    prevStepTs: Cell Float,
+    deferredRedraw: Cell Bool,
+
+    // Touch gesture & velocity tracking
+    touchActive: Cell Bool,
+    touchStartX: Cell Float,
+    touchStartY: Cell Float,
+    lastTouchX: Cell Float,
+    lastTouchY: Cell Float,
+    lastTouchTs: Cell Float,
+    lastUsedTouchTs: Cell Float,
+    dragVy: Cell Float,
+    predOffset: Cell Float,
+    predMisses: Cell Int,
+    touchPanned: Cell Bool,
+    touchCaughtInertia: Cell Bool,
+    longPressFired: Cell Bool,
+    longPressTimerId: Cell Int,
+    wheelSettleTimerId: Cell Int,
+    lastTapTs: Cell Float,
+    lastTapX: Cell Float,
+    lastTapY: Cell Float,
+    caughtInertiaVelY: Cell Float,
+    caughtInertiaTs: Cell Float,
+    samples: Vec TouchSample,
+    pendingTouchValid: Cell Bool,
+    pendingTouchX: Cell Float,
+    pendingTouchY: Cell Float,
+    edgeAutoScrollPrevTs: Cell Float,
+
+    // Edge-swipe velocity sample ring
+    edgeSwipeSamples: Vec TouchSample,
+    edgeSwipeLastX: Cell Float,
+    edgeSwipeLastY: Cell Float,
+}
+
+/// Create a clean `ScrollEngine` with zero active sessions or timers.
+pub def scrollEngineNew(): ScrollEngine = ScrollEngine {
+    comp: cell None,
+    carriedVbo: cell None,
+    fallback: FallbackInertia {
+        active: cell false,
+        anchorX: cell 0.0,
+        anchorY: cell 0.0,
+        vx: cell 0.0,
+        vy: cell 0.0,
+        prevTs: cell 0.0,
+    },
+    frameDtMs: cell 16.67,
+    prevStepTs: cell 0.0,
+    deferredRedraw: cell false,
+    touchActive: cell false,
+    touchStartX: cell 0.0,
+    touchStartY: cell 0.0,
+    lastTouchX: cell 0.0,
+    lastTouchY: cell 0.0,
+    lastTouchTs: cell 0.0,
+    lastUsedTouchTs: cell 0.0,
+    dragVy: cell 0.0,
+    predOffset: cell 0.0,
+    predMisses: cell 0,
+    touchPanned: cell false,
+    touchCaughtInertia: cell false,
+    longPressFired: cell false,
+    longPressTimerId: cell (-1),
+    wheelSettleTimerId: cell (-1),
+    lastTapTs: cell (-10000.0),
+    lastTapX: cell 0.0,
+    lastTapY: cell 0.0,
+    caughtInertiaVelY: cell 0.0,
+    caughtInertiaTs: cell (-10000.0),
+    samples: vecNew(),
+    pendingTouchValid: cell false,
+    pendingTouchX: cell 0.0,
+    pendingTouchY: cell 0.0,
+    edgeAutoScrollPrevTs: cell 0.0,
+    edgeSwipeSamples: vecNew(),
+    edgeSwipeLastX: cell 0.0,
+    edgeSwipeLastY: cell 0.0,
+}
+
+// ============================================================================
+// Pure Scroll Physics Primitives (100% Deterministic & Unit-Testable)
+// ============================================================================
+
+/// Native iOS `UIScrollView` rubber-band overscroll damping curve.
+pub def rubberBand(over: Float, dim: Float): Float = {
+    let d = maxFloat(120.0, if (dim > 0.0) dim else 600.0);
+    (over * 0.55 * d) / (d + 0.55 * absFloat(over))
+}
+
+/// Apply rubber-band damping whenever `rawY` exceeds `[0.0, maxScrollY]`.
+pub def applyRubberBandY(rawY: Float, maxScrollY: Float, clipH: Float): Float =
+    if (rawY < 0.0) rubberBand(rawY, clipH)
+    else if (rawY > maxScrollY) maxScrollY + rubberBand(rawY - maxScrollY, clipH)
+    else rawY
+
+/// Standard iOS `UIScrollView` exponential inertia deceleration (`0.998^dtMs`).
+pub def stepInertiaVelocity(velY: Float, dtMs: Float): Float =
+    velY * pow(0.998, maxFloat(0.0, dtMs))
+
+/// Critically-damped iOS edge bounce spring return (`k = 210`, `c = 29`, zero oscillation).
+/// Returns `(nextY, nextVelY, settled)`.
+pub def stepEdgeSpring(yCur: Float, target: Float, velY: Float, dtMs: Float): (Float, Float, Bool) = {
+    let overTop = yCur < target;
+    let dtSec = dtMs * 0.001;
+    let disp = yCur - target;
+    let velPxSec = velY * 1000.0;
+    let acc = -210.0 * disp - 29.0 * velPxSec;
+    let nextVelSec = velPxSec + acc * dtSec;
+    let nextY = yCur + nextVelSec * dtSec;
+    let nextVel = nextVelSec * 0.001;
+    let settled = (overTop && nextY >= target)
+        || (!overTop && nextY <= target)
+        || (absFloat(nextY - target) < 0.45 && absFloat(nextVel) < 0.035);
+    if (settled) (target, 0.0, true) else (nextY, nextVel, false)
+}
+
+/// Compute vertical scrollbar thumb top `Y` for GPU uniform compositor frames.
+pub def computeScrollThumbY(
+    curScrollY: Float,
+    maxScrollY: Float,
+    innerY: Float,
+    innerH: Float,
+    contentH: Float
+): Float = {
+    let ratio = clampFloat(0.08, 1.0, innerH / maxFloat(1.0, contentH));
+    let thumbH = maxFloat(24.0, innerH * ratio);
+    let frac = if (maxScrollY > 0.0) clampFloat(0.0, 1.0, curScrollY / maxScrollY) else 0.0;
+    maxFloat(-100.0, innerY + frac * (innerH - thumbH))
+}
+
+/// Consecutive same-direction fast-flick velocity stacking (native iOS momentum boost).
+pub def stackFlickVelocity(
+    launchVelY: Float,
+    caughtVelY: Float,
+    elapsedSinceCatchMs: Float
+): Float =
+    if (caughtVelY != 0.0
+        && elapsedSinceCatchMs >= 0.0
+        && elapsedSinceCatchMs < 420.0
+        && caughtVelY * launchVelY > 0.0
+        && absFloat(launchVelY) > 0.35
+        && absFloat(caughtVelY) > 0.35) {
+        clampFloat(-9.0, 9.0, launchVelY + caughtVelY * 0.58)
+    } else {
+        launchVelY
+    }
+
+/// Check whether a tap at `(x, y, nowMs)` forms a double-tap with `(lastX, lastY, lastTs)`.
+pub def isDoubleTap(
+    x: Float,
+    y: Float,
+    nowMs: Float,
+    lastX: Float,
+    lastY: Float,
+    lastTs: Float
+): Bool = {
+    let dt = nowMs - lastTs;
+    let dx = x - lastX;
+    let dy = y - lastY;
+    dt >= 0.0 && dt < 300.0 && (dx * dx + dy * dy) < (26.0 * 26.0)
+}
+
+// ============================================================================
+// Sample Ring Buffers & Release Velocity Estimation
+// ============================================================================
+
+def pruneSampleRing(samples: Vec TouchSample, maxCount: Int, maxAgeMs: Float, nowMs: Float): Void = {
+    let n = vecLen(samples);
+    let drop = cell 0;
+    while (@drop < n && (n - @drop > maxCount || (n - @drop > 2 && match vecGet(samples, @drop) {
+        Some(s) -> (nowMs - s.ts) > maxAgeMs,
+        None -> false,
+    }))) {
+        drop <- @drop + 1
+    };
+    if (@drop > 0) {
+        let keep = n - @drop;
+        let tmp: Vec TouchSample = vecNew();
+        let i = cell 0;
+        while (@i < keep) {
+            match vecGet(samples, @drop + @i) {
+                Some(s) -> vecPush(tmp, s),
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        vecClear(samples);
+        let j = cell 0;
+        while (@j < keep) {
+            match vecGet(tmp, @j) {
+                Some(s) -> vecPush(samples, s),
+                None -> (),
+            };
+            j <- @j + 1
+        }
+    }
+}
+
+/// Record a touch movement sample for de-jittered release velocity estimation.
+pub def scrollRecordTouchSample(se: ScrollEngine, x: Float, y: Float, nowMs: Float): Void = {
+    let dt = nowMs - @se.lastTouchTs;
+    if (dt > 0.5 && dt < 90.0) {
+        let instVy = (y - @se.lastTouchY) / dt;
+        let curVy = @se.dragVy;
+        se.dragVy <- if (absFloat(curVy) < 0.001) instVy else curVy * 0.4 + instVy * 0.6
+    };
+    se.lastTouchX <- x;
+    se.lastTouchY <- y;
+    se.lastTouchTs <- nowMs;
+    vecPush(se.samples, TouchSample { x: x, y: y, ts: nowMs });
+    pruneSampleRing(se.samples, 16, 100.0, nowMs)
+}
+
+/// Compute de-jittered recency-weighted release velocity `(vx, vy)` in logical `px/ms`.
+pub def scrollEstimateReleaseVelocity(se: ScrollEngine, nowMs: Float): (Float, Float) = {
+    let n = vecLen(se.samples);
+    if (n < 2) {
+        (0.0, 0.0)
+    } else {
+        match vecGet(se.samples, n - 1) {
+            Some(last) if ((nowMs - last.ts) < 55.0) -> {
+                let wSum = cell 0.0;
+                let vxSum = cell 0.0;
+                let vySum = cell 0.0;
+                let i = cell (n - 1);
+                let stop = cell false;
+                while (@i >= 1 && !(@stop)) {
+                    match (vecGet(se.samples, @i), vecGet(se.samples, @i - 1)) {
+                        (Some(s1), Some(s0)) -> {
+                            let age = last.ts - s0.ts;
+                            if (age > 75.0 && @wSum > 0.0) {
+                                stop <- true
+                            } else {
+                                let segDt = s1.ts - s0.ts;
+                                if (segDt >= 1.5 && segDt <= 60.0) {
+                                    let w = exp((0.0 - age) / 32.0) * segDt;
+                                    vxSum <- @vxSum + ((s1.x - s0.x) / segDt) * w;
+                                    vySum <- @vySum + ((s1.y - s0.y) / segDt) * w;
+                                    wSum <- @wSum + w
+                                }
+                            }
+                        },
+                        _ -> stop <- true,
+                    };
+                    i <- @i - 1
+                };
+                if (@wSum > 0.0) {
+                    let vx0 = @vxSum / @wSum;
+                    let trajVy = @vySum / @wSum;
+                    let dvy = @se.dragVy;
+                    let vy0 = if (dvy * trajVy > 0.0) trajVy * 0.72 + dvy * 0.28 else trajVy;
+                    let speed = sqrt(vx0 * vx0 + vy0 * vy0);
+                    let maxSpeed = 7.5;
+                    if (speed > maxSpeed) {
+                        let sc = maxSpeed / speed;
+                        (vx0 * sc, vy0 * sc)
+                    } else {
+                        (vx0, vy0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                }
+            },
+            _ -> (0.0, 0.0),
+        }
+    }
+}
+
+/// Begin recording edge-swipe samples for Sidra-side release velocity calculation.
+pub def edgeSwipeResetSamples(se: ScrollEngine, x: Float, y: Float, nowMs: Float): Void = {
+    vecClear(se.edgeSwipeSamples);
+    vecPush(se.edgeSwipeSamples, TouchSample { x: x, y: y, ts: nowMs });
+    se.edgeSwipeLastX <- x;
+    se.edgeSwipeLastY <- y
+}
+
+/// Record an edge-swipe move sample.
+pub def edgeSwipePushSample(se: ScrollEngine, x: Float, y: Float, nowMs: Float): Void = {
+    se.edgeSwipeLastX <- x;
+    se.edgeSwipeLastY <- y;
+    vecPush(se.edgeSwipeSamples, TouchSample { x: x, y: y, ts: nowMs });
+    pruneSampleRing(se.edgeSwipeSamples, 8, 90.0, nowMs)
+}
+
+/// Estimate horizontal edge-swipe release velocity `vx` (`px/ms`) from recorded samples.
+pub def edgeSwipeEstimateVx(se: ScrollEngine, nowMs: Float): Float = {
+    let n = vecLen(se.edgeSwipeSamples);
+    if (n < 2) {
+        0.0
+    } else {
+        match (vecGet(se.edgeSwipeSamples, 0), vecGet(se.edgeSwipeSamples, n - 1)) {
+            (Some(first), Some(last)) if ((nowMs - last.ts) < 100.0) -> {
+                let dt = maxFloat(8.0, last.ts - first.ts);
+                (last.x - first.x) / dt
+            },
+            _ -> 0.0,
+        }
+    }
+}
+
+// ============================================================================
+// Compositor Session Queries & Helpers
+// ============================================================================
+
+/// Whether a GPU compositor scroll (drag, inertia, or wheel) is actively in flight (VBO shield).
+pub def scrollEngineCompInFlight(se: ScrollEngine): Bool = match @se.comp {
+    Some(c) -> @c.moved || @c.phase == CompInertia || @c.phase == CompWheel,
+    None -> false,
+}
+
+/// Whether any scroll animation (compositor or fallback inertia) is actively running.
+pub def scrollEngineHasActiveLoop(se: ScrollEngine): Bool = match @se.comp {
+    Some(c) -> match @c.phase {
+        CompIdle -> false,
+        CompDrag -> @se.touchPanned,
+        CompInertia -> true,
+        CompWheel -> absFloat(@c.targetScrollY - @c.curScrollY) > 0.05 || absFloat(@c.targetScrollY - @c.renderedY) > 0.04,
+    },
+    None -> @se.fallback.active,
+}
+
+/// Update adaptive frame interval (`frameDtMs`) for 60Hz vs 120Hz ProMotion displays.
+pub def scrollAdvanceFrameDt(se: ScrollEngine, nowMs: Float): Float = {
+    let prev = @se.prevStepTs;
+    let dt = if (prev > 0.0 && nowMs > prev) {
+        let rawDt = nowMs - prev;
+        if (rawDt >= 3.5 && rawDt <= 32.0) {
+            se.frameDtMs <- @se.frameDtMs * 0.85 + rawDt * 0.15;
+            rawDt
+        } else {
+            clampFloat(3.5, 32.0, rawDt)
+        }
+    } else {
+        @se.frameDtMs
+    };
+    se.prevStepTs <- nowMs;
+    dt
+}
+
+/// Reset all transient compositor/touch/timer state on dispose or blur.
+pub def scrollEngineReset(se: ScrollEngine): Void = {
+    se.comp <- None;
+    se.carriedVbo <- None;
+    se.fallback.active <- false;
+    se.fallback.prevTs <- 0.0;
+    se.prevStepTs <- 0.0;
+    se.deferredRedraw <- false;
+    se.touchActive <- false;
+    se.touchPanned <- false;
+    se.touchCaughtInertia <- false;
+    se.longPressFired <- false;
+    se.pendingTouchValid <- false;
+    se.edgeAutoScrollPrevTs <- 0.0;
+    se.caughtInertiaVelY <- 0.0;
+    vecClear(se.samples);
+    vecClear(se.edgeSwipeSamples)
+}
+
+/// Whether `carriedVbo` matches a candidate compositor scroll container geometry & generation.
+pub def matchesCarriedVbo(
+    carried: Option CarriedVbo,
+    nodeId: Int,
+    nodeGen: Int,
+    inOverlay: Bool,
+    clipX: Float,
+    clipY: Float,
+    clipW: Float,
+    clipH: Float
+): Option CarriedVbo = match carried {
+    Some(cv) if (cv.nodeId == nodeId
+        && cv.nodeGen == nodeGen
+        && cv.inOverlay == inOverlay
+        && absFloat(cv.clipX - clipX) < 0.5
+        && absFloat(cv.clipY - clipY) < 0.5
+        && absFloat(cv.clipW - clipW) < 0.5
+        && absFloat(cv.clipH - clipH) < 0.5) -> Some(cv),
+    _ -> None,
+}
+
+/// Compute 1-frame finger prediction offset during active 120Hz touch drag.
+pub def computeDragEffectiveY(se: ScrollEngine, nowMs: Float, dt: Float): (Float, Bool) = {
+    if (@se.lastTouchTs != @se.lastUsedTouchTs) {
+        se.lastUsedTouchTs <- @se.lastTouchTs;
+        se.predOffset <- 0.0;
+        se.predMisses <- 0;
+        (@se.lastTouchY, true)
+    } else {
+        let age = maxFloat(0.0, nowMs - @se.lastTouchTs);
+        let predCap = minFloat(8.0, @se.frameDtMs * 0.75);
+        if (@se.predMisses == 0 && age < 22.0 && absFloat(@se.dragVy) > 0.14) {
+            se.predOffset <- @se.dragVy * minFloat(predCap, dt * 0.65);
+            se.predMisses <- 1
+        } else {
+            se.predMisses <- @se.predMisses + 1;
+            let nextOff = @se.predOffset * 0.60;
+            se.predOffset <- if (absFloat(nextOff) < 0.12) 0.0 else nextOff
+        };
+        let off = @se.predOffset;
+        (@se.lastTouchY + off, off != 0.0)
+    }
+}
