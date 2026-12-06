@@ -721,9 +721,7 @@ export class CarafeWebGLRenderer {
         if (sid >= 0 && sid < strCount && a > 0.001) {
           const e = this.getAtlasEntry(strs[sid], fid, sz, wt, r, g, bl, dpr);
           if (e) {
-            const lh = sz * 1.60;
-            const yOff = (lh - e.logicalH) * 0.5 * tScale;
-            b[len + 0] = tx; b[len + 1] = ty + yOff; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
+            b[len + 0] = tx; b[len + 1] = ty; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
             b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
             if (e.tinted) {
               b[len + 8] = r; b[len + 9] = g; b[len + 10] = bl; b[len + 11] = a;
@@ -1486,7 +1484,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     width: "20px",
     height: "24px",
     fontSize: "16px",
-    lineHeight: "26px",
+    lineHeight: "normal",
     fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
     whiteSpace: "pre-wrap",
     wordBreak: "break-word",
@@ -1578,6 +1576,11 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (document.activeElement !== imeInput && !force) return;
     const focused = api.carafe_ime_info(0) | 0;
     if (focused !== 1) return;
+    const lhTenths = api.carafe_ime_info(7) | 0;
+    if (lhTenths > 0) {
+      const wantLh = `${(lhTenths / 10).toFixed(1)}px`;
+      if (imeInput.style.lineHeight !== wantLh) imeInput.style.lineHeight = wantLh;
+    }
     const wText = String(api.carafe_ime_text() || "");
     const wStart = Math.max(0, Math.min(wText.length, api.carafe_ime_info(2) | 0));
     const wEnd = Math.max(wStart, Math.min(wText.length, api.carafe_ime_info(3) | 0));
