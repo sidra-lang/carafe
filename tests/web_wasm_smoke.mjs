@@ -99,6 +99,7 @@ assert.equal(typeof glue.carafe_touch_is_scrolling, "function", "expected carafe
 assert.equal(typeof glue.carafe_touch_mode, "function", "expected carafe_touch_mode export");
 assert.equal(typeof glue.carafe_edge_auto_scroll, "function", "expected carafe_edge_auto_scroll export");
 assert.equal(typeof glue.carafe_set_touch_scrolling, "function", "expected carafe_set_touch_scrolling export");
+assert.equal(typeof glue.carafe_wheel_target, "function", "expected carafe_wheel_target export");
 assert.equal(glue.carafe_touch_mode(), 0, "idle touch mode must be 0");
 assert.equal(glue.carafe_edge_auto_scroll(16.0), false, "edge auto-scroll must be inactive when idle");
 glue.carafe_set_touch_scrolling(false);
@@ -354,9 +355,43 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     assert.equal(r.ovUploads >= 5, true, "overlay frames upload only lightweight overlay ring VBO");
 
     // Theme/color switch (new baseGen=43, same text "Router" in bright white RGB) -> 0 new glyph rasterizations!
+    // Also verify triple-buffered base VBO ring rotates to a fresh VBO slot (zero Metal bufferSubData stalls)
+    assert.equal(r.baseRing.length, 3, "base layer must use a 3-slot triple-buffered VBO ring");
+    const baseSlotBefore = r.baseSlot;
     const layerI32sDark = [43, 3, 34, 7, 0, 0, 500];
     r.present(layerOps, layerOps.length, mkLayerF32(0, 0.93, 0.93, 0.94), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0x18181BFF, 400, 600, 2);
+    assert.notEqual(r.baseSlot, baseSlotBefore, "new base upload must advance to next triple-buffered VBO ring slot");
     assert.equal(r.atlasRasterizations, rastersAfterFirst, "GPU white-glyph tinting must cause 0 atlas rasterizations on color/theme change");
+
+    // 7a. Physical-pixel snapping in presentCompScroll (at DPR=2, -17.3412 snaps to exact -17.5px physical grid)
+    drawLog.length = 0;
+    assert.equal(r.presentCompScroll(0, 60, 400, 500, -17.3412, 17.3412, 800, 60, 500, 1300, false, false), true);
+    assert.equal(drawLog[0].scrollShift[0], -17.5, "presentCompScroll must snap u_scrollShift.x to physical pixel grid (1/dpr)");
+
+    // 7b. Off-screen OP_IMAGE batch culling during presentCompScroll (skip texture bind + draw call for far overscan image batch)
+    {
+      const culledBefore = r.culledBatches;
+      const texA = { id: 901 }, texB = { id: 902 };
+      r.imgCache.set("https://example.com/onscreen.png", { tex: texA, texId: 901, width: 100, height: 100 });
+      r.imgCache.set("https://example.com/offscreen.png", { tex: texB, texId: 902, width: 100, height: 100 });
+      const imgOps = [4, 4];
+      const imgF32 = new Float32Array([
+        // On-screen OP_IMAGE inside scroll clip [0, 60, 400, 500] at y=100..200
+        20, 100, 100, 100, 4, 1, 0, 60, 400, 500,
+        // Far off-screen OP_IMAGE inside scroll clip [0, 60, 400, 500] at y=1800..1900 (in overscan)
+        20, 1800, 100, 100, 4, 1, 0, 60, 400, 500,
+      ]);
+      const imgI32 = new Int32Array([0, 0, 1, 0]);
+      const imgStrs = ["https://example.com/onscreen.png", "https://example.com/offscreen.png"];
+      r.present(imgOps, 2, imgF32, imgF32.length, imgI32, imgI32.length, imgStrs, 2, 0xFFFFFFFF, 400, 600, 2);
+      assert.equal(r.batches.length, 2, "two distinct image textures create 2 batches");
+      drawLog.length = 0;
+      assert.equal(r.presentCompScroll(0, 60, 400, 500, -10, 10, 2200, 60, 500, 2700, false, false), true);
+      assert.equal(drawLog.length, 1, "off-screen OP_IMAGE batch in overscan must be culled during presentCompScroll");
+      assert(r.culledBatches > culledBefore, "culledBatches counter must increment when skipping off-screen batch");
+      // Restore two-layer frame for subsequent overlay checks
+      r.present(layerOps, layerOps.length, mkLayerF32(0, 0.93, 0.93, 0.94), 56, layerI32sDark, layerI32sDark.length, layerStrs, 1, 0x18181BFF, 400, 600, 2);
+    }
 
     // 7b. Regression: GPU compositor scroll (`presentCompScroll`) MUST keep the overlay layer visible
     //     and isolate `u_scrollClip`/`u_scrollShift` strictly to the active layer (`inOverlay` vs base)!
