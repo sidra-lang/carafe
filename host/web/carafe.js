@@ -2426,6 +2426,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   await glue.instantiate(null, { env: makeEnv(instanceGen) });
   api = glue;
 
+  if (opts && typeof opts.initialSnapshot === "string" && opts.initialSnapshot.length > 0
+      && typeof api.carafe_hmr_restore === "function") {
+    api.carafe_hmr_restore(opts.initialSnapshot);
+  }
   api.carafe_init(curW, curH);
   redraw();
   syncNativeFilePicker();
@@ -3632,9 +3636,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
 
   addEvt(window, "paste", (ev) => {
-    const txt = ev.clipboardData && ev.clipboardData.getData("text");
-    if (txt) {
+    const raw = ev.clipboardData && (ev.clipboardData.getData("text/plain") || ev.clipboardData.getData("text"));
+    if (raw) {
       ev.preventDefault();
+      const txt = raw.replace(/\r\n?/g, "\n");
       api.carafe_text_input(txt);
       syncImeMirror(true);
       scheduleRedraw();
@@ -3684,7 +3689,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       else if (ev.code === "Delete" || ev.keyCode === 46) resolvedKey = "Delete";
     }
     if (SPECIAL_KEYS.has(resolvedKey) || cmdKey) {
-      if (!(cmd && (resolvedKey === "v" || resolvedKey === "V"))) ev.preventDefault();
+      if (cmd && !ev.altKey && (resolvedKey === "v" || resolvedKey === "V")) {
+        // Let the browser's native `paste` event insert clipboard text once synchronously;
+        // forwarding `Cmd/Ctrl+V` into Wasm would also trigger async `navigator.clipboard.readText()`
+        // and double-paste the same text.
+        return;
+      }
+      ev.preventDefault();
       const now = performance.now();
       if (resolvedKey === "Backspace") lastKeydownBackspaceTs = now;
       else if (resolvedKey === "Delete") lastKeydownDeleteTs = now;
