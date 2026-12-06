@@ -1052,22 +1052,7 @@ export class CarafeWebGLRenderer {
     const hasBase = this.lastCount > 0 && this.batches.length > 0;
     const hasOv = !!(this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0);
     if (inOverlay ? !hasOv : !hasBase) return false;
-    const gl = this.gl;
     const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
-    const pxW = Math.max(1, Math.round(w * dpr));
-    const pxH = Math.max(1, Math.round(h * dpr));
-    if (this.glViewportW !== pxW || this.glViewportH !== pxH) {
-      gl.viewport(0, 0, pxW, pxH);
-      this.glViewportW = pxW;
-      this.glViewportH = pxH;
-    }
-
-    const u = this.lastBgColor >>> 0;
-    if (this.glClearBg !== u) {
-      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
-      this.glClearBg = u;
-    }
-    gl.clear(gl.COLOR_BUFFER_BIT);
 
     let thumbY = -9999.0;
     if (!hideThumb) {
@@ -1082,10 +1067,27 @@ export class CarafeWebGLRenderer {
     const snappedDeltaY = Math.round(deltaY * dpr) * invDpr;
     const snappedThumbY = thumbY > -9000.0 ? (Math.round(thumbY * dpr) * invDpr) : thumbY;
 
-    // Skip redundant full-screen HiDPI clear + draw during inertia tail when physical pixels did not move
+    // Skip redundant full-screen HiDPI clear + draw BEFORE touching WebGL (`gl.clear` before an early
+    // return would wipe WebGL's `preserveDrawingBuffer: false` backbuffer to blank background!).
     const compSig = `${inOverlay ? 1 : 0}:${clipX}:${clipY}:${clipW}:${clipH}:${snappedDeltaY}:${snappedThumbY}`;
     if (this.lastCompSig === compSig) return true;
     this.lastCompSig = compSig;
+
+    const gl = this.gl;
+    const pxW = Math.max(1, Math.round(w * dpr));
+    const pxH = Math.max(1, Math.round(h * dpr));
+    if (this.glViewportW !== pxW || this.glViewportH !== pxH) {
+      gl.viewport(0, 0, pxW, pxH);
+      this.glViewportW = pxW;
+      this.glViewportH = pxH;
+    }
+
+    const u = this.lastBgColor >>> 0;
+    if (this.glClearBg !== u) {
+      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      this.glClearBg = u;
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT);
 
     if (this.glUniformW !== w || this.glUniformH !== h) {
       gl.uniform2f(this.uViewport, w, h);
