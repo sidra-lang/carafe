@@ -13,7 +13,7 @@ use carafe.geom.{
 use carafe.color.colorA
 use carafe.text.{
     TextEdit, hitTestTextX, hitTestVisualLines, visualLineForByte, lineHeightOf,
-    utf8Next, utf8Prev,
+    utf8Next, utf8Prev, utf16ToUtf8Byte,
     editClamp, editSelRange, editSetCursor, editSetRange, editSelectWordAt,
     editInsert, editBackspace, editDelete,
     editDeleteSelection, editSelected, editHasSelection, editUndo, editRedo,
@@ -1147,6 +1147,28 @@ pub def handleImeCommit(tree: UiTree, committed: String): HostEffect =
         _ -> EffNone,
     }
 
+/// Update caret / selection range on the focused `TextInput` / `TextArea` from UTF-16 code unit offsets
+/// (used by Web hidden `<textarea>` mirror for continuous iOS spacebar-trackpad cursor dragging).
+pub def handleImeSetSelection(tree: UiTree, anchorU16: Int, cursorU16: Int): Void =
+    match treeGet(tree, @tree.focusedId) {
+        Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
+            let e = editClamp(@n.editState);
+            let aByte = utf16ToUtf8Byte(e.text, anchorU16);
+            let cByte = utf16ToUtf8Byte(e.text, cursorU16);
+            let hadPreedit = strLen(e.preedit) > 0;
+            if (aByte != e.anchor || cByte != e.cursor || hadPreedit) {
+                n.editState <- editSetRange(e, aByte, cByte);
+                tree.caretToolbarVisible <- false;
+                if (@n.multiline && hadPreedit) {
+                    markNodeLayoutDirty(tree, n.id)
+                };
+                ensureCaretVisible(tree, n);
+                markPaintDirty(tree)
+            }
+        },
+        _ -> (),
+    }
+
 /// Clear active focus (e.g. window lost focus).
 pub def handleBlur(tree: UiTree): Void = {
     tree.dragMode <- 0;
@@ -1226,21 +1248,33 @@ pub def handleEdgeSwipeBegin(tree: UiTree, x: Float, y: Float): Int = {
         if (rawHit < 0 || isInsideTextInput(tree, rawHit)) {
             0
         } else {
-            let scX = findScrollAncestorX(tree, rawHit);
-            let blocksHoriz = match treeGet(tree, scX) {
-                Some(sn) -> @sn.contentW > (@sn.innerRect).w + 1.0,
-                None -> false,
-            };
-            if (blocksHoriz) {
-                0
-            } else {
-                let ownerId = findEdgeSwipeOwner(tree, rawHit);
-                match treeGet(tree, ownerId) {
-                    Some(n) -> {
-                        let r = @n.layoutRect;
-                        let edge = @n.edgeSwipeEdge;
-                        let zone = @n.edgeSwipeZone;
-                        let isOpen = @n.edgeSwipeOpen;
+            let ownerId = findEdgeSwipeOwner(tree, rawHit);
+            match treeGet(tree, ownerId) {
+                Some(n) -> {
+                    let r = @n.layoutRect;
+                    let edge = @n.edgeSwipeEdge;
+                    let zone = @n.edgeSwipeZone;
+                    let isOpen = @n.edgeSwipeOpen;
+                    // Direction-aware horizontal scroll arbitration: yield to an overflowing
+                    // `ScrollBoxX` only when it still has scroll room in the swipe direction
+                    // (e.g. `scrollX > 0.5` when swiping right to open a left-edge drawer).
+                    let swipesRight = match edge {
+                        EdgeLeft -> !isOpen,
+                        EdgeRight -> isOpen,
+                    };
+                    let scX = findScrollAncestorX(tree, rawHit);
+                    let blocksHoriz = match treeGet(tree, scX) {
+                        Some(sn) -> {
+                            let maxX = maxFloat(0.0, @sn.contentW - (@sn.innerRect).w);
+                            if (maxX <= 1.0) false
+                            else if (swipesRight) @sn.scrollX > 0.5
+                            else @sn.scrollX < maxX - 0.5
+                        },
+                        None -> false,
+                    };
+                    if (blocksHoriz) {
+                        0
+                    } else {
                         let inBand = if (isOpen) {
                             rectContains(r, x, y)
                         } else if (zone <= 0.0) {
@@ -1264,9 +1298,9 @@ pub def handleEdgeSwipeBegin(tree: UiTree, x: Float, y: Float): Int = {
                         } else {
                             0
                         }
-                    },
-                    None -> 0,
-                }
+                    }
+                },
+                None -> 0,
             }
         }
     }
@@ -1290,13 +1324,14 @@ pub def handleEdgeSwipeMove(tree: UiTree, x: Float, y: Float): Int = {
             EdgeRight -> if (isClose) dx else 0.0 - dx,
         };
         let lockDist = 10.0;
+        let cancelDist = 6.0;
         let dirRatio = 1.45;
         if (phase == 1) {
-            if (absFloat(dy) >= lockDist && absFloat(dy) >= absFloat(dx)) {
+            if ((absFloat(dy) >= lockDist && absFloat(dy) >= absFloat(dx)) || absFloat(dy) >= 16.0) {
                 tree.edgeSwipePhase <- 0;
                 tree.edgeSwipeNodeId <- -1;
                 0
-            } else if (signedDx <= 0.0 - lockDist) {
+            } else if (signedDx <= 0.0 - cancelDist) {
                 tree.edgeSwipePhase <- 0;
                 tree.edgeSwipeNodeId <- -1;
                 0
