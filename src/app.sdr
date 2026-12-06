@@ -181,6 +181,8 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
 
 def cachedPrimaryScrollId: Cell Int = cell (-1)
 def cachedPrimaryScrollGen: Cell Int = cell 0
+def cachedWheelScrollId: Cell Int = cell (-1)
+def cachedWheelScrollGen: Cell Int = cell 0
 
 /// Create and mount a Carafe `Runtime` with root builder `build`.
 pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): Runtime = {
@@ -189,6 +191,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     let tree = treeNew(meas, w, h, initBg);
     let dirty = cell false;
     cachedPrimaryScrollId <- -1;
+    cachedWheelScrollId <- -1;
     hmrClearEntries();
     installAsyncHost(host.asyncHost);
     animInstallClock(host.nowMs);
@@ -284,6 +287,7 @@ pub def runtimeRestoreHmr(snapshot: String): Bool = {
 /// prior to swapping in a new hot-reloaded module instance.
 pub def runtimeDispose(rt: Runtime): Void = {
     cachedPrimaryScrollId <- -1;
+    cachedWheelScrollId <- -1;
     setDirtyHook(None);
     animDisposeClock();
     disposeAsyncHost();
@@ -322,6 +326,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
         false
     } else {
         cachedPrimaryScrollId <- -1;
+        cachedWheelScrollId <- -1;
         layoutTree(t, w, h);
         if (@t.pendingFocusIme) {
             t.pendingFocusIme <- false;
@@ -436,8 +441,52 @@ def hasAncestorTransformOrFade(t: UiTree, nodeId: Int): Bool = {
     @active
 }
 
-/// Query vertical scroll container geometry for GPU uniform scroll (fields 0..12)
-/// or primary unobstructed vertical scroll container for native mobile UIScrollView (fields 100..112).
+/// Check if a desktop `wheel` event at `(x, y)` hits a GPU-compositor-eligible vertical `scrollBox`
+/// (excluding scrollable multiline `textArea`s, `virtualList`s, active selections, and transformed/faded ancestors).
+/// When `true`, caches the target container for `runtimeScrollInfo(rt, 200..212)`.
+pub def runtimeWheelTarget(rt: Runtime, x: Float, y: Float): Bool = {
+    let t = rt.tree;
+    cachedWheelScrollId <- -1;
+    let hasActiveOverlaySel = match treeGet(t, @t.focusedId) {
+        Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
+            editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.touchInputMode),
+        _ -> false,
+    };
+    if (hasActiveOverlaySel) false
+    else {
+        let rawHit = hitTest(t, x, y);
+        if (rawHit < 0) false
+        else {
+            // Yield to internally scrollable multiline textArea under cursor
+            let blocksTextArea = match treeGet(t, rawHit) {
+                Some(hn) if (@hn.isTextInput && @hn.multiline) ->
+                    (@hn.contentH - (@hn.innerRect).h) > 0.5,
+                _ -> false,
+            };
+            if (blocksTextArea) false
+            else {
+                let scId = findScrollAncestorY(t, rawHit);
+                match treeGet(t, scId) {
+                    Some(n) if (@n.alive && @n.visible && @n.scrollable && !(@n.scrollXEnabled) && !(@n.isVirtualScroll)) -> {
+                        let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+                        if (maxY > 1.0 && !hasAncestorTransformOrFade(t, n.id)) {
+                            cachedWheelScrollId <- n.id;
+                            cachedWheelScrollGen <- @n.gen;
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    _ -> false,
+                }
+            }
+        }
+    }
+}
+
+/// Query vertical scroll container geometry for GPU uniform scroll (fields 0..12),
+/// primary unobstructed vertical scroll container (fields 100..112),
+/// or wheel-targeted vertical scroll container armed via `runtimeWheelTarget` (fields 200..212).
 /// Fields (mod 100): 0=valid(1/0), 1=clipX, 2=clipY, 3=clipW, 4=clipH, 5=scrollY, 6=maxScrollY,
 ///                   7=innerY, 8=innerH, 9=contentH, 10=overscanY, 11=nodeId, 12=inOverlay(1/0).
 pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
@@ -448,7 +497,34 @@ pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
         _ -> false,
     };
     if (hasActiveOverlaySel) 0.0
-    else if (field >= 100) {
+    else if (field >= 200) {
+        let f = field - 200;
+        let wid = @cachedWheelScrollId;
+        if (wid < 0) 0.0
+        else match treeGetGen(t, wid, @cachedWheelScrollGen) {
+            Some(n) if (@n.visible && @n.scrollable && !(@n.scrollXEnabled) && !(@n.isVirtualScroll) && !hasAncestorTransformOrFade(t, n.id)) -> {
+                let r = @n.layoutRect;
+                let inner = @n.innerRect;
+                let maxY = maxFloat(0.0, @n.contentH - inner.h);
+                if (maxY <= 0.0) 0.0
+                else if (f == 0) 1.0
+                else if (f == 1) r.x
+                else if (f == 2) r.y
+                else if (f == 3) r.w
+                else if (f == 4) r.h
+                else if (f == 5) @n.scrollY
+                else if (f == 6) maxY
+                else if (f == 7) inner.y
+                else if (f == 8) inner.h
+                else if (f == 9) @n.contentH
+                else if (f == 10) minFloat(2400.0, r.h * 3.0)
+                else if (f == 11) intToFloat(n.id)
+                else if (f == 12) if (@n.inOverlay) 1.0 else 0.0
+                else 0.0
+            },
+            _ -> 0.0,
+        }
+    } else if (field >= 100) {
         let f = field - 100;
         let hasOverlay = hasVisibleOverlay(t);
         if (hasOverlay) {
@@ -503,7 +579,7 @@ pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
                     else if (f == 7) inner.y
                     else if (f == 8) inner.h
                     else if (f == 9) @n.contentH
-                    else if (f == 10) minFloat(1400.0, r.h * 2.0)
+                    else if (f == 10) minFloat(2400.0, r.h * 3.0)
                     else if (f == 11) intToFloat(n.id)
                     else if (f == 12) if (@n.inOverlay) 1.0 else 0.0
                     else 0.0
@@ -528,7 +604,7 @@ pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
             else if (field == 7) inner.y
             else if (field == 8) inner.h
             else if (field == 9) @n.contentH
-            else if (field == 10) minFloat(1400.0, r.h * 2.0)
+            else if (field == 10) minFloat(2400.0, r.h * 3.0)
             else if (field == 11) intToFloat(n.id)
             else if (field == 12) if (@n.inOverlay) 1.0 else 0.0
             else 0.0
