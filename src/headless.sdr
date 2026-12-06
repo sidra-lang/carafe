@@ -24,7 +24,7 @@ use carafe.text.{
 use carafe.flex.{
     UiTree, Node, SelMenuActionKind, SelActCopy, SelActAll, SelActCut, SelActPaste, SelActCustom,
     treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
-    richHitTestPoint, nodeLineHeight, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty
+    richHitTestPoint, nodeLineHeight, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markOverlayPaintDirty
 }
 use carafe.async.{copyText, pasteText, openUrl, pickFiles}
 
@@ -189,11 +189,12 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
         let nextHover = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
         let prevHover = @tree.hoveredId;
         if (nextHover != prevHover) {
-            let needsRepaint = cell false;
+            let oldNeeds = cell false;
+            let curNeeds = cell false;
             if (prevHover >= 0) {
                 match treeGet(tree, prevHover) {
                     Some(old) -> {
-                        if (colorA(@old.hoverBg) > 0) { needsRepaint <- true };
+                        if (colorA(@old.hoverBg) > 0) { oldNeeds <- true };
                         match @old.onHoverChange { Some(cb) -> cb(false), None -> () }
                     },
                     None -> (),
@@ -203,15 +204,14 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
             if (nextHover >= 0) {
                 match treeGet(tree, nextHover) {
                     Some(cur) -> {
-                        if (colorA(@cur.hoverBg) > 0) { needsRepaint <- true };
+                        if (colorA(@cur.hoverBg) > 0) { curNeeds <- true };
                         match @cur.onHoverChange { Some(cb) -> cb(true), None -> () }
                     },
                     None -> (),
                 }
             };
-            if (@needsRepaint) {
-                markPaintDirty(tree)
-            }
+            if (@oldNeeds) { markNodePaintDirty(tree, prevHover) };
+            if (@curNeeds) { markNodePaintDirty(tree, nextHover) }
         };
         if (nextHover >= 0) {
             match treeGet(tree, nextHover) {
@@ -556,9 +556,13 @@ pub def handlePointerDrag(tree: UiTree, x: Float, y: Float): Void = {
         match treeGet(tree, did) {
             Some(n) if (@n.isTextInput || @n.selectable) -> {
                 let pos = textByteAtPoint(tree, n, x, y);
-                n.editState <- editSetCursor(@n.editState, pos, true);
-                ensureCaretVisible(tree, n);
-                markPaintDirty(tree)
+                let prevE = @n.editState;
+                if (pos != prevE.cursor) {
+                    n.editState <- editSetCursor(prevE, pos, true);
+                    tree.imeStateGen <- @tree.imeStateGen + 1;
+                    ensureCaretVisible(tree, n);
+                    markNodePaintDirty(tree, n.id)
+                }
             },
             _ -> (),
         }
@@ -1204,13 +1208,15 @@ def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
     let prevEdit = @n.editState;
     let prevText = prevEdit.text;
     let prevPreedit = prevEdit.preedit;
+    let textChanged = nextEdit.text != prevText;
     n.editState <- nextEdit;
+    tree.imeStateGen <- @tree.imeStateGen + 1;
     tree.caretToolbarVisible <- false;
-    if (nextEdit.text != prevText || nextEdit.preedit != prevPreedit) {
+    if (textChanged || nextEdit.preedit != prevPreedit) {
         if (@n.multiline) {
             markNodeLayoutDirty(tree, n.id)
         };
-        if (nextEdit.text != prevText) {
+        if (textChanged) {
             match @n.onEditChange {
                 Some(cb) -> cb(nextEdit.text),
                 None -> (),
@@ -1218,7 +1224,7 @@ def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
         }
     };
     ensureCaretVisible(tree, n);
-    markPaintDirty(tree)
+    markNodePaintDirty(tree, n.id)
 }
 
 /// Handle keyboard keydown `(key, shift, cmdOrCtrl)` with Tab traversal, clipboard, undo/redo, and multi-line editing.
@@ -1424,7 +1430,8 @@ pub def handleImePreedit(tree: UiTree, preedit: String): Void =
     match treeGet(tree, @tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
             n.editState <- editSetPreedit(@n.editState, preedit);
-            if (@n.multiline) markNodeLayoutDirty(tree, n.id) else markPaintDirty(tree)
+            tree.imeStateGen <- @tree.imeStateGen + 1;
+            if (@n.multiline) markNodeLayoutDirty(tree, n.id) else markNodePaintDirty(tree, n.id)
         },
         _ -> (),
     }
@@ -1450,12 +1457,13 @@ pub def handleImeSetSelection(tree: UiTree, anchorU16: Int, cursorU16: Int): Voi
             let hadPreedit = strLen(e.preedit) > 0;
             if (aByte != e.anchor || cByte != e.cursor || hadPreedit) {
                 n.editState <- editSetRange(e, aByte, cByte);
+                tree.imeStateGen <- @tree.imeStateGen + 1;
                 tree.caretToolbarVisible <- false;
                 if (@n.multiline && hadPreedit) {
                     markNodeLayoutDirty(tree, n.id)
                 };
                 ensureCaretVisible(tree, n);
-                markPaintDirty(tree)
+                markNodePaintDirty(tree, n.id)
             }
         },
         _ -> (),
@@ -1470,8 +1478,9 @@ pub def handleBlur(tree: UiTree): Void = {
     tree.touchScrolling <- false;
     clearSelectionOverlays(tree);
     if (@tree.focusedId >= 0) {
-        clearNodeSelection(tree, @tree.focusedId);
-        match treeGet(tree, @tree.focusedId) {
+        let prevFid = @tree.focusedId;
+        clearNodeSelection(tree, prevFid);
+        match treeGet(tree, prevFid) {
             Some(n) if (@n.isTextInput && strLen((@n.editState).preedit) > 0) -> {
                 n.editState <- editSetPreedit(@n.editState, "");
                 if (@n.multiline) {
@@ -1481,7 +1490,9 @@ pub def handleBlur(tree: UiTree): Void = {
             _ -> (),
         };
         tree.focusedId <- -1;
-        markPaintDirty(tree)
+        tree.imeStateGen <- @tree.imeStateGen + 1;
+        markNodePaintDirty(tree, prevFid);
+        markOverlayPaintDirty(tree)
     }
 }
 

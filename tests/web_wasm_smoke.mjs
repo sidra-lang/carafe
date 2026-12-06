@@ -207,7 +207,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     TEXTURE_MIN_FILTER: 9, TEXTURE_MAG_FILTER: 10, TEXTURE_WRAP_S: 11, TEXTURE_WRAP_T: 12,
     NEAREST: 13, LINEAR: 14, CLAMP_TO_EDGE: 15, RGBA: 16, UNSIGNED_BYTE: 17,
     MAX_TEXTURE_SIZE: 18, BLEND: 19, ONE: 20, ONE_MINUS_SRC_ALPHA: 21, COLOR_BUFFER_BIT: 22,
-    TEXTURE0: 100, TEXTURE1: 101, TEXTURE2: 102, TRIANGLES: 23, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 24,
+    TEXTURE0: 100, TEXTURE1: 101, TEXTURE2: 102, TRIANGLES: 23, TRIANGLE_STRIP: 5, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 24,
     createShader: () => ({}),
     shaderSource: () => {},
     compileShader: () => {},
@@ -596,7 +596,7 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     TEXTURE_MIN_FILTER: 9, TEXTURE_MAG_FILTER: 10, TEXTURE_WRAP_S: 11, TEXTURE_WRAP_T: 12,
     NEAREST: 13, LINEAR: 14, CLAMP_TO_EDGE: 15, RGBA: 16, UNSIGNED_BYTE: 17,
     MAX_TEXTURE_SIZE: 18, BLEND: 19, ONE: 20, ONE_MINUS_SRC_ALPHA: 21, COLOR_BUFFER_BIT: 22,
-    TEXTURE0: 100, TEXTURE1: 101, TEXTURE2: 102, TRIANGLES: 23, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 24,
+    TEXTURE0: 100, TEXTURE1: 101, TEXTURE2: 102, TRIANGLES: 23, TRIANGLE_STRIP: 5, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 24,
     createShader: () => ({}), shaderSource: () => {}, compileShader: () => {}, getShaderParameter: () => true,
     createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {}, getProgramParameter: () => true,
     getUniformLocation: () => 0, createVertexArray: () => ({}), createBuffer: () => ({}),
@@ -1695,5 +1695,83 @@ assert.equal(abortErrors, 0, "explicit close() must not emit onError");
     globalThis.cancelAnimationFrame = prevCaf;
   }
 }
+
+    assert.equal(typeof glue.carafe_scroll_set_y, "function", "expected carafe_scroll_set_y export");
+    assert.equal(typeof glue.carafe_anim_step_ms, "function", "expected carafe_anim_step_ms export");
+    assert.equal(typeof glue.carafe_reset_anim_clock, "function", "expected carafe_reset_anim_clock export");
+    assert.equal(glue.carafe_anim_step_ms(), 0, "idle anim step ms must be 0");
+    assert.equal(glue.carafe_ime_info(8) >= 1, true, "imeStateGen field 8 must be positive");
+    // Verify CarafeWebGLRenderer skips redundant physical-pixel-identical presentCompScroll frames
+    {
+      const prevDoc = globalThis.document;
+      globalThis.document = {
+        createElement: () => ({
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            font: "", fillStyle: "", textBaseline: "",
+            measureText: (s) => ({ width: (s ? s.length : 0) * 8 }),
+            setTransform: () => {}, clearRect: () => {}, save: () => {},
+            beginPath: () => {}, rect: () => {}, clip: () => {},
+            translate: () => {}, scale: () => {}, fillText: () => {}, restore: () => {},
+          }),
+        }),
+      };
+      try {
+        let clears = 0;
+        let draws = 0;
+        const mockGl2 = {
+          VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+          ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, STREAM_DRAW: 7, FLOAT: 8,
+          TEXTURE_2D: 9, TEXTURE_MIN_FILTER: 10, TEXTURE_MAG_FILTER: 11,
+          TEXTURE_WRAP_S: 12, TEXTURE_WRAP_T: 13, NEAREST: 14, LINEAR: 15, CLAMP_TO_EDGE: 16,
+          RGBA: 17, UNSIGNED_BYTE: 18, MAX_TEXTURE_SIZE: 19, BLEND: 20, ONE: 21,
+          ONE_MINUS_SRC_ALPHA: 22, COLOR_BUFFER_BIT: 23, TEXTURE0: 100, TEXTURE1: 101,
+          TEXTURE2: 102, TRIANGLES: 24, TRIANGLE_STRIP: 5, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 25,
+          createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
+          getShaderParameter: () => true, createProgram: () => ({}), attachShader: () => {},
+          linkProgram: () => {}, getProgramParameter: () => true, getUniformLocation: () => ({}),
+          createVertexArray: () => ({}), bindVertexArray: () => {}, createBuffer: () => ({}),
+          bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {},
+          enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {},
+          createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
+          texParameteri: () => {}, pixelStorei: () => {},
+          texImage2D: (_t, _l, _i, w, h, _b, _f, _ty, data) => { if (w >= 2048 && data === null) clears += 1; },
+          texSubImage2D: () => {}, getParameter: () => 4096, enable: () => {}, blendFunc: () => {},
+          useProgram: () => {}, uniform1i: () => {}, uniform1f: () => {}, uniform2f: () => {},
+          uniform4f: () => {}, viewport: () => {}, clearColor: () => {}, clear: () => {},
+          drawArraysInstanced: () => { draws += 1; },
+        };
+        const { CarafeWebGLRenderer } = await import(pathToFileURL(path.resolve("host/web/carafe.js")).href);
+        const r2 = new CarafeWebGLRenderer({ width: 0, height: 0, getContext: () => mockGl2 }, null);
+        // First frame with long monochrome streaming text: zero double-clear on startup!
+        const longLine = "Streaming token word reuse keeps the glyph atlas warm and avoids full-line churn";
+        r2.present(
+          new Int32Array([2]), 1,
+          new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12,
+          new Int32Array([0, 0, 400]), 3,
+          [longLine], 1, 0xffffffff, 400, 600, 2.0
+        );
+        assert.equal(clears, 1, "startup first frame must allocate atlas page 0 only once (zero double-clear)");
+        const rAfter1 = r2.atlasRasterizations;
+        // Appending 1 word to the same streaming line must reuse all prior word chunks (<= 2 new rasters)!
+        r2.present(
+          new Int32Array([2]), 1,
+          new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12,
+          new Int32Array([0, 0, 400]), 3,
+          [longLine + " forever"], 1, 0xffffffff, 400, 600, 2.0
+        );
+        assert(r2.atlasRasterizations - rAfter1 <= 2, "streaming line append must reuse cached word chunks");
+        // Identical physical-pixel snapped presentCompScroll must skip redundant WebGL draw
+        draws = 0;
+        r2.presentCompScroll(0, 0, 400, 600, -10.02, 10.02, 500, 0, 600, 1100, false, false);
+        assert.equal(draws, 1, "first presentCompScroll draws once");
+        r2.presentCompScroll(0, 0, 400, 600, -10.08, 10.08, 500, 0, 600, 1100, false, false);
+        assert.equal(draws, 1, "sub-physical-pixel presentCompScroll must skip redundant GPU redraw");
+        r2.dispose();
+      } finally {
+        globalThis.document = prevDoc;
+      }
+    }
 
 console.log(`[PASS] WasmGC M2 showcase + Web SSE + multi-batch OP_IMAGE GPU scroll + IME/Backspace/Trackpad mirror + unified mobile touch smoke test (ops=${lastOps}, strings=${lastStrs.length}, timers=${timersStarted.length})`);

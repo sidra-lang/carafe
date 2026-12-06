@@ -4,7 +4,7 @@
 // undo/redo text editing + CJK IME model, and lightweight inline Rich Text spans.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr, vecToList}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr, vecToList, vecClear}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
 use carafe.geom.{minInt, maxInt, clampInt, maxFloat}
 
@@ -91,10 +91,13 @@ pub verified def fontFamilyId(f: FontFamily): Int = match f {
 pub type MeasureFn = (String, Int, Float, Int) -> Float
 
 /// Cached text measurer wrapping the active host shaper (CoreText / Web Canvas / headless fallback).
+/// Uses a two-generation hot/warm cache (no 100% cliff wipe) and a reusable scratch bounds buffer.
 pub opaque data TextMeasurer {
     measureFn: MeasureFn,
-    buckets: Map Int (Map String Float),
+    buckets: Cell (Map Int (Map String Float)),
+    warmBuckets: Cell (Map Int (Map String Float)),
     entryCount: Cell Int,
+    scratchBounds: Vec Int,
 }
 
 /// UTF-8 sequence byte length from its leading byte (`1..4`).
@@ -204,8 +207,10 @@ pub def fallbackMeasure(text: String, familyId: Int, sizePx: Float, weight: Int)
 /// Create a `TextMeasurer` using a host shaper callback.
 pub def measurerNew(fn: MeasureFn): TextMeasurer = TextMeasurer {
     measureFn: fn,
-    buckets: mapNew(),
+    buckets: cell mapNew(),
+    warmBuckets: cell mapNew(),
     entryCount: cell 0,
+    scratchBounds: vecNew(),
 }
 
 /// Create a deterministic headless `TextMeasurer` for tests.
@@ -213,47 +218,88 @@ pub def headlessMeasurer(): TextMeasurer = measurerNew(fallbackMeasure)
 
 /// Clear the shaping cache (e.g. on DPR or font change).
 pub def measurerClear(m: TextMeasurer): Void = {
-    mapClear(m.buckets);
+    mapClear(@m.buckets);
+    mapClear(@m.warmBuckets);
     m.entryCount <- 0
 }
 
-/// Measure exact width of `text` under `font` (two-level cached; zero key string allocation on hit).
-pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float = {
-    if (strLen(text) == 0) 0.0
+def makeFontKey(font: FontSpec): Int = {
+    let fid = fontFamilyId(font.family);
+    let szKey = floatToInt(font.size * 10.0 + 0.5);
+    (fid << 28) | ((szKey & 0xFFFF) << 12) | (font.weight & 0xFFF)
+}
+
+def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: Bool): Float = {
+    let n = strLen(text);
+    if (n == 0) 0.0
     else {
         let fid = fontFamilyId(font.family);
-        let szKey = floatToInt(font.size * 10.0 + 0.5);
-        let fontKey = (fid << 28) | ((szKey & 0xFFFF) << 12) | (font.weight & 0xFFF);
-        let bucket = match mapGet(m.buckets, fontKey) {
-            Some(b) -> b,
-            None -> {
-                let nb: Map String Float = mapNew();
-                mapInsert(m.buckets, fontKey, nb);
-                nb
-            },
+        let fontKey = makeFontKey(font);
+        let hot = @m.buckets;
+        let hitHot = match mapGet(hot, fontKey) {
+            Some(b) -> mapGet(b, text),
+            None -> None,
         };
-        match mapGet(bucket, text) {
+        match hitHot {
             Some(w) -> w,
             None -> {
-                if (@m.entryCount >= 16384) {
-                    mapClear(m.buckets);
-                    m.entryCount <- 0;
-                    let fresh: Map String Float = mapNew();
-                    mapInsert(m.buckets, fontKey, fresh);
-                    let w = (m.measureFn)(text, fid, font.size, font.weight);
-                    mapInsert(fresh, text, w);
-                    m.entryCount <- 1;
-                    w
-                } else {
-                    let w = (m.measureFn)(text, fid, font.size, font.weight);
-                    mapInsert(bucket, text, w);
-                    m.entryCount <- @m.entryCount + 1;
-                    w
+                let hitWarm = match mapGet(@m.warmBuckets, fontKey) {
+                    Some(wb) -> mapGet(wb, text),
+                    None -> None,
+                };
+                match hitWarm {
+                    Some(w) -> {
+                        if (cacheOnMiss && n <= 256) {
+                            let bucket = match mapGet(hot, fontKey) {
+                                Some(b) -> b,
+                                None -> {
+                                    let nb: Map String Float = mapNew();
+                                    mapInsert(hot, fontKey, nb);
+                                    nb
+                                },
+                            };
+                            mapInsert(bucket, text, w);
+                            m.entryCount <- @m.entryCount + 1
+                        };
+                        w
+                    },
+                    None -> {
+                        let w = (m.measureFn)(text, fid, font.size, font.weight);
+                        if (cacheOnMiss && n <= 256) {
+                            if (@m.entryCount >= 8192) {
+                                let oldWarm = @m.warmBuckets;
+                                mapClear(oldWarm);
+                                m.warmBuckets <- hot;
+                                m.buckets <- oldWarm;
+                                m.entryCount <- 0
+                            };
+                            let curHot = @m.buckets;
+                            let bucket = match mapGet(curHot, fontKey) {
+                                Some(b) -> b,
+                                None -> {
+                                    let nb: Map String Float = mapNew();
+                                    mapInsert(curHot, fontKey, nb);
+                                    nb
+                                },
+                            };
+                            mapInsert(bucket, text, w);
+                            m.entryCount <- @m.entryCount + 1
+                        };
+                        w
+                    },
                 }
             },
         }
     }
 }
+
+/// Measure exact width of `text` under `font` (two-level hot/warm cached; zero key string allocation on hit).
+pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float =
+    measureTextImpl(m, font, text, true)
+
+/// Probe width of transient substrings (e.g. binary-search wrap/hitTest prefixes) without polluting the cache on miss.
+def measureTextProbe(m: TextMeasurer, font: FontSpec, text: String): Float =
+    measureTextImpl(m, font, text, false)
 
 /// Default line-height ratio relative to font size (compact UI controls default; prose/Markdown override via `lineHeight(ratio)`).
 pub verified def defaultLineHeightRatio(): Float = 1.45
@@ -304,6 +350,113 @@ def isNoLineEnd(cp: Int): Bool =
     cp == 0xFF08 || cp == 0x300C || cp == 0x300E || cp == 0x300A || cp == 0x3008
     || cp == 0x3010 || cp == 0x201C || cp == 0x2018 || cp == 40 || cp == 91 || cp == 123
 
+/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)).
+def layoutNextVisualLineInRange(
+    m: TextMeasurer,
+    font: FontSpec,
+    text: String,
+    startPos: Int,
+    paraEnd: Int,
+    hasNl: Bool,
+    maxWidth: Float
+): (VisualLine, Int, Bool) = {
+    let n = strLen(text);
+    if (paraEnd <= startPos) {
+        let nextPos = if (hasNl) paraEnd + 1 else n;
+        (VisualLine { text: "", startByte: startPos, endByte: startPos }, nextPos, hasNl)
+    } else if (maxWidth <= 0.0) {
+        let seg = strSlice(text, startPos, paraEnd);
+        let nextPos = if (hasNl) paraEnd + 1 else n;
+        (VisualLine { text: seg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl)
+    } else {
+        // Reuse scratch codepoint-bounds buffer and exponentially grow only as far as needed to exceed `maxWidth`
+        let bounds = m.scratchBounds;
+        vecClear(bounds);
+        vecPush(bounds, startPos);
+        let est = clampInt(4, 128, floatToInt(maxWidth / maxFloat(4.0, font.size * 0.62)));
+        let step = cell est;
+        let cursor = cell startPos;
+        let lo = cell 1;
+        let best = cell 1;
+        let exceeded = cell false;
+        let fitsAll = cell false;
+        let fitAllSeg = cell "";
+        let hi = cell 1;
+
+        while (!(@exceeded) && !(@fitsAll)) {
+            let targetCps = (vecLen(bounds) - 1) + @step;
+            while ((vecLen(bounds) - 1) < targetCps && @cursor < paraEnd) {
+                cursor <- utf8Next(text, @cursor);
+                vecPush(bounds, @cursor)
+            };
+            let curCps = vecLen(bounds) - 1;
+            let eByte = vecGetOr(bounds, curCps, paraEnd);
+            let seg = strSlice(text, startPos, eByte);
+            let w = if (@cursor >= paraEnd) measureText(m, font, seg) else measureTextProbe(m, font, seg);
+            if (w <= maxWidth) {
+                best <- curCps;
+                lo <- curCps + 1;
+                if (@cursor >= paraEnd) {
+                    fitsAll <- true;
+                    fitAllSeg <- seg
+                } else {
+                    step <- @step * 2
+                }
+            } else {
+                hi <- curCps - 1;
+                exceeded <- true
+            }
+        };
+
+        let totalCollected = vecLen(bounds) - 1;
+        if (@fitsAll) {
+            let nextPos = if (hasNl) paraEnd + 1 else n;
+            (VisualLine { text: @fitAllSeg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl)
+        } else {
+            // Binary search largest cpEnd in [lo, hi] that fits maxWidth (transient probes skip cache insert)
+            while (@lo <= @hi) {
+                let mid = (@lo + @hi) / 2;
+                let eByte = vecGetOr(bounds, mid, paraEnd);
+                if (measureTextProbe(m, font, strSlice(text, startPos, eByte)) <= maxWidth) {
+                    best <- mid;
+                    lo <- mid + 1
+                } else {
+                    hi <- mid - 1
+                }
+            };
+            let fitEnd = @best;
+            let chosen = cell fitEnd;
+            let endAtPara = fitEnd == totalCollected && @cursor >= paraEnd;
+            if (!endAtPara) {
+                let scan = cell fitEnd;
+                let foundBrk = cell false;
+                while (@scan > 0 && !(@foundBrk)) {
+                    let prevB = vecGetOr(bounds, @scan - 1, startPos);
+                    let curB = vecGetOr(bounds, @scan, paraEnd);
+                    let ch = strByteAt(text, prevB);
+                    if ((ch == 32 || ch == 45 || ch == 47 || (curB - prevB) >= 3)
+                        && !isNoLineStart(cpAt(text, curB)) && !isNoLineEnd(cpAt(text, prevB))) {
+                        chosen <- @scan;
+                        foundBrk <- true
+                    } else {
+                        scan <- @scan - 1
+                    }
+                }
+            };
+            let endByte = vecGetOr(bounds, @chosen, paraEnd);
+            let take = strSlice(text, startPos, endByte);
+            let nextPos = if (endByte >= paraEnd) {
+                if (hasNl) paraEnd + 1 else n
+            } else if (strByteAt(text, endByte) == 32) {
+                endByte + 1
+            } else {
+                endByte
+            };
+            (VisualLine { text: take, startByte: startPos, endByte: endByte }, nextPos, endByte >= paraEnd && hasNl)
+        }
+    }
+}
+
 /// Fit a single visual line starting at byte offset `startPos` within `text[startPos..paraEnd)`
 /// using exponential (galloping) search + binary search, returning `(VisualLine, nextPos, hitNewline)`.
 /// Touches only O(lineLen) bytes regardless of total remaining paragraph length.
@@ -324,117 +477,43 @@ pub def layoutNextVisualLine(
         };
         let paraEnd = @nl;
         let hasNl = paraEnd < n;
-        if (paraEnd == startPos) {
-            let nextPos = if (hasNl) paraEnd + 1 else n;
-            (VisualLine { text: "", startByte: startPos, endByte: startPos }, nextPos, hasNl)
-        } else if (maxWidth <= 0.0) {
-            let seg = strSlice(text, startPos, paraEnd);
-            let nextPos = if (hasNl) paraEnd + 1 else n;
-            (VisualLine { text: seg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl)
-        } else {
-            // Exponentially grow codepoint bounds only as far as needed to exceed `maxWidth`
-            let bounds: Vec Int = vecNew();
-            vecPush(bounds, startPos);
-            let est = clampInt(4, 128, floatToInt(maxWidth / maxFloat(4.0, font.size * 0.55)));
-            let step = cell est;
-            let cursor = cell startPos;
-            let lo = cell 1;
-            let best = cell 1;
-            let exceeded = cell false;
-            let fitsAll = cell false;
-            let hi = cell 1;
-
-            while (!(@exceeded) && !(@fitsAll)) {
-                let targetCps = (vecLen(bounds) - 1) + @step;
-                while ((vecLen(bounds) - 1) < targetCps && @cursor < paraEnd) {
-                    cursor <- utf8Next(text, @cursor);
-                    vecPush(bounds, @cursor)
-                };
-                let curCps = vecLen(bounds) - 1;
-                let eByte = vecGetOr(bounds, curCps, paraEnd);
-                let seg = strSlice(text, startPos, eByte);
-                if (measureText(m, font, seg) <= maxWidth) {
-                    best <- curCps;
-                    lo <- curCps + 1;
-                    if (@cursor >= paraEnd) {
-                        fitsAll <- true
-                    } else {
-                        step <- @step * 2
-                    }
-                } else {
-                    hi <- curCps - 1;
-                    exceeded <- true
-                }
-            };
-
-            let totalCollected = vecLen(bounds) - 1;
-            if (@fitsAll) {
-                let seg = strSlice(text, startPos, paraEnd);
-                let nextPos = if (hasNl) paraEnd + 1 else n;
-                (VisualLine { text: seg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl)
-            } else {
-                // Binary search largest cpEnd in [lo, hi] that fits maxWidth
-                while (@lo <= @hi) {
-                    let mid = (@lo + @hi) / 2;
-                    let eByte = vecGetOr(bounds, mid, paraEnd);
-                    if (measureText(m, font, strSlice(text, startPos, eByte)) <= maxWidth) {
-                        best <- mid;
-                        lo <- mid + 1
-                    } else {
-                        hi <- mid - 1
-                    }
-                };
-                let fitEnd = @best;
-                let chosen = cell fitEnd;
-                let endAtPara = fitEnd == totalCollected && @cursor >= paraEnd;
-                if (!endAtPara) {
-                    let scan = cell fitEnd;
-                    let foundBrk = cell false;
-                    while (@scan > 0 && !(@foundBrk)) {
-                        let prevB = vecGetOr(bounds, @scan - 1, startPos);
-                        let curB = vecGetOr(bounds, @scan, paraEnd);
-                        let ch = strByteAt(text, prevB);
-                        if ((ch == 32 || ch == 45 || ch == 47 || (curB - prevB) >= 3)
-                            && !isNoLineStart(cpAt(text, curB)) && !isNoLineEnd(cpAt(text, prevB))) {
-                            chosen <- @scan;
-                            foundBrk <- true
-                        } else {
-                            scan <- @scan - 1
-                        }
-                    }
-                };
-                let endByte = vecGetOr(bounds, @chosen, paraEnd);
-                let take = strSlice(text, startPos, endByte);
-                let nextPos = if (endByte >= paraEnd) {
-                    if (hasNl) paraEnd + 1 else n
-                } else if (strByteAt(text, endByte) == 32) {
-                    endByte + 1
-                } else {
-                    endByte
-                };
-                (VisualLine { text: take, startByte: startPos, endByte: endByte }, nextPos, endByte >= paraEnd && hasNl)
-            }
-        }
+        layoutNextVisualLineInRange(m, font, text, startPos, paraEnd, hasNl, maxWidth)
     }
 }
 
 /// Wrap `text` into `VisualLine`s with exact source byte ranges `[startByte, endByte]`.
 /// `maxWidth <= 0.0` splits only on explicit `\n`.
-/// Uses O(1) fast path for single-line fits and O(lineLen log lineLen) galloping search per wrapped line.
+/// Uses O(1) fast path for single-line fits and O(P) paragraph scanning with O(lineLen log lineLen) wrapping.
 pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec VisualLine = {
     let out: Vec VisualLine = vecNew();
     let n = strLen(text);
     if (n == 0) {
         vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0 });
         out
-    } else if (!strHasNewline(text) && (maxWidth <= 0.0 || measureText(m, font, text) <= maxWidth)) {
+    } else if (!strHasNewline(text)
+        && (maxWidth <= 0.0 || (intToFloat(n) * font.size * 0.22 <= maxWidth && measureText(m, font, text) <= maxWidth))) {
         vecPush(out, VisualLine { text: text, startByte: 0, endByte: n });
         out
     } else {
         let pos = cell 0;
+        let paraEnd = cell (-1);
+        let paraHasNl = cell false;
         while (@pos < n) {
-            let (vl, nextPos, _) = layoutNextVisualLine(m, font, text, @pos, maxWidth);
+            if (@paraEnd < @pos) {
+                let nl = cell @pos;
+                while (@nl < n && strByteAt(text, @nl) != 10) {
+                    nl <- @nl + 1
+                };
+                paraEnd <- @nl;
+                paraHasNl <- @nl < n
+            };
+            let (vl, nextPos, hitNl) = layoutNextVisualLineInRange(
+                m, font, text, @pos, @paraEnd, @paraHasNl, maxWidth
+            );
             vecPush(out, vl);
+            if (hitNl || nextPos > @paraEnd) {
+                paraEnd <- -1
+            };
             pos <- if (nextPos > @pos) nextPos else n
         };
         // Preserve trailing empty line when text ends with '\n'
