@@ -203,6 +203,10 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
                 match treeGet(tree, prevHover) {
                     Some(old) -> {
                         if (colorA(@old.hoverBg) > 0) { oldNeeds <- true };
+                        if (@old.hasRichText && @old.richHoveredHit >= 0) {
+                            old.richHoveredHit <- -1;
+                            oldNeeds <- true
+                        };
                         match @old.onHoverChange { Some(cb) -> cb(false), None -> () }
                     },
                     None -> (),
@@ -242,21 +246,17 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
         let nextCursor = if (overOverlay) {
             CursorPointer
         } else match treeGet(tree, nextHover) {
-            Some(n) -> if (@n.isTextInput || @n.selectable) {
-                CursorText
-            } else if (@n.hasRichText) {
-                let hits = @n.richLinkHits;
-                let nh = vecLen(hits);
-                let hi = cell 0;
-                let overLink = cell false;
-                while (@hi < nh && !(@overLink)) {
-                    match vecGet(hits, @hi) {
-                        Some((lr, _)) if (rectContains(lr, x, y)) -> overLink <- true,
-                        _ -> (),
-                    };
-                    hi <- @hi + 1
+            Some(n) -> if (@n.hasRichText) {
+                let hitIdx = findRichLinkHitIndex(n, x, y);
+                if (@n.richHoveredHit != hitIdx) {
+                    n.richHoveredHit <- hitIdx;
+                    markNodePaintDirty(tree, n.id)
                 };
-                if (@overLink) CursorPointer else @n.cursor
+                if (hitIdx >= 0) CursorPointer
+                else if (@n.isTextInput || @n.selectable) CursorText
+                else @n.cursor
+            } else if (@n.isTextInput || @n.selectable) {
+                CursorText
             } else {
                 @n.cursor
             },
@@ -268,6 +268,41 @@ pub def handlePointerMove(tree: UiTree, x: Float, y: Float): HostEffect = {
         } else {
             EffNone
         }
+    }
+}
+
+def findRichLinkHitIndex(n: Node, x: Float, y: Float): Int = {
+    if (!(@n.hasRichText)) -1
+    else {
+        let hits = @n.richLinkHits;
+        let nh = vecLen(hits);
+        let hi = cell 0;
+        let found = cell (-1);
+        while (@hi < nh && @found < 0) {
+            match vecGet(hits, @hi) {
+                Some((lr, _)) if (rectContains(lr, x, y)) -> found <- @hi,
+                _ -> (),
+            };
+            hi <- @hi + 1
+        };
+        @found
+    }
+}
+
+def fireRichLinkHit(n: Node, hitIdx: Int, x: Float, y: Float): Bool = {
+    if (hitIdx < 0 || !(@n.hasRichText)) false
+    else match vecGet(@n.richLinkHits, hitIdx) {
+        Some((lr, url)) if (rectContains(lr, x, y)) -> {
+            let handled = match @n.onLinkClick {
+                Some(cb) -> cb(url),
+                None -> false,
+            };
+            if (!handled && strLen(url) > 0) {
+                openUrl(url)
+            };
+            true
+        },
+        _ -> false,
     }
 }
 
@@ -1147,19 +1182,10 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool): Host
     } else {
         let target = if (rawHit >= 0) findInteractiveAncestor(tree, rawHit) else -1;
 
-        // 2. Check inline rich-text hyperlink click
+        // 2. Arm inline rich-text hyperlink/chip press (activated on release when not drag-selecting)
         match treeGet(tree, target) {
             Some(n) if (@n.hasRichText) -> {
-                let hits = @n.richLinkHits;
-                let nh = vecLen(hits);
-                let hi = cell 0;
-                while (@hi < nh) {
-                    match vecGet(hits, @hi) {
-                        Some((lr, url)) if (rectContains(lr, x, y)) -> openUrl(url),
-                        _ -> (),
-                    };
-                    hi <- @hi + 1
-                }
+                n.richPressedHit <- findRichLinkHitIndex(n, x, y)
             },
             _ -> (),
         };
@@ -1257,6 +1283,16 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
 
     let pressed = @tree.pressedId;
     tree.pressedId <- -1;
+    let richPressHit = if (pressed >= 0) {
+        match treeGet(tree, pressed) {
+            Some(pn) if (@pn.hasRichText) -> {
+                let h = @pn.richPressedHit;
+                pn.richPressedHit <- -1;
+                h
+            },
+            _ -> -1,
+        }
+    } else -1;
     if (wasDrag == 8) {
         markPaintDirty(tree);
         if (pMenuIdx >= 0 && hitSelectionMenuIndex(tree, x, y) == pMenuIdx) {
@@ -1269,7 +1305,8 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
         markPaintDirty(tree);
         EffNone
     } else if (wasDrag == 2) {
-        // Desktop mouse drag-selection release: show floating action bar only when custom `selectionActions` exist
+        // Desktop mouse drag-selection release: show floating action bar only when custom `selectionActions` exist.
+        // If no selection was dragged and the press landed on a rich link/chip, activate it cleanly.
         match activeSelectionEndpoints(tree) {
             Some((sn, _, en, _)) if (!(@sn.isTextInput)) -> {
                 let hasCustom = match resolveSelectionActions(tree, sn.id) {
@@ -1284,6 +1321,15 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
                 if (hasCustom) {
                     tree.desktopSelMenuVisible <- true;
                     markPaintDirty(tree)
+                }
+            },
+            None if (richPressHit >= 0 && pressed >= 0) -> {
+                match treeGet(tree, pressed) {
+                    Some(pn) -> {
+                        let _ = fireRichLinkHit(pn, richPressHit, x, y);
+                        ()
+                    },
+                    None -> (),
                 }
             },
             _ -> (),
@@ -1302,6 +1348,7 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
         if (target == pressed) {
             match treeGet(tree, pressed) {
                 Some(n) -> {
+                    let firedRich = if (richPressHit >= 0) fireRichLinkHit(n, richPressHit, x, y) else false;
                     match @n.onPointerMove {
                         Some(cb) -> {
                             let ir = @n.innerRect;
@@ -1309,9 +1356,11 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
                         },
                         None -> (),
                     };
-                    match @n.onClick {
-                        Some(cb) -> cb(),
-                        None -> (),
+                    if (!firedRich) {
+                        match @n.onClick {
+                            Some(cb) -> cb(),
+                            None -> (),
+                        }
                     };
                     if (@n.filePickActive) {
                         match @n.onFilePick {

@@ -36,15 +36,18 @@ use carafe.{
     theme, setDarkTheme,
     UiLabels, defaultUiLabels, uiLabelsZh, systemLocale, peekSystemLocale, setSystemLocale, uiLabels, peekUiLabels, setUiLabels,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
-    SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanLink,
-    TextSpan, spanPlain, spanBold, spanItalic, spanBoldItalic, spanStrike, spanCode, spanLink,
+    SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanLink, SpanChip,
+    ChipIcon, ChipIconNone, ChipIconTask, ChipIconTrigger, ChipIconFile, ChipIconLink, ChipSpec,
+    TextSpan, spanPlain, spanBold, spanItalic, spanBoldItalic, spanStrike, spanCode, spanLink, spanChip,
     utf8ByteToUtf16, utf16ToUtf8Byte,
     AlignLeft, AlignCenter, AlignRight,
     CalloutTip,
     Block, Heading, Paragraph, Rule, Quote, Callout, ListBlock, Table, CodeBlock, Custom,
     defaultOptions, withDisplayMath, withCustomFence,
     MdStyle, defaultMdStyle,
-    MdHooks, defaultMdHooks,
+    MdHooks, defaultMdHooks, withLinkResolver, withLinkClick,
+    onLinkClick, CursorPointer, CursorText,
+    collectSelectedText, collectSelectedHtml, collectSelectedMarkdown,
     parseMarkdown, parseMarkdownWith, parseMarkdownInline, hasInlineMarkdown,
     renderMarkdown, renderMarkdownBlocks, markdownViewWith, markdownView,
     button, primaryButton, textInput, textArea, submitOnEnter, enterKeyHint, onSubmit,
@@ -82,7 +85,8 @@ use carafe.scroll.{
     rubberBand, stepEdgeSpring, stepInertiaVelocity, stepInertiaDelta, stackFlickVelocity,
     computeScrollThumbY, isDoubleTap
 }
-use carafe.geom.{absFloat}
+use carafe.geom.{absFloat, rect}
+use carafe.flex.{Node, treeGet}
 use carafe.anim.{animTick, animHasActive, animInstallClock}
 use carafe.paint.{painterSegCacheHits, painterVisualHash, frameVisualHash}
 use carafe.app.{runtimePointerDown, runtimePointerDrag, runtimePointerUp}
@@ -3868,6 +3872,129 @@ def testFilePasteRoutingIsolationAndOcclusion(): Void = {
     printLn("[PASS] onFilePaste routing, non-paste textInput isolation, modal occlusion, and ancestor visibility")
 }
 
+def testInlineChipWrappingHoverClickAndMarkdownHooks(): Void = {
+    let clickedUrls: Vec String = vecNew();
+    let liveTitle = signal("Refactor Inline Task Cards End-to-End");
+    let liveDot = signal(hex(0x2563EB));
+
+    let hooks = defaultMdHooks()
+        |> withLinkResolver((lbl: String, url: String) ->
+            if (strStartsWith(url, "loom://task/")) {
+                let shown = if (url == "loom://task/t40") get(liveTitle) else lbl;
+                Some(spanChip(shown, ChipSpec {
+                    url: url,
+                    icon: if (url == "loom://task/t41") ChipIconTrigger else ChipIconTask,
+                    bg: hex(0xF4F4F6),
+                    hoverBg: hex(0xECECEF),
+                    border: hex(0xE2E2E8),
+                    hoverBorder: hex(0xCFCFD7),
+                    fg: hex(0x18181B),
+                    iconColor: hex(0x52525B),
+                    dotColor: get(liveDot),
+                    maxWidth: 165.0,
+                }))
+            } else {
+                None
+            }
+        )
+        |> withLinkClick((url: String) ->
+            if (strStartsWith(url, "loom://task/")) {
+                vecPush(clickedUrls, url);
+                true
+            } else {
+                false
+            }
+        );
+
+    let md = "Dispatched [t40](loom://task/t40) and watch [Hourly CI](loom://task/t41) plus [Docs](https://example.com) and inline code `[fake](loom://task/t99)`.";
+    let t = testerNew(340.0, 260.0, () -> {
+        let _ = col(() -> {
+            let _ = markdownViewWith(md, () -> defaultMdStyle(theme()), defaultOptions(), hooks) |> testId("chip-md");
+            ()
+        }) |> fillW |> pad(12.0);
+        ()
+    });
+
+    // Find the rich-text node produced by markdownViewWith
+    let findRichNode = () -> {
+        let found: Cell (Option Node) = cell None;
+        let len = vecLen(t.rt.tree.nodes);
+        let i = cell 0;
+        while (@i < len) {
+            match treeGet(t.rt.tree, @i) {
+                Some(n) if (@n.alive && @n.hasRichText && vecLen(@n.richLinkHits) >= 3) -> found <- Some(n),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    };
+
+    match findRichNode() {
+        None -> assert(false),
+        Some(rn) -> {
+            // Exactly 3 clickable hits: t40 chip, t41 chip, https link (inline code `[fake](loom://task/t99)` NOT matched!)
+            let hits = @rn.richLinkHits;
+            assert(vecLen(hits) == 3);
+            let (r0, u0) = match vecGet(hits, 0) { Some(h) -> h, None -> { assert(false); (rect(0.0, 0.0, 0.0, 0.0), "") } };
+            let (r1, u1) = match vecGet(hits, 1) { Some(h) -> h, None -> { assert(false); (rect(0.0, 0.0, 0.0, 0.0), "") } };
+            let (r2, u2) = match vecGet(hits, 2) { Some(h) -> h, None -> { assert(false); (rect(0.0, 0.0, 0.0, 0.0), "") } };
+            assert(u0 == "loom://task/t40");
+            assert(u1 == "loom://task/t41");
+            assert(u2 == "https://example.com");
+
+            // First chip is clamped to maxWidth (165px) and truncated with ellipsis, never overflowing container
+            assert(r0.w > 40.0 && r0.w <= 165.5);
+            assert(r0.x + r0.w <= 340.0);
+            assert(r1.x + r1.w <= 340.0);
+            // Narrow container (316px inner) wraps second chip onto a later line than first chip
+            assert(r1.y > r0.y || r1.x >= r0.x + r0.w);
+
+            // Hover over chip inside selectable Markdown sets CursorPointer and updates richHoveredHit
+            let cx0 = r0.x + r0.w * 0.5;
+            let cy0 = r0.y + r0.h * 0.5;
+            testerMoveTo(t, cx0, cy0);
+            assert(@rn.richHoveredHit == 0);
+            assert(@(t.rt.tree.cursorKind) == CursorPointer);
+
+            // Moving onto plain text restores CursorText and clears richHoveredHit
+            testerMoveTo(t, (@rn.innerRect).x + 6.0, (@rn.innerRect).y + 6.0);
+            assert(@rn.richHoveredHit == -1);
+            assert(@(t.rt.tree.cursorKind) == CursorText);
+
+            // Clicking chip invokes custom onLinkClick and does NOT call openUrl
+            let urlsBefore = vecLen(testerOpenedUrls(t));
+            testerClickAt(t, cx0, cy0);
+            assert(vecLen(clickedUrls) == 1);
+            assert(match vecGet(clickedUrls, 0) { Some(u) -> u == "loom://task/t40", None -> false });
+            assert(vecLen(testerOpenedUrls(t)) == urlsBefore);
+
+            // Clicking regular https link falls back to openUrl (onLinkClick returns false)
+            testerClickAt(t, r2.x + r2.w * 0.5, r2.y + r2.h * 0.5);
+            assert(vecLen(clickedUrls) == 1);
+            assert(vecLen(testerOpenedUrls(t)) == urlsBefore + 1);
+
+            // Drag-selecting across the chip selects text WITHOUT firing onLinkClick
+            testerDrag(t, (@rn.innerRect).x + 2.0, cy0, r0.x + r0.w + 10.0, cy0);
+            assert(vecLen(clickedUrls) == 1);
+            let selPlain = collectSelectedText(t.rt.tree);
+            let selMd = collectSelectedMarkdown(t.rt.tree);
+            let selHtml = collectSelectedHtml(t.rt.tree);
+            assert(strLen(selPlain) > 0);
+            assert(strContains(selMd, "loom://task/t40"));
+            assert(strContains(selHtml, "loom://task/t40"));
+
+            // Reactive signal update refreshes chip label & dot live without rebuilding Markdown AST
+            liveTitle := "Done Task";
+            liveDot := hex(0x16A34A);
+            let _ = testerStep(t);
+            assert(testerHasDrawnText(t, "Done Task"))
+        },
+    };
+
+    printLn("[PASS] Inline SpanChip wrapping, truncation, hover cursor, drag-safe click, reactive MdHooks, & clipboard export")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -3900,5 +4027,6 @@ def main(): Void = {
     testCrossPlatformLocaleAndUiLabels();
     testGpuOverlaySlideFastPath();
     testFilePasteRoutingIsolationAndOcclusion();
+    testInlineChipWrappingHoverClickAndMarkdownHooks();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
