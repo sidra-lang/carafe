@@ -99,23 +99,11 @@ const env = {
     assert(f32Count > 0, "expected non-empty float payload");
     lastStrs = Array.from(strs).slice(0, strCount);
   },
-  carafe_host_present_scroll: () => 0,
-  carafe_host_set_cursor: () => {},
-  carafe_host_focus_ime: () => {},
-  carafe_host_blur_ime: () => {},
-  carafe_host_http_send: () => {},
-  carafe_host_sse_open: () => {},
-  carafe_host_sse_close: () => {},
-  carafe_host_timer_start: (id, ms, rep) => { timersStarted.push({ id, ms, rep }); },
-  carafe_host_timer_stop: () => {},
-  carafe_host_clipboard_write: () => {},
-  carafe_host_clipboard_read: () => {},
-  carafe_host_open_url: () => {},
-  carafe_host_request_redraw: () => {},
-  carafe_host_reduced_motion: () => 0,
-  carafe_host_system_locale: () => "en-US",
-  carafe_host_pick_files: () => {},
-  carafe_host_set_file_drop: () => {},
+  carafe_host_present_scroll: () => 0, carafe_host_set_cursor: () => {}, carafe_host_focus_ime: () => {}, carafe_host_blur_ime: () => {},
+  carafe_host_http_send: () => {}, carafe_host_sse_open: () => {}, carafe_host_sse_close: () => {},
+  carafe_host_timer_start: (id, ms, rep) => { timersStarted.push({ id, ms, rep }); }, carafe_host_timer_stop: () => {},
+  carafe_host_clipboard_write: () => {}, carafe_host_clipboard_read: () => {}, carafe_host_open_url: () => {}, carafe_host_request_redraw: () => {},
+  carafe_host_reduced_motion: () => 0, carafe_host_system_locale: () => "en-US", carafe_host_pick_files: () => {}, carafe_host_set_file_drop: () => {},
 };
 
 await glue.instantiate(null, { env });
@@ -485,8 +473,8 @@ assert(lastStrs.includes("tick 1s"));
         setSelectionRange(a, b) { setSelCalls += 1; this.selectionStart = a; this.selectionEnd = b; },
         setAttribute(k, v) { this.attrs[k] = v; },
         removeAttribute(k) { delete this.attrs[k]; },
-        focus() { mockDoc.activeElement = this; },
-        blur() { if (mockDoc.activeElement === this) mockDoc.activeElement = null; },
+        focus() { this._focusCalls = (this._focusCalls || 0) + 1; mockDoc.activeElement = this; },
+        blur() { this._blurCalls = (this._blurCalls || 0) + 1; if (mockDoc.activeElement === this) mockDoc.activeElement = null; },
         click() { this._clicked = (this._clicked || 0) + 1; },
       });
       Object.defineProperty(el, "value", {
@@ -773,119 +761,75 @@ assert(lastStrs.includes("tick 1s"));
       st.textInputs.length = 0;
       const shotBlob = { name: "", type: "image/png", size: 240 };
       const evShot = mockWin.dispatch("paste", {
-        clipboardData: {
-          files: [shotBlob],
-          items: [{ kind: "file", type: "image/png", getAsFile: () => ({ name: "", type: "image/png", size: 240 }) }],
-          getData: () => "",
-        },
+        clipboardData: { files: [shotBlob], items: [{ kind: "file", type: "image/png", getAsFile: () => ({ name: "", type: "image/png", size: 240 }) }], getData: () => "" },
       });
-      assert.equal(evShot.defaultPrevented, true);
-      assert.equal(st.fileBatches.length, 2);
+      assert.equal(evShot.defaultPrevented, true); assert.equal(st.fileBatches.length, 2);
       assert.equal(st.fileBatches[1].count, 1, "duplicate files+items screenshot must deduplicate to 1");
-      pendingFR[2].r.result = "data:image/png;base64,iVBORw0KGgo=";
-      pendingFR[2].r.onload();
+      pendingFR[2].r.result = "data:image/png;base64,iVBORw0KGgo="; pendingFR[2].r.onload();
       await Promise.resolve(); await Promise.resolve();
-      assert.equal(st.fileItems[2].name, "pasted-image.png");
-      assert.equal(st.fileItems[2].b64, "iVBORw0KGgo=");
+      assert.equal(st.fileItems[2].name, "pasted-image.png"); assert.equal(st.fileItems[2].b64, "iVBORw0KGgo=");
       assert.deepEqual(st.textInputs, []);
 
       // Finder file copy exposes BOTH `Files` and `text/plain` filename -> attach files, do NOT paste filename text
       const evFinder = mockWin.dispatch("paste", {
         clipboardData: {
           files: [{ name: "report.pdf", type: "application/pdf", size: 512 }, { name: "notes.txt", type: "text/plain", size: 80 }],
-          items: [
-            { kind: "string", type: "text/plain" },
-            { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "report.pdf", type: "application/pdf", size: 512 }) },
-          ],
+          items: [{ kind: "string", type: "text/plain" }, { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "report.pdf", type: "application/pdf", size: 512 }) }],
           getData: (t) => t === "text/plain" ? "report.pdf\nnotes.txt" : "",
         },
       });
-      assert.equal(evFinder.defaultPrevented, true);
-      assert.equal(st.fileBatches.length, 3);
-      assert.equal(st.fileBatches[2].count, 2);
+      assert.equal(evFinder.defaultPrevented, true); assert.equal(st.fileBatches.length, 3); assert.equal(st.fileBatches[2].count, 2);
       assert.deepEqual(st.textInputs, [], "Finder file paste must suppress filename text insertion");
-      pendingFR[3].r.result = "data:application/pdf;base64,JVBERi0="; pendingFR[3].r.onload();
-      await Promise.resolve(); await Promise.resolve();
-      pendingFR[4].r.result = "data:text/plain;base64,aGk="; pendingFR[4].r.onload();
-      await Promise.resolve(); await Promise.resolve();
-      assert.equal(st.fileItems[3].name, "report.pdf");
-      assert.equal(st.fileItems[4].name, "notes.txt");
+      pendingFR[3].r.result = "data:application/pdf;base64,JVBERi0="; pendingFR[3].r.onload(); await Promise.resolve(); await Promise.resolve();
+      pendingFR[4].r.result = "data:text/plain;base64,aGk="; pendingFR[4].r.onload(); await Promise.resolve(); await Promise.resolve();
+      assert.equal(st.fileItems[3].name, "report.pdf"); assert.equal(st.fileItems[4].name, "notes.txt");
 
       // When `onFilePaste` is inactive (e.g. focused in search input), Finder copy falls back to text/plain
       st.pasteActive = 0;
       const evInactive = mockWin.dispatch("paste", {
-        clipboardData: {
-          files: [{ name: "report.pdf", type: "application/pdf", size: 512 }],
-          getData: (t) => t === "text/plain" ? "report.pdf" : "",
-        },
+        clipboardData: { files: [{ name: "report.pdf", type: "application/pdf", size: 512 }], getData: (t) => t === "text/plain" ? "report.pdf" : "" },
       });
-      assert.equal(evInactive.defaultPrevented, true);
-      assert.equal(st.fileBatches.length, 3);
-      assert.deepEqual(st.textInputs, ["report.pdf"]);
+      assert.equal(evInactive.defaultPrevented, true); assert.equal(st.fileBatches.length, 3); assert.deepEqual(st.textInputs, ["report.pdf"]);
       st.pasteActive = 1;
 
       // Floating toolbar Paste (`carafe_host_clipboard_read`) reads image via `navigator.clipboard.read()` and drains text callback
       const prevNavRead = globalThis.navigator?.clipboard;
       Object.defineProperty(globalThis, "navigator", {
         configurable: true,
-        value: {
-          ...(globalThis.navigator || {}),
-          clipboard: {
-            read: async () => [{ types: ["image/png"], getType: async () => ({ type: "image/png", size: 96 }) }],
-            readText: async () => "fallback",
-          },
-        },
+        value: { ...(globalThis.navigator || {}), clipboard: { read: async () => [{ types: ["image/png"], getType: async () => ({ type: "image/png", size: 96 }) }], readText: async () => "fallback" } },
       });
       try {
         st.env.carafe_host_clipboard_read();
         await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
-        assert.deepEqual(st.clipDeliveries, [""]);
-        assert.equal(st.fileBatches.length, 4);
-        assert.equal(st.fileBatches[3].count, 1);
-        pendingFR[5].r.result = "data:image/png;base64,AAAA"; pendingFR[5].r.onload();
-        await Promise.resolve(); await Promise.resolve();
+        assert.deepEqual(st.clipDeliveries, [""]); assert.equal(st.fileBatches.length, 4); assert.equal(st.fileBatches[3].count, 1);
+        pendingFR[5].r.result = "data:image/png;base64,AAAA"; pendingFR[5].r.onload(); await Promise.resolve(); await Promise.resolve();
         assert.equal(st.fileItems[5].name, "pasted-image.png");
       } finally {
         if (prevNavRead !== undefined) Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...(globalThis.navigator || {}), clipboard: prevNavRead } });
       }
-    } finally {
-      globalThis.FileReader = prevFR;
-    }
+    } finally { globalThis.FileReader = prevFR; }
 
     // Adaptive vsync pacing: ambient loop (`animStepMs > 1.5*frameMs`) defers rAF via setTimeout,
     // while user input immediately cancels the pace timer and schedules next-vsync rAF.
-    const prevSetTimeout = globalThis.setTimeout, prevClearTimeout = globalThis.clearTimeout;
-    const paceTimers = [];
+    const prevSetTimeout = globalThis.setTimeout, prevClearTimeout = globalThis.clearTimeout, paceTimers = [];
     let clearedPace = 0;
     globalThis.setTimeout = (fn, ms) => { const id = paceTimers.length + 1; paceTimers.push({ id, fn, ms, active: true }); return id; };
     globalThis.clearTimeout = (id) => { const t = paceTimers.find((x) => x.id === id); if (t && t.active) { t.active = false; clearedPace++; } };
     try {
-      flushRaf();
-      st.animStepMs = 66.67;
-      mounted.redraw();
-      assert.equal(rafQueue.length, 0, "paced ambient loop must defer rAF via timer");
-      assert.equal(paceTimers.length, 1);
+      flushRaf(); st.animStepMs = 66.67; mounted.redraw();
+      assert.equal(rafQueue.length, 0, "paced ambient loop must defer rAF via timer"); assert.equal(paceTimers.length, 1);
       assert(paceTimers[0].ms >= 35 && paceTimers[0].ms <= 50, `expected ~42ms vsync lead wait, got ${paceTimers[0].ms}`);
-      // User pointerdown cancels paceTimer and wakes next rAF immediately
-      nowMs += 1000;
-      mockCanvas.dispatch("pointerdown", { clientX: 20, clientY: 20, pointerType: "mouse" });
+      nowMs += 1000; mockCanvas.dispatch("pointerdown", { clientX: 20, clientY: 20, pointerType: "mouse" });
       assert.equal(clearedPace, 1, "user input must cancel pending pace timer");
       assert.equal(rafQueue.length, 1, "user input must wake next-vsync rAF immediately");
       st.animStepMs = 0;
-    } finally {
-      globalThis.setTimeout = prevSetTimeout;
-      globalThis.clearTimeout = prevClearTimeout;
-    }
+    } finally { globalThis.setTimeout = prevSetTimeout; globalThis.clearTimeout = prevClearTimeout; }
 
     // Rich clipboard write (`carafe_host_clipboard_write_rich`) via ClipboardItem + fallback
     let richItems = null;
     const prevClip = globalThis.navigator?.clipboard, prevCI = globalThis.ClipboardItem;
-    class MockClipboardItem { constructor(map) { this.map = map; } }
-    globalThis.ClipboardItem = MockClipboardItem;
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: { ...(globalThis.navigator || {}), clipboard: { write: async (items) => { richItems = items; }, writeText: async () => {} } },
-    });
+    globalThis.ClipboardItem = class MockClipboardItem { constructor(map) { this.map = map; } };
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...(globalThis.navigator || {}), clipboard: { write: async (items) => { richItems = items; }, writeText: async () => {} } } });
     try {
       st.env.carafe_host_clipboard_write_rich("Hello bold", "<p>Hello <strong>bold</strong></p>");
       assert(Array.isArray(richItems) && richItems.length === 1);
@@ -977,6 +921,62 @@ assert(lastStrs.includes("tick 1s"));
       createdTa.blur(); createdTa.dispatch("blur", {});
       await Promise.resolve(); flushRaf();
       assert.equal(st.lastFrameH, 351, "pinch-zoomed visualViewport must not be overridden on blur");
+
+      // 6. iOS `+` triggerFileInput click/cancel + blur race must NOT dismiss subsequent input focus
+      const trigFi = createdFileInputs[createdFileInputs.length - 1];
+      openKbd();
+      mockWin.dispatch("touchstart", { target: trigFi, touches: [{ clientX: 28, clientY: 380 }] });
+      trigFi.dispatch("touchstart", { touches: [{ clientX: 28, clientY: 380 }] });
+      createdTa.blur(); createdTa.dispatch("blur", {});
+      mockWin.dispatch("touchend", { target: trigFi, touches: [], changedTouches: [{ clientX: 28, clientY: 380 }] });
+      trigFi.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 28, clientY: 380 }] });
+      trigFi.focus(); trigFi.dispatch("click", {});
+      await Promise.resolve(); flushRaf();
+      assert.equal(st.focused, 0, "+ click cleanly drains pending blur/kbdDismiss");
+      assert.equal(st.lastFrameH, 751);
+      trigFi.dispatch("cancel", {});
+      assert.notEqual(mockDoc.activeElement, trigFi, "cancel releases triggerFileInput focus");
+      // Even if iOS popover closed without firing `cancel` (trigFi still activeElement), tapping input releases it & focuses cleanly
+      mockVv.height = 844; mockVv.offsetTop = 0; mockVv.scale = 1; mockWin.scrollY = 0; mockVv.dispatch("resize", {}); flushRaf();
+      trigFi.focus(); st.touchAction = null;
+      const fc0 = createdTa._focusCalls || 0;
+      mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 40, clientY: 760 }] });
+      mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] });
+      assert.notEqual(mockDoc.activeElement, trigFi, "touchstart on canvas releases stale file-input focus");
+      mockWin.dispatch("touchend", { target: mockCanvas, touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
+      mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
+      await Promise.resolve(); flushRaf();
+      assert.equal(mockDoc.activeElement, createdTa, "tapping input after + keeps mirror focused");
+      assert.equal(createdTa._focusCalls, fc0 + 1, "synchronously focuses mirror inside touchend");
+      assert.equal(st.focused, 1, "no delayed kbdDismiss/blur cancels the fresh focus");
+
+      // 7. window.blur (native Photo Library/Files sheet or app switch) blurs mirror so returning tap focuses cleanly
+      openKbd();
+      mockWin.dispatch("blur", {});
+      assert.notEqual(mockDoc.activeElement, createdTa, "window.blur must release mirror DOM focus");
+      assert.equal(createdTa.style.pointerEvents, "none"); assert.equal(st.focused, 0);
+      mockVv.height = 844; mockVv.offsetTop = 0; mockWin.scrollY = 0; mockWin.dispatch("focus", {}); flushRaf();
+      const fc1 = createdTa._focusCalls || 0;
+      mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] });
+      mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
+      assert.equal(mockDoc.activeElement, createdTa); assert.equal(createdTa._focusCalls, fc1 + 1);
+
+      // 8. Re-tapping ALREADY-focused mirror when soft keyboard is closed (vv.height==844) cycles blur->focus;
+      //    when soft keyboard IS open (vv.height==410), preserves focus without bounce and keeps loupe preventDefault.
+      assert.equal(mockDoc.activeElement, createdTa); assert.equal(st.focused, 1);
+      const fc2 = createdTa._focusCalls || 0, bc2 = createdTa._blurCalls || 0;
+      const tsClosed = createdTa.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] });
+      assert.equal(tsClosed.defaultPrevented, false, "closed keyboard tap must not cancel iOS gesture on touchstart");
+      createdTa.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
+      assert.equal(createdTa._blurCalls, bc2 + 1, "cycles blur->focus to re-summon dismissed iOS keyboard");
+      assert.equal(createdTa._focusCalls, fc2 + 1, "synchronously re-focuses mirror inside touchend");
+      assert.equal(mockDoc.activeElement, createdTa); assert.equal(createdTa.style.pointerEvents, "auto");
+      mockVv.height = 410; mockVv.offsetTop = 0; mockVv.dispatch("resize", {}); flushRaf();
+      const fc3 = createdTa._focusCalls || 0, bc3 = createdTa._blurCalls || 0;
+      const tsOpen = createdTa.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 320 }] });
+      assert.equal(tsOpen.defaultPrevented, true, "open keyboard tap still prevents native iOS loupe/handles");
+      createdTa.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 320 }] });
+      assert.equal(createdTa._blurCalls, bc3); assert.equal(createdTa._focusCalls, fc3);
     } finally {
       kbdMounted.dispose();
       mockWin.visualViewport = prevVv; mockWin.getComputedStyle = prevGcs; mockWin.scrollTo = prevScrollTo;
