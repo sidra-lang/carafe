@@ -330,6 +330,14 @@ assert(lastStrs.includes("tick 1s"));
     assert.deepEqual(drawLog[1].scrollClip, [0, 0, -1, 600]);
     assert.equal(drawLog[1].scrollShift[0], 137.5);
     assert.equal(drawLog[1].scrollShift[1], 0.625);
+    // Offscreen FBO snapshot blit mode: bakes base+ov once, then 2-3 quad blits/frame with 0 re-bakes & 0 VBO uploads
+    Object.assign(mockGl, { FRAMEBUFFER: 1, COLOR_ATTACHMENT0: 2, FRAMEBUFFER_COMPLETE: 3, createFramebuffer: () => ({}), bindFramebuffer: () => {}, framebufferTexture2D: () => {}, checkFramebufferStatus: () => 3, disable: () => {} });
+    assert.equal(r.presentCompScroll(0, 0, -1, 600, 90, 0.5, true), true);
+    assert.equal(r.fboBakes, 2); assert.equal(r.fboSlideBlits, 1);
+    drawLog.length = 0;
+    for (let k = 1; k <= 4; k++) assert.equal(r.presentCompScroll(0, 0, -1, 600, 90 + k * 20, 0.4, true), true);
+    assert.equal(r.fboBakes, 2); assert.equal(r.fboSlideBlits, 5); assert(drawLog.length <= 12);
+    delete mockGl.createFramebuffer; delete mockGl.framebufferTexture2D;
     drawLog.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 500, -32, 80, false), true);
     assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500]);
