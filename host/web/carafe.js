@@ -55,6 +55,7 @@ void main() {
   vec2 corner = vec2(float(vid & 1), float((vid >> 1) & 1));
   vec4 b = a_bounds;
   vec4 c = a_clip;
+  vec4 fill = a_fill;
   float mode = a_extra.y;
   if (u_scrollClip.z > 0.0) {
     float scR = u_scrollClip.x + u_scrollClip.z;
@@ -78,6 +79,9 @@ void main() {
         }
       }
     }
+  } else if (u_scrollClip.z < -0.5) {
+    if (mode < 0.5 && b.x < -0.5 && b.w >= u_viewport.y - 0.5) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
+    else { b.x += u_scrollShift.x; c.x += u_scrollShift.x; }
   }
   float pad = (mode < 0.5 && (a_extra.x > 0.001 || a_borderColor.a > 0.001)) ? 1.0 : 0.0;
   vec2 visMin = max(b.xy - pad, c.xy);
@@ -99,7 +103,7 @@ void main() {
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_localPos = p - b.xy;
   v_size = b.zw;
-  v_fill = a_fill;
+  v_fill = fill;
   v_borderColor = a_borderColor;
   v_borders = a_borders;
   v_radius = a_extra.x;
@@ -935,7 +939,7 @@ export class CarafeWebGLRenderer {
     const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
     const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
     const snappedDeltaY = Math.round(deltaY * dpr) * invDpr;
-    const snappedThumbY = thumbY > -9000.0 ? (Math.round(thumbY * dpr) * invDpr) : thumbY;
+    const snappedThumbY = (clipW >= 0.0 && thumbY > -9000.0) ? (Math.round(thumbY * dpr) * invDpr) : thumbY;
 
     const gl = this.gl;
     this.beginFrame(this.lastBgColor, w, h, dpr);
