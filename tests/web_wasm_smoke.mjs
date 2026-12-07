@@ -502,7 +502,7 @@ assert(lastStrs.includes("tick 1s"));
     text: "你好😀\nworld", anchor: 10, cursor: 10, preedit: "", focused: 0, gen: 1,
     initOrder: [], keyDowns: [], textInputs: [], clipboardReads: 0, setSelEvents: [],
     touchEvents: [], wheelEvents: [], edgePhase: 0, edgeCompleted: 0,
-    fileBatches: [], fileItems: [], pendingCompDelta: 0,
+    fileBatches: [], fileItems: [], pastedFiles: [], pasteActive: 1, pasteNodeId: 7, pasteMaxBytes: 1024 * 1024, clipDeliveries: [], pendingCompDelta: 0,
   };
   const glueSrc = `
     let envRef = null;
@@ -592,6 +592,12 @@ assert(lastStrs.includes("tick 1s"));
     }
     export function carafe_on_file_batch_start(batchId, count) { st.fileBatches.push({ batchId, count }); }
     export function carafe_on_file_batch_item(batchId, name, mime, size, b64, err) { st.fileItems.push({ batchId, name, mime, size, b64, err }); }
+    export function carafe_file_paste_info(field) {
+      if (!st.pasteActive) return field === 1 ? -1 : 0;
+      return field === 0 ? 1 : (field === 1 ? st.pasteNodeId : st.pasteMaxBytes);
+    }
+    export function carafe_on_file_pasted(nid, name, mime, size, b64, err) { st.pastedFiles.push({ nid, name, mime, size, b64, err }); }
+    export function carafe_on_clipboard(txt) { st.clipDeliveries.push(txt); }
     export function carafe_anim_step_ms() { return st.animStepMs || 0; }
     export function carafe_blur() { st.focused = 0; }
   `;
@@ -747,6 +753,86 @@ assert(lastStrs.includes("tick 1s"));
       await Promise.resolve(); await Promise.resolve();
       assert.equal(st.fileItems.length, 2);
       assert(st.fileItems[1].err.length > 0);
+
+      // Paste unnamed screenshot blob + duplicate item in `items` -> auto-named once, zero duplicate!
+      st.textInputs.length = 0;
+      const shotBlob = { name: "", type: "image/png", size: 240 };
+      const evShot = mockWin.dispatch("paste", {
+        clipboardData: {
+          files: [shotBlob],
+          items: [{ kind: "file", type: "image/png", getAsFile: () => ({ name: "", type: "image/png", size: 240 }) }],
+          getData: () => "",
+        },
+      });
+      assert.equal(evShot.defaultPrevented, true);
+      assert.equal(st.fileBatches.length, 2);
+      assert.equal(st.fileBatches[1].count, 1, "duplicate files+items screenshot must deduplicate to 1");
+      pendingFR[2].r.result = "data:image/png;base64,iVBORw0KGgo=";
+      pendingFR[2].r.onload();
+      await Promise.resolve(); await Promise.resolve();
+      assert.equal(st.fileItems[2].name, "pasted-image.png");
+      assert.equal(st.fileItems[2].b64, "iVBORw0KGgo=");
+      assert.deepEqual(st.textInputs, []);
+
+      // Finder file copy exposes BOTH `Files` and `text/plain` filename -> attach files, do NOT paste filename text
+      const evFinder = mockWin.dispatch("paste", {
+        clipboardData: {
+          files: [{ name: "report.pdf", type: "application/pdf", size: 512 }, { name: "notes.txt", type: "text/plain", size: 80 }],
+          items: [
+            { kind: "string", type: "text/plain" },
+            { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "report.pdf", type: "application/pdf", size: 512 }) },
+          ],
+          getData: (t) => t === "text/plain" ? "report.pdf\nnotes.txt" : "",
+        },
+      });
+      assert.equal(evFinder.defaultPrevented, true);
+      assert.equal(st.fileBatches.length, 3);
+      assert.equal(st.fileBatches[2].count, 2);
+      assert.deepEqual(st.textInputs, [], "Finder file paste must suppress filename text insertion");
+      pendingFR[3].r.result = "data:application/pdf;base64,JVBERi0="; pendingFR[3].r.onload();
+      await Promise.resolve(); await Promise.resolve();
+      pendingFR[4].r.result = "data:text/plain;base64,aGk="; pendingFR[4].r.onload();
+      await Promise.resolve(); await Promise.resolve();
+      assert.equal(st.fileItems[3].name, "report.pdf");
+      assert.equal(st.fileItems[4].name, "notes.txt");
+
+      // When `onFilePaste` is inactive (e.g. focused in search input), Finder copy falls back to text/plain
+      st.pasteActive = 0;
+      const evInactive = mockWin.dispatch("paste", {
+        clipboardData: {
+          files: [{ name: "report.pdf", type: "application/pdf", size: 512 }],
+          getData: (t) => t === "text/plain" ? "report.pdf" : "",
+        },
+      });
+      assert.equal(evInactive.defaultPrevented, true);
+      assert.equal(st.fileBatches.length, 3);
+      assert.deepEqual(st.textInputs, ["report.pdf"]);
+      st.pasteActive = 1;
+
+      // Floating toolbar Paste (`carafe_host_clipboard_read`) reads image via `navigator.clipboard.read()` and drains text callback
+      const prevNavRead = globalThis.navigator?.clipboard;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          ...(globalThis.navigator || {}),
+          clipboard: {
+            read: async () => [{ types: ["image/png"], getType: async () => ({ type: "image/png", size: 96 }) }],
+            readText: async () => "fallback",
+          },
+        },
+      });
+      try {
+        st.env.carafe_host_clipboard_read();
+        await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+        assert.deepEqual(st.clipDeliveries, [""]);
+        assert.equal(st.fileBatches.length, 4);
+        assert.equal(st.fileBatches[3].count, 1);
+        pendingFR[5].r.result = "data:image/png;base64,AAAA"; pendingFR[5].r.onload();
+        await Promise.resolve(); await Promise.resolve();
+        assert.equal(st.fileItems[5].name, "pasted-image.png");
+      } finally {
+        if (prevNavRead !== undefined) Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...(globalThis.navigator || {}), clipboard: prevNavRead } });
+      }
     } finally {
       globalThis.FileReader = prevFR;
     }

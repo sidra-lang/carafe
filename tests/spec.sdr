@@ -31,8 +31,8 @@ use carafe.{
     col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList, overlay,
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
-    opacity, offset, offsetX, offsetY, scale, pointerEvents,
-    bg, border, radius, size, bold, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, testId,
+    visible, opacity, offset, offsetX, offsetY, scale, pointerEvents,
+    bg, border, radius, size, bold, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
     theme, setDarkTheme,
     UiLabels, defaultUiLabels, uiLabelsZh, systemLocale, peekSystemLocale, setSystemLocale, uiLabels, peekUiLabels, setUiLabels,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
@@ -62,6 +62,7 @@ use carafe.{
     runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd,
     runtimeSetOverlaySlide, runtimeAnimateOverlaySlide,
     runtimeFilePickerInfo, runtimeFilePickerAccept, runtimeOnNodeFilePicked,
+    runtimeFilePasteInfo, runtimeOnFilePasted,
     runtimeImeInfo, runtimeImeText, runtimeImeSetSelection,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
     testerSaveHmr, testerHotReload,
@@ -74,6 +75,7 @@ use carafe.{
     testerScrollFaults, testerHasDrawnText, testerImageCount,
     testerImeHint, testerImeText, testerImeSelection, testerImeSetSelection, testerEdgeSwipeStart, testerEdgeSwipe,
     testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile,
+    testerFilePasteActive, testerPasteFile,
     testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll, testerOverlaySlideReplayCount
 }
 use carafe.scroll.{
@@ -3770,6 +3772,102 @@ def testGpuOverlaySlideFastPath(): Void = {
     printLn("[PASS] 120Hz GPU overlay slide fast-path (zero VBO uploads, zero base repaints, ambient VBO shield, reducedMotion snap)")
 }
 
+def testFilePasteRoutingIsolationAndOcclusion(): Void = {
+    let chatDraft = signal("");
+    let searchDraft = signal("");
+    let composerVisible = signal(true);
+    let modalOpen = signal(false);
+    let pastedFiles: Vec String = vecNew();
+
+    let t = testerNew(420.0, 640.0, () -> {
+        let _ = col(() -> {
+            let _ = textInput(searchDraft, "Search")
+                |> fillW |> height(36.0)
+                |> testId("paste-search");
+            let _ = col(() -> {
+                let _ = textArea(chatDraft, "Composer")
+                    |> fillW |> height(80.0)
+                    |> onFilePaste(2097152, f -> vecPush(pastedFiles, f.name + "|" + f.mimeType))
+                    |> testId("paste-composer");
+                ()
+            }) |> visible(composerVisible) |> fillW;
+            let _ = presentOverlay(modalOpen, () -> modalOpen := false, linear(0.0), linear(0.0), _p -> {
+                let _ = col(() -> {
+                    let _ = text("MODAL_BLOCK");
+                    ()
+                }) |> fill |> testId("paste-modal");
+                ()
+            });
+            ()
+        }) |> fill |> pad(12.0) |> gap(10.0);
+        ()
+    });
+
+    // 1. Unfocused fallback: visible unobscured `onFilePaste` composer accepts screenshot paste
+    assert(testerFilePasteActive(t));
+    assert(runtimeFilePasteInfo(t.rt, 2) == 2097152);
+    assert(testerPasteFile(t, PickedFile {
+        name: "pasted-image.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+        contentBase64: "iVBORw0=",
+        error: "",
+    }));
+    assert(vecLen(pastedFiles) == 1);
+    assert(match vecGet(pastedFiles, 0) { Some(s) -> s == "pasted-image.png|image/png", None -> false });
+
+    // 2. Focusing an unrelated `textInput` (without `onFilePaste`) isolates paste so chat is NOT hijacked
+    assert(testerClickTag(t, "paste-search"));
+    assert(!testerFilePasteActive(t));
+    assert(!testerPasteFile(t, PickedFile {
+        name: "blocked.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 64,
+        contentBase64: "JVBERi0=",
+        error: "",
+    }));
+    assert(vecLen(pastedFiles) == 1);
+
+    // 3. Focusing the composer `textArea` routes pasted files directly to it
+    assert(testerClickTag(t, "paste-composer"));
+    assert(testerFilePasteActive(t));
+    assert(testerPasteFile(t, PickedFile {
+        name: "report.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 256,
+        contentBase64: "JVBERi0=",
+        error: "",
+    }));
+    assert(vecLen(pastedFiles) == 2);
+    assert(match vecGet(pastedFiles, 1) { Some(s) -> s == "report.pdf|application/pdf", None -> false });
+
+    // 4. Opening a modal overlay occludes the composer even if it still held focus
+    modalOpen := true;
+    let _ = testerStep(t);
+    assert(!testerFilePasteActive(t));
+    assert(!testerPasteFile(t, PickedFile {
+        name: "occluded.png",
+        mimeType: "image/png",
+        sizeBytes: 32,
+        contentBase64: "AA==",
+        error: "",
+    }));
+    assert(vecLen(pastedFiles) == 2);
+    modalOpen := false;
+    let _ = testerStep(t);
+    assert(testerFilePasteActive(t));
+
+    // 5. Hiding an ancestor container disables `onFilePaste` (e.g. cancelled Task composer)
+    composerVisible := false;
+    let _ = testerStep(t);
+    assert(!testerFilePasteActive(t));
+    composerVisible := true;
+    let _ = testerStep(t);
+    assert(testerFilePasteActive(t));
+
+    printLn("[PASS] onFilePaste routing, non-paste textInput isolation, modal occlusion, and ancestor visibility")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -3801,5 +3899,6 @@ def main(): Void = {
     testRichHtmlAndMarkdownClipboardExport();
     testCrossPlatformLocaleAndUiLabels();
     testGpuOverlaySlideFastPath();
+    testFilePasteRoutingIsolationAndOcclusion();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
