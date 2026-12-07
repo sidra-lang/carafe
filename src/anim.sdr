@@ -302,12 +302,16 @@ data AnimDriver {
     alive: Cell Bool,
     active: Cell Bool,
     minStepMs: Float,
+    lastTickMs: Cell Float,
+    needsAnchor: Cell Bool,
+    touchesBase: Cell Bool,
     tick: Float -> Bool,
 }
 
 def rtReducedMotion: Cell Bool = cell false
 def rtClockNowFn: Cell (() -> Float) = cell (() -> 0.0)
 def rtClockLastMs: Cell Float = cell (-1.0)
+def rtBaseDirtyCheckFn: Cell (() -> Bool) = cell (() -> false)
 def rtActiveDrivers: Cell (Vec AnimDriver) = cell vecNew()
 def rtActiveScratch: Cell (Vec AnimDriver) = cell vecNew()
 def rtNextDriverId: Cell Int = cell 1
@@ -333,13 +337,83 @@ pub def setReducedMotion(enabled: Bool): Void = {
 pub def animInstallClock(nowFn: () -> Float): Void = {
     rtClockNowFn <- nowFn;
     rtClockLastMs <- -1.0;
+    rtBaseDirtyCheckFn <- (() -> false);
     vecClear(@rtActiveDrivers);
     vecClear(@rtActiveScratch)
 }
 
+/// Register a runtime hook to detect whether ticking a driver dirtied the base layer (`rootPaintDirty`).
+/// Allows compositor scroll fast-paths to run promoted-layer animations concurrently while shielding base-dirtying ones.
+pub def animInstallBaseCheck(checkFn: () -> Bool): Void = {
+    rtBaseDirtyCheckFn <- checkFn
+}
+
 /// Reset the last-tick clock timestamp (e.g. after returning from a backgrounded tab) without losing active drivers.
 pub def animResetClock(): Void = {
-    rtClockLastMs <- -1.0
+    rtClockLastMs <- -1.0;
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(ds, @i) {
+            Some(d) -> d.lastTickMs <- -1.0,
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+/// Whether any live active animation driver is waiting for post-upload Frame-0 clock anchoring.
+pub def animHasPendingAnchors(): Bool = {
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let found = cell false;
+    let i = cell 0;
+    while (@i < n && !(@found)) {
+        match vecGet(ds, @i) {
+            Some(d) if (@d.alive && @d.active && @d.needsAnchor) -> found <- true,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Anchor all pending Frame-0 animations to `anchorMs` (called right after Frame-0 layout & GPU upload finish),
+/// preventing Frame-0 layout/upload latency from causing initial frame jumps or truncated animations.
+pub def animAnchorPending(anchorMs: Float): Void = {
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(ds, @i) {
+            Some(d) if (@d.alive && @d.active && @d.needsAnchor) -> {
+                d.needsAnchor <- false;
+                d.lastTickMs <- anchorMs
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    if (@rtClockLastMs < 0.0 || anchorMs > @rtClockLastMs) {
+        rtClockLastMs <- anchorMs
+    }
+}
+
+/// Whether any active driver does NOT touch the base layer (safe to tick concurrently with GPU compositor scroll).
+pub def animHasLayerSafeActive(): Bool = {
+    let ds = @rtActiveDrivers;
+    let n = vecLen(ds);
+    let found = cell false;
+    let i = cell 0;
+    while (@i < n && !(@found)) {
+        match vecGet(ds, @i) {
+            Some(d) if (@d.alive && @d.active && !(@d.touchesBase)) -> found <- true,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
 }
 
 /// Clear all active animation drivers (called by `runtimeDispose`).
@@ -403,47 +477,76 @@ pub def animActiveCount(): Int = {
 pub def animHasActive(): Bool = animActiveCount() > 0
 
 def wakeDriver(d: AnimDriver): Void = {
-    if (@d.alive && !(@d.active)) {
-        if (!animHasActive()) {
-            rtClockLastMs <- (@rtClockNowFn)()
-        };
-        d.active <- true;
-        vecPush(@rtActiveDrivers, d);
-        notifyDirty()
+    if (@d.alive) {
+        let now = (@rtClockNowFn)();
+        if (!(@d.active)) {
+            if (!animHasActive()) {
+                rtClockLastMs <- now
+            };
+            d.lastTickMs <- now;
+            d.needsAnchor <- true;
+            d.active <- true;
+            vecPush(@rtActiveDrivers, d);
+            notifyDirty()
+        } else {
+            notifyDirty()
+        }
     }
 }
 
-/// Advance all active animations to monotonic timestamp `nowMs` inside a single signal `batch(...)`.
-/// Returns `true` if any animations remain active and another vsync frame should be scheduled.
-pub def animTick(nowMs: Float): Bool = {
+/// Advance active animations to monotonic timestamp `nowMs` inside a single signal `batch(...)`.
+/// - `deferPendingAnchors`: when `true` (Frame 0 still needs layout/upload), holds newly launched drivers at `t = 0`
+///   until `animAnchorPending` anchors `t0` after upload completes.
+/// - `skipBaseTouching`: when `true` (during GPU compositor scroll), ticks only promoted-layer-safe drivers and
+///   defers base-repainting drivers so scroll VBOs stay intact while floating layers animate concurrently at 120Hz.
+/// Returns `(anyStillActive, deferredBaseDriver)`.
+pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bool): (Bool, Bool) = {
     if (!animHasActive()) {
         rtClockLastMs <- -1.0;
-        false
+        (false, false)
     } else {
-        let dtMs = if (@rtClockLastMs < 0.0) {
-            rtClockLastMs <- nowMs;
-            0.0
-        } else {
-            let raw = nowMs - @rtClockLastMs;
-            rtClockLastMs <- nowMs;
-            clampFloat(0.0, 100.0, raw)
-        };
+        rtClockLastMs <- nowMs;
         let snap = @rtActiveDrivers;
         let nextBuf = @rtActiveScratch;
         vecClear(nextBuf);
         rtActiveDrivers <- nextBuf;
         rtActiveScratch <- snap;
         let n = vecLen(snap);
+        let deferredBase = cell false;
+        let baseCheck = @rtBaseDirtyCheckFn;
         batch(() -> {
             let i = cell 0;
             while (@i < n) {
                 match vecGet(snap, @i) {
                     Some(d) if (@d.alive && @d.active) -> {
-                        let keep = (d.tick)(dtMs);
-                        if (keep && @d.alive && @d.active) {
+                        if (skipBaseTouching && @d.touchesBase) {
+                            deferredBase <- true;
+                            d.lastTickMs <- nowMs;
                             vecPush(@rtActiveDrivers, d)
-                        } else if (!keep) {
-                            ()
+                        } else if (@d.needsAnchor && deferPendingAnchors && !(@rtReducedMotion)) {
+                            // Hold at t=0 during Frame-0 layout/upload; `animAnchorPending` will set t0 after present.
+                            vecPush(@rtActiveDrivers, d)
+                        } else {
+                            if (@d.needsAnchor) {
+                                d.needsAnchor <- false
+                            };
+                            let prev = @d.lastTickMs;
+                            let dtMs = if (prev < 0.0) {
+                                d.lastTickMs <- nowMs;
+                                0.0
+                            } else {
+                                let raw = nowMs - prev;
+                                d.lastTickMs <- nowMs;
+                                clampFloat(0.0, 100.0, raw)
+                            };
+                            let wasBaseDirty = baseCheck();
+                            let keep = (d.tick)(dtMs);
+                            if (!wasBaseDirty && baseCheck()) {
+                                d.touchesBase <- true
+                            };
+                            if (keep && @d.alive && @d.active) {
+                                vecPush(@rtActiveDrivers, d)
+                            }
                         }
                     },
                     _ -> (),
@@ -456,8 +559,15 @@ pub def animTick(nowMs: Float): Bool = {
         if (!stillActive) {
             rtClockLastMs <- -1.0
         };
-        stillActive
+        (stillActive, @deferredBase)
     }
+}
+
+/// Advance all active animations to monotonic timestamp `nowMs` inside a single signal `batch(...)`.
+/// Returns `true` if any animations remain active and another vsync frame should be scheduled.
+pub def animTick(nowMs: Float): Bool = {
+    let (still, _) = animTickEx(nowMs, false, false);
+    still
 }
 
 // ============================================================================
@@ -714,6 +824,9 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
         alive: cell true,
         active: cell false,
         minStepMs: 0.0,
+        lastTickMs: cell (-1.0),
+        needsAnchor: cell false,
+        touchesBase: cell false,
         tick: tickFn,
     };
     driverRef <- Some(drv);
@@ -950,6 +1063,9 @@ pub def (Live s Bool) => animLoopFps(
         alive: cell true,
         active: cell false,
         minStepMs: stepMs,
+        lastTickMs: cell (-1.0),
+        needsAnchor: cell false,
+        touchesBase: cell false,
         tick: tickFn,
     };
     drvRef <- Some(drv);

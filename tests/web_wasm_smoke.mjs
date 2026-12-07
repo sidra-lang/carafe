@@ -20,23 +20,10 @@ const { openSseStream, CarafeWebGLRenderer, mountCarafe } = await import(
 function mkTarget() {
   const map = new Map();
   return {
-    addEventListener(type, fn) {
-      if (!map.has(type)) map.set(type, []);
-      map.get(type).push(fn);
-    },
-    removeEventListener(type, fn) {
-      const arr = map.get(type);
-      if (!arr) return;
-      const idx = arr.indexOf(fn);
-      if (idx >= 0) arr.splice(idx, 1);
-    },
+    addEventListener(type, fn) { if (!map.has(type)) map.set(type, []); map.get(type).push(fn); },
+    removeEventListener(type, fn) { const a = map.get(type); if (!a) return; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); },
     dispatch(type, ev = {}) {
-      const e = Object.assign({
-        type,
-        defaultPrevented: false,
-        preventDefault() { this.defaultPrevented = true; },
-        stopPropagation() {},
-      }, ev);
+      const e = Object.assign({ type, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} }, ev);
       for (const fn of (map.get(type) || []).slice()) fn(e);
       return e;
     },
@@ -44,11 +31,8 @@ function mkTarget() {
 }
 
 function makeMockGl(hooks = {}) {
-  let activeUnit = 100;
+  let activeUnit = 100, boundVao = null, scrollClip = [0, 0, 0, 0], scrollShift = [0, 0], layerXf = [0, 0, 1, 1];
   const boundByUnit = new Map();
-  let boundVao = null;
-  let scrollClip = [0, 0, 0, 0];
-  let scrollShift = [0, 0];
   const gl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
     ARRAY_BUFFER: 5, DYNAMIC_DRAW: 6, STREAM_DRAW: 7, FLOAT: 8,
@@ -71,22 +55,16 @@ function makeMockGl(hooks = {}) {
     activeTexture: (u) => { activeUnit = u; if (hooks.onActiveTex) hooks.onActiveTex(u); },
     bindTexture: (_t, tex) => { boundByUnit.set(activeUnit, tex); },
     texParameteri: () => {}, pixelStorei: () => {},
-    texImage2D: (_t, _l, _i, w, h, _b, _f, _ty, data) => {
-      if (hooks.onTexImage) hooks.onTexImage(activeUnit, boundByUnit.get(activeUnit), w, h, data);
-    },
-    texSubImage2D: (_t, _l, x, y, w, h) => {
-      if (hooks.onTexSubImage) hooks.onTexSubImage(activeUnit, x, y, w, h);
-    },
+    texImage2D: (_t, _l, _i, w, h, _b, _f, _ty, data) => { if (hooks.onTexImage) hooks.onTexImage(activeUnit, boundByUnit.get(activeUnit), w, h, data); },
+    texSubImage2D: (_t, _l, x, y, w, h) => { if (hooks.onTexSubImage) hooks.onTexSubImage(activeUnit, x, y, w, h); },
     getParameter: () => 4096, useProgram: () => {}, uniform1i: () => {},
     uniform1f: (loc, val) => { if (hooks.onUniform1f) hooks.onUniform1f(loc, val); },
-    uniform2f: (loc, x, y) => {
-      if (loc === "u_scrollShift") { scrollShift = [x, y]; if (hooks.onScrollShift) hooks.onScrollShift(x, y); }
-    },
-    uniform4f: (loc, x, y, w, h) => { if (loc === "u_scrollClip") scrollClip = [x, y, w, h]; },
+    uniform2f: (loc, x, y) => { if (loc === "u_scrollShift") { scrollShift = [x, y]; if (hooks.onScrollShift) hooks.onScrollShift(x, y); } },
+    uniform4f: (loc, x, y, w, h) => { if (loc === "u_scrollClip") scrollClip = [x, y, w, h]; else if (loc === "u_layerXf") layerXf = [x, y, w, h]; },
     viewport: () => {}, enable: () => {}, blendFunc: () => {}, clearColor: () => {},
     clear: () => { if (hooks.onClear) hooks.onClear(); },
     drawArraysInstanced: (_m, _f, _v, count) => {
-      if (hooks.onDraw) hooks.onDraw({ vao: boundVao, scrollClip: [...scrollClip], scrollShift: [...scrollShift], count, imgTex: boundByUnit.get(102) });
+      if (hooks.onDraw) hooks.onDraw({ vao: boundVao, scrollClip: [...scrollClip], scrollShift: [...scrollShift], layerXf: [...layerXf], count, imgTex: boundByUnit.get(102) });
     },
     _state: () => ({ activeUnit, boundByUnit, boundVao }),
   };
@@ -96,17 +74,11 @@ function makeMockGl(hooks = {}) {
 function makeMockCanvas2d(ctxOps = [], onFont = null) {
   let _font = "";
   const ctx = {
-    get font() { return _font; },
-    set font(v) { _font = v; if (onFont) onFont(v); },
-    fillStyle: "", textBaseline: "",
-    measureText: (s) => ({ width: (s ? s.length : 0) * 8.13 }),
-    setTransform: () => {},
-    clearRect: (x, y, w, h) => ctxOps.push({ op: "clearRect", x, y, w, h }),
-    save: () => {}, beginPath: () => {},
-    rect: (x, y, w, h) => ctxOps.push({ op: "rect", x, y, w, h }),
-    clip: () => {}, translate: () => {}, scale: () => {},
-    fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }),
-    restore: () => {},
+    get font() { return _font; }, set font(v) { _font = v; if (onFont) onFont(v); },
+    fillStyle: "", textBaseline: "", measureText: (s) => ({ width: (s ? s.length : 0) * 8.13 }),
+    setTransform: () => {}, clearRect: (x, y, w, h) => ctxOps.push({ op: "clearRect", x, y, w, h }),
+    save: () => {}, beginPath: () => {}, rect: (x, y, w, h) => ctxOps.push({ op: "rect", x, y, w, h }),
+    clip: () => {}, translate: () => {}, scale: () => {}, fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }), restore: () => {},
   };
   return { width: 0, height: 0, getContext: () => ctx };
 }
@@ -337,6 +309,21 @@ assert(lastStrs.includes("tick 1s"));
     drawLog.length = 0;
     for (let k = 1; k <= 4; k++) assert.equal(r.presentCompScroll(0, 0, -1, 600, 90 + k * 20, 0.4, true), true);
     assert.equal(r.fboBakes, 2); assert.equal(r.fboSlideBlits, 5); assert(drawLog.length <= 12);
+    // Unified OP_LAYER_DEF: Base + promoted layer (lid=20) upload once, then cached 0-upload FBO blits + concurrent scroll
+    const bUp0 = r.baseUploads, lUp0 = r.layerUploads, bHit0 = r.baseCacheHits, lHit0 = r.layerCacheHits, bakes0 = r.fboBakes, blits0 = r.fboLayerBlits;
+    const mkHdr = (bx, by, bw, bh, tx, ty, sc, op, scW, shX) => [bx, by, bw, bh, tx, ty, sc, op, 0, 0, 0, 0, 400, 600, 0, 60, scW, scW > 0 ? 500 : 0, shX, 80];
+    const quad = (x, y, w, h) => [x, y, w, h, 0.2, 0.4, 0.9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 400, 600];
+    r.present([6, 1, 6, 1, 1], 5, new Float32Array([...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600), ...mkHdr(120, 500, 160, 40, 0, 16, 1, 0.5, 0, 0), ...quad(120, 500, 160, 40), ...quad(130, 510, 140, 20)]), 106, [0, 101, 1, 22, 0, 4, 20, 201, 2, 44, 0, 16], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    assert.equal(r.baseUploads, bUp0 + 1); assert.equal(r.layerUploads, lUp0 + 1); assert.equal(r.fboBakes, bakes0 + 2);
+    drawLog.length = 0;
+    for (let k = 1; k <= 4; k++) {
+      r.present([6, 6], 2, new Float32Array([...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 400, -k * 12), ...mkHdr(120, 500, 160, 40, 0, 16 - k * 4, 1, 0.5 + k * 0.1, 0, 0)]), 40, [0, 101, 0, 0, 0, 7, 20, 201, 0, 0, 0, 17], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    }
+    assert.equal(r.baseUploads, bUp0 + 1); assert.equal(r.layerUploads, lUp0 + 1);
+    assert.equal(r.baseCacheHits, bHit0 + 4); assert.equal(r.layerCacheHits, lHit0 + 4);
+    assert.equal(r.fboBakes, bakes0 + 2, "cached promoted FBO must never re-bake on transform/opacity animation");
+    assert(r.fboLayerBlits >= blits0 + 4);
+    assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500]);
     delete mockGl.createFramebuffer; delete mockGl.framebufferTexture2D;
     drawLog.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 500, -32, 80, false), true);
