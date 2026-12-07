@@ -16,7 +16,7 @@ use std.str.{intToStr, strContains, strStartsWith}
 use carafe.{
     signal, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
-    Color, rgba, hex, transparent, colorRaw, colorFromRaw,
+    Color, rgb, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
     Motion, Instant, LoopRepeat, LoopPingPong,
     tween, easeOut, easeInOut, linear, delay, spring, motionSpring, springSnappy, springGentle, springBouncy,
@@ -28,7 +28,7 @@ use carafe.{
     focusController, bindFocus, focusInput, focusInputEnd,
     SelectionAction, selectionAction, selectionActionKeep, selectionActionMarkdown,
     markdownToHtml, markdownToPlainText, plainTextToHtml,
-    col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList,
+    col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList, overlay,
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     opacity, offset, offsetX, offsetY, scale, pointerEvents,
@@ -60,6 +60,7 @@ use carafe.{
     httpGet, sseSubscribe, setTimeout, setInterval,
     runtimeStepFrame, runtimeScrollInfo, runtimeWheelTarget, runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeTouchCancel, runtimeTouchLongPress, runtimeScrollWheel, runtimeScrollSetY, runtimeAnimStepMs, runtimeResetAnimClock,
     runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd,
+    runtimeSetOverlaySlide, runtimeAnimateOverlaySlide,
     runtimeFilePickerInfo, runtimeFilePickerAccept, runtimeOnNodeFilePicked,
     runtimeImeInfo, runtimeImeText, runtimeImeSetSelection,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
@@ -73,7 +74,7 @@ use carafe.{
     testerScrollFaults, testerHasDrawnText, testerImageCount,
     testerImeHint, testerImeText, testerImeSelection, testerImeSetSelection, testerEdgeSwipeStart, testerEdgeSwipe,
     testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile,
-    testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll
+    testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll, testerOverlaySlideReplayCount
 }
 use carafe.scroll.{
     rubberBand, stepEdgeSpring, stepInertiaVelocity, stepInertiaDelta, stackFlickVelocity,
@@ -3680,6 +3681,95 @@ def testCrossPlatformLocaleAndUiLabels(): Void = {
     printLn("[PASS] cross-platform systemLocale & reactive UiLabels (floating selection menu + Markdown code block)")
 }
 
+def testGpuOverlaySlideFastPath(): Void = {
+    let showOv = signal(false);
+    let pulseOn = signal(true);
+    let settledCount = cell 0;
+    let t = testerNew(390.0, 844.0, () -> {
+        let pulse = animLoopFps(pulseOn, 1000.0, LoopPingPong, Linear, 15.0);
+        let _ = col(() -> {
+            let _ = emptyBox() |> width(12.0) |> height(12.0) |> opacity(pulse);
+            let _ = text("Base Router Content") |> height(40.0);
+            let _ = overlay(showOv, () -> showOv := false, () -> {
+                let _ = emptyBox()
+                    |> width(394.0)
+                    |> fillH
+                    |> bg(rgba(9, 9, 11, 48))
+                    |> pointerEvents(false);
+                let _ = col(() -> {
+                    let _ = text("Secondary Overlay Page") |> height(40.0);
+                    ()
+                }) |> fill |> bg(rgb(255, 255, 255));
+                ()
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+
+    // Mount secondary page and enter interactive overlay slide (e.g. swipe-back drag)
+    showOv := true;
+    let _ = testerStep(t);
+    assert(testerHasDrawnText(t, "Secondary Overlay Page"));
+
+    let presentsBeforeDrag = testerPresentCount(t);
+    let baseRepaintsBeforeDrag = @(t.rt.baseRepaintCount);
+    let replaysBeforeDrag = testerOverlaySlideReplayCount(t);
+
+    // 10 frames of interactive drag at 120Hz: ZERO VBO uploads, ZERO base repaints, ambient pulse deferred!
+    let i = cell 1;
+    while (@i <= 10) {
+        let prog = intToFloat(@i) * 0.05;
+        runtimeSetOverlaySlide(t.rt, true, prog * 390.0, 1.0 - prog);
+        assert(runtimeAnimStepMs(t.rt) == 0.0);
+        testerAdvanceMs(t, 8);
+        i <- @i + 1
+    };
+    assert(testerPresentCount(t) == presentsBeforeDrag);
+    assert(@(t.rt.baseRepaintCount) == baseRepaintsBeforeDrag);
+    assert(testerOverlaySlideReplayCount(t) >= replaysBeforeDrag + 10);
+    assert(absFloat(@(t.rt.ovSlideDx) - 195.0) < 0.01);
+
+    // Release -> animate slide-out to off-screen right (+390px) at full 120Hz with ZERO uploads!
+    let presentsBeforeAnim = testerPresentCount(t);
+    let replaysBeforeAnim = testerOverlaySlideReplayCount(t);
+    runtimeAnimateOverlaySlide(t.rt, 390.0, 0.0, 160.0, () -> {
+        settledCount <- @settledCount + 1;
+        runtimeSetOverlaySlide(t.rt, false, 0.0, 0.0);
+        showOv := false
+    });
+    assert(testerIsAnimating(t));
+    assert(runtimeAnimStepMs(t.rt) == 0.0);
+    let f = cell 0;
+    while (@(t.rt.ovSlideAnimActive) && @f < 30) {
+        testerAdvanceMs(t, 16);
+        f <- @f + 1
+    };
+    assert(@settledCount == 1);
+    assert(testerPresentCount(t) == presentsBeforeAnim + 1); // only final unmount frame after settled!
+    assert(testerOverlaySlideReplayCount(t) >= replaysBeforeAnim + 5);
+    assert(!(@(t.rt.ovSlideActive)));
+    assert(!testerHasDrawnText(t, "Secondary Overlay Page"));
+
+    // Reduced motion snaps animateOverlaySlide immediately
+    pulseOn := false;
+    let _ = testerStep(t);
+    setReducedMotion(true);
+    showOv := true;
+    let _ = testerStep(t);
+    runtimeSetOverlaySlide(t.rt, true, 390.0, 0.0);
+    runtimeAnimateOverlaySlide(t.rt, 0.0, 1.0, 220.0, () -> {
+        settledCount <- @settledCount + 1;
+        runtimeSetOverlaySlide(t.rt, false, 0.0, 0.0)
+    });
+    assert(@settledCount == 2);
+    assert(!(@(t.rt.ovSlideActive)));
+    setReducedMotion(false);
+
+    printLn("[PASS] 120Hz GPU overlay slide fast-path (zero VBO uploads, zero base repaints, ambient VBO shield, reducedMotion snap)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -3710,5 +3800,6 @@ def main(): Void = {
     testCrossLineAndMultiNodeSelection();
     testRichHtmlAndMarkdownClipboardExport();
     testCrossPlatformLocaleAndUiLabels();
+    testGpuOverlaySlideFastPath();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

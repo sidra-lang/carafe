@@ -480,6 +480,7 @@ static NSString * const kCarafeMetalShaders = @""
 "    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));\n"
 "    float4 b = q.bounds;\n"
 "    float4 c = q.clip;\n"
+"    float4 fill = q.fill;\n"
 "    float mode = q.extra.y;\n"
 "    if (u.scrollClip.z > 0.0) {\n"
 "        float scR = u.scrollClip.x + u.scrollClip.z;\n"
@@ -503,6 +504,9 @@ static NSString * const kCarafeMetalShaders = @""
 "                }\n"
 "            }\n"
 "        }\n"
+"    } else if (u.scrollClip.z < -0.5) {\n"
+"        if (mode < 0.5 && b.x < -0.5 && b.w >= u.viewport.y - 0.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
+"        else { b.x += u.scrollShift.x; c.x += u.scrollShift.x; }\n"
 "    }\n"
 "    float pad = (mode < 0.5 && (q.extra.x > 0.001 || q.borderColor.a > 0.001)) ? 1.0 : 0.0;\n"
 "    float2 visMin = max(b.xy - pad, c.xy);\n"
@@ -519,11 +523,7 @@ static NSString * const kCarafeMetalShaders = @""
 "    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,\n"
 "                        1.0 - (p.y / u.viewport.y) * 2.0);\n"
 "    o.pos = float4(ndc, 0.0, 1.0);\n"
-"    o.localPos = p - b.xy;\n"
-"    o.size = b.zw;\n"
-"    o.fill = q.fill;\n"
-"    o.borderColor = q.borderColor;\n"
-"    o.borders = q.borders;\n"
+"    o.localPos = p - b.xy; o.size = b.zw; o.fill = fill; o.borderColor = q.borderColor; o.borders = q.borders;\n"
 "    o.radius = q.extra.x;\n"
 "    o.mode = mode;\n"
 "    float2 uvT = (p - b.xy) / max(b.zw, float2(0.00001));\n"
@@ -1341,7 +1341,7 @@ static inline void carafe_push_uber(
         }
         float invDpr = _lastDpr > 0.0f ? (1.0f / _lastDpr) : 1.0f;
         float snapDy = roundf(dy * _lastDpr) * invDpr;
-        float snapTy = ty > -9000.0f ? (roundf(ty * _lastDpr) * invDpr) : ty;
+        float snapTy = (cw >= 0.0f && ty > -9000.0f) ? (roundf(ty * _lastDpr) * invDpr) : ty;
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:_lastW h:_lastH dpr:_lastDpr
              hasScrollBase:!inOv hasScrollOv:inOv clipX:cx clipY:cy clipW:cw clipH:ch
                     deltaY:snapDy thumbY:snapTy syncTransaction:NO];

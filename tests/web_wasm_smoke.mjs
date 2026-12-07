@@ -322,6 +322,14 @@ assert(lastStrs.includes("tick 1s"));
     assert.deepEqual(drawLog[0].scrollClip, [0, 0, 0, 0]);
     assert.deepEqual(drawLog[1].scrollClip, [0, 120, 288, 420]);
     assert.equal(drawLog[1].scrollShift[0], -48);
+    // Horizontal GPU overlay slide mode (`clipW < 0`): base stays anchored, overlay translates dx & preserves exact fractional scrimAlpha
+    drawLog.length = 0;
+    assert.equal(r.presentCompScroll(0, 0, -1, 600, 137.25, 0.625, true), true);
+    assert.equal(drawLog.length, 2);
+    assert.deepEqual(drawLog[0].scrollClip, [0, 0, 0, 0]);
+    assert.deepEqual(drawLog[1].scrollClip, [0, 0, -1, 600]);
+    assert.equal(drawLog[1].scrollShift[0], 137.5);
+    assert.equal(drawLog[1].scrollShift[1], 0.625);
     drawLog.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 500, -32, 80, false), true);
     assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500]);

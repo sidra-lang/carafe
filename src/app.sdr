@@ -11,14 +11,14 @@ use std.math.sqrt
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
-use carafe.anim.{animInstallClock, animDisposeClock, animHasActive, animTick, animMinStepMs, animResetClock, setReducedMotion}
+use carafe.anim.{Ease, CubicBezier, evalEase, animInstallClock, animDisposeClock, animHasActive, animTick, animMinStepMs, animResetClock, reducedMotion, setReducedMotion}
 use carafe.hmr.{
     hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
     hmrCollectMap, hmrEncodeJsonMap
 }
 use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash}
-use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection}
+use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markOverlayPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection}
 use carafe.view.mountView
 use carafe.async.{
     AsyncHost, PickedFile, noopAsyncHost, installAsyncHost, disposeAsyncHost,
@@ -75,7 +75,23 @@ pub data Runtime {
     lastPresentW: Cell Float,
     lastPresentH: Cell Float,
     sameFrameSkipCount: Cell Int,
+    ovSlideActive: Cell Bool,
+    ovSlideDx: Cell Float,
+    ovSlideScrim: Cell Float,
+    ovSlideRenderedDx: Cell Float,
+    ovSlideRenderedScrim: Cell Float,
+    ovSlideAnimActive: Cell Bool,
+    ovSlideAnimStartMs: Cell Float,
+    ovSlideAnimDurMs: Cell Float,
+    ovSlideFromDx: Cell Float,
+    ovSlideToDx: Cell Float,
+    ovSlideFromScrim: Cell Float,
+    ovSlideToScrim: Cell Float,
+    ovSlideOnDone: Cell (Option (() -> Void)),
+    ovSlideReplayCount: Cell Int,
 }
+
+def activeOverlaySlideRt: Cell (Option Runtime) = cell None
 
 /// Zero-FFI deterministic host bridge for headless unit tests and CI.
 pub def headlessHost(): HostBridge = HostBridge {
@@ -254,7 +270,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         restoreTreeHmrState(tree, w, h)
     };
     dirty <- true;
-    Runtime {
+    let rt = Runtime {
         tree: tree,
         painter: painterNew(w, h, initBg),
         host: host,
@@ -268,7 +284,23 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         lastPresentW: cell 0.0,
         lastPresentH: cell 0.0,
         sameFrameSkipCount: cell 0,
-    }
+        ovSlideActive: cell false,
+        ovSlideDx: cell 0.0,
+        ovSlideScrim: cell 0.0,
+        ovSlideRenderedDx: cell (-99999.0),
+        ovSlideRenderedScrim: cell (-1.0),
+        ovSlideAnimActive: cell false,
+        ovSlideAnimStartMs: cell 0.0,
+        ovSlideAnimDurMs: cell 0.0,
+        ovSlideFromDx: cell 0.0,
+        ovSlideToDx: cell 0.0,
+        ovSlideFromScrim: cell 0.0,
+        ovSlideToScrim: cell 0.0,
+        ovSlideOnDone: cell None,
+        ovSlideReplayCount: cell 0,
+    };
+    activeOverlaySlideRt <- Some(rt);
+    rt
 }
 
 /// Snapshot all registered `hmr*` signals plus automatic framework state (theme, scroll offsets, focus)
@@ -335,6 +367,10 @@ pub def runtimeDispose(rt: Runtime): Void = {
     cachedFilePickerGen <- -1;
     cachedFilePickerId <- -1;
     setDirtyHook(None);
+    activeOverlaySlideRt <- None;
+    rt.ovSlideActive <- false;
+    rt.ovSlideAnimActive <- false;
+    rt.ovSlideOnDone <- None;
     animDisposeClock();
     disposeAsyncHost();
     treeClearChildren(rt.tree, rt.tree.rootId);
@@ -525,7 +561,7 @@ pub def runtimeSetSystemLocale(rt: Runtime, tag: String): Void = {
 }
 
 /// Whether the runtime currently has active in-flight animations requiring vsync frames.
-pub def runtimeIsAnimating(_rt: Runtime): Bool = animHasActive()
+pub def runtimeIsAnimating(rt: Runtime): Bool = animHasActive() || @rt.ovSlideAnimActive
 
 /// Minimum cadence interval (ms) across active animations & scroll physics (`0.0` for full vsync or idle;
 /// `> 0.0` ONLY when frame-rate-paced ambient `animLoopFps` drivers are running alone without scroll/drag).
@@ -533,8 +569,101 @@ pub def runtimeAnimStepMs(rt: Runtime): Float = {
     let dm = @rt.tree.dragMode;
     let handleAuto = ((dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove))
         || (dm == 2 && isEdgeAutoScrollHot(rt.tree));
-    if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto) 0.0
+    if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto || @rt.ovSlideActive || @rt.ovSlideAnimActive) 0.0
     else animMinStepMs()
+}
+
+/// Drive zero-upload 120Hz GPU horizontal translation of the overlay layer (`overlayRootId`).
+/// When `active == true`, activates a VBO shield and translates the already-uploaded overlay VBO via
+/// GPU uniform (`clipW = -1.0`) with zero node rebuilds, zero layout, and zero VBO uploads.
+pub def runtimeSetOverlaySlide(rt: Runtime, active: Bool, dx: Float, scrimAlpha: Float): Void = {
+    rt.ovSlideAnimActive <- false;
+    rt.ovSlideOnDone <- None;
+    if (active) {
+        let clampedScrim = clampFloat(0.0, 1.0, scrimAlpha);
+        let wasActive = @rt.ovSlideActive;
+        rt.ovSlideActive <- true;
+        rt.ovSlideDx <- dx;
+        rt.ovSlideScrim <- clampedScrim;
+        if (!wasActive || absFloat(dx - @rt.ovSlideRenderedDx) > 0.04 || absFloat(clampedScrim - @rt.ovSlideRenderedScrim) > 0.004) {
+            (rt.host.asyncHost.requestRedraw)()
+        }
+    } else if (@rt.ovSlideActive) {
+        rt.ovSlideActive <- false;
+        rt.ovSlideDx <- 0.0;
+        rt.ovSlideScrim <- 0.0;
+        rt.ovSlideRenderedDx <- -99999.0;
+        rt.ovSlideRenderedScrim <- -1.0;
+        rt.dirty <- true;
+        markOverlayPaintDirty(rt.tree);
+        if (@rt.scroll.deferredRedraw) {
+            rt.scroll.deferredRedraw <- false
+        };
+        (rt.host.asyncHost.requestRedraw)()
+    }
+}
+
+/// Animate the GPU overlay slide smoothly using high-refresh frame timestamps (`CubicBezier(0.22, 1.0, 0.36, 1.0)`).
+/// Snaps instantaneously and invokes `onDone` when `reducedMotion()` is enabled or `durationMs <= 0.0`.
+pub def runtimeAnimateOverlaySlide(
+    rt: Runtime,
+    toDx: Float,
+    toScrim: Float,
+    durationMs: Float,
+    onDone: () -> Void
+): Void = {
+    let clampedScrim = clampFloat(0.0, 1.0, toScrim);
+    if (reducedMotion() || durationMs <= 0.0) {
+        rt.ovSlideAnimActive <- false;
+        rt.ovSlideOnDone <- None;
+        rt.ovSlideDx <- toDx;
+        rt.ovSlideScrim <- clampedScrim;
+        onDone()
+    } else {
+        let curDx = @rt.ovSlideDx;
+        let curScrim = @rt.ovSlideScrim;
+        if (absFloat(toDx - curDx) <= 0.05 && absFloat(clampedScrim - curScrim) <= 0.005) {
+            rt.ovSlideAnimActive <- false;
+            rt.ovSlideOnDone <- None;
+            rt.ovSlideDx <- toDx;
+            rt.ovSlideScrim <- clampedScrim;
+            onDone()
+        } else {
+            rt.ovSlideActive <- true;
+            rt.ovSlideFromDx <- curDx;
+            rt.ovSlideToDx <- toDx;
+            rt.ovSlideFromScrim <- curScrim;
+            rt.ovSlideToScrim <- clampedScrim;
+            rt.ovSlideAnimStartMs <- (rt.host.nowMs)();
+            rt.ovSlideAnimDurMs <- durationMs;
+            rt.ovSlideOnDone <- Some(onDone);
+            rt.ovSlideAnimActive <- true;
+            (rt.host.asyncHost.requestRedraw)()
+        }
+    }
+}
+
+pub def runtimeOverlaySlideReplayCount(rt: Runtime): Int = @rt.ovSlideReplayCount
+
+/// Active-runtime convenience wrappers for declarative views & stores.
+pub def setOverlaySlide(active: Bool, dx: Float, scrimAlpha: Float): Void = match @activeOverlaySlideRt {
+    Some(rt) -> runtimeSetOverlaySlide(rt, active, dx, scrimAlpha),
+    None -> (),
+}
+
+pub def animateOverlaySlide(toDx: Float, toScrim: Float, durationMs: Float, onDone: () -> Void): Void = match @activeOverlaySlideRt {
+    Some(rt) -> runtimeAnimateOverlaySlide(rt, toDx, toScrim, durationMs, onDone),
+    None -> onDone(),
+}
+
+pub def overlaySlideActive(): Bool = match @activeOverlaySlideRt {
+    Some(rt) -> @rt.ovSlideActive,
+    None -> false,
+}
+
+pub def overlaySlideDx(): Float = match @activeOverlaySlideRt {
+    Some(rt) -> @rt.ovSlideDx,
+    None -> 0.0,
 }
 
 /// Reset animation clock timestamp after background/hidden tab resume so elapsed dt does not jump.
@@ -615,6 +744,50 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
     let compPostClampedY = cell 0.0;
     let compShortCircuit = cell 0; // 0=continue to paint, 1=return true (presented), 2=return false (still)
 
+    // 1b. Advance pure-Sidra high-refresh GPU Overlay Slide animation & zero-upload replay
+    if (@rt.ovSlideActive && @rt.ovSlideAnimActive) {
+        let dur = @rt.ovSlideAnimDurMs;
+        let elapsed = now - @rt.ovSlideAnimStartMs;
+        let u = if (reducedMotion() || dur <= 0.0) 1.0 else clampFloat(0.0, 1.0, elapsed / dur);
+        let e = evalEase(CubicBezier(0.22, 1.0, 0.36, 1.0), u);
+        rt.ovSlideDx <- @rt.ovSlideFromDx + (@rt.ovSlideToDx - @rt.ovSlideFromDx) * e;
+        rt.ovSlideScrim <- clampFloat(0.0, 1.0, @rt.ovSlideFromScrim + (@rt.ovSlideToScrim - @rt.ovSlideFromScrim) * e);
+        if (u >= 1.0) {
+            rt.ovSlideAnimActive <- false;
+            let cbOpt = @rt.ovSlideOnDone;
+            rt.ovSlideOnDone <- None;
+            match cbOpt {
+                Some(cb) -> cb(),
+                None -> (),
+            }
+        }
+    };
+
+    if (@rt.ovSlideActive && !resized && !(@t.layoutDirty) && !(@t.paintDirty) && !(@rt.dirty)) {
+        let slideChanged = @rt.ovSlideAnimActive
+            || absFloat(@rt.ovSlideDx - @rt.ovSlideRenderedDx) > 0.04
+            || absFloat(@rt.ovSlideScrim - @rt.ovSlideRenderedScrim) > 0.004;
+        if (slideChanged) {
+            let ok = (rt.host.presentScroll)(0.0, 0.0, -1.0, h, @rt.ovSlideDx, @rt.ovSlideScrim, true);
+            if (ok) {
+                rt.ovSlideRenderedDx <- @rt.ovSlideDx;
+                rt.ovSlideRenderedScrim <- @rt.ovSlideScrim;
+                rt.ovSlideReplayCount <- @rt.ovSlideReplayCount + 1;
+                rt.lastPresentHashValid <- false;
+                if (animHasActive()) { se.deferredRedraw <- true };
+                if (@rt.ovSlideAnimActive) { (rt.host.asyncHost.requestRedraw)() };
+                compShortCircuit <- 1
+            } else {
+                if (@rt.ovSlideAnimActive) { (rt.host.asyncHost.requestRedraw)() };
+                compShortCircuit <- 2
+            }
+        } else {
+            if (animHasActive()) { se.deferredRedraw <- true };
+            compShortCircuit <- 2
+        }
+    };
+
+    if (@compShortCircuit == 0) {
     match @se.comp {
         Some(c) if (!resized && !(@t.layoutDirty) && !(@t.paintDirty) && !(@rt.dirty) && !(@se.longPressFired)) -> {
             let dt = scrollAdvanceFrameDt(se, now);
@@ -716,6 +889,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             if (scrollEngineHasActiveLoop(se)) { compKeepLoop <- true }
         },
         None -> (),
+    }
     };
 
     if (@compShortCircuit == 1) {
@@ -752,8 +926,8 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             }
         };
 
-        // 4. Tick active animations (respecting VBO shield while compositor scroll is in flight)
-        let inCompFlight = scrollEngineCompInFlight(se) && !(@compRefillActive);
+        // 4. Tick active animations (respecting VBO shield while compositor scroll or overlay slide is in flight)
+        let inCompFlight = (scrollEngineCompInFlight(se) && !(@compRefillActive)) || @rt.ovSlideActive;
         let stillAnimating = if (inCompFlight) {
             if (animHasActive()) { se.deferredRedraw <- true };
             false
@@ -826,7 +1000,18 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                 }
             };
 
-            if (stillAnimating || (!inCompFlight && animHasActive()) || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+            // If GPU overlay slide is active during a VBO upload (e.g. Push Frame 0), apply horizontal
+            // GPU uniform in the exact same frame so the page never flashes at x=0.
+            if (@rt.ovSlideActive) {
+                if ((rt.host.presentScroll)(0.0, 0.0, -1.0, h, @rt.ovSlideDx, @rt.ovSlideScrim, true)) {
+                    rt.ovSlideRenderedDx <- @rt.ovSlideDx;
+                    rt.ovSlideRenderedScrim <- @rt.ovSlideScrim;
+                    rt.ovSlideReplayCount <- @rt.ovSlideReplayCount + 1;
+                    rt.lastPresentHashValid <- false
+                }
+            };
+
+            if (stillAnimating || (!inCompFlight && animHasActive()) || @rt.ovSlideAnimActive || @compKeepLoop || @se.fallback.active || handleAutoActive) {
                 (rt.host.asyncHost.requestRedraw)()
             };
             didPresent
