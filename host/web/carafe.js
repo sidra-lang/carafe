@@ -250,135 +250,65 @@ export class CarafeWebGLRenderer {
     this.canvas = canvas;
     this.onImageLoaded = onImageLoaded;
     const gl = canvas.getContext("webgl2", {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
+      alpha: false, antialias: false, depth: false, stencil: false,
       preserveDrawingBuffer: !!(opts && opts.preserveDrawingBuffer),
-      powerPreference: (opts && opts.powerPreference) || "low-power",
+      powerPreference: (opts && opts.powerPreference) || "default",
     });
     if (!gl) throw new Error("carafe: WebGL2 not available");
     this.gl = gl;
 
     this.uberProg = compileProgram(gl, UBER_VS, UBER_FS);
-    this.uViewport = gl.getUniformLocation(this.uberProg, "u_viewport");
-    this.uScrollClip = gl.getUniformLocation(this.uberProg, "u_scrollClip");
-    this.uScrollShift = gl.getUniformLocation(this.uberProg, "u_scrollShift");
-    this.uDpr = gl.getUniformLocation(this.uberProg, "u_dpr");
-    this.uTextGamma = gl.getUniformLocation(this.uberProg, "u_textGamma");
-    this.uBgLum = gl.getUniformLocation(this.uberProg, "u_bgLum");
-    this.uAtlas0 = gl.getUniformLocation(this.uberProg, "u_atlas0");
-    this.uAtlas1 = gl.getUniformLocation(this.uberProg, "u_atlas1");
-    this.uImage = gl.getUniformLocation(this.uberProg, "u_image");
+    const uLoc = (n) => gl.getUniformLocation(this.uberProg, n);
+    this.uViewport = uLoc("u_viewport"); this.uScrollClip = uLoc("u_scrollClip"); this.uScrollShift = uLoc("u_scrollShift");
+    this.uDpr = uLoc("u_dpr"); this.uTextGamma = uLoc("u_textGamma"); this.uBgLum = uLoc("u_bgLum");
+    this.uAtlas0 = uLoc("u_atlas0"); this.uAtlas1 = uLoc("u_atlas1"); this.uImage = uLoc("u_image");
 
     const makeLayerVbo = (initFloats, usage) => {
-      const vao = gl.createVertexArray();
-      const vbo = gl.createBuffer();
-      gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      const vao = gl.createVertexArray(), vbo = gl.createBuffer(), stride = 22 * 4;
+      gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       gl.bufferData(gl.ARRAY_BUFFER, initFloats * 4, usage);
-      const stride = 22 * 4;
-      const setAttr = (loc, size, offFloats) => {
-        gl.enableVertexAttribArray(loc);
-        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offFloats * 4);
-        gl.vertexAttribDivisor(loc, 1);
-      };
-      setAttr(0, 4, 0); setAttr(1, 4, 4); setAttr(2, 4, 8);
-      setAttr(3, 4, 12); setAttr(4, 2, 16); setAttr(5, 4, 18);
+      const setAttr = (loc, size, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, off * 4); gl.vertexAttribDivisor(loc, 1); };
+      setAttr(0, 4, 0); setAttr(1, 4, 4); setAttr(2, 4, 8); setAttr(3, 4, 12); setAttr(4, 2, 16); setAttr(5, 4, 18);
       gl.bindVertexArray(null);
       return { vao, vbo, capFloats: initFloats, attrOffset: 0 };
     };
 
-    this.baseRing = [
-      makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW),
-      makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW),
-      makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW),
-    ];
-    this.baseRingIdx = 0;
-    this.baseSlot = this.baseRing[0];
-    this.vao = this.baseSlot.vao;
-    this.vbo = this.baseSlot.vbo;
-    this.vboCapFloats = this.baseSlot.capFloats;
-    this.buf = new Float32Array(this.baseSlot.capFloats);
-    this.batches = [];
-    this.lastCount = 0;
-    this.cachedBaseGen = -1;
-    this.cachedBaseAtlasGen = -1;
+    this.baseRing = [makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW), makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW), makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW)];
+    this.baseRingIdx = 0; this.baseSlot = this.baseRing[0]; this.vao = this.baseSlot.vao; this.vbo = this.baseSlot.vbo;
+    this.vboCapFloats = this.baseSlot.capFloats; this.buf = new Float32Array(this.baseSlot.capFloats);
+    this.batches = []; this.lastCount = 0; this.cachedBaseGen = -1; this.cachedBaseAtlasGen = -1;
 
-    this.ovRing = [
-      makeLayerVbo(22 * 256, gl.STREAM_DRAW),
-      makeLayerVbo(22 * 256, gl.STREAM_DRAW),
-      makeLayerVbo(22 * 256, gl.STREAM_DRAW),
-    ];
-    this.ovRingIdx = 0;
-    this.ovBuf = new Float32Array(22 * 256);
-    this.ovBatches = [];
-    this.ovCount = 0;
-    this.lastOvSlot = null;
+    this.ovRing = [makeLayerVbo(22 * 256, gl.STREAM_DRAW), makeLayerVbo(22 * 256, gl.STREAM_DRAW), makeLayerVbo(22 * 256, gl.STREAM_DRAW)];
+    this.ovRingIdx = 0; this.ovBuf = new Float32Array(22 * 256); this.ovBatches = []; this.ovCount = 0; this.lastOvSlot = null;
 
-    this.nextTexId = 1;
-    this.lastBgColor = 0;
-    this.lastW = 0;
-    this.lastH = 0;
-    this.lastDpr = 1;
-    this.lastHadImages = false;
-
-    this.glViewportW = -1;
-    this.glViewportH = -1;
-    this.glUniformW = -1;
-    this.glUniformH = -1;
-    this.glUniformDpr = -1;
-    this.glClearBg = -1;
-    this.glUniformBgLum = -1;
+    this.nextTexId = 1; this.lastBgColor = 0; this.lastW = 0; this.lastH = 0; this.lastDpr = 1; this.lastHadImages = false;
+    this.glViewportW = -1; this.glViewportH = -1; this.glUniformW = -1; this.glUniformH = -1; this.glUniformDpr = -1; this.glClearBg = -1; this.glUniformBgLum = -1;
     const isWin = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent || "");
-    this.textGamma = isWin ? 1.8 : 1.0;
-    this.glScrollActive = true;
-    this.boundAtlas0 = null;
-    this.boundAtlas1 = null;
-    this.boundImg = null;
-
-    this.baseCacheHits = 0;
-    this.baseUploads = 0;
-    this.ovUploads = 0;
-    this.atlasRasterizations = 0;
-    this.culledBatches = 0;
+    this.textGamma = isWin ? 1.8 : 1.0; this.glScrollActive = true;
+    this.boundAtlas0 = null; this.boundAtlas1 = null; this.boundImg = null;
+    this.baseCacheHits = 0; this.baseUploads = 0; this.ovUploads = 0; this.atlasRasterizations = 0; this.culledBatches = 0;
+    this.baseSnapVer = 0; this.ovSnapVer = 0; this.fboBakes = 0; this.fboSlideBlits = 0;
+    this.snapBase = null; this.snapOv = null; this.snapScrim = [0, 0, 0, 0]; this.snapGeoKey = "";
+    this.snapSlot = makeLayerVbo(22 * 3, gl.DYNAMIC_DRAW); this.snapBuf = new Float32Array(22 * 3);
 
     this.dummyTex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
-    this.boundImg = this.dummyTex;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.dummyTex); this.boundImg = this.dummyTex;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
 
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
-    this.atlasSize = Math.min(4096, maxTex);
-    this.pages = [this.makeAtlasPage(0), null];
-    this.activePage = 0;
-    this.atlasGen = 1;
-    this.atlasEvictions = 0;
+    this.atlasSize = Math.min(4096, maxTex); this.pages = [this.makeAtlasPage(0), null];
+    this.activePage = 0; this.atlasGen = 1; this.atlasEvictions = 0;
 
-    this.scratchCanvas = document.createElement("canvas");
-    this.scratchCanvas.width = 1536;
-    this.scratchCanvas.height = 128;
+    this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1536; this.scratchCanvas.height = 128;
     this.scratchCtx = this.scratchCanvas.getContext("2d", { willReadFrequently: true });
-    this.measureCtx = document.createElement("canvas").getContext("2d");
-    this.lastMeasureFont = "";
+    this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
+    this.monoStyleCache = new Map(); this.emojiStyleCache = new Map(); this.imgCache = new Map(); this.cachedDpr = 0;
 
-    this.monoStyleCache = new Map();
-    this.emojiStyleCache = new Map();
-    this.imgCache = new Map();
-    this.cachedDpr = 0;
-
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.useProgram(this.uberProg);
-    gl.uniform1i(this.uAtlas0, 0);
-    gl.uniform1i(this.uAtlas1, 1);
-    gl.uniform1i(this.uImage, 2);
-    gl.uniform1f(this.uTextGamma, this.textGamma);
-    gl.uniform1f(this.uBgLum, 1.0);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); gl.useProgram(this.uberProg);
+    gl.uniform1i(this.uAtlas0, 0); gl.uniform1i(this.uAtlas1, 1); gl.uniform1i(this.uImage, 2);
+    gl.uniform1f(this.uTextGamma, this.textGamma); gl.uniform1f(this.uBgLum, 1.0);
   }
 
   ensureCapacity(needed, isOverlay = false) {
@@ -461,16 +391,11 @@ export class CarafeWebGLRenderer {
   }
 
   makeAtlasPage(pageIdx = 0) {
-    const gl = this.gl;
-    const tex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + pageIdx);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    if (pageIdx === 0) this.boundAtlas0 = tex;
-    else this.boundAtlas1 = tex;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const gl = this.gl, tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + pageIdx); gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (pageIdx === 0) this.boundAtlas0 = tex; else this.boundAtlas1 = tex;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.atlasSize, this.atlasSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     return { tex, shelfX: 2, shelfY: 2, shelfH: 0 };
   }
@@ -478,24 +403,16 @@ export class CarafeWebGLRenderer {
   clearAtlasPage(pageIdx, p) {
     if (!p) return;
     const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + pageIdx);
-    gl.bindTexture(gl.TEXTURE_2D, p.tex);
-    if (pageIdx === 0) this.boundAtlas0 = p.tex;
-    else this.boundAtlas1 = p.tex;
+    gl.activeTexture(gl.TEXTURE0 + pageIdx); gl.bindTexture(gl.TEXTURE_2D, p.tex);
+    if (pageIdx === 0) this.boundAtlas0 = p.tex; else this.boundAtlas1 = p.tex;
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.atlasSize, this.atlasSize, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     p.shelfX = 2; p.shelfY = 2; p.shelfH = 0;
   }
 
   resetAllPages(dpr) {
-    for (let i = 0; i < this.pages.length; i++) {
-      if (this.pages[i]) this.clearAtlasPage(i, this.pages[i]);
-    }
-    this.activePage = 0;
-    this.cachedDpr = dpr;
-    this.monoStyleCache.clear();
-    this.emojiStyleCache.clear();
-    this.atlasGen += 1;
-    this.cachedBaseGen = -1;
+    for (let i = 0; i < this.pages.length; i++) if (this.pages[i]) this.clearAtlasPage(i, this.pages[i]);
+    this.activePage = 0; this.cachedDpr = dpr; this.monoStyleCache.clear(); this.emojiStyleCache.clear();
+    this.atlasGen += 1; this.cachedBaseGen = -1; this.baseSnapVer += 1; this.ovSnapVer += 1;
   }
 
   rotatePage() {
@@ -841,9 +758,8 @@ export class CarafeWebGLRenderer {
     this.vbo = this.baseSlot.vbo;
     this.uploadSlot(this.baseSlot, this.buf, baseRes.len, gl.DYNAMIC_DRAW);
     this.vboCapFloats = this.baseSlot.capFloats;
-    this.baseUploads += 1;
-    this.cachedBaseGen = hasMeta ? baseGen : -1;
-    this.cachedBaseAtlasGen = this.atlasGen;
+    this.baseUploads += 1; this.baseSnapVer += 1;
+    this.cachedBaseGen = hasMeta ? baseGen : -1; this.cachedBaseAtlasGen = this.atlasGen;
   }
 
   setScrollUniform(active, x = 0, y = 0, w = 0, h = 0, dy = 0, ty = 0) {
@@ -909,11 +825,10 @@ export class CarafeWebGLRenderer {
         this.ovRingIdx = (this.ovRingIdx + 1) % this.ovRing.length;
         ovSlot = this.ovRing[this.ovRingIdx];
         this.uploadSlot(ovSlot, this.ovBuf, ovRes.len, gl.STREAM_DRAW);
-        this.ovUploads += 1;
+        this.ovUploads += 1; this.ovSnapVer += 1;
       }
     } else {
-      this.ovCount = 0;
-      this.ovBatches = [];
+      this.ovCount = 0; this.ovBatches = []; this.ovSnapVer += 1;
     }
     this.lastOvSlot = ovSlot;
     this.lastBgColor = bgColor;
@@ -930,20 +845,107 @@ export class CarafeWebGLRenderer {
       : (this.lastCount > 0 && this.batches.length > 0);
   }
 
+  ensureSnapFbo(cur, pxW, pxH) {
+    const gl = this.gl;
+    if (typeof gl.createFramebuffer !== "function" || typeof gl.framebufferTexture2D !== "function"
+      || pxW <= 0 || pxH <= 0 || pxW > this.atlasSize || pxH > this.atlasSize) return null;
+    const s = cur || { fbo: gl.createFramebuffer(), tex: gl.createTexture(), w: 0, h: 0, ver: -1, bg: -1 };
+    if (s.w !== pxW || s.h !== pxH) {
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, s.tex); this.boundImg = s.tex;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pxW, pxH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, s.tex, 0);
+      const ok = typeof gl.checkFramebufferStatus !== "function" || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!ok) return null;
+      s.w = pxW; s.h = pxH; s.ver = -1;
+    }
+    return s;
+  }
+
+  presentSlideFbo(w, h, dpr, dx, scrimAlpha, hasBase) {
+    const gl = this.gl, pxW = Math.max(1, Math.round(w * dpr)), pxH = Math.max(1, Math.round(h * dpr));
+    const sb = hasBase ? this.ensureSnapFbo(this.snapBase, pxW, pxH) : null, so = this.ensureSnapFbo(this.snapOv, pxW, pxH);
+    if ((hasBase && !sb) || !so) return false;
+    if (sb) this.snapBase = sb;
+    this.snapOv = so;
+    const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0, vpW = pxW * invDpr, vpH = pxH * invDpr;
+    if (this.canvas.width !== pxW) this.canvas.width = pxW;
+    if (this.canvas.height !== pxH) this.canvas.height = pxH;
+    if (this.glViewportW !== pxW || this.glViewportH !== pxH) { gl.viewport(0, 0, pxW, pxH); this.glViewportW = pxW; this.glViewportH = pxH; }
+    if (this.glUniformW !== vpW || this.glUniformH !== vpH) { gl.uniform2f(this.uViewport, vpW, vpH); this.glUniformW = vpW; this.glUniformH = vpH; }
+    if (this.glUniformDpr !== dpr) { gl.uniform1f(this.uDpr, dpr); this.glUniformDpr = dpr; }
+    if (sb && (sb.ver !== this.baseSnapVer || sb.bg !== this.lastBgColor)) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sb.fbo);
+      const u = this.lastBgColor >>> 0;
+      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      this.glClearBg = u; gl.clear(gl.COLOR_BUFFER_BIT);
+      this.setScrollUniform(false); this.bindAtlasTextures();
+      this.drawLayerBatches(this.baseSlot, this.batches);
+      sb.ver = this.baseSnapVer; sb.bg = this.lastBgColor; this.fboBakes += 1;
+    }
+    if (so.ver !== this.ovSnapVer) {
+      let sr = 0, sg = 0, sbb = 0, sa = 0;
+      for (let i = 0, n = Math.min(8, this.ovCount); i < n; i++) {
+        const o = i * 22;
+        if (this.ovBuf[o + 17] < 0.5 && this.ovBuf[o] < -0.5 && this.ovBuf[o + 3] >= h - 0.5) {
+          sr = this.ovBuf[o + 4]; sg = this.ovBuf[o + 5]; sbb = this.ovBuf[o + 6]; sa = this.ovBuf[o + 7]; break;
+        }
+      }
+      this.snapScrim = [sr, sg, sbb, sa]; this.snapGeoKey = "";
+      gl.bindFramebuffer(gl.FRAMEBUFFER, so.fbo);
+      gl.clearColor(0, 0, 0, 0); this.glClearBg = -1; gl.clear(gl.COLOR_BUFFER_BIT);
+      this.setScrollUniform(true, 0, 0, -1, h, 0, 0); this.bindAtlasTextures();
+      this.drawLayerBatches(this.lastOvSlot, this.ovBatches);
+      so.ver = this.ovSnapVer; this.fboBakes += 1;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const [sr, sg, sbb, sa] = this.snapScrim;
+    const gKey = `${vpW},${vpH},${sr},${sg},${sbb},${sa}`;
+    if (this.snapGeoKey !== gKey) {
+      const b = this.snapBuf, put = (idx, x, qw, f0, f1, f2, f3, ba, mode) => {
+        const o = idx * 22;
+        b[o] = x; b[o + 1] = 0; b[o + 2] = qw; b[o + 3] = vpH; b[o + 4] = f0; b[o + 5] = f1; b[o + 6] = f2; b[o + 7] = f3;
+        b[o + 8] = 0; b[o + 9] = 0; b[o + 10] = 0; b[o + 11] = ba; b[o + 12] = 0; b[o + 13] = 0; b[o + 14] = 0; b[o + 15] = 0;
+        b[o + 16] = 0; b[o + 17] = mode; b[o + 18] = 0; b[o + 19] = 0; b[o + 20] = vpW; b[o + 21] = vpH;
+      };
+      put(0, 0, vpW, 0, 1, 1, 0, 1, 3.0); put(1, -2, vpW + 4, sr, sg, sbb, sa, 0, 0.0); put(2, 0, vpW, 0, 1, 1, 0, 1, 3.0);
+      this.uploadSlot(this.snapSlot, b, 66, gl.DYNAMIC_DRAW); this.snapGeoKey = gKey;
+    }
+    gl.bindVertexArray(this.snapSlot.vao); gl.bindBuffer(gl.ARRAY_BUFFER, this.snapSlot.vbo); gl.activeTexture(gl.TEXTURE2);
+    if (sb) {
+      this.setScrollUniform(false);
+      if (typeof gl.disable === "function") gl.disable(gl.BLEND);
+      gl.bindTexture(gl.TEXTURE_2D, sb.tex); this.boundImg = sb.tex;
+      this.setSlotAttrBase(this.snapSlot, 0); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+      gl.enable(gl.BLEND);
+    } else {
+      const u = this.lastBgColor >>> 0;
+      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      this.glClearBg = u; gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    this.setScrollUniform(true, 0, 0, -1, vpH, dx, scrimAlpha);
+    if (sa * scrimAlpha > 0.001) { this.setSlotAttrBase(this.snapSlot, 1); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1); }
+    gl.bindTexture(gl.TEXTURE_2D, so.tex); this.boundImg = so.tex;
+    this.setSlotAttrBase(this.snapSlot, 2); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+    gl.bindVertexArray(null);
+    this.fboSlideBlits += 1;
+    return true;
+  }
+
   // Zero-upload GPU uniform scroll replay driven by pure-Sidra scroll physics (`carafe.scroll`).
   presentCompScroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay = false) {
     const hasBase = this.lastCount > 0 && this.batches.length > 0;
     const hasOv = !!(this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0);
     if (inOverlay ? !hasOv : !hasBase) return false;
-
-    const w = this.lastW, h = this.lastH, dpr = this.lastDpr;
-    const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+    const w = this.lastW, h = this.lastH, dpr = this.lastDpr, invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
     const snappedDeltaY = Math.round(deltaY * dpr) * invDpr;
     const snappedThumbY = (clipW >= 0.0 && thumbY > -9000.0) ? (Math.round(thumbY * dpr) * invDpr) : thumbY;
-
+    if (inOverlay && clipW < -0.5 && this.presentSlideFbo(w, h, dpr, snappedDeltaY, snappedThumbY, hasBase)) return true;
     const gl = this.gl;
-    this.beginFrame(this.lastBgColor, w, h, dpr);
-    this.bindAtlasTextures();
+    this.beginFrame(this.lastBgColor, w, h, dpr); this.bindAtlasTextures();
     if (inOverlay) {
       if (hasBase) { this.setScrollUniform(false); this.drawLayerBatches(this.baseSlot, this.batches); }
       this.setScrollUniform(true, clipX, clipY, clipW, clipH, snappedDeltaY, snappedThumbY);
@@ -960,17 +962,17 @@ export class CarafeWebGLRenderer {
     const gl = this.gl;
     if (!gl) return;
     try {
-      for (const slot of [...this.baseRing, ...this.ovRing]) {
-        if (slot.vao && typeof gl.deleteVertexArray === "function") gl.deleteVertexArray(slot.vao);
-        if (slot.vbo && typeof gl.deleteBuffer === "function") gl.deleteBuffer(slot.vbo);
+      for (const slot of [...this.baseRing, ...this.ovRing, this.snapSlot]) {
+        if (slot && slot.vao && typeof gl.deleteVertexArray === "function") gl.deleteVertexArray(slot.vao);
+        if (slot && slot.vbo && typeof gl.deleteBuffer === "function") gl.deleteBuffer(slot.vbo);
       }
-      for (const p of this.pages) {
-        if (p && p.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(p.tex);
+      for (const s of [this.snapBase, this.snapOv]) {
+        if (s && s.fbo && typeof gl.deleteFramebuffer === "function") gl.deleteFramebuffer(s.fbo);
+        if (s && s.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(s.tex);
       }
+      for (const p of this.pages) { if (p && p.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(p.tex); }
       if (this.dummyTex && typeof gl.deleteTexture === "function") gl.deleteTexture(this.dummyTex);
-      for (const entry of this.imgCache.values()) {
-        if (entry && entry.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(entry.tex);
-      }
+      for (const entry of this.imgCache.values()) { if (entry && entry.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(entry.tex); }
       this.imgCache.clear();
       if (this.uberProg && typeof gl.deleteProgram === "function") gl.deleteProgram(this.uberProg);
     } catch (_) {}
@@ -1765,7 +1767,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     touchActive = !!(ev.touches && ev.touches.length > 0);
     flushPendingKbdDismiss(true);
     if (!t) return;
-    if (typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling()) scheduleRedraw();
+    if ((typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling())
+      || (typeof api.carafe_is_animating === "function" && api.carafe_is_animating())) scheduleRedraw();
     else redraw();
   };
   const onSurfaceTouchCancel = (ev) => {
@@ -2118,7 +2121,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     });
   }
   addEvt(canvas, "webglcontextlost", (ev) => { if (ev && typeof ev.preventDefault === "function") ev.preventDefault(); cancelFrameWake(); });
-  addEvt(canvas, "webglcontextrestored", () => { renderer.cachedBaseGen = -1; renderer.resetAllPages(curDpr); scheduleRedraw(); });
+  addEvt(canvas, "webglcontextrestored", () => { renderer.cachedBaseGen = -1; renderer.baseSnapVer += 1; renderer.ovSnapVer += 1; renderer.resetAllPages(curDpr); scheduleRedraw(); });
   addEvt(window, "blur", () => { resetImeTransient(); if (api) { api.carafe_blur(); scheduleRedraw(); } });
 
   // ============================================================================
