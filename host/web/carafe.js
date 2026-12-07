@@ -1075,6 +1075,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     || (el.tagName === "INPUT" && !/^(button|submit|reset|checkbox|radio|file|range|color|image)$/i.test(el.type || ""))));
   const clearKbdDismiss = () => { kbdDismissUntil = 0; pendingKbdDismiss = false; pendingKbdBlurWasm = false; };
   const isSoftKbdClosed = () => { const vv = window.visualViewport, fullH = Math.round(window.innerHeight || 0); return !!(vv && fullH > 0 && vv.height >= fullH - 80); };
+  const isSoftKbdOpen = () => { const vv = window.visualViewport, fullH = Math.round(window.innerHeight || 0); return !!(vv && fullH > 0 && vv.height < fullH - 80); };
   const readSafeAreaInsets = () => {
     if (typeof window.getComputedStyle !== "function" || !document.documentElement) return { top: 0, right: 0, bottom: 0, left: 0 };
     try {
@@ -1440,8 +1441,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(triggerFileInput, "click", (ev) => {
     ev.stopPropagation(); triggerFileInput.value = "";
     touchActive = false; pointerDown = false;
-    if (document.activeElement === imeInput) { blurImeSilently(true); armKbdDismiss(false, false); }
-    else flushPendingKbdDismiss(false);
+    if (document.activeElement === imeInput) { blurImeSilently(true); armKbdDismiss(false, true); }
+    else if (pendingKbdDismiss) flushPendingKbdDismiss(true);
+    else if (kbdDismissUntil === 0 && isSoftKbdOpen()) armKbdDismiss(true, true);
+    if (kbdDismissUntil > 0 && metricsDirty) { redraw(); syncNativeFilePicker(); void triggerFileInput.offsetWidth; }
   });
   addEvt(triggerFileInput, "pointerdown", (ev) => ev.stopPropagation());
   addEvt(triggerFileInput, "touchstart", (ev) => ev.stopPropagation(), { passive: true });

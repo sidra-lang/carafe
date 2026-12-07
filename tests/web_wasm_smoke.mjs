@@ -602,6 +602,10 @@ assert(lastStrs.includes("tick 1s"));
     export function carafe_on_file_pasted(nid, name, mime, size, b64, err) { st.pastedFiles.push({ nid, name, mime, size, b64, err }); }
     export function carafe_on_clipboard(txt) { st.clipDeliveries.push(txt); }
     export function carafe_anim_step_ms() { return st.animStepMs || 0; }
+    export function carafe_file_picker_info(f) {
+      if (!st.lastFrameH) return 0;
+      return [1, 18, Math.max(0, st.lastFrameH - 46), 36, 36, 9, 1, 1024 * 1024][f] || 0;
+    }
     export function carafe_blur() { st.focused = 0; }
   `;
   const testGlueUrl = "data:text/javascript;base64," + Buffer.from(glueSrc).toString("base64");
@@ -922,23 +926,33 @@ assert(lastStrs.includes("tick 1s"));
       await Promise.resolve(); flushRaf();
       assert.equal(st.lastFrameH, 351, "pinch-zoomed visualViewport must not be overridden on blur");
 
-      // 6. iOS `+` triggerFileInput click/cancel + blur race must NOT dismiss subsequent input focus
+      // 6. iOS `+` triggerFileInput click: synchronously moves anchor to post-keyboard bottom BEFORE default WebKit
+      //    popover activation (both blur-on-touchstart & blur-on-click paths), and cancel/blur race never kills refocus.
       const trigFi = createdFileInputs[createdFileInputs.length - 1];
       openKbd();
-      mockWin.dispatch("touchstart", { target: trigFi, touches: [{ clientX: 28, clientY: 380 }] });
-      trigFi.dispatch("touchstart", { touches: [{ clientX: 28, clientY: 380 }] });
+      assert.equal(trigFi.style.top, "388px", "while keyboard is open, + overlay tracks mid-screen (83 + 351 - 46)");
+      mockWin.dispatch("touchstart", { target: trigFi, touches: [{ clientX: 28, clientY: 388 }] });
+      trigFi.dispatch("touchstart", { touches: [{ clientX: 28, clientY: 388 }] });
       createdTa.blur(); createdTa.dispatch("blur", {});
-      mockWin.dispatch("touchend", { target: trigFi, touches: [], changedTouches: [{ clientX: 28, clientY: 380 }] });
-      trigFi.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 28, clientY: 380 }] });
-      trigFi.focus(); trigFi.dispatch("click", {});
-      await Promise.resolve(); flushRaf();
-      assert.equal(st.focused, 0, "+ click cleanly drains pending blur/kbdDismiss");
-      assert.equal(st.lastFrameH, 751);
-      trigFi.dispatch("cancel", {});
-      assert.notEqual(mockDoc.activeElement, trigFi, "cancel releases triggerFileInput focus");
-      // Even if iOS popover closed without firing `cancel` (trigFi still activeElement), tapping input releases it & focuses cleanly
+      mockWin.dispatch("touchend", { target: trigFi, touches: [], changedTouches: [{ clientX: 28, clientY: 388 }] });
+      trigFi.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 28, clientY: 388 }] });
+      await Promise.resolve(); trigFi.focus(); trigFi.dispatch("click", {});
+      assert.equal(st.lastFrameH, 751, "+ click must synchronously restore full height before WebKit reads popover rect");
+      assert.equal(trigFi.style.top, "764px", "+ overlay must synchronously anchor at bottom (59 + 751 - 46) before menu opens");
+      assert.equal(st.focused, 0); flushRaf();
+      trigFi.dispatch("cancel", {}); assert.notEqual(mockDoc.activeElement, trigFi, "cancel releases triggerFileInput focus");
+      // Direct click while imeInput is still activeElement also synchronously moves + anchor to bottom
+      openKbd();
+      assert.equal(trigFi.style.top, "388px");
+      trigFi.dispatch("click", {});
+      assert.equal(st.lastFrameH, 751); assert.equal(trigFi.style.top, "764px", "blur-on-click path also snaps + anchor to bottom");
+      assert.notEqual(mockDoc.activeElement, createdTa); assert.equal(st.focused, 0);
+      // Keyboard-closed + click keeps bottom anchor unchanged
       mockVv.height = 844; mockVv.offsetTop = 0; mockVv.scale = 1; mockWin.scrollY = 0; mockVv.dispatch("resize", {}); flushRaf();
-      trigFi.focus(); st.touchAction = null;
+      trigFi.focus(); trigFi.dispatch("click", {});
+      assert.equal(trigFi.style.top, "764px");
+      // Even if iOS popover closed without firing `cancel` (trigFi still activeElement), tapping input releases it & focuses cleanly
+      st.touchAction = null;
       const fc0 = createdTa._focusCalls || 0;
       mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 40, clientY: 760 }] });
       mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] });
@@ -946,35 +960,27 @@ assert(lastStrs.includes("tick 1s"));
       mockWin.dispatch("touchend", { target: mockCanvas, touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
       mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
       await Promise.resolve(); flushRaf();
-      assert.equal(mockDoc.activeElement, createdTa, "tapping input after + keeps mirror focused");
-      assert.equal(createdTa._focusCalls, fc0 + 1, "synchronously focuses mirror inside touchend");
-      assert.equal(st.focused, 1, "no delayed kbdDismiss/blur cancels the fresh focus");
+      assert.equal(mockDoc.activeElement, createdTa); assert.equal(createdTa._focusCalls, fc0 + 1); assert.equal(st.focused, 1);
 
       // 7. window.blur (native Photo Library/Files sheet or app switch) blurs mirror so returning tap focuses cleanly
-      openKbd();
-      mockWin.dispatch("blur", {});
-      assert.notEqual(mockDoc.activeElement, createdTa, "window.blur must release mirror DOM focus");
-      assert.equal(createdTa.style.pointerEvents, "none"); assert.equal(st.focused, 0);
+      openKbd(); mockWin.dispatch("blur", {});
+      assert.notEqual(mockDoc.activeElement, createdTa); assert.equal(createdTa.style.pointerEvents, "none"); assert.equal(st.focused, 0);
       mockVv.height = 844; mockVv.offsetTop = 0; mockWin.scrollY = 0; mockWin.dispatch("focus", {}); flushRaf();
       const fc1 = createdTa._focusCalls || 0;
       mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] });
       mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
       assert.equal(mockDoc.activeElement, createdTa); assert.equal(createdTa._focusCalls, fc1 + 1);
 
-      // 8. Re-tapping ALREADY-focused mirror when soft keyboard is closed (vv.height==844) cycles blur->focus;
-      //    when soft keyboard IS open (vv.height==410), preserves focus without bounce and keeps loupe preventDefault.
+      // 8. Re-tapping ALREADY-focused mirror: closed keyboard cycles blur->focus; open keyboard keeps loupe preventDefault w/o bounce
       assert.equal(mockDoc.activeElement, createdTa); assert.equal(st.focused, 1);
       const fc2 = createdTa._focusCalls || 0, bc2 = createdTa._blurCalls || 0;
-      const tsClosed = createdTa.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] });
-      assert.equal(tsClosed.defaultPrevented, false, "closed keyboard tap must not cancel iOS gesture on touchstart");
+      assert.equal(createdTa.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 760 }] }).defaultPrevented, false);
       createdTa.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 760 }] });
-      assert.equal(createdTa._blurCalls, bc2 + 1, "cycles blur->focus to re-summon dismissed iOS keyboard");
-      assert.equal(createdTa._focusCalls, fc2 + 1, "synchronously re-focuses mirror inside touchend");
+      assert.equal(createdTa._blurCalls, bc2 + 1); assert.equal(createdTa._focusCalls, fc2 + 1);
       assert.equal(mockDoc.activeElement, createdTa); assert.equal(createdTa.style.pointerEvents, "auto");
       mockVv.height = 410; mockVv.offsetTop = 0; mockVv.dispatch("resize", {}); flushRaf();
       const fc3 = createdTa._focusCalls || 0, bc3 = createdTa._blurCalls || 0;
-      const tsOpen = createdTa.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 320 }] });
-      assert.equal(tsOpen.defaultPrevented, true, "open keyboard tap still prevents native iOS loupe/handles");
+      assert.equal(createdTa.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 320 }] }).defaultPrevented, true);
       createdTa.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 40, clientY: 320 }] });
       assert.equal(createdTa._blurCalls, bc3); assert.equal(createdTa._focusCalls, fc3);
     } finally {
@@ -983,12 +989,9 @@ assert(lastStrs.includes("tick 1s"));
       mockWin.innerWidth = prevIW; mockWin.innerHeight = prevIH;
     }
   } finally {
-    delete globalThis.__carafeHostTest;
-    performance.now = origPerfNow;
-    globalThis.window = prevWin;
-    globalThis.document = prevDoc;
-    globalThis.requestAnimationFrame = prevRaf;
-    globalThis.cancelAnimationFrame = prevCaf;
+    delete globalThis.__carafeHostTest; performance.now = origPerfNow;
+    globalThis.window = prevWin; globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf; globalThis.cancelAnimationFrame = prevCaf;
   }
 }
 
