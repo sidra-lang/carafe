@@ -32,7 +32,7 @@ use carafe.{
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     visible, opacity, offset, offsetX, offsetY, scale, pointerEvents,
-    bg, border, radius, size, bold, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
+    bg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
     theme, setDarkTheme,
     UiLabels, defaultUiLabels, uiLabelsZh, systemLocale, peekSystemLocale, setSystemLocale, uiLabels, peekUiLabels, setUiLabels,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
@@ -4408,6 +4408,135 @@ def testScrollBoxXOverscanAndGpuPresentScroll(): Void = {
     printLn("[PASS] scrollBoxX & single-line input overscan clip inside vertical scrollBox (zero-upload GPU presentScroll)")
 }
 
+def testIosTrackpadFloatingCaretAndZeroBaseRebuild(): Void = {
+    let draft = signal("Alpha 你好😀 line one\n\nThird line wrapped across enough words to test vertical trackpad glide\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8");
+    let monoDraft = signal("code_12345");
+    let t = testerNew(390.0, 640.0, () -> {
+        let _ = col(() -> {
+            let _ = text("Header") |> size(14.0);
+            let _ = textArea(draft, "Write…")
+                |> size(14.0)
+                |> lineHeight(1.60)
+                |> pad(10.0)
+                |> height(84.0)
+                |> testId("tp-area");
+            let _ = textInput(monoDraft, "mono")
+                |> mono
+                |> size(13.0)
+                |> weight(600)
+                |> height(34.0)
+                |> testId("tp-mono");
+            ()
+        }) |> fill |> pad(16.0) |> gap(10.0) |> alignStretch;
+        ()
+    });
+
+    // 1. Verify extended `runtimeImeInfo(14..19)` innerRect + font/weight metadata for 1:1 DOM wrapping
+    assert(testerClickTag(t, "tp-mono"));
+    assert(runtimeImeInfo(t.rt, 4) == 0);
+    assert(runtimeImeInfo(t.rt, 18) == 130); // 13.0px
+    assert((runtimeImeInfo(t.rt, 19) & 3) == 1); // FontMono
+    assert((runtimeImeInfo(t.rt, 19) >> 2) == 600);
+    assert(runtimeImeInfo(t.rt, 16) > 200 && runtimeImeInfo(t.rt, 17) > 10);
+
+    assert(testerClickTag(t, "tp-area"));
+    assert(runtimeImeInfo(t.rt, 4) == 1);
+    assert(runtimeImeInfo(t.rt, 18) == 140); // 14.0px
+    assert((runtimeImeInfo(t.rt, 19) & 3) == 0); // FontSans
+    let taNode = match testerFindTag(t, "tp-area") { Some(n) -> n, None -> panic("missing tp-area") };
+    let inner = @taNode.innerRect;
+    assert(runtimeImeInfo(t.rt, 14) == floatToInt(inner.x + 0.5));
+    assert(runtimeImeInfo(t.rt, 15) == floatToInt(inner.y + 0.5));
+    assert(runtimeImeInfo(t.rt, 16) == floatToInt(inner.w + 0.5));
+    assert(runtimeImeInfo(t.rt, 17) == floatToInt(inner.h + 0.5));
+
+    // Place caret at offset 0 (start of line 0) and settle initial frame
+    testerKey(t, "a", false, true);
+    testerKey(t, "ArrowLeft", false, false);
+    let _ = testerStep(t);
+    let baseBefore = @(t.rt.baseRepaintCount);
+    let ovBefore = @(t.rt.overlaySkipCount);
+    let startX = @(t.rt.tree.caretVisX);
+    let startY = @(t.rt.tree.caretVisY);
+
+    // 2. Simulate iOS spacebar-trackpad glide across ASCII + CJK + Emoji + empty line with ZERO base rebuilds
+    runtimeImeSetSelection(t.rt, 18, 18); // end of line 1
+    assert(@(t.rt.tree.caretTrackpadActive));
+    assert(@(t.rt.tree.caretBlinkOn)); // solid, non-blinking during trackpad drag
+    assert(runtimeAnimStepMs(t.rt) == 0.0); // full 60/120Hz vsync!
+
+    testerAdvanceMs(t, 16);
+    let fp1 = @(t.rt.tree.caretFloatProg);
+    let x1 = @(t.rt.tree.caretVisX);
+    assert(fp1 > 0.25 && fp1 < 0.99);
+    assert(x1 > startX + 2.0); // smooth glide, NOT frozen at start!
+    testerAdvanceMs(t, 16);
+    let fp2 = @(t.rt.tree.caretFloatProg);
+    let x2 = @(t.rt.tree.caretVisX);
+    assert(fp2 > fp1);
+    assert(x2 > x1);
+    // Zero base-layer repaints during smooth floating caret animation (overlay-only O(1) VBO reuse!)
+    assert(@(t.rt.baseRepaintCount) == baseBefore);
+    assert(@(t.rt.overlaySkipCount) > ovBefore);
+
+    // Move across newline & empty line (UTF-16 offset 20 = empty line 2 -> no scroll, 0 base rebuilds;
+    // offset 21 = line 3 -> triggers lookahead auto-scroll into view cleanly!)
+    runtimeImeSetSelection(t.rt, 20, 20);
+    testerAdvanceMs(t, 16);
+    assert(@(t.rt.tree.caretVisY) > startY + 1.0);
+    assert(@(t.rt.baseRepaintCount) == baseBefore);
+    runtimeImeSetSelection(t.rt, 21, 21);
+    let k = cell 0;
+    while (@k < 8) { testerAdvanceMs(t, 16); k <- @k + 1 };
+    assert(@(t.rt.tree.caretFloatProg) > 0.95);
+    assert(@(t.rt.tree.caretBlinkOn));
+    let baseAfterScroll = @(t.rt.baseRepaintCount);
+
+    // 3. Inactivity settle timer (320ms) drops floating caret smoothly 1.0 -> 0.0 & resumes idle blink (still 0 base rebuilds!)
+    testerAdvanceMs(t, 330);
+    assert(!(@(t.rt.tree.caretTrackpadActive)));
+    let fpDrop1 = @(t.rt.tree.caretFloatProg);
+    testerAdvanceMs(t, 24);
+    let fpDrop2 = @(t.rt.tree.caretFloatProg);
+    assert(fpDrop2 < fpDrop1);
+    let m = cell 0;
+    while (@m < 16) { testerAdvanceMs(t, 16); m <- @m + 1 };
+    assert(@(t.rt.tree.caretFloatProg) <= 0.008);
+    assert(@(t.rt.baseRepaintCount) == baseAfterScroll);
+    // Idle caret blink toggles cleanly after 530ms with 0 base repaints
+    assert(@(t.rt.tree.caretBlinkOn));
+    testerAdvanceMs(t, 540);
+    assert(!(@(t.rt.tree.caretBlinkOn)));
+    assert(@(t.rt.baseRepaintCount) == baseAfterScroll);
+    testerAdvanceMs(t, 540);
+    assert(@(t.rt.tree.caretBlinkOn));
+    assert(@(t.rt.baseRepaintCount) == baseAfterScroll);
+
+    // 4. Multiline overflow auto-scroll when scrubbing down to line 8 and back to line 0
+    let endU16 = 128;
+    runtimeImeSetSelection(t.rt, endU16, endU16);
+    let _ = testerStep(t);
+    assert(@taNode.inputScrollY > 20.0);
+    runtimeImeSetSelection(t.rt, 0, 0);
+    let _ = testerStep(t);
+    assert(@taNode.inputScrollY == 0.0);
+
+    // 5. Typing immediately exits floating mode; reducedMotion snaps instantaneously
+    runtimeImeSetSelection(t.rt, 6, 6);
+    assert(@(t.rt.tree.caretTrackpadActive));
+    testerType(t, "!");
+    assert(!(@(t.rt.tree.caretTrackpadActive)));
+    assert(@(t.rt.tree.caretFloatProg) == 0.0);
+
+    testerSetReducedMotion(t, true);
+    runtimeImeSetSelection(t.rt, 2, 2);
+    let _ = testerStep(t);
+    assert(@(t.rt.tree.caretFloatProg) == 1.0);
+    testerSetReducedMotion(t, false);
+
+    printLn("[PASS] iOS spacebar-trackpad floating caret (120Hz smooth glide, 0 base rebuilds, 1:1 innerRect meta, auto-scroll & idle blink)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -4443,5 +4572,6 @@ def main(): Void = {
     testInlineChipWrappingHoverClickAndMarkdownHooks();
     testDesktopMultiClickSelection();
     testScrollBoxXOverscanAndGpuPresentScroll();
+    testIosTrackpadFloatingCaretAndZeroBaseRebuild();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

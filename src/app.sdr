@@ -7,7 +7,7 @@ use std.result.{Ok, Err}
 use std.vec.{vecLen, vecGet, vecClear, vecPush}
 use std.map.{mapInsert, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
-use std.math.sqrt
+use std.math.{sqrt, exp}
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
@@ -16,9 +16,9 @@ use carafe.hmr.{
     hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
     hmrCollectMap, hmrEncodeJsonMap
 }
-use carafe.text.{MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
+use carafe.text.{FontMono, MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash}
-use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markOverlayPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection}
+use carafe.flex.{Node, UiTree, treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, textByteScreenPos, layoutTree, paintTreeLayered, hasVisibleOverlay, markPaintDirty, markOverlayPaintDirty, markNodePaintDirty, shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection}
 use carafe.view.mountView
 use carafe.async.{
     AsyncHost, PickedFile, noopAsyncHost, installAsyncHost, disposeAsyncHost,
@@ -94,6 +94,8 @@ pub data Runtime {
     ovSlideReplayCount: Cell Int,
     inEdgeSwipeEnd: Cell Bool,
     lastEdgeSwipeVx: Cell Float,
+    caretSettleTimerId: Cell Int,
+    caretBlinkTimerId: Cell Int,
 }
 
 def activeOverlaySlideRt: Cell (Option Runtime) = cell None
@@ -115,9 +117,15 @@ pub def headlessHost(): HostBridge = HostBridge {
 def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
     EffNone -> (),
     EffSetCursor(c) -> (rt.host.setCursor)(cursorName(c)),
-    EffFocusIme { inputId, text, x, y, w, h, enterKeyHint } ->
-        (rt.host.focusIme)(inputId, text, x, y, w, h, enterKeyHintName(enterKeyHint)),
-    EffBlurIme -> (rt.host.blurIme)(),
+    EffFocusIme { inputId, text, x, y, w, h, enterKeyHint } -> {
+        (rt.host.focusIme)(inputId, text, x, y, w, h, enterKeyHintName(enterKeyHint));
+        restartCaretBlinkTimer(rt)
+    },
+    EffBlurIme -> {
+        cancelCaretSettleTimer(rt);
+        cancelCaretBlinkTimer(rt);
+        (rt.host.blurIme)()
+    },
 }
 
 def findCommaFrom(s: String, start: Int): Int = {
@@ -308,6 +316,8 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         ovSlideReplayCount: cell 0,
         inEdgeSwipeEnd: cell false,
         lastEdgeSwipeVx: cell 0.0,
+        caretSettleTimerId: cell (-1),
+        caretBlinkTimerId: cell (-1),
     };
     activeOverlaySlideRt <- Some(rt);
     rt
@@ -371,6 +381,8 @@ pub def runtimeRestoreHmr(snapshot: String): Bool = {
 pub def runtimeDispose(rt: Runtime): Void = {
     cancelLongPressTimer(rt.scroll);
     cancelWheelSettleTimer(rt.scroll);
+    cancelCaretSettleTimer(rt);
+    cancelCaretBlinkTimer(rt);
     scrollEngineReset(rt.scroll);
     cachedPrimaryScrollId <- -1;
     cachedWheelScrollId <- -1;
@@ -405,6 +417,180 @@ def cancelWheelSettleTimer(se: ScrollEngine): Void = {
     if (tid >= 0) {
         se.wheelSettleTimerId <- -1;
         clearTimer(tid)
+    }
+}
+
+def cancelCaretSettleTimer(rt: Runtime): Void = {
+    let tid = @rt.caretSettleTimerId;
+    if (tid >= 0) {
+        rt.caretSettleTimerId <- -1;
+        clearTimer(tid)
+    }
+}
+
+def cancelCaretBlinkTimer(rt: Runtime): Void = {
+    let tid = @rt.caretBlinkTimerId;
+    if (tid >= 0) {
+        rt.caretBlinkTimerId <- -1;
+        clearTimer(tid)
+    }
+}
+
+def canBlinkCaret(rt: Runtime): Bool = {
+    let t = rt.tree;
+    if (reducedMotion() || @t.caretTrackpadActive || @t.caretFloatProg > 0.005 || @t.dragMode == 7) {
+        false
+    } else match treeGet(t, @t.focusedId) {
+        Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
+            let e = editClamp(@n.editState);
+            !editHasSelection(e) && strLen(e.preedit) == 0
+        },
+        _ -> false,
+    }
+}
+
+def armCaretBlinkTimer(rt: Runtime): Void = {
+    if (@rt.caretBlinkTimerId < 0 && canBlinkCaret(rt)) {
+        rt.caretBlinkTimerId <- scheduleRuntimeTimer(530, () -> {
+            rt.caretBlinkTimerId <- -1;
+            if (canBlinkCaret(rt)) {
+                if (!scrollEngineCompInFlight(rt.scroll) && !(@rt.ovSlideActive)) {
+                    rt.tree.caretBlinkOn <- !(@rt.tree.caretBlinkOn);
+                    markOverlayPaintDirty(rt.tree);
+                    (rt.host.asyncHost.requestRedraw)()
+                };
+                armCaretBlinkTimer(rt)
+            } else {
+                rt.tree.caretBlinkOn <- true
+            }
+        })
+    }
+}
+
+def restartCaretBlinkTimer(rt: Runtime): Void = {
+    cancelCaretBlinkTimer(rt);
+    let wasOff = !(@rt.tree.caretBlinkOn);
+    rt.tree.caretBlinkOn <- true;
+    if (wasOff) {
+        markOverlayPaintDirty(rt.tree)
+    };
+    armCaretBlinkTimer(rt)
+}
+
+def armCaretSettleTimer(rt: Runtime): Void = {
+    cancelCaretSettleTimer(rt);
+    rt.caretSettleTimerId <- scheduleRuntimeTimer(320, () -> {
+        rt.caretSettleTimerId <- -1;
+        if (@rt.tree.caretTrackpadActive) {
+            rt.tree.caretTrackpadActive <- false;
+            markOverlayPaintDirty(rt.tree);
+            (rt.host.asyncHost.requestRedraw)()
+        }
+    })
+}
+
+def caretAnimNeedsStep(rt: Runtime): Bool = {
+    let t = rt.tree;
+    let targetFloat = if (@t.caretTrackpadActive) 1.0 else 0.0;
+    if (absFloat(@t.caretFloatProg - targetFloat) > 0.008) {
+        true
+    } else if (@t.caretTrackpadActive || @t.caretFloatProg > 0.005) {
+        match treeGet(t, @t.focusedId) {
+            Some(n) if (@n.alive && @n.visible && @n.isTextInput && @t.caretVisInit && @t.caretVisNodeId == n.id) -> {
+                let e = editClamp(@n.editState);
+                if (editHasSelection(e)) {
+                    false
+                } else {
+                    let (tx, ty, tlh) = textByteScreenPos(t, n, e.cursor + strLen(e.preedit));
+                    absFloat(@t.caretVisX - tx) > 0.25 || absFloat(@t.caretVisY - ty) > 0.25 || absFloat(@t.caretVisH - tlh) > 0.25
+                }
+            },
+            _ -> false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Step frame-rate-independent floating caret lift & smooth position tracking (zero base-layer rebuild!).
+def stepCaretAnim(rt: Runtime, now: Float): Bool = {
+    let t = rt.tree;
+    let targetFloat = if (@t.caretTrackpadActive) 1.0 else 0.0;
+    match treeGet(t, @t.focusedId) {
+        Some(n) if (@n.alive && @n.visible && @n.isTextInput && @t.dragMode != 7) -> {
+            let e = editClamp(@n.editState);
+            if (editHasSelection(e)) {
+                t.caretTrackpadActive <- false;
+                t.caretFloatProg <- 0.0;
+                t.caretPrevStepMs <- 0.0;
+                false
+            } else {
+                let (tx, ty, tlh) = textByteScreenPos(t, n, e.cursor + strLen(e.preedit));
+                let curFloat = @t.caretFloatProg;
+                let needFloat = absFloat(curFloat - targetFloat) > 0.008;
+                let needPos = (@t.caretTrackpadActive || curFloat > 0.005)
+                    && @t.caretVisInit && @t.caretVisNodeId == n.id
+                    && (absFloat(@t.caretVisX - tx) > 0.25 || absFloat(@t.caretVisY - ty) > 0.25 || absFloat(@t.caretVisH - tlh) > 0.25);
+                if (!needFloat && !needPos) {
+                    t.caretFloatProg <- targetFloat;
+                    t.caretVisX <- tx;
+                    t.caretVisY <- ty;
+                    t.caretVisH <- tlh;
+                    t.caretVisInit <- true;
+                    t.caretVisNodeId <- n.id;
+                    t.caretPrevStepMs <- 0.0;
+                    if (!(@t.caretTrackpadActive)) { armCaretBlinkTimer(rt) };
+                    false
+                } else {
+                    let prevMs = @t.caretPrevStepMs;
+                    let dtMs = if (prevMs <= 0.0 || now <= prevMs) 16.67 else clampFloat(4.0, 48.0, now - prevMs);
+                    t.caretPrevStepMs <- now;
+                    let dtSec = dtMs * 0.001;
+                    let nextFloat = if (reducedMotion()) {
+                        targetFloat
+                    } else {
+                        let tau = if (targetFloat > curFloat) 0.032 else 0.048;
+                        let a = 1.0 - exp(0.0 - dtSec / tau);
+                        let v = curFloat + (targetFloat - curFloat) * a;
+                        if (absFloat(targetFloat - v) <= 0.008) targetFloat else clampFloat(0.0, 1.0, v)
+                    };
+                    t.caretFloatProg <- nextFloat;
+                    if (reducedMotion() || !(@t.caretVisInit) || @t.caretVisNodeId != n.id) {
+                        t.caretVisX <- tx;
+                        t.caretVisY <- ty;
+                        t.caretVisH <- tlh;
+                        t.caretVisInit <- true;
+                        t.caretVisNodeId <- n.id
+                    } else {
+                        let aPos = 1.0 - exp(0.0 - dtSec / 0.026);
+                        let nx = @t.caretVisX + (tx - @t.caretVisX) * aPos;
+                        let ny = @t.caretVisY + (ty - @t.caretVisY) * aPos;
+                        let nh = @t.caretVisH + (tlh - @t.caretVisH) * aPos;
+                        t.caretVisX <- if (absFloat(tx - nx) <= 0.25) tx else nx;
+                        t.caretVisY <- if (absFloat(ty - ny) <= 0.25) ty else ny;
+                        t.caretVisH <- if (absFloat(tlh - nh) <= 0.25) tlh else nh
+                    };
+                    t.caretBlinkOn <- true;
+                    markOverlayPaintDirty(t);
+                    let more = absFloat(@t.caretFloatProg - targetFloat) > 0.008
+                        || absFloat(@t.caretVisX - tx) > 0.25
+                        || absFloat(@t.caretVisY - ty) > 0.25
+                        || absFloat(@t.caretVisH - tlh) > 0.25;
+                    if (!more) {
+                        t.caretPrevStepMs <- 0.0;
+                        if (!(@t.caretTrackpadActive)) { armCaretBlinkTimer(rt) }
+                    };
+                    more
+                }
+            }
+        },
+        _ -> {
+            t.caretTrackpadActive <- false;
+            t.caretFloatProg <- 0.0;
+            t.caretVisInit <- false;
+            t.caretPrevStepMs <- 0.0;
+            false
+        },
     }
 }
 
@@ -579,7 +765,7 @@ pub def runtimeAnimStepMs(rt: Runtime): Float = {
     let dm = @rt.tree.dragMode;
     let handleAuto = ((dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove))
         || (dm == 2 && isEdgeAutoScrollHot(rt.tree));
-    if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto || @rt.ovSlideActive || @rt.ovSlideAnimActive) 0.0
+    if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto || @rt.ovSlideActive || @rt.ovSlideAnimActive || caretAnimNeedsStep(rt)) 0.0
     else animMinStepMs()
 }
 
@@ -757,7 +943,8 @@ pub def runtimeResetAnimClock(rt: Runtime): Void = {
     animResetClock();
     rt.scroll.prevStepTs <- 0.0;
     rt.scroll.fallback.prevTs <- 0.0;
-    rt.scroll.edgeAutoScrollPrevTs <- 0.0
+    rt.scroll.edgeAutoScrollPrevTs <- 0.0;
+    rt.tree.caretPrevStepMs <- 0.0
 }
 
 data CompStepOutcome {
@@ -1051,8 +1238,11 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             false
         };
 
+        // 4b. Step smooth floating caret lift & position tracking (zero base-layer rebuild!)
+        let caretMore = if (inCompFlight) false else stepCaretAnim(rt, now);
+
         if (!(@rt.dirty) && !(@t.layoutDirty) && !(@t.paintDirty) && !resized) {
-            if (stillAnimating || (!inCompFlight && animHasActive()) || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+            if (stillAnimating || (!inCompFlight && animHasActive()) || caretMore || @compKeepLoop || @se.fallback.active || handleAutoActive) {
                 (rt.host.asyncHost.requestRedraw)()
             };
             false
@@ -1129,7 +1319,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                 }
             };
 
-            if (stillAnimating || (!inCompFlight && animHasActive()) || @rt.ovSlideAnimActive || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+            if (stillAnimating || (!inCompFlight && animHasActive()) || caretMore || @rt.ovSlideAnimActive || @compKeepLoop || @se.fallback.active || handleAutoActive) {
                 (rt.host.asyncHost.requestRedraw)()
             };
             didPresent
@@ -1168,6 +1358,7 @@ pub def runtimePointerDrag(rt: Runtime, x: Float, y: Float): Void = {
 }
 
 pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
+    cancelCaretSettleTimer(rt);
     stopScrollMomentum(rt, false);
     let se = rt.scroll;
     let now = (rt.host.nowMs)();
@@ -1191,6 +1382,7 @@ pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = {
 }
 
 pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
+    cancelCaretSettleTimer(rt);
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
     let now = (rt.host.nowMs)();
@@ -1734,19 +1926,27 @@ pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float
 
 pub def runtimeKeyDown(rt: Runtime, key: String, shift: Bool, cmd: Bool): Void = {
     scrollEngineResetDesktopClick(rt.scroll);
+    cancelCaretSettleTimer(rt);
     let eff = handleKeyDown(rt.tree, key, shift, cmd);
-    applyHostEffect(rt, eff)
+    applyHostEffect(rt, eff);
+    restartCaretBlinkTimer(rt)
 }
 
 pub def runtimeTextInput(rt: Runtime, txt: String): Void = {
+    cancelCaretSettleTimer(rt);
     let eff = handleTextInput(rt.tree, txt);
     applyHostEffect(rt, eff)
 }
 
-pub def runtimeImePreedit(rt: Runtime, preedit: String): Void =
+pub def runtimeImePreedit(rt: Runtime, preedit: String): Void = {
+    cancelCaretSettleTimer(rt);
+    cancelCaretBlinkTimer(rt);
+    rt.tree.caretBlinkOn <- true;
     handleImePreedit(rt.tree, preedit)
+}
 
 pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
+    cancelCaretSettleTimer(rt);
     let eff = handleImeCommit(rt.tree, committed);
     applyHostEffect(rt, eff)
 }
@@ -1754,7 +1954,8 @@ pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
 /// Query focused `TextInput` / `TextArea` metadata for hidden DOM `<textarea>` mirroring.
 /// Fields: 0=focused(1/0), 1=inputId(-1 if none), 2=selStartU16, 3=selEndU16,
 ///         4=multiline(1/0), 5=anchorU16, 6=cursorU16, 7=lineHeightTenthsPx, 8=imeStateGen,
-///         9=rectX, 10=rectY, 11=rectW, 12=rectH (live rounded `layoutRect`), 13=inputScrollY.
+///         9..12=`layoutRect` (x,y,w,h), 13=`inputScrollY`,
+///         14..17=`innerRect` (x,y[centered for single-line],w,h), 18=`fontSizeTenthsPx`, 19=`familyId + weight*4`.
 pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
     if (field == 8) @(rt.tree.imeStateGen)
     else match treeGet(rt.tree, @rt.tree.focusedId) {
@@ -1769,7 +1970,19 @@ pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
             else if (field == 11) roundPx((@n.layoutRect).w)
             else if (field == 12) roundPx((@n.layoutRect).h)
             else if (field == 13) roundPx(@n.inputScrollY)
-            else {
+            else if (field == 14) roundPx((@n.innerRect).x)
+            else if (field == 15) {
+                let inner = @n.innerRect;
+                let yPos = if (@n.multiline) inner.y else inner.y + (inner.h - nodeLineHeight(n)) * 0.5;
+                roundPx(yPos)
+            } else if (field == 16) roundPx((@n.innerRect).w)
+            else if (field == 17) roundPx((@n.innerRect).h)
+            else if (field == 18) roundPx((@n.font).size * 10.0)
+            else if (field == 19) {
+                let f = @n.font;
+                let famId = match f.family { FontMono -> 1, _ -> 0 };
+                famId + f.weight * 4
+            } else {
                 let e = editClamp(@n.editState);
                 if (field == 2) {
                     let (lo, _) = editSelRange(e);
@@ -1795,12 +2008,23 @@ pub def runtimeImeText(rt: Runtime): String =
     }
 
 /// Update caret / selection `(anchorU16, cursorU16)` on the focused `TextInput` / `TextArea` from UTF-16 offsets.
-pub def runtimeImeSetSelection(rt: Runtime, anchorU16: Int, cursorU16: Int): Void =
-    handleImeSetSelection(rt.tree, anchorU16, cursorU16)
+pub def runtimeImeSetSelection(rt: Runtime, anchorU16: Int, cursorU16: Int): Void = {
+    handleImeSetSelection(rt.tree, anchorU16, cursorU16);
+    if (@rt.tree.caretTrackpadActive) {
+        cancelCaretBlinkTimer(rt);
+        armCaretSettleTimer(rt);
+        (rt.host.asyncHost.requestRedraw)()
+    } else {
+        cancelCaretSettleTimer(rt);
+        restartCaretBlinkTimer(rt)
+    }
+}
 
 pub def runtimeBlur(rt: Runtime): Void = {
     cancelLongPressTimer(rt.scroll);
     cancelWheelSettleTimer(rt.scroll);
+    cancelCaretSettleTimer(rt);
+    cancelCaretBlinkTimer(rt);
     stopScrollMomentum(rt, false);
     scrollEngineReset(rt.scroll);
     handleBlur(rt.tree)

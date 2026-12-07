@@ -304,6 +304,14 @@ pub data UiTree {
     focusedId: Cell Int,
     cursorKind: Cell CursorKind,
     caretBlinkOn: Cell Bool,
+    caretTrackpadActive: Cell Bool,
+    caretFloatProg: Cell Float,
+    caretVisX: Cell Float,
+    caretVisY: Cell Float,
+    caretVisH: Cell Float,
+    caretVisInit: Cell Bool,
+    caretVisNodeId: Cell Int,
+    caretPrevStepMs: Cell Float,
     scrollBarColor: Cell Color,
     onOverlayDismiss: Cell (Option (() -> Void)),
 
@@ -558,6 +566,14 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         focusedId: cell (-1),
         cursorKind: cell CursorDefault,
         caretBlinkOn: cell true,
+        caretTrackpadActive: cell false,
+        caretFloatProg: cell 0.0,
+        caretVisX: cell 0.0,
+        caretVisY: cell 0.0,
+        caretVisH: cell 0.0,
+        caretVisInit: cell false,
+        caretVisNodeId: cell (-1),
+        caretPrevStepMs: cell 0.0,
         scrollBarColor: cell colorFromRaw(0x94A3B888),
         onOverlayDismiss: cell None,
         dragMode: cell 0,
@@ -2774,9 +2790,6 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         if (@n.isTextInput) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
-            let caretW = 1.6;
-            let caretH = maxFloat(12.0, f.size * 1.20);
-            let caretOffY = (lh - caretH) * 0.5;
             let preeditUlOff = minFloat(lh - 1.5, lh * 0.5 + f.size * 0.50);
             let e = editClamp(@n.editState);
             let disp = editDisplayText(e);
@@ -2825,11 +2838,6 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                         let uy = baseY + intToFloat(pRow) * lh + preeditUlOff;
                         drawLine(p, inner.x + pX, uy, inner.x + pX + pw, uy, 1.5, @n.caretColor)
                     }
-                };
-                if (isFocus && @tree.caretBlinkOn) {
-                    let caretByte = e.cursor + strLen(e.preedit);
-                    let (cRow, cX) = caretVisualPos(tree.measurer, f, lines, caretByte);
-                    drawQuad(p, rect(inner.x + cX + 0.8, baseY + intToFloat(cRow) * lh + caretOffY, caretW, caretH), @n.caretColor, transparent(), edgesZero(), 0.8)
                 }
             } else {
                 let ty = inner.y + (inner.h - lh) * 0.5;
@@ -2851,11 +2859,6 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                         let uy = ty + preeditUlOff;
                         drawLine(p, px1, uy, px1 + pw, uy, 1.5, @n.caretColor)
                     }
-                };
-                if (isFocus && @tree.caretBlinkOn) {
-                    let prefix = strSlice(e.text, 0, e.cursor) + e.preedit;
-                    let cx = inner.x + measureText(tree.measurer, f, prefix);
-                    drawQuad(p, rect(cx + 0.8, ty + caretOffY, caretW, caretH), @n.caretColor, transparent(), edgesZero(), 0.8)
                 }
             }
         } else if (@n.hasRichText) {
@@ -2962,8 +2965,9 @@ pub def textByteScreenPosAt(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool
             (inner.x + cx, inner.y - @n.inputScrollY + intToFloat(rowIdx) * lh, lh)
         } else {
             let e = editClamp(@n.editState);
-            let clamped = if (bytePos < 0) 0 else if (bytePos > strLen(e.text)) strLen(e.text) else bytePos;
-            let cx = measureText(tree.measurer, f, strSlice(e.text, 0, clamped));
+            let disp = editDisplayText(e);
+            let clamped = clampInt(0, strLen(disp), bytePos);
+            let cx = measureText(tree.measurer, f, strSlice(disp, 0, clamped));
             let ty = inner.y + (inner.h - lh) * 0.5;
             (inner.x + cx, ty, lh)
         }
@@ -4095,6 +4099,52 @@ pub def collectSelectedMarkdown(tree: UiTree): String = {
     }
 }
 
+/// Paint the focused `TextInput` / `TextArea` caret in the overlay layer (enabling O(1) base VBO reuse
+/// for 120Hz iOS spacebar-trackpad smooth floating caret glide and idle blinking with zero base rebuilds).
+def paintFocusedCaret(tree: UiTree, p: Painter, dm: Int): Void = match treeGet(tree, @tree.focusedId) {
+    Some(n) if (@n.alive && @n.visible && @n.isTextInput && dm != 7) -> {
+        let e = editClamp(@n.editState);
+        if (!editHasSelection(e)) {
+            let caretByte = e.cursor + strLen(e.preedit);
+            let (tx, ty, tlh) = textByteScreenPos(tree, n, caretByte);
+            let floating = @tree.caretTrackpadActive || @tree.caretFloatProg > 0.005;
+            if (!(@tree.caretVisInit) || @tree.caretVisNodeId != n.id || !floating) {
+                tree.caretVisX <- tx;
+                tree.caretVisY <- ty;
+                tree.caretVisH <- tlh;
+                tree.caretVisInit <- true;
+                tree.caretVisNodeId <- n.id
+            };
+            let visible = @tree.caretBlinkOn || floating;
+            if (visible) {
+                let inner = @n.innerRect;
+                let padV = if (floating) 6.0 else 2.0;
+                let caretClip = rectIntersect(
+                    nodeEffectiveClip(tree, n.id),
+                    rect(inner.x - 4.0, inner.y - padV, inner.w + 8.0, inner.h + padV * 2.0)
+                );
+                if (!rectIsEmpty(caretClip)) {
+                    let fp = clampFloat(0.0, 1.0, @tree.caretFloatProg);
+                    let vx = @tree.caretVisX;
+                    let vy = @tree.caretVisY;
+                    let vh = @tree.caretVisH;
+                    let baseW = 1.6;
+                    let baseH = maxFloat(12.0, (@n.font).size * 1.20);
+                    let w = baseW + 1.0 * fp;
+                    let h = baseH * (1.0 + 0.35 * fp);
+                    let liftY = 3.5 * fp;
+                    let cx = vx + 1.6 - w * 0.5;
+                    let cy = vy + (vh - h) * 0.5 - liftY;
+                    pushClip(p, caretClip);
+                    drawQuad(p, rect(cx, cy, w, h), @n.caretColor, transparent(), edgesZero(), w * 0.5);
+                    popClip(p)
+                }
+            }
+        }
+    },
+    _ -> (),
+}
+
 /// Paint ancestor-clipped iOS-native lollipop selection handles, editable caret drag handle,
 /// iOS 17 cursor loupe, and `UIEditMenuInteraction` floating menu (with custom `SelectionAction`s).
 def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
@@ -4110,6 +4160,7 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
     tree.selectionCopyNodeId <- -1;
 
     let dm = @tree.dragMode;
+    paintFocusedCaret(tree, p, dm);
     let isTouchSel = @tree.touchInputMode || dm == 5 || dm == 6;
     let dark = treeIsDark(tree);
 
