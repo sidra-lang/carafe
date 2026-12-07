@@ -1061,7 +1061,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let api = null, rafScheduled = false, rafId = 0, paceTimer = 0;
   let displayFrameMs = 16.67, lastRafTs = 0, inStepFrame = false;
   let isHidden = typeof document !== "undefined" && !!document.hidden;
-  let metricsDirty = false, pendingDrag = null, pointerDown = false, touchActive = false, touchSeq = 0;
+  let metricsDirty = false, pendingDrag = null, pointerDown = false, touchActive = false, touchSeq = 0, inTouchEndGesture = false;
   let kbdDismissUntil = 0, pendingKbdDismiss = false, pendingKbdBlurWasm = false;
   let rectLeft = 0, rectTop = 0;
   let curW = canvas.clientWidth || window.innerWidth, curH = canvas.clientHeight || window.innerHeight;
@@ -1074,6 +1074,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   const isEditableEl = (el) => !!(el && (el.tagName === "TEXTAREA" || el.isContentEditable
     || (el.tagName === "INPUT" && !/^(button|submit|reset|checkbox|radio|file|range|color|image)$/i.test(el.type || ""))));
   const clearKbdDismiss = () => { kbdDismissUntil = 0; pendingKbdDismiss = false; pendingKbdBlurWasm = false; };
+  const isSoftKbdClosed = () => { const vv = window.visualViewport, fullH = Math.round(window.innerHeight || 0); return !!(vv && fullH > 0 && vv.height >= fullH - 80); };
   const readSafeAreaInsets = () => {
     if (typeof window.getComputedStyle !== "function" || !document.documentElement) return { top: 0, right: 0, bottom: 0, left: 0 };
     try {
@@ -1326,7 +1327,22 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let nextFileBatchId = 1, instanceGen = 0, reloadSeq = 0;
   const sseMap = new Map(), timerMap = new Map();
 
-  const parkFileInput = () => Object.assign(fileInput.style, { left: "-9999px", top: "-9999px", width: "1px", height: "1px" });
+  const releaseFileFocus = (el) => {
+    if ((el === triggerFileInput || el === fileInput) && document.activeElement === el && typeof el.blur === "function") {
+      try { el.blur(); } catch (_) {}
+    }
+  };
+  const blurImeSilently = (blurWasm) => {
+    setImeHitActive(false);
+    if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") api.carafe_ime_preedit("");
+    resetImeTransient();
+    if (document.activeElement === imeInput) {
+      syncingIme = true;
+      try { imeInput.blur(); } catch (_) {} finally { syncingIme = false; }
+    }
+    if (blurWasm && api && typeof api.carafe_blur === "function") { api.carafe_blur(); scheduleRedraw(); }
+  };
+  const parkFileInput = () => { releaseFileFocus(fileInput); Object.assign(fileInput.style, { left: "-9999px", top: "-9999px", width: "1px", height: "1px" }); };
   const MIME_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "image/svg+xml": "svg", "image/heic": "heic", "application/pdf": "pdf", "text/plain": "txt", "text/markdown": "md", "application/json": "json" };
   const normalizeFileName = (file, idx, total) => {
     const raw = (file && typeof file.name === "string") ? file.name.trim() : "";
@@ -1421,13 +1437,20 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (!triggerFileVisible) { triggerFileInput.style.pointerEvents = "auto"; triggerFileVisible = true; }
   };
 
-  addEvt(triggerFileInput, "click", (ev) => { ev.stopPropagation(); triggerFileInput.value = ""; });
+  addEvt(triggerFileInput, "click", (ev) => {
+    ev.stopPropagation(); triggerFileInput.value = "";
+    touchActive = false; pointerDown = false;
+    if (document.activeElement === imeInput) { blurImeSilently(true); armKbdDismiss(false, false); }
+    else flushPendingKbdDismiss(false);
+  });
   addEvt(triggerFileInput, "pointerdown", (ev) => ev.stopPropagation());
   addEvt(triggerFileInput, "touchstart", (ev) => ev.stopPropagation(), { passive: true });
   addEvt(triggerFileInput, "touchend", (ev) => ev.stopPropagation(), { passive: true });
   addEvt(triggerFileInput, "pointermove", (ev) => { if (ev.pointerType !== "touch" && api) { const [lx, ly] = localXY(ev.clientX, ev.clientY); api.carafe_pointer_move(lx, ly); } }, { passive: true });
   addEvt(triggerFileInput, "pointerleave", (ev) => { if (ev.pointerType !== "touch" && api) api.carafe_pointer_move(-1, -1); }, { passive: true });
+  addEvt(triggerFileInput, "cancel", () => { touchActive = false; pointerDown = false; releaseFileFocus(triggerFileInput); });
   addEvt(triggerFileInput, "change", () => {
+    touchActive = false; pointerDown = false; releaseFileFocus(triggerFileInput);
     const files = triggerFileInput.files ? Array.from(triggerFileInput.files) : [], nid = triggerFileNodeId, maxBytes = triggerFileMaxBytes, gen = instanceGen;
     triggerFileInput.value = "";
     if (files.length > 0 && nid >= 0 && api && (typeof api.carafe_on_node_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function")) {
@@ -1528,8 +1551,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       else if (!hint && typeof imeInput.removeAttribute === "function") imeInput.removeAttribute("enterkeyhint");
       imeInput.enterKeyHint = hint;
       if (document.activeElement !== imeInput) {
+        releaseFileFocus(document.activeElement);
         syncingIme = true;
         try { imeInput.focus({ preventScroll: true }); } finally { syncingIme = false; }
+      } else if (inTouchEndGesture && !composing && isCoarseTouch && isSoftKbdClosed()) {
+        syncingIme = true;
+        try { imeInput.blur(); imeInput.focus({ preventScroll: true }); } finally { syncingIme = false; }
       }
       setImeHitActive(document.activeElement === imeInput);
       if (!composing) syncImeMirror(true);
@@ -1685,12 +1712,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   const onSurfacePointerDown = (ev) => {
     if (ev.pointerType === "touch" || (typeof ev.button === "number" && ev.button !== 0) || (isCoarseTouch && performance.now() - lastTouchEventTs < 800)) return;
     if (ev.isPrimary !== false) recordPickPoint(ev.clientX, ev.clientY);
+    releaseFileFocus(document.activeElement);
     pendingDrag = null; refreshMetrics(); pointerDown = true;
     const [x, y] = localXY(ev.clientX, ev.clientY);
     api.carafe_pointer_down(x, y); scheduleRedraw();
   };
   const onSurfaceTouchStart = (ev) => {
     touchActive = true; touchSeq += 1;
+    releaseFileFocus(document.activeElement);
     if (ev.touches.length !== 1) return;
     lastTouchEventTs = performance.now();
     const t = ev.touches[0]; recordPickPoint(t.clientX, t.clientY);
@@ -1708,7 +1737,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (t) {
       recordPickPoint(t.clientX, t.clientY);
       const [x, y] = localXY(t.clientX, t.clientY);
-      api.carafe_touch_end(x, y);
+      inTouchEndGesture = true;
+      try { api.carafe_touch_end(x, y); } finally { inTouchEndGesture = false; }
     }
     touchActive = !!(ev.touches && ev.touches.length > 0);
     flushPendingKbdDismiss(true);
@@ -1731,7 +1761,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     api.carafe_scroll_wheel(x, y, dx, dy); scheduleRedraw();
   };
   addEvt(canvas, "touchstart", onSurfaceTouchStart, { passive: true });
-  addEvt(imeInput, "touchstart", (ev) => { ev.preventDefault(); onSurfaceTouchStart(ev); }, { passive: false });
+  addEvt(imeInput, "touchstart", (ev) => { if (!(isCoarseTouch && isSoftKbdClosed())) ev.preventDefault(); onSurfaceTouchStart(ev); }, { passive: false });
   addEvt(imeInput, "mousedown", (ev) => ev.preventDefault());
   addEvt(imeInput, "contextmenu", (ev) => ev.preventDefault());
   for (const surf of [canvas, imeInput]) {
@@ -1843,12 +1873,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (kbdDismissUntil > 0 || pendingKbdDismiss) { clearKbdDismiss(); metricsDirty = true; scheduleRedraw(); }
   });
   addEvt(imeInput, "blur", (ev) => {
+    if (syncingIme) return;
     setImeHitActive(false);
     if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") {
       api.carafe_ime_preedit(""); scheduleRedraw();
     }
     resetImeTransient();
-    if (syncingIme || (ev && isEditableEl(ev.relatedTarget))) return;
+    if (ev && isEditableEl(ev.relatedTarget)) return;
     if (touchActive || pointerDown) { pendingKbdDismiss = true; pendingKbdBlurWasm = true; return; }
     queueMicrotask(() => { if (!disposed && !touchActive && !pointerDown) armKbdDismiss(true, false); });
   });
@@ -2059,7 +2090,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   if (typeof document !== "undefined") {
     addEvt(document, "visibilitychange", () => {
       isHidden = !!document.hidden;
-      if (isHidden) cancelFrameWake();
+      if (isHidden) { touchActive = false; pointerDown = false; clearKbdDismiss(); cancelFrameWake(); }
       else {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
         metricsDirty = true; scheduleRedraw();
@@ -2069,7 +2100,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }
   addEvt(canvas, "webglcontextlost", (ev) => { if (ev && typeof ev.preventDefault === "function") ev.preventDefault(); cancelFrameWake(); });
   addEvt(canvas, "webglcontextrestored", () => { renderer.cachedBaseGen = -1; for (const e of renderer.layers.values()) { e.atlasGen = -1; e.fbo = null; } renderer.fboPool.length = 0; renderer.resetAllPages(curDpr); scheduleRedraw(); });
-  addEvt(window, "blur", () => { resetImeTransient(); if (api) { api.carafe_blur(); scheduleRedraw(); } });
+  addEvt(window, "blur", () => { touchActive = false; pointerDown = false; clearKbdDismiss(); blurImeSilently(true); });
+  addEvt(window, "focus", () => { touchActive = false; pointerDown = false; releaseFileFocus(triggerFileInput); releaseFileFocus(fileInput); metricsDirty = true; scheduleRedraw(); });
 
   // ============================================================================
   // Stateful Hot Module Replacement (Dev-Only Activation via `opts.hmr` or `<meta>`)
