@@ -75,14 +75,14 @@ void carafe_host_blur_ime(void) {
     g_ime_active = NO;
 }
 
-void carafe_host_clipboard_write(const char *text) {
+void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
     @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        NSString *ns = text ? [NSString stringWithUTF8String:text] : @"";
-        if (ns) [pb setString:ns forType:NSPasteboardTypeString];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard]; [pb clearContents];
+        if (html && html[0]) [pb setString:[NSString stringWithUTF8String:html] forType:NSPasteboardTypeHTML];
+        [pb setString:(plain ? [NSString stringWithUTF8String:plain] : @"") forType:NSPasteboardTypeString];
     }
 }
+void carafe_host_clipboard_write(const char *text) { carafe_host_clipboard_write_rich(text, NULL); }
 
 void carafe_host_clipboard_read(void) {
     @autoreleasepool {

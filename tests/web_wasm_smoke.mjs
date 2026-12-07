@@ -506,7 +506,7 @@ assert(lastStrs.includes("tick 1s"));
       st.anchor = st.cursor = lo + txt.length;
       st.gen += 1;
     };
-    export async function instantiate(_m, imports) { envRef = imports.env; }
+    export async function instantiate(_m, imports) { envRef = imports.env; st.env = imports.env; }
     export function carafe_hmr_restore(snap) { st.initOrder.push("restore:" + snap); return true; }
     export function carafe_init() { st.initOrder.push("init"); envRef.carafe_host_set_file_drop(1, 1024 * 1024); }
     export function carafe_step_frame() {
@@ -726,6 +726,25 @@ assert(lastStrs.includes("tick 1s"));
     } finally {
       globalThis.setTimeout = prevSetTimeout;
       globalThis.clearTimeout = prevClearTimeout;
+    }
+
+    // Rich clipboard write (`carafe_host_clipboard_write_rich`) via ClipboardItem + fallback
+    let richItems = null;
+    const prevClip = globalThis.navigator?.clipboard, prevCI = globalThis.ClipboardItem;
+    class MockClipboardItem { constructor(map) { this.map = map; } }
+    globalThis.ClipboardItem = MockClipboardItem;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { ...(globalThis.navigator || {}), clipboard: { write: async (items) => { richItems = items; }, writeText: async () => {} } },
+    });
+    try {
+      st.env.carafe_host_clipboard_write_rich("Hello bold", "<p>Hello <strong>bold</strong></p>");
+      assert(Array.isArray(richItems) && richItems.length === 1);
+      assert.equal(await richItems[0].map["text/plain"].text(), "Hello bold");
+      assert.equal(await richItems[0].map["text/html"].text(), "<p>Hello <strong>bold</strong></p>");
+    } finally {
+      globalThis.ClipboardItem = prevCI;
+      if (prevClip !== undefined) Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...(globalThis.navigator || {}), clipboard: prevClip } });
     }
 
     mounted.dispose();

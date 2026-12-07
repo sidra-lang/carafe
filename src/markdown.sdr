@@ -5,10 +5,11 @@
 // `Inline -> TextSpan` lowering with safe URL policy, and Carafe layout/painting.
 
 use std.option.{Option, Some, None}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
 use std.list.{listLen, listRev}
 use std.str.{strTrim, strStartsWith, intToStr}
 use std.control.{(|>)}
-use carafe.geom.{Rect, maxFloat}
+use carafe.geom.{Rect, maxFloat, clampInt}
 use carafe.color.{Color, hex, transparent}
 use carafe.signal.{signal, get, effect, bindLive, withOwner, (:=)}
 use carafe.text.{
@@ -16,14 +17,18 @@ use carafe.text.{
     spanPlain, spanBold, spanItalic, spanBoldItalic, spanStrike, spanCode, spanLink
 }
 use carafe.paint.{Painter, drawLine}
-use carafe.flex.{Node, markNodePaintDirty}
+use carafe.flex.{
+    Node, TextBlockRole, RolePlain, RoleParagraph, RoleHeading, RoleListItem, RoleQuote,
+    RoleCalloutTitle, RoleCodeBlock, RoleTableCell,
+    escapeHtmlText, escapeHtmlBr, markNodePaintDirty
+}
 use carafe.async.{copyText, setTimeout}
 use carafe.view.{
     View, withNode, col, row, emptyBox, spacer, scrollBoxX, text, richText,
     fillW, width, height, maxWidth, padXY, padTRBL, gap,
     alignStart, alignMid, alignStretch, justifyStart, justifyMid, justifyEnd, clip,
     bg, hoverBg, activeBg, border, borderTRBL, radius,
-    size, lineHeight, weight, mono, wrap, selectable, ink, onClick, onPaint, testId
+    size, lineHeight, weight, mono, wrap, selectable, textBlockRole, ink, onClick, onPaint, testId
 }
 use carafe.theme.{Theme, theme}
 use carafe.kit.selectableText
@@ -337,14 +342,16 @@ def mdRichText(
     styleFn: () -> MdStyle,
     muted: Bool,
     fontSize: Float,
-    fontWeight: Int
+    fontWeight: Int,
+    role: TextBlockRole
 ): View = {
     let v = richText(spans)
         |> fillW
         |> size(fontSize)
         |> lineHeight(() -> styleFn().lineHeight)
         |> weight(fontWeight)
-        |> selectable;
+        |> selectable
+        |> textBlockRole(role);
     withNode(v, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> theme(), (_: Theme) -> {
         let s = styleFn();
         n.textColor <- if (muted) s.mutedColor else s.textColor;
@@ -362,7 +369,8 @@ def mdInlinesBlock(
     styleFn: () -> MdStyle,
     muted: Bool,
     fontSize: Float,
-    fontWeight: Int
+    fontWeight: Int,
+    role: TextBlockRole
 ): Void = match inlines {
     Cons(Text(txt), Nil) -> {
         let _ = selectableText(txt)
@@ -370,11 +378,12 @@ def mdInlinesBlock(
             |> size(fontSize)
             |> lineHeight(() -> styleFn().lineHeight)
             |> weight(fontWeight)
+            |> textBlockRole(role)
             |> ink(() -> if (muted) styleFn().mutedColor else styleFn().textColor);
         ()
     },
     _ -> {
-        let _ = mdRichText(inlinesToSpans(inlines), styleFn, muted, fontSize, fontWeight);
+        let _ = mdRichText(inlinesToSpans(inlines), styleFn, muted, fontSize, fontWeight, role);
         ()
     },
 }
@@ -417,7 +426,7 @@ def defaultFlatCodeBlock(lang: String, codeSrc: String, styleFn: () -> MdStyle):
             |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> styleFn().codeHeaderLine);
 
         let _ = scrollBoxX(() -> {
-            let tv = text(codeSrc) |> mono |> size(12.5) |> lineHeight(() -> styleFn().lineHeight) |> selectable |> ink(() -> styleFn().textColor);
+            let tv = text(codeSrc) |> mono |> size(12.5) |> lineHeight(() -> styleFn().lineHeight) |> selectable |> textBlockRole(RoleCodeBlock(strTrim(lang))) |> ink(() -> styleFn().textColor);
             let _ = withNode(tv, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> theme(), (_: Theme) -> {
                 n.selectionColor <- styleFn().selectionColor;
                 markNodePaintDirty(tv.tree, tv.id)
@@ -571,6 +580,7 @@ def renderMdTable(
                             };
                             let al = arrayGet(colAligns, cIdx);
                             idx <- cIdx + 1;
+                            let cellRole = RoleTableCell { isHeader: true, rowIdx: 0, colIdx: cIdx };
                             let cellV = row(() -> {
                                 match hInlines {
                                     Cons(Text(h), Nil) -> {
@@ -579,11 +589,12 @@ def renderMdTable(
                                             |> size(12.0)
                                             |> lineHeight(() -> styleFn().lineHeight)
                                             |> weight(600)
+                                            |> textBlockRole(cellRole)
                                             |> ink(() -> styleFn().mutedColor);
                                         ()
                                     },
                                     _ -> {
-                                        let _ = mdRichText(inlinesToSpans(hInlines), styleFn, true, 12.0, 600);
+                                        let _ = mdRichText(inlinesToSpans(hInlines), styleFn, true, 12.0, 600, cellRole);
                                         ()
                                     },
                                 }
@@ -621,8 +632,9 @@ def renderMdTable(
                                         };
                                         let al = arrayGet(colAligns, cIdx);
                                         idx <- cIdx + 1;
+                                        let cellRole = RoleTableCell { isHeader: false, rowIdx: rowNum + 1, colIdx: cIdx };
                                         let cellV = row(() -> {
-                                            mdInlinesBlock(cellInlines, styleFn, false, 12.5, 400)
+                                            mdInlinesBlock(cellInlines, styleFn, false, 12.5, 400, cellRole)
                                         })
                                             |> width(colW)
                                             |> padTRBL(9.5, 14.0, 9.5, 14.0)
@@ -650,6 +662,14 @@ def renderMdTable(
             |> testId("md-table");
         ()
     }
+}
+
+def calloutTag(kind: CalloutKind): String = match kind {
+    CalloutNote -> "NOTE",
+    CalloutTip -> "TIP",
+    CalloutImportant -> "IMPORTANT",
+    CalloutWarning -> "WARNING",
+    CalloutCaution -> "CAUTION",
 }
 
 def calloutColors(kind: CalloutKind, s: MdStyle): (Color, Color, Color) = match kind {
@@ -775,8 +795,9 @@ def renderMdList(
                         };
 
                         // Right content column (`fillW` = `SizeGrow(1.0)` width, `SizeFit` height -> wraps cleanly)
+                        let itemRole = RoleListItem { ordered: ordered, itemNum: itemNum, depth: depth, checked: it.checked };
                         let _ = col(() -> {
-                            renderMdBlockList(it.blocks, styleFn, hooks, depth + 1, inQuote || isCheckedTask)
+                            renderMdBlockList(it.blocks, styleFn, hooks, depth + 1, inQuote || isCheckedTask, Some(itemRole), 0)
                         })
                             |> fillW
                             |> gap(4.0)
@@ -805,7 +826,9 @@ def renderMdBlockList(
     styleFn: () -> MdStyle,
     hooks: MdHooks,
     depth: Int,
-    mutedBody: Bool
+    mutedBody: Bool,
+    firstParaRole: Option TextBlockRole,
+    quoteDepth: Int
 ): Void = {
     let cur = cell blocks;
     let blkIdx = cell 0;
@@ -832,7 +855,7 @@ def renderMdBlockList(
                             else 3.0;
                         let botPad = if (level <= 2) 3.0 else 1.0;
                         let _ = col(() -> {
-                            mdInlinesBlock(inlines, styleFn, mutedBody || level >= 6, fs, fw)
+                            mdInlinesBlock(inlines, styleFn, mutedBody || level >= 6, fs, fw, RoleHeading(level))
                         })
                             |> fillW
                             |> padTRBL(topPad, 0.0, botPad, 0.0)
@@ -840,7 +863,17 @@ def renderMdBlockList(
                         ()
                     },
                     Paragraph(inlines) -> {
-                        mdInlinesBlock(inlines, styleFn, mutedBody, if (mutedBody && depth == 0) bodySz - 0.5 else bodySz, 400)
+                        let pRole = if (isFirst) {
+                            match firstParaRole {
+                                Some(r) -> r,
+                                None -> if (quoteDepth > 0) RoleQuote(quoteDepth) else RoleParagraph,
+                            }
+                        } else if (quoteDepth > 0) {
+                            RoleQuote(quoteDepth)
+                        } else {
+                            RoleParagraph
+                        };
+                        mdInlinesBlock(inlines, styleFn, mutedBody, if (mutedBody && depth == 0) bodySz - 0.5 else bodySz, 400, pRole)
                     },
                     Rule -> {
                         let _ = row(() -> {
@@ -854,7 +887,7 @@ def renderMdBlockList(
                     },
                     Quote(innerBlocks) -> {
                         let _ = col(() -> {
-                            renderMdBlockList(innerBlocks, styleFn, hooks, depth + 1, true)
+                            renderMdBlockList(innerBlocks, styleFn, hooks, depth + 1, true, None, quoteDepth + 1)
                         })
                             |> fillW
                             |> gap(7.0)
@@ -872,12 +905,13 @@ def renderMdBlockList(
                                 |> fillW
                                 |> size(12.5)
                                 |> weight(600)
+                                |> textBlockRole(RoleCalloutTitle(calloutTag(kind)))
                                 |> ink(() -> {
                                     let (_, _, fg) = calloutColors(kind, styleFn());
                                     fg
                                 });
                             if (listLen(innerBlocks) > 0) {
-                                renderMdBlockList(innerBlocks, styleFn, hooks, depth + 1, false)
+                                renderMdBlockList(innerBlocks, styleFn, hooks, depth + 1, false, None, quoteDepth + 1)
                             }
                         })
                             |> fillW
@@ -928,7 +962,7 @@ pub def renderMarkdownBlocks(
     hooks: MdHooks
 ): View =
     col(() -> {
-        renderMdBlockList(blocks, styleFn, hooks, 0, false)
+        renderMdBlockList(blocks, styleFn, hooks, 0, false, None, 0)
     })
         |> fillW
         |> gap(styleFn().blockGap)
@@ -954,3 +988,200 @@ pub def markdownViewWith(
 /// Parse and render `raw` Markdown using Carafe's active reactive `theme()`.
 pub def markdownView(raw: String): View =
     markdownViewWith(raw, () -> defaultMdStyle(theme()), defaultOptions(), defaultMdHooks())
+
+// ============================================================================
+// Semantic Rich-Text HTML & Plain-Text Clipboard Converters (Zero Style Pollution)
+// ============================================================================
+
+def emitInlinesHtml(inlines: List Inline, b: Bytes): Void = {
+    let cur = cell inlines;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(node, rest) -> {
+                cur <- rest;
+                match node {
+                    Text(s) -> bytesPushStr(b, escapeHtmlText(s)),
+                    Code(c) -> {
+                        bytesPushStr(b, "<code>");
+                        bytesPushStr(b, escapeHtmlText(c));
+                        bytesPushStr(b, "</code>")
+                    },
+                    Emphasis(xs) -> {
+                        bytesPushStr(b, "<em>");
+                        emitInlinesHtml(xs, b);
+                        bytesPushStr(b, "</em>")
+                    },
+                    Strong(xs) -> {
+                        bytesPushStr(b, "<strong>");
+                        emitInlinesHtml(xs, b);
+                        bytesPushStr(b, "</strong>")
+                    },
+                    Strike(xs) -> {
+                        bytesPushStr(b, "<s>");
+                        emitInlinesHtml(xs, b);
+                        bytesPushStr(b, "</s>")
+                    },
+                    Link { label, url, title: _ } -> {
+                        let cleanUrl = strTrim(url);
+                        if (isSafeUrl(cleanUrl) && isClickableHref(cleanUrl)) {
+                            bytesPushStr(b, "<a href=\"");
+                            bytesPushStr(b, escapeHtmlText(cleanUrl));
+                            bytesPushStr(b, "\">");
+                            emitInlinesHtml(label, b);
+                            bytesPushStr(b, "</a>")
+                        } else {
+                            emitInlinesHtml(label, b)
+                        }
+                    },
+                    Image { alt, url, title: _ } -> {
+                        let lbl = if (strLen(strTrim(alt)) > 0) alt else url;
+                        bytesPushStr(b, escapeHtmlText(lbl))
+                    },
+                    SoftBreak -> bytesPushStr(b, "<br>"),
+                    HardBreak -> bytesPushStr(b, "<br>"),
+                }
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def emitBlocksHtml(blocks: List Block, b: Bytes): Void = {
+    let cur = cell blocks;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(blk, rest) -> {
+                cur <- rest;
+                match blk {
+                    Heading { level, inlines } -> {
+                        let tag = "h" + intToStr(clampInt(1, 6, level));
+                        bytesPushStr(b, "<" + tag + ">");
+                        emitInlinesHtml(inlines, b);
+                        bytesPushStr(b, "</" + tag + ">")
+                    },
+                    Paragraph(inlines) -> {
+                        bytesPushStr(b, "<p>");
+                        emitInlinesHtml(inlines, b);
+                        bytesPushStr(b, "</p>")
+                    },
+                    Rule -> bytesPushStr(b, "<hr>"),
+                    Quote(inner) -> {
+                        bytesPushStr(b, "<blockquote>");
+                        emitBlocksHtml(inner, b);
+                        bytesPushStr(b, "</blockquote>")
+                    },
+                    Callout { kind: _, title, blocks: inner } -> {
+                        bytesPushStr(b, "<blockquote><p><strong>");
+                        bytesPushStr(b, escapeHtmlText(title));
+                        bytesPushStr(b, "</strong></p>");
+                        emitBlocksHtml(inner, b);
+                        bytesPushStr(b, "</blockquote>")
+                    },
+                    ListBlock { ordered, start, items } -> {
+                        if (ordered) {
+                            if (start != 1) {
+                                bytesPushStr(b, "<ol start=\"" + intToStr(start) + "\">")
+                            } else {
+                                bytesPushStr(b, "<ol>")
+                            }
+                        } else {
+                            bytesPushStr(b, "<ul>")
+                        };
+                        let ic = cell items;
+                        while (match @ic { Nil -> false, _ -> true }) {
+                            match @ic {
+                                Cons(it, ir) -> {
+                                    ic <- ir;
+                                    bytesPushStr(b, "<li>");
+                                    match it.checked {
+                                        Some(true) -> bytesPushStr(b, "<input type=\"checkbox\" disabled checked> "),
+                                        Some(false) -> bytesPushStr(b, "<input type=\"checkbox\" disabled> "),
+                                        None -> (),
+                                    };
+                                    match it.blocks {
+                                        Cons(Paragraph(inlines), Nil) -> emitInlinesHtml(inlines, b),
+                                        _ -> emitBlocksHtml(it.blocks, b),
+                                    };
+                                    bytesPushStr(b, "</li>")
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        bytesPushStr(b, if (ordered) "</ol>" else "</ul>")
+                    },
+                    Table { headers, aligns: _, rows } -> {
+                        bytesPushStr(b, "<table><thead><tr>");
+                        let hc = cell headers;
+                        while (match @hc { Nil -> false, _ -> true }) {
+                            match @hc {
+                                Cons(h, hr) -> {
+                                    hc <- hr;
+                                    bytesPushStr(b, "<th>");
+                                    emitInlinesHtml(h, b);
+                                    bytesPushStr(b, "</th>")
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        bytesPushStr(b, "</tr></thead><tbody>");
+                        let rc = cell rows;
+                        while (match @rc { Nil -> false, _ -> true }) {
+                            match @rc {
+                                Cons(rCells, rr) -> {
+                                    rc <- rr;
+                                    bytesPushStr(b, "<tr>");
+                                    let cc = cell rCells;
+                                    while (match @cc { Nil -> false, _ -> true }) {
+                                        match @cc {
+                                            Cons(cellIn, cr) -> {
+                                                cc <- cr;
+                                                bytesPushStr(b, "<td>");
+                                                emitInlinesHtml(cellIn, b);
+                                                bytesPushStr(b, "</td>")
+                                            },
+                                            Nil -> (),
+                                        }
+                                    };
+                                    bytesPushStr(b, "</tr>")
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        bytesPushStr(b, "</tbody></table>")
+                    },
+                    CodeBlock { info: _, lang, code } -> {
+                        let l = strTrim(lang);
+                        let cls = if (strLen(l) > 0) " class=\"language-" + escapeHtmlText(l) + "\"" else "";
+                        bytesPushStr(b, "<pre><code" + cls + ">");
+                        bytesPushStr(b, escapeHtmlText(code));
+                        bytesPushStr(b, "</code></pre>")
+                    },
+                    Custom { kind, payload } -> {
+                        let l = strTrim(kind);
+                        let cls = if (strLen(l) > 0) " class=\"language-" + escapeHtmlText(l) + "\"" else "";
+                        bytesPushStr(b, "<pre><code" + cls + ">");
+                        bytesPushStr(b, escapeHtmlText(payload));
+                        bytesPushStr(b, "</code></pre>")
+                    },
+                }
+            },
+            Nil -> (),
+        }
+    }
+}
+
+/// Convert raw Markdown into clean semantic HTML (headings, emphasis, links, lists, quotes, code blocks, tables)
+/// without inline background colors, suitable for `text/html` rich clipboard copy.
+pub def markdownToHtmlWith(raw: String, opts: Options): String = {
+    let b = bytesNew();
+    emitBlocksHtml(parseBlocksWith(raw, opts), b);
+    bytesToString(b)
+}
+
+/// Convert raw Markdown into clean semantic HTML using `defaultOptions()`.
+pub def markdownToHtml(raw: String): String =
+    markdownToHtmlWith(raw, defaultOptions())
+
+/// Convert raw Markdown into clean plain text (stripping formatting markers) for `text/plain` clipboard fallback.
+pub def markdownToPlainText(raw: String): String =
+    plainText(parse(raw))

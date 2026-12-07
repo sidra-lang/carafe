@@ -62,9 +62,13 @@ void carafe_host_blur_ime(void) {
     if (g_ios_view) [g_ios_view resignFirstResponder];
 }
 
-void carafe_host_clipboard_write(const char *text) {
-    UIPasteboard.generalPasteboard.string = text ? [NSString stringWithUTF8String:text] : @"";
+void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"public.utf8-plain-text"] = plain ? [NSString stringWithUTF8String:plain] : @"";
+    if (html && html[0]) d[@"public.html"] = [NSString stringWithUTF8String:html];
+    UIPasteboard.generalPasteboard.items = @[d];
 }
+void carafe_host_clipboard_write(const char *text) { UIPasteboard.generalPasteboard.string = text ? [NSString stringWithUTF8String:text] : @""; }
 
 void carafe_host_clipboard_read(void) {
     NSString *s = UIPasteboard.generalPasteboard.string ?: @"";

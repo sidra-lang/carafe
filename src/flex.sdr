@@ -4,7 +4,7 @@
 // Scrollbar Drag Hit Rects, Hit-Testing, Scroll/Layout Invariant Auditing, and Clipped GPU Painting.
 
 use std.option.{Option, Some, None}
-use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecSet, vecClear}
 use std.str.intToStr
 use carafe.geom.{
@@ -15,7 +15,7 @@ use carafe.geom.{
     CursorKind, CursorDefault, CursorPointer, CursorText,
     EnterKeyHint, EnterKeyDefault, SwipeEdge, EdgeLeft, EdgeSwipeEvent,
     rect, rectZero, rectContains, rectInsetEdges, rectIntersect, rectIsEmpty,
-    edgesZero, edgesAll, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat, clampInt
+    edgesZero, edgesAll, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat, minInt, maxInt, clampInt
 }
 use carafe.async.PickedFile
 use carafe.color.{Color, colorR, colorG, colorB, colorA, colorFromRaw, transparent}
@@ -48,25 +48,55 @@ pub data RichRun {
     endByte: Int,
 }
 
+/// Payload format delivered to a custom `SelectionAction` callback.
+pub data SelActionFormat : Eq {
+    SelFmtPlain,
+    SelFmtMarkdown,
+    SelFmtHtml,
+}
+
 /// Custom action item displayed in the floating selection edit menu when text is selected.
 pub data SelectionAction {
     actionLabel: String,
     keepSelection: Bool,
+    actionFormat: SelActionFormat,
     onTrigger: String -> Void,
 }
 
-/// Construct a `SelectionAction` that triggers `onTrigger(selectedText)` and dismisses the selection.
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedPlainText)` and dismisses the selection.
 pub def selectionAction(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
     actionLabel: label,
     keepSelection: false,
+    actionFormat: SelFmtPlain,
     onTrigger: onTrigger,
 }
 
-/// Construct a `SelectionAction` that triggers `onTrigger(selectedText)` while preserving the active selection.
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedPlainText)` while preserving the active selection.
 pub def selectionActionKeep(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
     actionLabel: label,
     keepSelection: true,
+    actionFormat: SelFmtPlain,
     onTrigger: onTrigger,
+}
+
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedMarkdown)` and dismisses the selection.
+pub def selectionActionMarkdown(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
+    actionLabel: label,
+    keepSelection: false,
+    actionFormat: SelFmtMarkdown,
+    onTrigger: onTrigger,
+}
+
+/// Semantic block role attached to selectable text nodes for rich HTML and Markdown clipboard export.
+pub data TextBlockRole : Eq {
+    RolePlain,
+    RoleParagraph,
+    RoleHeading(Int),
+    RoleListItem { ordered: Bool, itemNum: Int, depth: Int, checked: Option Bool },
+    RoleQuote(Int),
+    RoleCalloutTitle(String),
+    RoleCodeBlock(String),
+    RoleTableCell { isHeader: Bool, rowIdx: Int, colIdx: Int },
 }
 
 /// Internal dispatch tag for an item in the laid-out floating selection edit menu.
@@ -157,6 +187,7 @@ pub data Node {
     textColor: Cell Color,
     wrap: Cell Bool,
     selectable: Cell Bool,
+    blockRole: Cell TextBlockRole,
     hasRichText: Cell Bool,
     richSpans: Cell (List TextSpan),
     richCodeBg: Cell Color,
@@ -387,6 +418,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     textColor: cell colorFromRaw(0x18181BFF),
     wrap: cell false,
     selectable: cell false,
+    blockRole: cell RolePlain,
     hasRichText: cell false,
     richSpans: cell Nil,
     richCodeBg: cell colorFromRaw(0xEFEFEBFF),
@@ -760,6 +792,7 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.imageUrl <- "";
         n.customPaint <- None;
         n.richSpans <- Nil;
+        n.blockRole <- RolePlain;
         if (vecLen(@n.visualLines) > 0) { vecClear(@n.visualLines) };
         if (vecLen(@n.richRuns) > 0) { vecClear(@n.richRuns) };
         if (vecLen(@n.richLinkHits) > 0) { vecClear(@n.richLinkHits) };
@@ -3136,6 +3169,703 @@ pub def collectSelectedText(tree: UiTree): String = {
                 editSelected(editClamp(@n.editState)),
             _ -> "",
         }
+    }
+}
+
+/// Escape HTML special characters (`&`, `<`, `>`, `"`) while preserving UTF-8 bytes verbatim.
+pub def escapeHtmlText(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i) & 255;
+        if (ch == 38) { bytesPushStr(b, "&amp;") }
+        else if (ch == 60) { bytesPushStr(b, "&lt;") }
+        else if (ch == 62) { bytesPushStr(b, "&gt;") }
+        else if (ch == 34) { bytesPushStr(b, "&quot;") }
+        else { bytesPushByte(b, ch) };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+/// Escape HTML special characters and convert `\n` to `<br>`.
+pub def escapeHtmlBr(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i) & 255;
+        if (ch == 38) { bytesPushStr(b, "&amp;") }
+        else if (ch == 60) { bytesPushStr(b, "&lt;") }
+        else if (ch == 62) { bytesPushStr(b, "&gt;") }
+        else if (ch == 34) { bytesPushStr(b, "&quot;") }
+        else if (ch == 10) { bytesPushStr(b, "<br>") }
+        else if (ch == 13) { () }
+        else { bytesPushByte(b, ch) };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+/// Convert plain text into clean semantic HTML paragraphs (`<p>` / `<br>`), zero inline styling.
+pub def plainTextToHtml(s: String): String = {
+    let n = strLen(s);
+    if (n == 0) ""
+    else {
+        let out = bytesNew();
+        let para = bytesNew();
+        let paraHas = cell false;
+        let i = cell 0;
+        let flushPara = () -> {
+            if (@paraHas) {
+                bytesPushStr(out, "<p>");
+                bytesPushStr(out, escapeHtmlBr(bytesToString(para)));
+                bytesPushStr(out, "</p>")
+            }
+        };
+        let curPara = cell para;
+        while (@i < n) {
+            let ch = strByteAt(s, @i) & 255;
+            if (ch == 10 && @i + 1 < n && (strByteAt(s, @i + 1) & 255) == 10) {
+                if (@paraHas) {
+                    bytesPushStr(out, "<p>");
+                    bytesPushStr(out, escapeHtmlBr(bytesToString(@curPara)));
+                    bytesPushStr(out, "</p>");
+                    curPara <- bytesNew();
+                    paraHas <- false
+                };
+                while (@i < n && ((strByteAt(s, @i) & 255) == 10 || (strByteAt(s, @i) & 255) == 13)) {
+                    i <- @i + 1
+                }
+            } else {
+                bytesPushByte(@curPara, ch);
+                paraHas <- true;
+                i <- @i + 1
+            }
+        };
+        if (@paraHas) {
+            bytesPushStr(out, "<p>");
+            bytesPushStr(out, escapeHtmlBr(bytesToString(@curPara)));
+            bytesPushStr(out, "</p>")
+        };
+        let _ = flushPara;
+        bytesToString(out)
+    }
+}
+
+def repeatStr(unit: String, count: Int): String = {
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < count) {
+        bytesPushStr(b, unit);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def maxBacktickRun(s: String): Int = {
+    let n = strLen(s);
+    let i = cell 0;
+    let best = cell 0;
+    let run = cell 0;
+    while (@i < n) {
+        if ((strByteAt(s, @i) & 255) == 96) {
+            run <- @run + 1;
+            if (@run > @best) { best <- @run }
+        } else {
+            run <- 0
+        };
+        i <- @i + 1
+    };
+    @best
+}
+
+def formatMdInlineCode(s: String): String = {
+    let ticks = maxBacktickRun(s) + 1;
+    let fence = repeatStr("`", ticks);
+    let n = strLen(s);
+    let needPad = n > 0 && ((strByteAt(s, 0) & 255) == 96 || (strByteAt(s, n - 1) & 255) == 96);
+    if (needPad) fence + " " + s + " " + fence else fence + s + fence
+}
+
+def formatMdCodeFence(lang: String, code: String): String = {
+    let ticks = maxInt(3, maxBacktickRun(code) + 1);
+    let fence = repeatStr("`", ticks);
+    let n = strLen(code);
+    let trailingNl = if (n > 0 && (strByteAt(code, n - 1) & 255) == 10) "" else "\n";
+    fence + lang + "\n" + code + trailingNl + fence
+}
+
+def wrapMdDelim(delim: String, s: String): String = {
+    let n = strLen(s);
+    if (n == 0) ""
+    else {
+        let l = cell 0;
+        while (@l < n && ((strByteAt(s, @l) & 255) == 32 || (strByteAt(s, @l) & 255) == 9 || (strByteAt(s, @l) & 255) == 10)) {
+            l <- @l + 1
+        };
+        let r = cell n;
+        while (@r > @l && ((strByteAt(s, @r - 1) & 255) == 32 || (strByteAt(s, @r - 1) & 255) == 9 || (strByteAt(s, @r - 1) & 255) == 10)) {
+            r <- @r - 1
+        };
+        if (@l >= @r) s
+        else strSlice(s, 0, @l) + delim + strSlice(s, @l, @r) + delim + strSlice(s, @r, n)
+    }
+}
+
+def prefixEveryLine(prefix: String, s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    bytesPushStr(b, prefix);
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i) & 255;
+        bytesPushByte(b, ch);
+        if (ch == 10) {
+            bytesPushStr(b, prefix)
+        };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def escapeMdTableCell(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i) & 255;
+        if (ch == 124) { bytesPushStr(b, "\\|") }
+        else if (ch == 10) { bytesPushStr(b, "<br>") }
+        else if (ch == 13) { () }
+        else { bytesPushByte(b, ch) };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def sliceRichMergedRuns(n: Node, lo: Int, hi: Int): Vec (SpanStyle, String) = {
+    let out: Vec (SpanStyle, String) = vecNew();
+    let e = editClamp(@n.editState);
+    let full = e.text;
+    let runs = @n.richRuns;
+    let nr = vecLen(runs);
+    let curStyle: Cell (Option SpanStyle) = cell None;
+    let curBuf = cell bytesNew();
+    let flushCur = () -> match @curStyle {
+        Some(st) -> {
+            let txt = bytesToString(@curBuf);
+            if (strLen(txt) > 0) { vecPush(out, (st, txt)) };
+            curStyle <- None;
+            curBuf <- bytesNew()
+        },
+        None -> (),
+    };
+    let pushSeg = (st: SpanStyle, seg: String) -> {
+        if (strLen(seg) > 0) {
+            match @curStyle {
+                Some(prevSt) if (prevSt == st) -> bytesPushStr(@curBuf, seg),
+                _ -> {
+                    flushCur();
+                    curStyle <- Some(st);
+                    bytesPushStr(@curBuf, seg)
+                },
+            }
+        }
+    };
+    let cursor = cell lo;
+    let i = cell 0;
+    while (@i < nr) {
+        match vecGet(runs, @i) {
+            Some(run) if (hi > run.startByte && lo < run.endByte) -> {
+                let s0 = maxInt(lo, run.startByte);
+                let s1 = minInt(hi, run.endByte);
+                if (s0 > @cursor) {
+                    let gap = strSlice(full, @cursor, s0);
+                    flushCur();
+                    pushSeg(SpanPlain, gap);
+                    flushCur()
+                };
+                let rel0 = s0 - run.startByte;
+                let rel1 = s1 - run.startByte;
+                let seg = strSlice(run.text, rel0, rel1);
+                pushSeg(run.style, seg);
+                cursor <- s1
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    if (@cursor < hi) {
+        flushCur();
+        pushSeg(SpanPlain, strSlice(full, @cursor, hi))
+    };
+    flushCur();
+    out
+}
+
+def renderNodeInlineHtml(n: Node, lo: Int, hi: Int): String = {
+    if (@n.hasRichText) {
+        let segs = sliceRichMergedRuns(n, lo, hi);
+        let len = vecLen(segs);
+        let b = bytesNew();
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(segs, @i) {
+                Some((st, txt)) -> match st {
+                    SpanBold -> { bytesPushStr(b, "<strong>"); bytesPushStr(b, escapeHtmlBr(txt)); bytesPushStr(b, "</strong>") },
+                    SpanItalic -> { bytesPushStr(b, "<em>"); bytesPushStr(b, escapeHtmlBr(txt)); bytesPushStr(b, "</em>") },
+                    SpanBoldItalic -> { bytesPushStr(b, "<strong><em>"); bytesPushStr(b, escapeHtmlBr(txt)); bytesPushStr(b, "</em></strong>") },
+                    SpanStrike -> { bytesPushStr(b, "<s>"); bytesPushStr(b, escapeHtmlBr(txt)); bytesPushStr(b, "</s>") },
+                    SpanCode -> { bytesPushStr(b, "<code>"); bytesPushStr(b, escapeHtmlText(txt)); bytesPushStr(b, "</code>") },
+                    SpanLink(url) -> if (strLen(url) > 0) {
+                        bytesPushStr(b, "<a href=\"");
+                        bytesPushStr(b, escapeHtmlText(url));
+                        bytesPushStr(b, "\">");
+                        bytesPushStr(b, escapeHtmlBr(txt));
+                        bytesPushStr(b, "</a>")
+                    } else {
+                        bytesPushStr(b, escapeHtmlBr(txt))
+                    },
+                    _ -> bytesPushStr(b, escapeHtmlBr(txt)),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        bytesToString(b)
+    } else {
+        let e = editClamp(@n.editState);
+        escapeHtmlBr(strSlice(e.text, lo, hi))
+    }
+}
+
+def renderNodeInlineMd(n: Node, lo: Int, hi: Int): String = {
+    if (@n.hasRichText) {
+        let segs = sliceRichMergedRuns(n, lo, hi);
+        let len = vecLen(segs);
+        let b = bytesNew();
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(segs, @i) {
+                Some((st, txt)) -> match st {
+                    SpanBold -> bytesPushStr(b, wrapMdDelim("**", txt)),
+                    SpanItalic -> bytesPushStr(b, wrapMdDelim("*", txt)),
+                    SpanBoldItalic -> bytesPushStr(b, wrapMdDelim("***", txt)),
+                    SpanStrike -> bytesPushStr(b, wrapMdDelim("~~", txt)),
+                    SpanCode -> bytesPushStr(b, formatMdInlineCode(txt)),
+                    SpanLink(url) -> if (strLen(url) > 0) {
+                        bytesPushStr(b, "[");
+                        bytesPushStr(b, txt);
+                        bytesPushStr(b, "](");
+                        bytesPushStr(b, url);
+                        bytesPushStr(b, ")")
+                    } else {
+                        bytesPushStr(b, txt)
+                    },
+                    _ -> bytesPushStr(b, txt),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        bytesToString(b)
+    } else {
+        let e = editClamp(@n.editState);
+        strSlice(e.text, lo, hi)
+    }
+}
+
+data SelSliceEntry {
+    selNode: Node,
+    selLo: Int,
+    selHi: Int,
+    selPartial: Bool,
+    selPlain: String,
+    selInlineHtml: String,
+    selInlineMd: String,
+    selBlockRole: TextBlockRole,
+}
+
+def collectSelectedEntries(tree: UiTree): Vec SelSliceEntry = {
+    let out: Vec SelSliceEntry = vecNew();
+    let pushNode = (n: Node) -> {
+        if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) {
+            let e = editClamp(@n.editState);
+            let (lo, hi) = editSelRange(e);
+            if (hi > lo) {
+                let fullLen = strLen(e.text);
+                let plain = strSlice(e.text, lo, hi);
+                vecPush(out, SelSliceEntry {
+                    selNode: n,
+                    selLo: lo,
+                    selHi: hi,
+                    selPartial: lo > 0 || hi < fullLen,
+                    selPlain: plain,
+                    selInlineHtml: renderNodeInlineHtml(n, lo, hi),
+                    selInlineMd: renderNodeInlineMd(n, lo, hi),
+                    selBlockRole: @n.blockRole,
+                })
+            }
+        }
+    };
+    if (@tree.selMultiActive && vecLen(tree.selNodes) > 0) {
+        let len = vecLen(tree.selNodes);
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(tree.selNodes, @i) {
+                Some(nid) -> match treeGet(tree, nid) {
+                    Some(n) -> pushNode(n),
+                    None -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        }
+    } else {
+        match treeGet(tree, @tree.focusedId) {
+            Some(n) -> pushNode(n),
+            None -> (),
+        }
+    };
+    out
+}
+
+/// Export the active read-only selection as clean semantic HTML (no background-color pollution).
+pub def collectSelectedHtml(tree: UiTree): String = {
+    let entries = collectSelectedEntries(tree);
+    let len = vecLen(entries);
+    if (len <= 0) ""
+    else if (len == 1) {
+        match vecGet(entries, 0) {
+            Some(ent) -> match ent.selBlockRole {
+                RoleCodeBlock(lang) -> {
+                    let cls = if (strLen(lang) > 0) " class=\"language-" + escapeHtmlText(lang) + "\"" else "";
+                    "<pre><code" + cls + ">" + escapeHtmlText(ent.selPlain) + "</code></pre>"
+                },
+                _ if (ent.selPartial) -> ent.selInlineHtml,
+                RoleHeading(lvl) -> {
+                    let tag = "h" + intToStr(clampInt(1, 6, lvl));
+                    "<" + tag + ">" + ent.selInlineHtml + "</" + tag + ">"
+                },
+                RoleListItem { ordered, itemNum, depth: _, checked } -> {
+                    let open = if (ordered) {
+                        if (itemNum != 1) "<ol start=\"" + intToStr(itemNum) + "\">" else "<ol>"
+                    } else "<ul>";
+                    let close = if (ordered) "</ol>" else "</ul>";
+                    let chk = match checked {
+                        Some(true) -> "<input type=\"checkbox\" disabled checked> ",
+                        Some(false) -> "<input type=\"checkbox\" disabled> ",
+                        None -> "",
+                    };
+                    open + "<li>" + chk + ent.selInlineHtml + "</li>" + close
+                },
+                RoleQuote(_) -> "<blockquote><p>" + ent.selInlineHtml + "</p></blockquote>",
+                RoleCalloutTitle(_) -> "<p><strong>" + ent.selInlineHtml + "</strong></p>",
+                RoleTableCell { isHeader, rowIdx: _, colIdx: _ } ->
+                    if (isHeader) "<table><thead><tr><th>" + ent.selInlineHtml + "</th></tr></thead></table>"
+                    else "<table><tbody><tr><td>" + ent.selInlineHtml + "</td></tr></tbody></table>",
+                _ -> "<p>" + ent.selInlineHtml + "</p>",
+            },
+            None -> "",
+        }
+    } else {
+        let b = bytesNew();
+        let listMode = cell 0; // 0=none, 1=ul, 2=ol
+        let inQuote = cell false;
+        let inTable = cell false;
+        let tableSection = cell 0; // 0=none, 1=thead, 2=tbody
+        let tableRow = cell (-1);
+        let closeList = () -> {
+            if (@listMode == 1) { bytesPushStr(b, "</ul>"); listMode <- 0 }
+            else if (@listMode == 2) { bytesPushStr(b, "</ol>"); listMode <- 0 }
+        };
+        let closeQuote = () -> {
+            if (@inQuote) { bytesPushStr(b, "</blockquote>"); inQuote <- false }
+        };
+        let closeTable = () -> {
+            if (@inTable) {
+                if (@tableRow >= 0) { bytesPushStr(b, "</tr>"); tableRow <- -1 };
+                if (@tableSection == 1) { bytesPushStr(b, "</thead>") }
+                else if (@tableSection == 2) { bytesPushStr(b, "</tbody>") };
+                tableSection <- 0;
+                bytesPushStr(b, "</table>");
+                inTable <- false
+            }
+        };
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(entries, @i) {
+                Some(ent) -> match ent.selBlockRole {
+                    RoleListItem { ordered, itemNum, depth: _, checked } -> {
+                        closeQuote();
+                        closeTable();
+                        let want = if (ordered) 2 else 1;
+                        if (@listMode != want) {
+                            closeList();
+                            if (ordered) {
+                                if (itemNum != 1) {
+                                    bytesPushStr(b, "<ol start=\"" + intToStr(itemNum) + "\">")
+                                } else {
+                                    bytesPushStr(b, "<ol>")
+                                }
+                            } else {
+                                bytesPushStr(b, "<ul>")
+                            };
+                            listMode <- want
+                        };
+                        bytesPushStr(b, "<li>");
+                        match checked {
+                            Some(true) -> bytesPushStr(b, "<input type=\"checkbox\" disabled checked> "),
+                            Some(false) -> bytesPushStr(b, "<input type=\"checkbox\" disabled> "),
+                            None -> (),
+                        };
+                        bytesPushStr(b, ent.selInlineHtml);
+                        bytesPushStr(b, "</li>")
+                    },
+                    RoleQuote(_) -> {
+                        closeList();
+                        closeTable();
+                        if (!(@inQuote)) {
+                            bytesPushStr(b, "<blockquote>");
+                            inQuote <- true
+                        };
+                        bytesPushStr(b, "<p>");
+                        bytesPushStr(b, ent.selInlineHtml);
+                        bytesPushStr(b, "</p>")
+                    },
+                    RoleTableCell { isHeader, rowIdx, colIdx: _ } -> {
+                        closeList();
+                        closeQuote();
+                        if (!(@inTable)) {
+                            bytesPushStr(b, "<table>");
+                            inTable <- true;
+                            tableSection <- 0;
+                            tableRow <- -1
+                        };
+                        let wantSec = if (isHeader) 1 else 2;
+                        if (@tableSection != wantSec) {
+                            if (@tableRow >= 0) { bytesPushStr(b, "</tr>"); tableRow <- -1 };
+                            if (@tableSection == 1) { bytesPushStr(b, "</thead>") }
+                            else if (@tableSection == 2) { bytesPushStr(b, "</tbody>") };
+                            bytesPushStr(b, if (isHeader) "<thead>" else "<tbody>");
+                            tableSection <- wantSec
+                        };
+                        if (@tableRow != rowIdx) {
+                            if (@tableRow >= 0) { bytesPushStr(b, "</tr>") };
+                            bytesPushStr(b, "<tr>");
+                            tableRow <- rowIdx
+                        };
+                        let cellTag = if (isHeader) "th" else "td";
+                        bytesPushStr(b, "<" + cellTag + ">");
+                        bytesPushStr(b, ent.selInlineHtml);
+                        bytesPushStr(b, "</" + cellTag + ">")
+                    },
+                    RoleHeading(lvl) -> {
+                        closeList();
+                        closeQuote();
+                        closeTable();
+                        let tag = "h" + intToStr(clampInt(1, 6, lvl));
+                        bytesPushStr(b, "<" + tag + ">");
+                        bytesPushStr(b, ent.selInlineHtml);
+                        bytesPushStr(b, "</" + tag + ">")
+                    },
+                    RoleCodeBlock(lang) -> {
+                        closeList();
+                        closeQuote();
+                        closeTable();
+                        let cls = if (strLen(lang) > 0) " class=\"language-" + escapeHtmlText(lang) + "\"" else "";
+                        bytesPushStr(b, "<pre><code" + cls + ">");
+                        bytesPushStr(b, escapeHtmlText(ent.selPlain));
+                        bytesPushStr(b, "</code></pre>")
+                    },
+                    RoleCalloutTitle(_) -> {
+                        closeList();
+                        closeQuote();
+                        closeTable();
+                        bytesPushStr(b, "<p><strong>");
+                        bytesPushStr(b, ent.selInlineHtml);
+                        bytesPushStr(b, "</strong></p>")
+                    },
+                    _ -> {
+                        closeList();
+                        closeQuote();
+                        closeTable();
+                        bytesPushStr(b, "<p>");
+                        bytesPushStr(b, ent.selInlineHtml);
+                        bytesPushStr(b, "</p>")
+                    },
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        closeList();
+        closeQuote();
+        closeTable();
+        bytesToString(b)
+    }
+}
+
+/// Export the active read-only selection as accurate Markdown (preserving inline spans, headings, lists,
+/// task lists, quotes, fenced code blocks, and GFM tables, including partial mid-run selections).
+pub def collectSelectedMarkdown(tree: UiTree): String = {
+    let entries = collectSelectedEntries(tree);
+    let len = vecLen(entries);
+    if (len <= 0) ""
+    else if (len == 1) {
+        match vecGet(entries, 0) {
+            Some(ent) -> match ent.selBlockRole {
+                RoleCodeBlock(lang) -> formatMdCodeFence(lang, ent.selPlain),
+                _ if (ent.selPartial) -> ent.selInlineMd,
+                RoleHeading(lvl) -> repeatStr("#", clampInt(1, 6, lvl)) + " " + ent.selInlineMd,
+                RoleListItem { ordered, itemNum, depth, checked } -> {
+                    let indent = repeatStr("  ", maxInt(0, depth));
+                    let marker = match checked {
+                        Some(true) -> "- [x] ",
+                        Some(false) -> "- [ ] ",
+                        None -> if (ordered) intToStr(itemNum) + ". " else "- ",
+                    };
+                    indent + marker + ent.selInlineMd
+                },
+                RoleQuote(depth) -> prefixEveryLine(repeatStr("> ", maxInt(1, depth)), ent.selInlineMd),
+                RoleCalloutTitle(tag) -> if (strLen(tag) > 0) "> [!" + tag + "]" else "**" + ent.selInlineMd + "**",
+                RoleTableCell { isHeader: _, rowIdx: _, colIdx: _ } -> ent.selInlineMd,
+                _ -> ent.selInlineMd,
+            },
+            None -> "",
+        }
+    } else {
+        let b = bytesNew();
+        let prevKind = cell 0; // 0=none, 1=other, 2=list, 3=quote, 4=table
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(entries, @i) {
+                Some(ent) -> match ent.selBlockRole {
+                    RoleTableCell { isHeader: _, rowIdx: _, colIdx: _ } -> {
+                        if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        // Consume consecutive table cells grouped by `rowIdx`
+                        let rowsVec: Vec (Bool, Vec String) = vecNew();
+                        let curRowIdx = cell (-1);
+                        let curRowIsHdr = cell false;
+                        let curCells: Cell (Vec String) = cell vecNew();
+                        let scanning = cell true;
+                        while (@i < len && @scanning) {
+                            match vecGet(entries, @i) {
+                                Some(te) -> match te.selBlockRole {
+                                    RoleTableCell { isHeader, rowIdx, colIdx: _ } -> {
+                                        if (@curRowIdx != rowIdx) {
+                                            if (@curRowIdx >= 0) {
+                                                vecPush(rowsVec, (@curRowIsHdr, @curCells))
+                                            };
+                                            curRowIdx <- rowIdx;
+                                            curRowIsHdr <- isHeader;
+                                            curCells <- vecNew()
+                                        };
+                                        vecPush(@curCells, escapeMdTableCell(te.selInlineMd));
+                                        i <- @i + 1
+                                    },
+                                    _ -> scanning <- false,
+                                },
+                                None -> scanning <- false,
+                            }
+                        };
+                        if (@curRowIdx >= 0) {
+                            vecPush(rowsVec, (@curRowIsHdr, @curCells))
+                        };
+                        let nr = vecLen(rowsVec);
+                        let ri = cell 0;
+                        while (@ri < nr) {
+                            match vecGet(rowsVec, @ri) {
+                                Some((isHdr, cells)) -> {
+                                    if (@ri > 0) { bytesPushStr(b, "\n") };
+                                    let nc = vecLen(cells);
+                                    bytesPushStr(b, "|");
+                                    let ci = cell 0;
+                                    while (@ci < nc) {
+                                        match vecGet(cells, @ci) {
+                                            Some(cs) -> {
+                                                bytesPushStr(b, " ");
+                                                bytesPushStr(b, cs);
+                                                bytesPushStr(b, " |")
+                                            },
+                                            None -> (),
+                                        };
+                                        ci <- @ci + 1
+                                    };
+                                    if (@ri == 0 && (isHdr || nr > 1)) {
+                                        bytesPushStr(b, "\n|");
+                                        let si = cell 0;
+                                        while (@si < nc) {
+                                            bytesPushStr(b, " --- |");
+                                            si <- @si + 1
+                                        }
+                                    }
+                                },
+                                None -> (),
+                            };
+                            ri <- @ri + 1
+                        };
+                        prevKind <- 4
+                    },
+                    RoleListItem { ordered, itemNum, depth, checked } -> {
+                        if (@prevKind == 2) { bytesPushStr(b, "\n") }
+                        else if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        let indent = repeatStr("  ", maxInt(0, depth));
+                        let marker = match checked {
+                            Some(true) -> "- [x] ",
+                            Some(false) -> "- [ ] ",
+                            None -> if (ordered) intToStr(itemNum) + ". " else "- ",
+                        };
+                        bytesPushStr(b, indent);
+                        bytesPushStr(b, marker);
+                        bytesPushStr(b, ent.selInlineMd);
+                        prevKind <- 2;
+                        i <- @i + 1
+                    },
+                    RoleQuote(depth) -> {
+                        if (@prevKind == 3) { bytesPushStr(b, "\n>\n") }
+                        else if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        bytesPushStr(b, prefixEveryLine(repeatStr("> ", maxInt(1, depth)), ent.selInlineMd));
+                        prevKind <- 3;
+                        i <- @i + 1
+                    },
+                    RoleHeading(lvl) -> {
+                        if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        bytesPushStr(b, repeatStr("#", clampInt(1, 6, lvl)));
+                        bytesPushStr(b, " ");
+                        bytesPushStr(b, ent.selInlineMd);
+                        prevKind <- 1;
+                        i <- @i + 1
+                    },
+                    RoleCodeBlock(lang) -> {
+                        if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        bytesPushStr(b, formatMdCodeFence(lang, ent.selPlain));
+                        prevKind <- 1;
+                        i <- @i + 1
+                    },
+                    RoleCalloutTitle(tag) -> {
+                        if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        if (strLen(tag) > 0) {
+                            bytesPushStr(b, "> [!" + tag + "]")
+                        } else {
+                            bytesPushStr(b, "**" + ent.selInlineMd + "**")
+                        };
+                        prevKind <- 1;
+                        i <- @i + 1
+                    },
+                    _ -> {
+                        if (@prevKind != 0) { bytesPushStr(b, "\n\n") };
+                        bytesPushStr(b, ent.selInlineMd);
+                        prevKind <- 1;
+                        i <- @i + 1
+                    },
+                },
+                None -> i <- @i + 1,
+            }
+        };
+        bytesToString(b)
     }
 }
 
