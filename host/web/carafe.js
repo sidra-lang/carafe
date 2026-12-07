@@ -1261,17 +1261,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   Object.assign(imeInput.style, {
     position: "fixed", opacity: "0", color: "transparent", webkitTextFillColor: "transparent",
     caretColor: "transparent", background: "transparent", border: "0", outline: "0",
-    boxSizing: "border-box", padding: "2px 6px", margin: "0", resize: "none",
+    boxSizing: "border-box", padding: "0 4px", margin: "0", resize: "none", transformOrigin: "0 0",
     overflowX: "hidden", overflowY: "auto", pointerEvents: "none", zIndex: "-1",
     userSelect: "text", webkitUserSelect: "text", webkitTouchCallout: "none", touchAction: "none",
     left: "0px", top: "0px", width: "20px", height: "24px", fontSize: "16px", lineHeight: "normal",
-    fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
-    whiteSpace: "pre-wrap", overflowWrap: "break-word",
+    fontFamily: FONT_FAMILIES[0], whiteSpace: "pre-wrap", overflowWrap: "break-word",
   });
   document.body.appendChild(imeInput);
 
   let composing = false, syncingIme = false, lastImeStateGen = -1, imeHitActive = false;
-  let lastImeBox = ["", "", "", "", -1];
+  let lastImeBox = ["", "", "", "", "", "", "", "", "", "", -1], lastImeScale = 1, lastSelChangeTs = -1e9;
   let lastPreedit = "", lastNonEmptyPreedit = "", compositionClearedByDelete = false;
   let lastCompCommitText = "", lastCompCommitTs = -1e9;
   let lastInputCommitText = "", lastInputCommitTs = -1e9;
@@ -1291,15 +1290,26 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     imeInput.style.zIndex = want ? "2" : "-1";
   };
 
-  const placeImeBox = (x, y, w, h, multi) => {
-    const box = [
-      `${rectLeft + Math.max(0, Math.min(curW - 20, x))}px`, `${rectTop + Math.max(0, Math.min(curH - 20, y))}px`,
-      `${Math.max(20, Math.min(curW, w))}px`, `${Math.max(24, Math.min(curH, h))}px`, multi ? 1 : 0,
+  const pxStr = (v) => `${Math.round(v * 100) / 100}px`;
+  const placeImeBox = (x, y, w, h, multi, fs = 0, lh = 0, fam = 0, wt = 400, useInner = false) => {
+    const cssFs = (isCoarseTouch && fs > 0 && fs < 16) ? 16 : (fs > 0 ? fs : 16);
+    const sc = (useInner && fs > 0 && fs < cssFs) ? (fs / cssFs) : 1;
+    lastImeScale = sc;
+    const vx = Math.max(0, Math.min(curW - 20, useInner ? x - 4 : x));
+    const vy = Math.max(0, Math.min(curH - 20, y));
+    const cw = useInner ? (multi ? Math.max(24, w - 4) + 8 : Math.max(20, w) + 8) : Math.max(20, w);
+    const vw = Math.max(20, Math.min(curW - vx, cw));
+    const vh = Math.max(24, Math.min(curH - vy, h));
+    const vals = [
+      pxStr(rectLeft + vx), pxStr(rectTop + vy), pxStr(vw / sc), pxStr(vh / sc),
+      useInner ? `0 ${pxStr(4 / sc)}` : "2px 6px", pxStr(cssFs),
+      lh > 0 ? pxStr(lh / sc) : "normal", FONT_FAMILIES[fam] || FONT_FAMILIES[0],
+      String(wt || 400), sc < 0.999 ? `scale(${sc.toFixed(4)})` : "", multi ? 1 : 0,
     ];
-    const props = ["left", "top", "width", "height"];
-    for (let i = 0; i < 4; i++) if (box[i] !== lastImeBox[i]) { lastImeBox[i] = box[i]; imeInput.style[props[i]] = box[i]; }
-    if (box[4] !== lastImeBox[4]) {
-      lastImeBox[4] = box[4];
+    const props = ["left", "top", "width", "height", "padding", "fontSize", "lineHeight", "fontFamily", "fontWeight", "transform"];
+    for (let i = 0; i < 10; i++) if (vals[i] !== lastImeBox[i]) { lastImeBox[i] = vals[i]; imeInput.style[props[i]] = vals[i]; }
+    if (vals[10] !== lastImeBox[10]) {
+      lastImeBox[10] = vals[10];
       Object.assign(imeInput.style, {
         whiteSpace: multi ? "pre-wrap" : "pre", overflowWrap: multi ? "break-word" : "normal",
         overflowX: multi ? "hidden" : "auto", overflowY: multi ? "auto" : "hidden",
@@ -1331,20 +1341,25 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const isFocused = document.activeElement === imeInput;
     setImeHitActive(isFocused);
     if (!isFocused && !force) return;
-    const rw = api.carafe_ime_info(11) | 0, rh = api.carafe_ime_info(12) | 0;
-    if (rw > 0 && rh > 0) placeImeBox(api.carafe_ime_info(9) | 0, api.carafe_ime_info(10) | 0, rw, rh, (api.carafe_ime_info(4) | 0) !== 0);
+    const multi = (api.carafe_ime_info(4) | 0) !== 0;
+    const lh = (api.carafe_ime_info(7) | 0) / 10, iw = api.carafe_ime_info(16) | 0, ih = api.carafe_ime_info(17) | 0;
+    if (iw > 0 && ih > 0) {
+      const fw = api.carafe_ime_info(19) | 0;
+      placeImeBox(api.carafe_ime_info(14) | 0, api.carafe_ime_info(15) | 0, iw, ih, multi, (api.carafe_ime_info(18) | 0) / 10, lh, fw & 3, fw >>> 2, true);
+    } else {
+      const rw = api.carafe_ime_info(11) | 0, rh = api.carafe_ime_info(12) | 0;
+      if (rw > 0 && rh > 0) placeImeBox(api.carafe_ime_info(9) | 0, api.carafe_ime_info(10) | 0, rw, rh, multi, 0, lh, 0, 400, false);
+    }
     const gen = api.carafe_ime_info(8) | 0;
     if (!force && gen > 0 && gen === lastImeStateGen) return;
     lastImeStateGen = gen;
-    const lhTenths = api.carafe_ime_info(7) | 0;
-    if (lhTenths > 0) {
-      const wantLh = `${(lhTenths / 10).toFixed(1)}px`;
-      if (imeInput.style.lineHeight !== wantLh) imeInput.style.lineHeight = wantLh;
-    }
     const wText = String(api.carafe_ime_text() || "");
     const wStart = Math.max(0, Math.min(wText.length, api.carafe_ime_info(2) | 0));
     const wEnd = Math.max(wStart, Math.min(wText.length, api.carafe_ime_info(3) | 0));
     if (!force && wText === lastWasmText && wStart === lastWasmStart && wEnd === lastWasmEnd && imeInput.value === wText) return;
+    if (!force && (performance.now() - lastSelChangeTs) < 300 && imeInput.value === wText) {
+      lastWasmText = mirrorText = wText; lastWasmStart = wStart; lastWasmEnd = wEnd; return;
+    }
     lastWasmText = mirrorText = wText; lastWasmStart = mirrorStart = wStart; lastWasmEnd = mirrorEnd = wEnd;
     const curStart = typeof imeInput.selectionStart === "number" ? imeInput.selectionStart : -1;
     const curEnd = typeof imeInput.selectionEnd === "number" ? imeInput.selectionEnd : -1;
@@ -1353,7 +1368,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     try {
       if (imeInput.value !== wText) imeInput.value = wText;
       try { imeInput.setSelectionRange(wStart, wEnd); } catch (_) {}
-      const sy = Math.max(0, api.carafe_ime_info(13) | 0);
+      const sy = Math.round(Math.max(0, api.carafe_ime_info(13) | 0) / lastImeScale);
       if (Math.abs((imeInput.scrollTop || 0) - sy) > 2) imeInput.scrollTop = sy;
     } finally { syncingIme = false; }
   };
@@ -2040,6 +2055,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const e = typeof imeInput.selectionEnd === "number" ? imeInput.selectionEnd : s;
     if (s === mirrorStart && e === mirrorEnd) return;
     const back = imeInput.selectionDirection === "backward";
+    lastSelChangeTs = performance.now();
     mirrorStart = lastWasmStart = s;
     mirrorEnd = lastWasmEnd = e;
     api.carafe_ime_set_selection(back ? e : s, back ? s : e);

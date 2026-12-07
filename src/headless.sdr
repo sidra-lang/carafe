@@ -27,7 +27,7 @@ use carafe.flex.{
     SelMenuActionKind, SelActCopy, SelActAll, SelActCut, SelActPaste, SelActCustom,
     SelActionFormat, SelFmtPlain, SelFmtMarkdown, SelFmtHtml,
     treeGet, treeGetGen, hitTest, findScrollAncestor, findScrollAncestorX, findScrollAncestorY, shiftScrollChildren,
-    richHitTestPoint, nodeLineHeight, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markOverlayPaintDirty,
+    richHitTestPoint, nodeLineHeight, textByteScreenPos, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markOverlayPaintDirty,
     activeSelectionEndpoints, collectSelectedText, collectSelectedHtml, collectSelectedMarkdown, treeHasSelection
 }
 use carafe.async.{copyText, copyRichText, pasteText, openUrl, pickFiles}
@@ -144,20 +144,58 @@ def textByteAtPoint(tree: UiTree, n: Node, x: Float, y: Float): Int = {
     }
 }
 
-def ensureCaretVisible(tree: UiTree, n: Node): Void = {
+def exitCaretTrackpad(tree: UiTree, resetVis: Bool): Void = {
+    let wasActive = @tree.caretTrackpadActive || @tree.caretFloatProg > 0.005;
+    tree.caretTrackpadActive <- false;
+    tree.caretBlinkOn <- true;
+    if (resetVis) {
+        tree.caretFloatProg <- 0.0;
+        tree.caretVisInit <- false;
+        tree.caretPrevStepMs <- 0.0
+    };
+    if (wasActive) {
+        markOverlayPaintDirty(tree)
+    }
+}
+
+def ensureCaretVisibleTracked(tree: UiTree, n: Node): Bool =
     if (@n.isTextInput && @n.multiline) {
         let lh = nodeLineHeight(n);
         let inner = @n.innerRect;
-        let rowIdx = visualLineForByte(@n.visualLines, (@n.editState).cursor);
-        let topY = intToFloat(rowIdx) * lh;
-        let botY = topY + lh;
-        let sy = @n.inputScrollY;
-        if (topY < sy) {
-            n.inputScrollY <- topY
-        } else if (botY > sy + inner.h && inner.h > 0.0) {
-            n.inputScrollY <- maxFloat(0.0, botY - inner.h)
+        if (inner.h <= 0.0) {
+            false
+        } else {
+            let lines = @n.visualLines;
+            let rowIdx = visualLineForByte(lines, (@n.editState).cursor);
+            let topY = intToFloat(rowIdx) * lh;
+            let botY = topY + lh;
+            let sy = @n.inputScrollY;
+            let maxSy = maxFloat(0.0, intToFloat(maxInt(1, vecLen(lines))) * lh - inner.h);
+            let pad = if (@tree.caretTrackpadActive) minFloat(lh * 0.40, inner.h * 0.18) else 0.0;
+            let nextSy = if (topY - pad < sy) {
+                clampFloat(0.0, maxSy, topY - pad)
+            } else if (botY + pad > sy + inner.h) {
+                clampFloat(0.0, maxSy, botY + pad - inner.h)
+            } else {
+                sy
+            };
+            if (absFloat(nextSy - sy) > 0.01) {
+                n.inputScrollY <- nextSy;
+                if (@tree.caretVisInit && @tree.caretVisNodeId == n.id) {
+                    tree.caretVisY <- @tree.caretVisY + (sy - nextSy)
+                };
+                true
+            } else {
+                false
+            }
         }
+    } else {
+        false
     }
+
+def ensureCaretVisible(tree: UiTree, n: Node): Void = {
+    let _ = ensureCaretVisibleTracked(tree, n);
+    ()
 }
 
 def setScrollOffset(tree: UiTree, n: Node, nextX: Float, nextY: Float): Bool = {
@@ -1358,12 +1396,16 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool, click
 }
 
 /// Handle pointer press at `(x, y)` with explicit desktop `clickCount` (`1`=caret, `2`=word, `3`=paragraph).
-pub def handlePointerDownWithCount(tree: UiTree, x: Float, y: Float, clickCount: Int): HostEffect =
+pub def handlePointerDownWithCount(tree: UiTree, x: Float, y: Float, clickCount: Int): HostEffect = {
+    exitCaretTrackpad(tree, true);
     pointerDownInternal(tree, x, y, false, clickCount)
+}
 
 /// Handle pointer press at `(x, y)`; handles selection toolbar/handles, rich links, scrollbar drag, SplitPane drag, focus & caret.
-pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect =
+pub def handlePointerDown(tree: UiTree, x: Float, y: Float): HostEffect = {
+    exitCaretTrackpad(tree, true);
     pointerDownInternal(tree, x, y, false, 1)
+}
 
 /// Handle pointer release at `(x, y)`; ends drag, executes selection menu press, or triggers `onClick`.
 pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
@@ -1480,6 +1522,7 @@ pub def handlePointerUp(tree: UiTree, x: Float, y: Float): HostEffect = {
 /// Captures both nested horizontal (`scrollBoxX`) and outer vertical (`scrollBox`) ancestors so
 /// vertical swipes over wide tables/code/formulas/charts seamlessly scroll the outer vertical stream.
 pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
+    exitCaretTrackpad(tree, true);
     tree.touchInputMode <- true;
     tree.lastClickTargetId <- -1;
     tree.lastClickCount <- 0;
@@ -1935,6 +1978,7 @@ pub def handleScrollWheel(tree: UiTree, x: Float, y: Float, dx: Float, dy: Float
 }
 
 def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
+    exitCaretTrackpad(tree, true);
     let prevEdit = @n.editState;
     let prevText = prevEdit.text;
     let prevPreedit = prevEdit.preedit;
@@ -1959,6 +2003,7 @@ def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
 
 /// Handle keyboard keydown `(key, shift, cmdOrCtrl)` with Tab traversal, clipboard, undo/redo, and multi-line editing.
 pub def handleKeyDown(tree: UiTree, key: String, shift: Bool, cmd: Bool): HostEffect = {
+    exitCaretTrackpad(tree, true);
     tree.lastClickTargetId <- -1;
     tree.lastClickCount <- 0;
     // Escape dismisses topmost active overlay first
@@ -2178,6 +2223,7 @@ pub def handleTextInput(tree: UiTree, txt: String): HostEffect =
 pub def handleImePreedit(tree: UiTree, preedit: String): Void =
     match treeGet(tree, @tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
+            exitCaretTrackpad(tree, true);
             n.editState <- editSetPreedit(@n.editState, preedit);
             tree.imeStateGen <- @tree.imeStateGen + 1;
             if (@n.multiline) markNodeLayoutDirty(tree, n.id) else markNodePaintDirty(tree, n.id)
@@ -2204,15 +2250,32 @@ pub def handleImeSetSelection(tree: UiTree, anchorU16: Int, cursorU16: Int): Voi
             let aByte = utf16ToUtf8Byte(e.text, anchorU16);
             let cByte = utf16ToUtf8Byte(e.text, cursorU16);
             let hadPreedit = strLen(e.preedit) > 0;
+            let prevHadSel = editHasSelection(e);
             if (aByte != e.anchor || cByte != e.cursor || hadPreedit) {
+                if (!(@tree.caretVisInit) || @tree.caretVisNodeId != n.id) {
+                    let (oldX, oldY, oldH) = textByteScreenPos(tree, n, e.cursor + strLen(e.preedit));
+                    tree.caretVisX <- oldX;
+                    tree.caretVisY <- oldY;
+                    tree.caretVisH <- oldH;
+                    tree.caretVisInit <- true;
+                    tree.caretVisNodeId <- n.id
+                };
                 n.editState <- editSetRange(e, aByte, cByte);
                 tree.imeStateGen <- @tree.imeStateGen + 1;
                 tree.caretToolbarVisible <- false;
+                tree.desktopSelMenuVisible <- false;
+                tree.caretBlinkOn <- true;
+                tree.caretTrackpadActive <- aByte == cByte;
                 if (@n.multiline && hadPreedit) {
                     markNodeLayoutDirty(tree, n.id)
                 };
-                ensureCaretVisible(tree, n);
-                markNodePaintDirty(tree, n.id)
+                let scrolled = ensureCaretVisibleTracked(tree, n);
+                let selChanged = prevHadSel || (aByte != cByte);
+                if (scrolled || selChanged || (@n.multiline && hadPreedit)) {
+                    markNodePaintDirty(tree, n.id)
+                } else {
+                    markOverlayPaintDirty(tree)
+                }
             }
         },
         _ -> (),
@@ -2220,6 +2283,7 @@ pub def handleImeSetSelection(tree: UiTree, anchorU16: Int, cursorU16: Int): Voi
 
 /// Clear active focus (e.g. window lost focus).
 pub def handleBlur(tree: UiTree): Void = {
+    exitCaretTrackpad(tree, true);
     tree.dragMode <- 0;
     tree.dragNodeId <- -1;
     tree.selGranularity <- SelChar;

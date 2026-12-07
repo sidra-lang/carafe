@@ -586,6 +586,7 @@ assert(lastStrs.includes("tick 1s"));
       if (f === 10) return st.box ? st.box[1] : 700;
       if (f === 11) return st.box ? st.box[2] : 340;
       if (f === 12) return st.box ? st.box[3] : 80;
+      if (f >= 14 && f <= 19 && st.inner) return st.inner[f - 14];
       return 0;
     }
     export function carafe_ime_text() { return st.focused ? st.text : ""; }
@@ -672,13 +673,13 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(createdTa.value, "你好😀\nworld");
     assert.equal(createdTa.selectionStart, 10);
 
-    // Keyboard open / auto-grow updates mirror box even when `imeStateGen` is unchanged
-    st.box = [14, 420, 360, 112];
-    mounted.redraw();
-    assert.equal(createdTa.style.left, "14px");
-    assert.equal(createdTa.style.top, "420px");
-    assert.equal(createdTa.style.width, "360px");
-    assert.equal(createdTa.style.height, "112px");
+    // Keyboard open / auto-grow updates mirror box + innerRect font/wrapping parity even when `imeStateGen` is unchanged
+    st.box = [14, 420, 360, 112]; mounted.redraw();
+    assert.equal(createdTa.style.left, "14px"); assert.equal(createdTa.style.top, "420px");
+    assert.equal(createdTa.style.width, "360px"); assert.equal(createdTa.style.height, "112px");
+    st.inner = [30, 431, 330, 96, 140, 1600]; mounted.redraw();
+    assert.equal(createdTa.style.left, "26px"); assert.equal(createdTa.style.top, "431px"); assert.equal(createdTa.style.fontWeight, "400");
+    st.inner = null;
 
     // Direct touch on focused mirror prevents native loupe/callout and forwards to Carafe
     const prevTouches = st.touchEvents.length;
@@ -686,9 +687,9 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(imeTs.defaultPrevented, true, "touchstart on focused mirror must prevent native iOS loupe/handles");
     assert.equal(st.touchEvents.length, prevTouches + 1);
 
-    // Continuous iOS spacebar-trackpad drag fires selectionchange on document OR textarea with zero DOM resets
+    // Continuous iOS spacebar-trackpad drag fires selectionchange on document OR textarea with zero DOM resets (even on mid-surrogate)
     valueWrites = 0; setSelCalls = 0;
-    for (const [idx, pos] of [9, 5, 2, 1].entries()) {
+    for (const [idx, pos] of [9, 5, 3, 2, 1].entries()) {
       nowMs += 16;
       createdTa.selectionStart = createdTa.selectionEnd = pos;
       (idx % 2 === 0 ? createdTa : mockDoc).dispatch("selectionchange", {});
