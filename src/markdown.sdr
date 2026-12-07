@@ -242,16 +242,53 @@ pub def defaultMdStyle(th: Theme): MdStyle =
         }
     }
 
-/// Extension slots allowing host applications to render custom blocks (math, mermaid, svg, viz, custom code blocks).
+/// Extension slots allowing host applications to render custom blocks (math, mermaid, svg, viz, custom code blocks)
+/// and resolve/handle custom inline links (e.g. interactive inline chips for app-specific URI schemes).
 pub data MdHooks {
     renderCustom: (String, String) -> Bool,
     renderCode: Option ((String, String) -> Void),
+    resolveLink: Option ((String, String) -> Option TextSpan),
+    onLinkClick: Option (String -> Bool),
 }
 
-/// Default extension hooks (no custom blocks; uses built-in flat code block).
+/// Default extension hooks (no custom blocks or link resolvers; uses built-in flat code block).
 pub def defaultMdHooks(): MdHooks = MdHooks {
     renderCustom: (_: String, _: String) -> false,
     renderCode: None,
+    resolveLink: None,
+    onLinkClick: None,
+}
+
+/// Fluent builder: attach a custom fenced/math block renderer to `MdHooks`.
+pub def withCustomBlock(cb: (String, String) -> Bool): MdHooks -> MdHooks = (h: MdHooks) -> MdHooks {
+    renderCustom: cb,
+    renderCode: h.renderCode,
+    resolveLink: h.resolveLink,
+    onLinkClick: h.onLinkClick,
+}
+
+/// Fluent builder: attach a custom code block renderer to `MdHooks`.
+pub def withCodeBlock(cb: (String, String) -> Void): MdHooks -> MdHooks = (h: MdHooks) -> MdHooks {
+    renderCustom: h.renderCustom,
+    renderCode: Some(cb),
+    resolveLink: h.resolveLink,
+    onLinkClick: h.onLinkClick,
+}
+
+/// Fluent builder: attach a reactive inline link resolver `(label, url) -> Option TextSpan` (e.g. `SpanChip`).
+pub def withLinkResolver(cb: (String, String) -> Option TextSpan): MdHooks -> MdHooks = (h: MdHooks) -> MdHooks {
+    renderCustom: h.renderCustom,
+    renderCode: h.renderCode,
+    resolveLink: Some(cb),
+    onLinkClick: h.onLinkClick,
+}
+
+/// Fluent builder: attach an inline link/chip click handler `url -> handled` to `MdHooks`.
+pub def withLinkClick(cb: String -> Bool): MdHooks -> MdHooks = (h: MdHooks) -> MdHooks {
+    renderCustom: h.renderCustom,
+    renderCode: h.renderCode,
+    resolveLink: h.resolveLink,
+    onLinkClick: Some(cb),
 }
 
 // ============================================================================
@@ -268,11 +305,33 @@ def makeStyledSpan(seg: String, inBold: Bool, inItalic: Bool, inStrike: Bool): T
 def isClickableHref(url: String): Bool =
     isWebUrl(url) || strStartsWith(strTrim(url), "/api/")
 
+def inlinesHasLink(inlines: List Inline): Bool = {
+    let cur = cell inlines;
+    let found = cell false;
+    while (!(@found) && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(node, rest) -> {
+                cur <- rest;
+                match node {
+                    Link { label: _, url: _, title: _ } -> found <- true,
+                    Emphasis(xs) -> if (inlinesHasLink(xs)) { found <- true },
+                    Strong(xs) -> if (inlinesHasLink(xs)) { found <- true },
+                    Strike(xs) -> if (inlinesHasLink(xs)) { found <- true },
+                    _ -> (),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
 def lowerInlinesInto(
     inlines: List Inline,
     inBold: Bool,
     inItalic: Bool,
     inStrike: Bool,
+    resolveLink: Option ((String, String) -> Option TextSpan),
     rev: Cell (List TextSpan)
 ): Void = {
     let cur = cell inlines;
@@ -289,20 +348,27 @@ def lowerInlinesInto(
                         if (strLen(c) > 0) {
                             rev <- Cons(spanCode(c), @rev)
                         },
-                    Emphasis(xs) -> lowerInlinesInto(xs, inBold, true, inStrike, rev),
-                    Strong(xs) -> lowerInlinesInto(xs, true, inItalic, inStrike, rev),
-                    Strike(xs) -> lowerInlinesInto(xs, inBold, inItalic, true, rev),
+                    Emphasis(xs) -> lowerInlinesInto(xs, inBold, true, inStrike, resolveLink, rev),
+                    Strong(xs) -> lowerInlinesInto(xs, true, inItalic, inStrike, resolveLink, rev),
+                    Strike(xs) -> lowerInlinesInto(xs, inBold, inItalic, true, resolveLink, rev),
                     Link { label, url, title: _ } -> {
                         let lbl = strTrim(inlinesPlainText(label));
-                        if (strLen(lbl) > 0) {
-                            let cleanUrl = strTrim(url);
-                            if (!isSafeUrl(cleanUrl)) {
-                                rev <- Cons(makeStyledSpan(lbl, inBold, inItalic, inStrike), @rev)
-                            } else if (isClickableHref(cleanUrl)) {
-                                rev <- Cons(spanLink(lbl, cleanUrl), @rev)
-                            } else {
-                                rev <- Cons(spanLink(lbl, ""), @rev)
-                            }
+                        let cleanUrl = strTrim(url);
+                        let custom = match resolveLink {
+                            Some(f) -> f(lbl, cleanUrl),
+                            None -> None,
+                        };
+                        match custom {
+                            Some(sp) -> rev <- Cons(sp, @rev),
+                            None -> if (strLen(lbl) > 0) {
+                                if (!isSafeUrl(cleanUrl)) {
+                                    rev <- Cons(makeStyledSpan(lbl, inBold, inItalic, inStrike), @rev)
+                                } else if (isClickableHref(cleanUrl)) {
+                                    rev <- Cons(spanLink(lbl, cleanUrl), @rev)
+                                } else {
+                                    rev <- Cons(spanLink(lbl, ""), @rev)
+                                }
+                            },
                         }
                     },
                     Image { alt, url, title: _ } -> {
@@ -320,12 +386,19 @@ def lowerInlinesInto(
     }
 }
 
-/// Lower a `markdown` `List Inline` AST into Carafe `List TextSpan` with safe URL sanitization.
-pub def inlinesToSpans(inlines: List Inline): List TextSpan = {
+/// Lower a `markdown` `List Inline` AST into Carafe `List TextSpan` with an optional custom link resolver.
+pub def inlinesToSpansWith(
+    inlines: List Inline,
+    resolveLink: Option ((String, String) -> Option TextSpan)
+): List TextSpan = {
     let rev: Cell (List TextSpan) = cell Nil;
-    lowerInlinesInto(inlines, false, false, false, rev);
+    lowerInlinesInto(inlines, false, false, false, resolveLink, rev);
     listRev(@rev)
 }
+
+/// Lower a `markdown` `List Inline` AST into Carafe `List TextSpan` with safe URL sanitization.
+pub def inlinesToSpans(inlines: List Inline): List TextSpan =
+    inlinesToSpansWith(inlines, None)
 
 /// Parse inline Markdown into Carafe `List TextSpan` (powered by `markdown.parseInline`).
 pub def parseMarkdownInline(raw: String): List TextSpan =
@@ -338,36 +411,63 @@ pub def parseMarkdownInline(raw: String): List TextSpan =
 def effectiveMdLineHeightRatio(s: MdStyle): Float =
     if (s.lineHeight > 0.0) s.lineHeight else defaultLineHeightRatio()
 
-def mdRichText(
-    spans: List TextSpan,
+def applyMdRichStyle(
+    v: View,
     styleFn: () -> MdStyle,
+    linkClick: Option (String -> Bool),
     muted: Bool,
     fontSize: Float,
     fontWeight: Int,
     role: TextBlockRole
 ): View = {
-    let v = richText(spans)
+    let styled = v
         |> fillW
         |> size(fontSize)
         |> lineHeight(() -> styleFn().lineHeight)
         |> weight(fontWeight)
         |> selectable
         |> textBlockRole(role);
-    withNode(v, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> theme(), (_: Theme) -> {
-        let s = styleFn();
-        n.textColor <- if (muted) s.mutedColor else s.textColor;
-        n.richCodeBg <- s.inlineCodeBg;
-        n.richLinkColor <- s.linkColor;
-        n.richMutedColor <- s.mutedColor;
-        n.richAccentColor <- s.accentColor;
-        n.selectionColor <- s.selectionColor;
-        markNodePaintDirty(v.tree, v.id)
-    })))
+    withNode(styled, (n: Node) -> {
+        n.onLinkClick <- linkClick;
+        withOwner(n.owner, () -> bindLive(() -> theme(), (_: Theme) -> {
+            let s = styleFn();
+            n.textColor <- if (muted) s.mutedColor else s.textColor;
+            n.richCodeBg <- s.inlineCodeBg;
+            n.richLinkColor <- s.linkColor;
+            n.richMutedColor <- s.mutedColor;
+            n.richAccentColor <- s.accentColor;
+            n.selectionColor <- s.selectionColor;
+            markNodePaintDirty(styled.tree, styled.id)
+        }))
+    })
 }
+
+def mdRichText(
+    spans: List TextSpan,
+    styleFn: () -> MdStyle,
+    linkClick: Option (String -> Bool),
+    muted: Bool,
+    fontSize: Float,
+    fontWeight: Int,
+    role: TextBlockRole
+): View =
+    applyMdRichStyle(richText(spans), styleFn, linkClick, muted, fontSize, fontWeight, role)
+
+def mdRichTextLive(
+    spansFn: () -> List TextSpan,
+    styleFn: () -> MdStyle,
+    linkClick: Option (String -> Bool),
+    muted: Bool,
+    fontSize: Float,
+    fontWeight: Int,
+    role: TextBlockRole
+): View =
+    applyMdRichStyle(richText(spansFn), styleFn, linkClick, muted, fontSize, fontWeight, role)
 
 def mdInlinesBlock(
     inlines: List Inline,
     styleFn: () -> MdStyle,
+    hooks: MdHooks,
     muted: Bool,
     fontSize: Float,
     fontWeight: Int,
@@ -384,8 +484,23 @@ def mdInlinesBlock(
         ()
     },
     _ -> {
-        let _ = mdRichText(inlinesToSpans(inlines), styleFn, muted, fontSize, fontWeight, role);
-        ()
+        let useLive = match hooks.resolveLink {
+            Some(_) -> inlinesHasLink(inlines),
+            None -> false,
+        };
+        if (useLive) {
+            let _ = mdRichTextLive(
+                () -> inlinesToSpansWith(inlines, hooks.resolveLink),
+                styleFn, hooks.onLinkClick, muted, fontSize, fontWeight, role
+            );
+            ()
+        } else {
+            let _ = mdRichText(
+                inlinesToSpans(inlines),
+                styleFn, hooks.onLinkClick, muted, fontSize, fontWeight, role
+            );
+            ()
+        }
     },
 }
 
@@ -502,7 +617,8 @@ def renderMdTable(
     headers: List (List Inline),
     aligns: List Align,
     rows: List (List (List Inline)),
-    styleFn: () -> MdStyle
+    styleFn: () -> MdStyle,
+    hooks: MdHooks
 ): Void = {
     let colCount = listLen(headers);
     if (colCount <= 0) ()
@@ -583,22 +699,7 @@ def renderMdTable(
                             idx <- cIdx + 1;
                             let cellRole = RoleTableCell { isHeader: true, rowIdx: 0, colIdx: cIdx };
                             let cellV = row(() -> {
-                                match hInlines {
-                                    Cons(Text(h), Nil) -> {
-                                        let _ = selectableText(h)
-                                            |> fillW
-                                            |> size(12.0)
-                                            |> lineHeight(() -> styleFn().lineHeight)
-                                            |> weight(600)
-                                            |> textBlockRole(cellRole)
-                                            |> ink(() -> styleFn().mutedColor);
-                                        ()
-                                    },
-                                    _ -> {
-                                        let _ = mdRichText(inlinesToSpans(hInlines), styleFn, true, 12.0, 600, cellRole);
-                                        ()
-                                    },
-                                }
+                                mdInlinesBlock(hInlines, styleFn, hooks, true, 12.0, 600, cellRole)
                             })
                                 |> width(colW)
                                 |> padTRBL(10.0, 14.0, 10.0, 14.0)
@@ -635,7 +736,7 @@ def renderMdTable(
                                         idx <- cIdx + 1;
                                         let cellRole = RoleTableCell { isHeader: false, rowIdx: rowNum + 1, colIdx: cIdx };
                                         let cellV = row(() -> {
-                                            mdInlinesBlock(cellInlines, styleFn, false, 12.5, 400, cellRole)
+                                            mdInlinesBlock(cellInlines, styleFn, hooks, false, 12.5, 400, cellRole)
                                         })
                                             |> width(colW)
                                             |> padTRBL(9.5, 14.0, 9.5, 14.0)
@@ -856,7 +957,7 @@ def renderMdBlockList(
                             else 3.0;
                         let botPad = if (level <= 2) 3.0 else 1.0;
                         let _ = col(() -> {
-                            mdInlinesBlock(inlines, styleFn, mutedBody || level >= 6, fs, fw, RoleHeading(level))
+                            mdInlinesBlock(inlines, styleFn, hooks, mutedBody || level >= 6, fs, fw, RoleHeading(level))
                         })
                             |> fillW
                             |> padTRBL(topPad, 0.0, botPad, 0.0)
@@ -874,7 +975,7 @@ def renderMdBlockList(
                         } else {
                             RoleParagraph
                         };
-                        mdInlinesBlock(inlines, styleFn, mutedBody, if (mutedBody && depth == 0) bodySz - 0.5 else bodySz, 400, pRole)
+                        mdInlinesBlock(inlines, styleFn, hooks, mutedBody, if (mutedBody && depth == 0) bodySz - 0.5 else bodySz, 400, pRole)
                     },
                     Rule -> {
                         let _ = row(() -> {
@@ -935,7 +1036,7 @@ def renderMdBlockList(
                         renderMdList(ordered, start, items, depth, styleFn, hooks, mutedBody)
                     },
                     Table { headers, aligns, rows } -> {
-                        renderMdTable(headers, aligns, rows, styleFn)
+                        renderMdTable(headers, aligns, rows, styleFn, hooks)
                     },
                     CodeBlock { info: _, lang, code } -> match hooks.renderCode {
                         Some(customCodeFn) -> customCodeFn(lang, code),
