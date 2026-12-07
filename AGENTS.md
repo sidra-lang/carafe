@@ -4,13 +4,13 @@
 
 ## Branch, Worktree & Pull Request Workflow
 
-`main` is gated by `Test & WasmGC Build (linux-x86_64)` and `Test & Native Metal Smoke (darwin-arm64)`.
+`main` is gated by `Test & WasmGC Build (linux-x86_64)`. `Test & Native Metal Smoke (darwin-arm64)` runs automatically on `push` to `main`, `workflow_dispatch`, PRs touching `host/apple/**`/`sidra.toml`/`Makefile`, or PRs labeled `run-macos`.
 
 1. **Never edit or commit directly on `main` in `~/code/carafe`**:
    - Keep `~/code/carafe` strictly on clean `main` (`git pull --ff-only`).
    - Open an isolated `git worktree` on a feature/fix branch (`git -C ~/code/carafe worktree add -b <type>/<topic> <workspace>/carafe-wt origin/main`).
-2. **Open a Pull Request & wait for both CI jobs before merging**:
-   - Push your branch (`git push -u origin <branch>`), open a PR via `gh pr create`, and merge only after both CI jobs pass.
+2. **Open a Pull Request & wait for CI before merging**:
+   - Push your branch (`git push -u origin <branch>`), open a PR via `gh pr create`, and merge only after required CI checks pass.
    - Do not self-merge breaking public API changes without user review.
 
 ## Architectural Invariants
