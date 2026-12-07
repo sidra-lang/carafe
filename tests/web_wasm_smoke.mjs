@@ -141,6 +141,7 @@ const env = {
   carafe_host_open_url: () => {},
   carafe_host_request_redraw: () => {},
   carafe_host_reduced_motion: () => 0,
+  carafe_host_system_locale: () => "en-US",
   carafe_host_pick_files: () => {},
   carafe_host_set_file_drop: () => {},
 };
