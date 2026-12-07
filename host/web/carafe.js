@@ -1381,22 +1381,41 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let nextFileBatchId = 1, instanceGen = 0, reloadSeq = 0;
   const sseMap = new Map(), timerMap = new Map();
 
-  const parkFileInput = () => {
-    fileInput.style.left = "-9999px"; fileInput.style.top = "-9999px";
-    fileInput.style.width = "1px"; fileInput.style.height = "1px";
+  const parkFileInput = () => Object.assign(fileInput.style, { left: "-9999px", top: "-9999px", width: "1px", height: "1px" });
+  const MIME_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "image/svg+xml": "svg", "image/heic": "heic", "application/pdf": "pdf", "text/plain": "txt", "text/markdown": "md", "application/json": "json" };
+  const normalizeFileName = (file, idx, total) => {
+    const raw = (file && typeof file.name === "string") ? file.name.trim() : "";
+    if (raw) return raw;
+    const mime = String((file && file.type) || "").toLowerCase().split(";")[0].trim();
+    const ext = MIME_EXT[mime] || (mime.startsWith("image/") ? (mime.slice(6).replace(/[^a-z0-9]/g, "") || "png") : "bin");
+    return `${mime.startsWith("image/") ? "pasted-image" : "pasted-file"}${total > 1 ? `-${idx + 1}` : ""}.${ext}`;
   };
-
+  const extractClipboardFiles = (cd) => {
+    if (!cd) return [];
+    const out = Array.from(cd.files || []).filter(Boolean), counts = new Map();
+    const keyOf = (f) => `${f.name || ""}\0${f.type || ""}\0${Number.isFinite(f.size) ? f.size : 0}`;
+    for (const f of out) counts.set(keyOf(f), (counts.get(keyOf(f)) || 0) + 1);
+    for (const it of Array.from(cd.items || [])) {
+      if (!it || it.kind !== "file" || typeof it.getAsFile !== "function") continue;
+      const f = it.getAsFile();
+      if (!f) continue;
+      const k = keyOf(f), c = counts.get(k) || 0;
+      if (c > 0) counts.set(k, c - 1); else out.push(f);
+    }
+    return out;
+  };
+  const getFilePasteTarget = () => {
+    if (!api || typeof api.carafe_file_paste_info !== "function" || (api.carafe_file_paste_info(0) | 0) <= 0) return null;
+    const nid = api.carafe_file_paste_info(1) | 0, maxB = api.carafe_file_paste_info(2) | 0;
+    return { nid, maxBytes: maxB > 0 ? maxB : DEFAULT_MAX_FILE_BYTES };
+  };
   const readFileAsBase64 = (file) => new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const res = String(reader.result || ""), idx = res.indexOf(",");
-      resolve(idx >= 0 ? res.slice(idx + 1) : res);
-    };
+    reader.onload = () => { const res = String(reader.result || ""), idx = res.indexOf(","); resolve(idx >= 0 ? res.slice(idx + 1) : res); };
     reader.onerror = () => reject(new Error("failed to read file"));
     reader.onabort = () => reject(new Error("file read aborted"));
     reader.readAsDataURL(file);
   });
-
   const deliverBrowserFiles = async (fileList, maxBytes, expectedGen, deliverFn) => {
     const arr = Array.from(fileList || []);
     if (arr.length === 0 || disposed || expectedGen !== instanceGen || !api) return;
@@ -1404,27 +1423,23 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const hasBatch = typeof api.carafe_on_file_batch_start === "function" && typeof api.carafe_on_file_batch_item === "function";
     const batchId = hasBatch ? (nextFileBatchId++) : 0;
     if (hasBatch) { api.carafe_on_file_batch_start(batchId, arr.length); scheduleRedraw(); }
-    const emit = hasBatch
-      ? (name, mime, size, b64, err) => api.carafe_on_file_batch_item(batchId, name, mime, size, b64, err)
-      : deliverFn;
-    for (const file of arr) {
+    const emit = hasBatch ? (n, m, s, b, e) => api.carafe_on_file_batch_item(batchId, n, m, s, b, e) : deliverFn;
+    for (let i = 0; i < arr.length; i++) {
+      const file = arr[i];
       if (disposed || expectedGen !== instanceGen || !api) return;
-      const fname = (file && file.name) || "", fmime = (file && file.type) || "";
+      const fname = normalizeFileName(file, i, arr.length), fmime = (file && file.type) || "";
       const fsize = (file && Number.isFinite(file.size)) ? (file.size | 0) : 0;
       if (file && file.size > limit) {
         emit(fname, fmime, fsize, "", `${fname} is too large (${(file.size / 1048576).toFixed(1)} MB; max ${Math.max(1, Math.round(limit / 1048576))} MB)`);
-        scheduleRedraw();
-        continue;
+        scheduleRedraw(); continue;
       }
       try {
         const b64 = await readFileAsBase64(file);
         if (disposed || expectedGen !== instanceGen || !api) return;
-        emit(fname, fmime, fsize, b64, "");
-        scheduleRedraw();
+        emit(fname, fmime, fsize, b64, ""); scheduleRedraw();
       } catch (err) {
         if (disposed || expectedGen !== instanceGen || !api) return;
-        emit(fname, fmime, fsize, "", String((err && err.message) || err || "failed to read file"));
-        scheduleRedraw();
+        emit(fname, fmime, fsize, "", String((err && err.message) || err || "failed to read file")); scheduleRedraw();
       }
     }
   };
@@ -1471,43 +1486,31 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(triggerFileInput, "pointerdown", (ev) => ev.stopPropagation());
   addEvt(triggerFileInput, "touchstart", (ev) => ev.stopPropagation(), { passive: true });
   addEvt(triggerFileInput, "touchend", (ev) => ev.stopPropagation(), { passive: true });
-  addEvt(triggerFileInput, "pointermove", (ev) => {
-    if (ev.pointerType === "touch" || !api) return;
-    const [lx, ly] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_move(lx, ly);
-  }, { passive: true });
+  addEvt(triggerFileInput, "pointermove", (ev) => { if (ev.pointerType !== "touch" && api) { const [lx, ly] = localXY(ev.clientX, ev.clientY); api.carafe_pointer_move(lx, ly); } }, { passive: true });
   addEvt(triggerFileInput, "pointerleave", (ev) => { if (ev.pointerType !== "touch" && api) api.carafe_pointer_move(-1, -1); }, { passive: true });
   addEvt(triggerFileInput, "change", () => {
-    const files = triggerFileInput.files ? Array.from(triggerFileInput.files) : [];
-    const nid = triggerFileNodeId, maxBytes = triggerFileMaxBytes, gen = instanceGen;
+    const files = triggerFileInput.files ? Array.from(triggerFileInput.files) : [], nid = triggerFileNodeId, maxBytes = triggerFileMaxBytes, gen = instanceGen;
     triggerFileInput.value = "";
     if (files.length > 0 && nid >= 0 && api && (typeof api.carafe_on_node_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function")) {
       deliverBrowserFiles(files, maxBytes, gen, (n, m, s, b, e) => api.carafe_on_node_file_picked(nid, n, m, s, b, e));
     }
   });
-
   const hasDragFiles = (ev) => !!(ev && ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files"));
   addEvt(window, "dragenter", (ev) => {
     if (!fileDropEnabled || !hasDragFiles(ev)) return;
     ev.preventDefault();
-    if (++fileDragDepth === 1 && api && typeof api.carafe_on_file_drop_state === "function") {
-      api.carafe_on_file_drop_state(true); scheduleRedraw();
-    }
+    if (++fileDragDepth === 1 && api && typeof api.carafe_on_file_drop_state === "function") { api.carafe_on_file_drop_state(true); scheduleRedraw(); }
   });
   addEvt(window, "dragover", (ev) => { if (fileDropEnabled && hasDragFiles(ev)) ev.preventDefault(); });
   addEvt(window, "dragleave", () => {
     if (!fileDropEnabled || fileDragDepth <= 0) return;
-    if (--fileDragDepth === 0 && api && typeof api.carafe_on_file_drop_state === "function") {
-      api.carafe_on_file_drop_state(false); scheduleRedraw();
-    }
+    if (--fileDragDepth === 0 && api && typeof api.carafe_on_file_drop_state === "function") { api.carafe_on_file_drop_state(false); scheduleRedraw(); }
   });
   addEvt(window, "drop", (ev) => {
     if (!fileDropEnabled) return;
     ev.preventDefault();
     const wasActive = fileDragDepth > 0; fileDragDepth = 0;
-    if (wasActive && api && typeof api.carafe_on_file_drop_state === "function") {
-      api.carafe_on_file_drop_state(false); scheduleRedraw();
-    }
+    if (wasActive && api && typeof api.carafe_on_file_drop_state === "function") { api.carafe_on_file_drop_state(false); scheduleRedraw(); }
     const files = ev && ev.dataTransfer && ev.dataTransfer.files, gen = instanceGen;
     if (files && files.length > 0 && api && (typeof api.carafe_on_file_dropped === "function" || typeof api.carafe_on_file_batch_item === "function")) {
       deliverBrowserFiles(files, fileDropMaxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_dropped(n, m, s, b, e));
@@ -1653,11 +1656,30 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_clipboard_write: (text) => { if (gen === instanceGen) writeClipboard(text, ""); },
     carafe_host_clipboard_write_rich: (plain, html) => { if (gen === instanceGen) writeClipboard(plain, html); },
     carafe_host_clipboard_read: () => {
-      if (gen === instanceGen && navigator.clipboard && navigator.clipboard.readText) {
-        navigator.clipboard.readText().then((txt) => {
-          if (gen === instanceGen && api) { api.carafe_on_clipboard(txt || ""); scheduleRedraw(); }
-        }).catch(() => {});
-      }
+      if (gen !== instanceGen || !navigator.clipboard) return;
+      const readTxt = () => navigator.clipboard.readText && navigator.clipboard.readText().then((txt) => {
+        if (gen === instanceGen && api) { api.carafe_on_clipboard(txt || ""); scheduleRedraw(); }
+      }).catch(() => {});
+      const target = getFilePasteTarget();
+      if (target && typeof navigator.clipboard.read === "function" && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function")) {
+        navigator.clipboard.read().then(async (items) => {
+          if (gen !== instanceGen || !api) return;
+          const files = []; let textBlob = null;
+          for (const item of items || []) {
+            const ts = (item && item.types) || [];
+            const ft = ts.find((t) => t.startsWith("image/")) || ts.find((t) => !t.startsWith("text/") && !t.startsWith("web "));
+            if (ft) { try { files.push(await item.getType(ft)); } catch (_) {} }
+            else if (!textBlob && ts.includes("text/plain")) { try { textBlob = await item.getType("text/plain"); } catch (_) {} }
+          }
+          if (files.length > 0) {
+            api.carafe_on_clipboard("");
+            deliverBrowserFiles(files, target.maxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_pasted(target.nid, n, m, s, b, e));
+          } else if (textBlob) {
+            const txt = await textBlob.text();
+            if (gen === instanceGen && api) { api.carafe_on_clipboard(txt || ""); scheduleRedraw(); }
+          } else readTxt();
+        }).catch(readTxt);
+      } else readTxt();
     },
     carafe_host_open_url: (url) => { if (gen === instanceGen && url) window.open(url, "_blank", "noopener,noreferrer"); },
     carafe_host_request_redraw: () => { if (gen === instanceGen) scheduleRedraw(inStepFrame); },
@@ -2021,13 +2043,17 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(imeInput, "selectionchange", onSelectionChange);
 
   addEvt(window, "paste", (ev) => {
-    const raw = ev.clipboardData && (ev.clipboardData.getData("text/plain") || ev.clipboardData.getData("text"));
-    if (raw) {
+    const cd = ev && ev.clipboardData, files = extractClipboardFiles(cd);
+    const target = files.length > 0 ? getFilePasteTarget() : null;
+    if (target && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function")) {
       ev.preventDefault();
-      api.carafe_text_input(raw.replace(/\r\n?/g, "\n"));
-      syncImeMirror(true);
+      deliverBrowserFiles(files, target.maxBytes, instanceGen, (n, m, s, b, e) => api.carafe_on_file_pasted(target.nid, n, m, s, b, e));
+      if (!composing && document.activeElement === imeInput) syncImeMirror(true);
       scheduleRedraw();
+      return;
     }
+    const raw = cd && (cd.getData("text/plain") || cd.getData("text"));
+    if (raw) { ev.preventDefault(); api.carafe_text_input(raw.replace(/\r\n?/g, "\n")); syncImeMirror(true); scheduleRedraw(); }
   });
 
   addEvt(window, "keydown", (ev) => {
@@ -2117,10 +2143,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let hmrStream = null, hmrReconnectTimer = null, hmrClosed = false, hmrDisconnected = false;
   let hmrInFlight = false, hmrPendingReload = null, hmrCount = 0, hmrVer = null, hmrHostEtag = "", hmrWasmEtag = "";
 
-  const hideHmrOverlay = () => {
-    if (hmrOverlayEl && hmrOverlayEl.parentNode) hmrOverlayEl.parentNode.removeChild(hmrOverlayEl);
-    hmrOverlayEl = null;
-  };
+  const hideHmrOverlay = () => { if (hmrOverlayEl && hmrOverlayEl.parentNode) hmrOverlayEl.parentNode.removeChild(hmrOverlayEl); hmrOverlayEl = null; };
   const showHmrOverlay = (title, message) => {
     hideHmrOverlay();
     const mk = (tag, css, txt) => { const el = document.createElement(tag); el.style.cssText = css; if (txt != null) el.textContent = txt; return el; };
@@ -2137,25 +2160,17 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   const showHmrPill = (text, tone) => {
     if (hmrPillTimer) { clearTimeout(hmrPillTimer); hmrPillTimer = null; }
     if (!hmrPillEl) {
-      hmrPillEl = document.createElement("div");
-      hmrPillEl.id = "carafe-hmr-pill";
+      hmrPillEl = document.createElement("div"); hmrPillEl.id = "carafe-hmr-pill";
       hmrPillEl.style.cssText = "position:fixed;right:14px;bottom:14px;z-index:2147483645;padding:5px 10px;border-radius:3px;font-size:12px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;pointer-events:none";
       document.body.appendChild(hmrPillEl);
     }
     const isB = tone === "building", isE = tone === "error";
     hmrPillEl.textContent = text;
-    hmrPillEl.style.background = isE ? "#221518" : (isB ? "#18191C" : "#0F291A");
-    hmrPillEl.style.color = isE ? "#FCA5A5" : (isB ? "#E4E4E7" : "#86EFAC");
-    hmrPillEl.style.border = `1px solid ${isE ? "#DC2626" : (isB ? "#4E5360" : "#15803D")}`;
-    hmrPillEl.style.display = "block";
+    Object.assign(hmrPillEl.style, { background: isE ? "#221518" : (isB ? "#18191C" : "#0F291A"), color: isE ? "#FCA5A5" : (isB ? "#E4E4E7" : "#86EFAC"), border: `1px solid ${isE ? "#DC2626" : (isB ? "#4E5360" : "#15803D")}`, display: "block" });
     if (!isB) hmrPillTimer = setTimeout(() => { if (hmrPillEl) hmrPillEl.style.display = "none"; }, 1800);
   };
   addEvt(window, "keydown", (ev) => { if (ev.key === "Escape" && hmrOverlayEl) hideHmrOverlay(); });
-
-  const saveState = () => {
-    if (!api || typeof api.carafe_hmr_save !== "function") return "";
-    try { return String(api.carafe_hmr_save() || ""); } catch (_) { return ""; }
-  };
+  const saveState = () => { if (!api || typeof api.carafe_hmr_save !== "function") return ""; try { return String(api.carafe_hmr_save() || ""); } catch (_) { return ""; } };
 
   const hotReload = async (nextGlueUrl) => {
     if (hmrInFlight) { hmrPendingReload = nextGlueUrl || glueUrl; return false; }
@@ -2264,35 +2279,17 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (hmrPillEl && hmrPillEl.parentNode) hmrPillEl.parentNode.removeChild(hmrPillEl);
     hmrPillEl = null;
   };
-
   const dispose = () => {
     if (disposed) return;
-    disposed = true;
-    instanceGen += 1;
-    cancelFrameWake();
-    detachEdgeSwipe();
-    disconnectHmr();
-    clearAsyncResources();
+    disposed = true; instanceGen += 1; cancelFrameWake(); detachEdgeSwipe(); disconnectHmr(); clearAsyncResources();
     if (resizeObserver) { try { resizeObserver.disconnect(); } catch (_) {} resizeObserver = null; }
     for (let i = 0; i < cleanups.length; i++) cleanups[i]();
     cleanups.length = 0;
     const prevApi = api; api = null;
     if (prevApi && typeof prevApi.carafe_hmr_dispose === "function") { try { prevApi.carafe_hmr_dispose(); } catch (_) {} }
-    for (const el of [imeInput, fileInput, triggerFileInput, shellStyleEl]) {
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    }
+    for (const el of [imeInput, fileInput, triggerFileInput, shellStyleEl]) if (el && el.parentNode) el.parentNode.removeChild(el);
     shellStyleEl = null;
     if (renderer && typeof renderer.dispose === "function") renderer.dispose();
   };
-
-  return {
-    get api() { return api; },
-    renderer,
-    redraw,
-    saveState,
-    hotReload,
-    get hmrCount() { return hmrCount; },
-    disconnectHmr,
-    dispose,
-  };
+  return { get api() { return api; }, renderer, redraw, saveState, hotReload, get hmrCount() { return hmrCount; }, disconnectHmr, dispose };
 }
