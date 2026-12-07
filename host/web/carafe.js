@@ -1128,50 +1128,45 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let api = null, rafScheduled = false, rafId = 0, paceTimer = 0;
   let displayFrameMs = 16.67, lastRafTs = 0, inStepFrame = false;
   let isHidden = typeof document !== "undefined" && !!document.hidden;
-  let metricsDirty = false, pendingDrag = null, pointerDown = false;
+  let metricsDirty = false, pendingDrag = null, pointerDown = false, touchActive = false, touchSeq = 0;
+  let kbdDismissUntil = 0, pendingKbdDismiss = false, pendingKbdBlurWasm = false;
   let rectLeft = 0, rectTop = 0;
-  let curW = canvas.clientWidth || window.innerWidth;
-  let curH = canvas.clientHeight || window.innerHeight;
+  let curW = canvas.clientWidth || window.innerWidth, curH = canvas.clientHeight || window.innerHeight;
   let curDpr = window.devicePixelRatio || 1;
   let lastTouchEventTs = -1e9, lastSyncedBgColor = -1, fullPresentSinceStep = false;
   const isCoarseTouch = (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches)
     || (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0 && /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent || ""));
 
-  const cssRgbaFromU32 = (c) => {
-    const u = c >>> 0;
-    return `rgba(${(u >>> 24) & 255},${(u >>> 16) & 255},${(u >>> 8) & 255},${((u & 255) / 255).toFixed(3)})`;
-  };
-
+  const cssRgbaFromU32 = (c) => { const u = c >>> 0; return `rgba(${(u >>> 24) & 255},${(u >>> 16) & 255},${(u >>> 8) & 255},${((u & 255) / 255).toFixed(3)})`; };
+  const isEditableEl = (el) => !!(el && (el.tagName === "TEXTAREA" || el.isContentEditable
+    || (el.tagName === "INPUT" && !/^(button|submit|reset|checkbox|radio|file|range|color|image)$/i.test(el.type || ""))));
+  const clearKbdDismiss = () => { kbdDismissUntil = 0; pendingKbdDismiss = false; pendingKbdBlurWasm = false; };
   const readSafeAreaInsets = () => {
-    if (typeof window.getComputedStyle !== "function" || !document.documentElement) {
-      return { top: 0, right: 0, bottom: 0, left: 0 };
-    }
+    if (typeof window.getComputedStyle !== "function" || !document.documentElement) return { top: 0, right: 0, bottom: 0, left: 0 };
     try {
-      const cs = window.getComputedStyle(document.documentElement);
-      return {
-        top: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sat")) || 0)),
-        right: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sar")) || 0)),
-        bottom: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sab")) || 0)),
-        left: Math.max(0, Math.round(parseFloat(cs.getPropertyValue("--carafe-sal")) || 0)),
-      };
-    } catch (_) {
-      return { top: 0, right: 0, bottom: 0, left: 0 };
-    }
+      const cs = window.getComputedStyle(document.documentElement), px = (k) => Math.max(0, Math.round(parseFloat(cs.getPropertyValue(k)) || 0));
+      return { top: px("--carafe-sat"), right: px("--carafe-sar"), bottom: px("--carafe-sab"), left: px("--carafe-sal") };
+    } catch (_) { return { top: 0, right: 0, bottom: 0, left: 0 }; }
   };
 
   const refreshMetrics = () => {
     const vv = window.visualViewport;
     if (canvas.parentElement === document.body) {
       const sa = readSafeAreaInsets();
-      const baseH = vv ? Math.round(vv.height) : Math.round(window.innerHeight || 0);
+      const fullH = Math.round(window.innerHeight || 0);
+      const unzoomed = !vv || !vv.scale || Math.abs(vv.scale - 1) < 0.02;
+      if (kbdDismissUntil > 0 && (isEditableEl(document.activeElement) || performance.now() >= kbdDismissUntil
+          || !vv || !unzoomed || (fullH > 0 && vv.height >= fullH - 50 && Math.abs(vv.offsetTop || 0) <= 1))) {
+        kbdDismissUntil = 0;
+      }
+      const dismissOpt = kbdDismissUntil > 0 && unzoomed && !isEditableEl(document.activeElement);
+      const baseH = dismissOpt && fullH > 0 ? Math.max(Math.round(vv.height), fullH) : (vv ? Math.round(vv.height) : fullH);
       const baseW = vv ? Math.round(vv.width) : Math.round(window.innerWidth || 0);
-      const vt = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
-      const vl = vv ? Math.max(0, Math.round(vv.offsetLeft || 0)) : 0;
+      const vt = dismissOpt ? 0 : (vv ? Math.max(0, Math.round(vv.offsetTop)) : 0);
+      const vl = dismissOpt ? 0 : (vv ? Math.max(0, Math.round(vv.offsetLeft || 0)) : 0);
       if (sa.top || sa.right || sa.bottom || sa.left) {
-        const kbOpen = !!(vv && window.innerHeight > 0 && vv.height < window.innerHeight - 100);
-        const effBottom = kbOpen ? 0 : sa.bottom;
-        const targetW = Math.max(1, baseW - sa.left - sa.right);
-        const targetH = Math.max(1, baseH - sa.top - effBottom);
+        const kbOpen = !dismissOpt && !!(vv && fullH > 0 && vv.height < fullH - 100);
+        const targetW = Math.max(1, baseW - sa.left - sa.right), targetH = Math.max(1, baseH - sa.top - (kbOpen ? 0 : sa.bottom));
         const wantTop = `${vt + sa.top}px`, wantLeft = `${vl + sa.left}px`;
         if (canvas.style.top !== wantTop) canvas.style.top = wantTop;
         if (canvas.style.left !== wantLeft) canvas.style.left = wantLeft;
@@ -1192,31 +1187,41 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   refreshMetrics();
 
   const localXY = (clientX, clientY) => [clientX - rectLeft, clientY - rectTop];
+  const armKbdDismiss = (blurWasm, deferRedraw) => {
+    if (disposed || isEditableEl(document.activeElement)) { clearKbdDismiss(); return; }
+    if (blurWasm && api && typeof api.carafe_blur === "function") api.carafe_blur();
+    const vv = window.visualViewport, fullH = Math.round(window.innerHeight || 0);
+    const unzoomed = !vv || !vv.scale || Math.abs(vv.scale - 1) < 0.02;
+    const scrolled = (window.scrollY || 0) > 0 || (window.scrollX || 0) > 0;
+    if (scrolled && typeof window.scrollTo === "function") { try { window.scrollTo(0, 0); } catch (_) {} }
+    if ((vv && unzoomed && ((fullH > 0 && vv.height < fullH - 50) || (vv.offsetTop || 0) > 1)) || scrolled) {
+      kbdDismissUntil = performance.now() + 1200;
+      metricsDirty = true;
+      if (!deferRedraw) scheduleRedraw();
+    } else if (blurWasm && !deferRedraw) scheduleRedraw();
+  };
+  const flushPendingKbdDismiss = (deferRedraw) => {
+    if (!pendingKbdDismiss || touchActive || pointerDown) return;
+    const blurW = pendingKbdBlurWasm;
+    pendingKbdDismiss = false; pendingKbdBlurWasm = false;
+    armKbdDismiss(blurW, deferRedraw);
+  };
 
   const redraw = () => {
     if (!api) return false;
     if (metricsDirty) { metricsDirty = false; refreshMetrics(); }
-    if (pendingDrag) {
-      const pd = pendingDrag;
-      pendingDrag = null;
-      api.carafe_pointer_drag(pd.x, pd.y);
-    }
-    fullPresentSinceStep = false;
-    inStepFrame = true;
+    if (pendingDrag) { const pd = pendingDrag; pendingDrag = null; api.carafe_pointer_drag(pd.x, pd.y); }
+    fullPresentSinceStep = false; inStepFrame = true;
     let painted = false;
     try { painted = !!api.carafe_step_frame(curW, curH); } finally { inStepFrame = false; }
-    if (fullPresentSinceStep) {
-      syncNativeFilePicker();
-      syncImeMirror(false);
-    }
+    if (fullPresentSinceStep) { syncNativeFilePicker(); syncImeMirror(false); }
     return painted;
   };
 
   const cancelFrameWake = () => {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
-    rafScheduled = false;
-    lastRafTs = 0;
+    rafScheduled = false; lastRafTs = 0;
   };
 
   const scheduleRedraw = (allowPace = false) => {
@@ -1233,22 +1238,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
     rafScheduled = true;
     rafId = requestAnimationFrame((rafTs) => {
-      rafId = 0;
-      rafScheduled = false;
-      if (rafTs > 0 && lastRafTs > 0) {
-        const dt = rafTs - lastRafTs;
-        if (dt >= 3 && dt <= 25) displayFrameMs = displayFrameMs * 0.8 + dt * 0.2;
-      }
+      rafId = 0; rafScheduled = false;
+      if (rafTs > 0 && lastRafTs > 0) { const dt = rafTs - lastRafTs; if (dt >= 3 && dt <= 25) displayFrameMs = displayFrameMs * 0.8 + dt * 0.2; }
       if (rafTs > 0) lastRafTs = rafTs;
       if (!disposed && !isHidden) redraw();
     });
   };
-
   const renderer = new CarafeWebGLRenderer(canvas, (url, w, h) => {
-    if (api && typeof api.carafe_on_image_loaded === "function") {
-      api.carafe_on_image_loaded(url, w, h);
-      scheduleRedraw();
-    }
+    if (api && typeof api.carafe_on_image_loaded === "function") { api.carafe_on_image_loaded(url, w, h); scheduleRedraw(); }
   }, opts);
   const glue = await import(glueUrl);
 
@@ -1461,24 +1458,18 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
 
   const syncNativeFilePicker = () => {
-    if (!api || typeof api.carafe_file_picker_info !== "function" || api.carafe_file_picker_info(0) <= 0.5) {
-      hideTriggerFileInput(); return;
-    }
+    if (!api || typeof api.carafe_file_picker_info !== "function" || api.carafe_file_picker_info(0) <= 0.5) { hideTriggerFileInput(); return; }
     const x = api.carafe_file_picker_info(1), y = api.carafe_file_picker_info(2);
     const w = api.carafe_file_picker_info(3), h = api.carafe_file_picker_info(4);
     if (w < 4 || h < 4) { hideTriggerFileInput(); return; }
     triggerFileNodeId = Math.round(api.carafe_file_picker_info(5));
-    const mult = api.carafe_file_picker_info(6) > 0.5;
-    const maxB = Math.round(api.carafe_file_picker_info(7));
+    const mult = api.carafe_file_picker_info(6) > 0.5, maxB = Math.round(api.carafe_file_picker_info(7));
     triggerFileMaxBytes = maxB > 0 ? maxB : DEFAULT_MAX_FILE_BYTES;
     const acc = typeof api.carafe_file_picker_accept === "function" ? String(api.carafe_file_picker_accept() || "") : "";
     if (triggerFileInput.accept !== acc) triggerFileInput.accept = acc;
     if (triggerFileInput.multiple !== mult) triggerFileInput.multiple = mult;
-    const next = [`${rectLeft + x}px`, `${rectTop + y}px`, `${w}px`, `${h}px`];
-    const props = ["left", "top", "width", "height"];
-    for (let i = 0; i < 4; i++) {
-      if (next[i] !== lastTrig[i]) { lastTrig[i] = next[i]; triggerFileInput.style[props[i]] = next[i]; }
-    }
+    const next = [`${rectLeft + x}px`, `${rectTop + y}px`, `${w}px`, `${h}px`], props = ["left", "top", "width", "height"];
+    for (let i = 0; i < 4; i++) if (next[i] !== lastTrig[i]) { lastTrig[i] = next[i]; triggerFileInput.style[props[i]] = next[i]; }
     if (!triggerFileVisible) { triggerFileInput.style.pointerEvents = "auto"; triggerFileVisible = true; }
   };
 
@@ -1580,6 +1571,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_set_cursor: (cursor) => { if (gen === instanceGen) canvas.style.cursor = imeInput.style.cursor = cursor || "default"; },
     carafe_host_focus_ime: (_id, _text, x, y, w, h, enterKeyHint) => {
       if (gen !== instanceGen) return;
+      clearKbdDismiss();
       refreshMetrics();
       const multi = api && typeof api.carafe_ime_info === "function" ? (api.carafe_ime_info(4) | 0) !== 0 : true;
       placeImeBox(x, y, w, h, multi);
@@ -1597,19 +1589,14 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_blur_ime: () => {
       if (gen !== instanceGen) return;
       setImeHitActive(false);
-      if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") {
-        api.carafe_ime_preedit("");
-      }
+      if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") api.carafe_ime_preedit("");
       resetImeTransient();
       mirrorText = lastWasmText = compPrefix = compSuffix = "";
       mirrorStart = mirrorEnd = lastWasmStart = lastWasmEnd = 0;
       syncingIme = true;
-      try {
-        imeInput.value = "";
-        if (document.activeElement === imeInput) imeInput.blur();
-      } finally {
-        syncingIme = false;
-      }
+      try { imeInput.value = ""; if (document.activeElement === imeInput) imeInput.blur(); } finally { syncingIme = false; }
+      if (touchActive || pointerDown) { pendingKbdDismiss = true; pendingKbdBlurWasm = false; }
+      else armKbdDismiss(false, false);
     },
     carafe_host_http_send: (reqId, method, url, headersJson, body) => {
       if (gen !== instanceGen) return;
@@ -1755,6 +1742,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     api.carafe_pointer_down(x, y); scheduleRedraw();
   };
   const onSurfaceTouchStart = (ev) => {
+    touchActive = true; touchSeq += 1;
     if (ev.touches.length !== 1) return;
     lastTouchEventTs = performance.now();
     const t = ev.touches[0]; recordPickPoint(t.clientX, t.clientY);
@@ -1768,15 +1756,22 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     api.carafe_touch_move(x, y);
   };
   const onSurfaceTouchEnd = (ev) => {
-    const t = ev.changedTouches[0]; if (!t) return;
-    recordPickPoint(t.clientX, t.clientY);
-    const [x, y] = localXY(t.clientX, t.clientY);
-    api.carafe_touch_end(x, y);
+    const t = ev.changedTouches[0];
+    if (t) {
+      recordPickPoint(t.clientX, t.clientY);
+      const [x, y] = localXY(t.clientX, t.clientY);
+      api.carafe_touch_end(x, y);
+    }
+    touchActive = !!(ev.touches && ev.touches.length > 0);
+    flushPendingKbdDismiss(true);
+    if (!t) return;
     if (typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling()) scheduleRedraw();
     else redraw();
   };
-  const onSurfaceTouchCancel = () => {
+  const onSurfaceTouchCancel = (ev) => {
     if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel(); else api.carafe_blur();
+    touchActive = !!(ev && ev.touches && ev.touches.length > 0);
+    flushPendingKbdDismiss(true);
     scheduleRedraw();
   };
   const onSurfaceWheel = (ev) => {
@@ -1808,7 +1803,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     pointerDown = false;
     if (pendingDrag) { const pd = pendingDrag; pendingDrag = null; api.carafe_pointer_drag(pd.x, pd.y); }
     const [x, y] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_up(x, y); scheduleRedraw();
+    api.carafe_pointer_up(x, y); flushPendingKbdDismiss(true); scheduleRedraw();
   }, { passive: true });
 
   // Thin Edge-Swipe capture hook: Sidra owns zone arbitration, deadzone, axis lock & velocity
@@ -1839,6 +1834,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     for (const [t, fn] of EDGE_EVTS) { try { window.removeEventListener(t, fn, { capture: true, passive: false }); } catch (_) {} }
   };
   addEvt(window, "touchstart", (ev) => {
+    touchActive = true; touchSeq += 1;
     if (!api || typeof api.carafe_edge_swipe_start !== "function") return;
     if (!ev.touches || ev.touches.length !== 1) { if (edgeSwipeAttached) finishEdgeSwipe(null, true); return; }
     if (ev.target !== canvas && ev.target !== imeInput) return;
@@ -1846,6 +1842,13 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const mode = api.carafe_edge_swipe_start(lx, ly) | 0;
     if (mode === 1 || mode === 2) { edgeSwipeLocked = false; attachEdgeSwipe(); }
   }, { capture: true, passive: true });
+  const onWinTouchFinish = (ev) => {
+    if (ev && ev.touches && ev.touches.length > 0) return;
+    const seq = touchSeq;
+    queueMicrotask(() => { if (!disposed && touchSeq === seq) { touchActive = false; flushPendingKbdDismiss(false); } });
+  };
+  addEvt(window, "touchend", onWinTouchFinish, { capture: true, passive: true });
+  addEvt(window, "touchcancel", onWinTouchFinish, { capture: true, passive: true });
 
   // ============================================================================
   // Mirrored `<textarea>` IME & Keyboard Events
@@ -1887,12 +1890,18 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     syncImeMirror(true);
     scheduleRedraw();
   });
-  addEvt(imeInput, "blur", () => {
+  addEvt(imeInput, "focus", () => {
+    if (kbdDismissUntil > 0 || pendingKbdDismiss) { clearKbdDismiss(); metricsDirty = true; scheduleRedraw(); }
+  });
+  addEvt(imeInput, "blur", (ev) => {
     setImeHitActive(false);
     if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") {
       api.carafe_ime_preedit(""); scheduleRedraw();
     }
     resetImeTransient();
+    if (syncingIme || (ev && isEditableEl(ev.relatedTarget))) return;
+    if (touchActive || pointerDown) { pendingKbdDismiss = true; pendingKbdBlurWasm = true; return; }
+    queueMicrotask(() => { if (!disposed && !touchActive && !pointerDown) armKbdDismiss(true, false); });
   });
   addEvt(imeInput, "beforeinput", (ev) => {
     const itype = (ev && ev.inputType) || "";
@@ -2094,41 +2103,23 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // Viewport, visibility, WebGL context & blur lifecycle
   const onViewportResize = () => { metricsDirty = true; scheduleRedraw(); };
   let resizeObserver = null;
-  if (typeof ResizeObserver === "function") {
-    resizeObserver = new ResizeObserver(onViewportResize);
-    resizeObserver.observe(canvas);
-  }
+  if (typeof ResizeObserver === "function") { resizeObserver = new ResizeObserver(onViewportResize); resizeObserver.observe(canvas); }
   addEvt(window, "resize", onViewportResize);
-  if (window.visualViewport) {
-    addEvt(window.visualViewport, "resize", onViewportResize);
-    addEvt(window.visualViewport, "scroll", onViewportResize);
-  }
+  if (window.visualViewport) { addEvt(window.visualViewport, "resize", onViewportResize); addEvt(window.visualViewport, "scroll", onViewportResize); }
   if (typeof document !== "undefined") {
     addEvt(document, "visibilitychange", () => {
       isHidden = !!document.hidden;
-      if (isHidden) {
-        cancelFrameWake();
-      } else {
+      if (isHidden) cancelFrameWake();
+      else {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
-        metricsDirty = true;
-        scheduleRedraw();
+        metricsDirty = true; scheduleRedraw();
         if (typeof reconcileHmr === "function") reconcileHmr();
       }
     });
   }
-  addEvt(canvas, "webglcontextlost", (ev) => {
-    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
-    cancelFrameWake();
-  });
-  addEvt(canvas, "webglcontextrestored", () => {
-    renderer.cachedBaseGen = -1;
-    renderer.resetAllPages(curDpr);
-    scheduleRedraw();
-  });
-  addEvt(window, "blur", () => {
-    resetImeTransient();
-    if (api) { api.carafe_blur(); scheduleRedraw(); }
-  });
+  addEvt(canvas, "webglcontextlost", (ev) => { if (ev && typeof ev.preventDefault === "function") ev.preventDefault(); cancelFrameWake(); });
+  addEvt(canvas, "webglcontextrestored", () => { renderer.cachedBaseGen = -1; renderer.resetAllPages(curDpr); scheduleRedraw(); });
+  addEvt(window, "blur", () => { resetImeTransient(); if (api) { api.carafe_blur(); scheduleRedraw(); } });
 
   // ============================================================================
   // Stateful Hot Module Replacement (Dev-Only Activation via `opts.hmr` or `<meta>`)
@@ -2275,7 +2266,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
   const dispose = () => {
     if (disposed) return;
-    disposed = true; instanceGen += 1; cancelFrameWake(); detachEdgeSwipe(); disconnectHmr(); clearAsyncResources();
+    disposed = true; instanceGen += 1; clearKbdDismiss(); cancelFrameWake(); detachEdgeSwipe(); disconnectHmr(); clearAsyncResources();
     if (resizeObserver) { try { resizeObserver.disconnect(); } catch (_) {} resizeObserver = null; }
     for (let i = 0; i < cleanups.length; i++) cleanups[i]();
     cleanups.length = 0;

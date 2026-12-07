@@ -491,18 +491,23 @@ assert(lastStrs.includes("tick 1s"));
       return el;
     },
   });
-  const mockCanvas = Object.assign(mkTarget(), {
-    width: 440 * 3, height: 820 * 3, clientWidth: 440, clientHeight: 820,
+  const mockCanvas = Object.assign({
+    width: 440 * 3, height: 820 * 3,
     style: {}, parentElement: mockDoc.body,
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 440, height: 820 }),
+    get clientWidth() { return String(this.style.width || "").endsWith("px") ? parseFloat(this.style.width) : (mockWin.innerWidth || 440); },
+    get clientHeight() { return String(this.style.height || "").endsWith("px") ? parseFloat(this.style.height) : (mockWin.innerHeight || 820); },
+    getBoundingClientRect() {
+      return { left: parseFloat(this.style.left) || 0, top: parseFloat(this.style.top) || 0, width: this.clientWidth, height: this.clientHeight };
+    },
     getContext: () => mockGl,
-  });
+  }, mkTarget());
 
   globalThis.__carafeHostTest = {
     text: "你好😀\nworld", anchor: 10, cursor: 10, preedit: "", focused: 0, gen: 1,
     initOrder: [], keyDowns: [], textInputs: [], clipboardReads: 0, setSelEvents: [],
     touchEvents: [], wheelEvents: [], edgePhase: 0, edgeCompleted: 0,
     fileBatches: [], fileItems: [], pastedFiles: [], pasteActive: 1, pasteNodeId: 7, pasteMaxBytes: 1024 * 1024, clipDeliveries: [], pendingCompDelta: 0,
+    lastFrameW: 0, lastFrameH: 0, sendHits: 0, touchAction: null,
   };
   const glueSrc = `
     let envRef = null;
@@ -518,7 +523,8 @@ assert(lastStrs.includes("tick 1s"));
     export async function instantiate(_m, imports) { envRef = imports.env; st.env = imports.env; }
     export function carafe_hmr_restore(snap) { st.initOrder.push("restore:" + snap); return true; }
     export function carafe_init() { st.initOrder.push("init"); envRef.carafe_host_set_file_drop(1, 1024 * 1024); }
-    export function carafe_step_frame() {
+    export function carafe_step_frame(w, h) {
+      st.lastFrameW = w; st.lastFrameH = h;
       if (st.pendingCompDelta !== 0) {
         const d = st.pendingCompDelta; st.pendingCompDelta = 0;
         return envRef.carafe_host_present_scroll(0, 50, 440, 700, d, 120, 0) !== 0;
@@ -544,6 +550,9 @@ assert(lastStrs.includes("tick 1s"));
     }
     export function carafe_touch_end(x, y) {
       st.touchEvents.push(["end", x, y]);
+      if (st.touchAction === "blur") { st.focused = 0; envRef.carafe_host_blur_ime(); return; }
+      if (st.touchAction === "send") { if (y >= 300 && y <= 350) st.sendHits += 1; st.focused = 0; envRef.carafe_host_blur_ime(); return; }
+      if (st.touchAction === "switch") { st.focused = 1; envRef.carafe_host_focus_ime(2, st.text, 10, 120, 340, 40, "search"); return; }
       if (y >= 700) {
         st.focused = 1;
         envRef.carafe_host_focus_ime(1, st.text, 10, 700, 340, 80, "enter");
@@ -882,6 +891,91 @@ assert(lastStrs.includes("tick 1s"));
     }
 
     mounted.dispose();
+
+    // Mobile soft-keyboard dismiss recovery (zero lag while iOS visualViewport.resize is delayed,
+    // without breaking Send-button hits on blur-before-touchend, focus switches, or pinch-zoom).
+    const mockVv = Object.assign(mkTarget(), { width: 390, height: 844, offsetTop: 0, offsetLeft: 0, scale: 1 });
+    let scrollResets = 0;
+    const saVars = { "--carafe-sat": "59px", "--carafe-sar": "0px", "--carafe-sab": "34px", "--carafe-sal": "0px" };
+    const prevVv = mockWin.visualViewport, prevGcs = mockWin.getComputedStyle, prevScrollTo = mockWin.scrollTo;
+    const prevIW = mockWin.innerWidth, prevIH = mockWin.innerHeight;
+    mockWin.innerWidth = 390; mockWin.innerHeight = 844; mockWin.scrollY = 0; mockWin.scrollX = 0;
+    mockWin.visualViewport = mockVv;
+    mockWin.getComputedStyle = () => ({ getPropertyValue: (k) => saVars[k] || "0px" });
+    mockWin.scrollTo = (x, y) => { scrollResets += 1; mockWin.scrollX = x; mockWin.scrollY = y; };
+    const kbdMounted = await mountCarafe(mockCanvas, testGlueUrl, { hmr: false });
+    try {
+      const openKbd = () => {
+        st.focused = 1; st.touchAction = null;
+        st.env.carafe_host_focus_ime(1, st.text, 10, 300, 340, 44, "enter");
+        mockVv.height = 410; mockVv.offsetTop = 24; mockVv.scale = 1; mockWin.scrollY = 24;
+        mockVv.dispatch("resize", {}); flushRaf();
+        assert.equal(mockCanvas.style.height, "351px"); // 410 - 59 (kbOpen -> effBottom=0)
+        assert.equal(mockCanvas.style.top, "83px");     // 24 + 59
+        assert.equal(st.lastFrameH, 351);
+      };
+      // 1. Native keyboard Dismiss/Done button: blur fires while visualViewport is still stale at 410px
+      openKbd();
+      createdTa.blur(); createdTa.dispatch("blur", {});
+      await Promise.resolve(); flushRaf();
+      assert.equal(st.focused, 0, "external OS keyboard blur clears Wasm focus");
+      assert.equal(scrollResets, 1, "dismiss resets stale page scroll");
+      assert.equal(mockCanvas.style.height, "751px", "immediately restores full height (844 - 59 - 34) without waiting for vv.resize");
+      assert.equal(mockCanvas.style.top, "59px", "immediately clears stale visualViewport.offsetTop");
+      assert.equal(st.lastFrameH, 751);
+      // Intermediate stale vv.resize mid-animation must NOT bounce composer back up
+      mockVv.height = 520; mockVv.dispatch("resize", {}); flushRaf();
+      assert.equal(st.lastFrameH, 751);
+      // Final settled vv.resize clears optimistic recovery cleanly with zero jump
+      mockVv.height = 844; mockVv.offsetTop = 0; mockVv.dispatch("resize", {}); flushRaf();
+      assert.equal(st.lastFrameH, 751);
+
+      // 2. Tap blank canvas to dismiss: synchronously recovers full height inside touchend redraw
+      openKbd();
+      st.touchAction = "blur";
+      mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 200, clientY: 180 }] });
+      mockCanvas.dispatch("touchstart", { touches: [{ clientX: 200, clientY: 180 }] });
+      mockWin.dispatch("touchend", { target: mockCanvas, touches: [], changedTouches: [{ clientX: 200, clientY: 180 }] });
+      mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 200, clientY: 180 }] });
+      assert.equal(st.lastFrameH, 751, "tap-outside dismiss recovers full height on same touchend frame");
+
+      // 3. Tap Send button when browser blurs on touchstart: must NOT shift button before touchend
+      openKbd();
+      st.sendHits = 0; st.touchAction = "send";
+      mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 340, clientY: 400 }] });
+      mockCanvas.dispatch("touchstart", { touches: [{ clientX: 340, clientY: 400 }] });
+      createdTa.blur(); createdTa.dispatch("blur", {});
+      await Promise.resolve(); flushRaf();
+      assert.equal(st.lastFrameH, 351, "blur during active touch must NOT shift Send button before touchend");
+      mockWin.dispatch("touchend", { target: mockCanvas, touches: [], changedTouches: [{ clientX: 340, clientY: 400 }] });
+      mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 340, clientY: 400 }] });
+      assert.equal(st.sendHits, 1, "Send button must hit cleanly at pre-dismiss coordinates (400 - 83 = 317)");
+      assert.equal(st.lastFrameH, 751, "viewport restores immediately after Send tap completes");
+
+      // 4. Focus switch Input A -> Input B: transient blur during touch must NOT flicker viewport
+      openKbd();
+      st.touchAction = "switch";
+      mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 120, clientY: 200 }] });
+      mockCanvas.dispatch("touchstart", { touches: [{ clientX: 120, clientY: 200 }] });
+      createdTa.blur(); createdTa.dispatch("blur", {});
+      await Promise.resolve(); flushRaf();
+      mockWin.dispatch("touchend", { target: mockCanvas, touches: [], changedTouches: [{ clientX: 120, clientY: 200 }] });
+      mockCanvas.dispatch("touchend", { touches: [], changedTouches: [{ clientX: 120, clientY: 200 }] });
+      await Promise.resolve(); flushRaf();
+      assert.equal(mockDoc.activeElement, createdTa, "focus switch keeps mirror textarea focused");
+      assert.equal(st.lastFrameH, 351, "focus switch between inputs must not flicker viewport height");
+
+      // 5. Pinch-zoomed viewport (scale > 1) must NOT snap to window.innerHeight on blur
+      openKbd();
+      mockVv.scale = 2.0; mockVv.offsetTop = 0; mockWin.scrollY = 0;
+      createdTa.blur(); createdTa.dispatch("blur", {});
+      await Promise.resolve(); flushRaf();
+      assert.equal(st.lastFrameH, 351, "pinch-zoomed visualViewport must not be overridden on blur");
+    } finally {
+      kbdMounted.dispose();
+      mockWin.visualViewport = prevVv; mockWin.getComputedStyle = prevGcs; mockWin.scrollTo = prevScrollTo;
+      mockWin.innerWidth = prevIW; mockWin.innerHeight = prevIH;
+    }
   } finally {
     delete globalThis.__carafeHostTest;
     performance.now = origPerfNow;
