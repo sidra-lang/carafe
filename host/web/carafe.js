@@ -1659,6 +1659,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_request_redraw: () => { if (gen === instanceGen) scheduleRedraw(inStepFrame); },
     carafe_host_reduced_motion: () =>
       (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) ? 1 : 0,
+    carafe_host_system_locale: () =>
+      (typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || "",
     carafe_host_pick_files: (reqId, accept, multiple, maxBytes) => {
       if (gen !== instanceGen) return;
       activeFilePickReqId = reqId | 0;
@@ -1699,6 +1701,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       cleanups.push(() => rmq.removeEventListener("change", onRmChange));
     }
   }
+  const onLangChange = () => { if (api && typeof api.carafe_set_system_locale === "function") { api.carafe_set_system_locale((typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || ""); scheduleRedraw(); } };
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("languagechange", onLangChange); cleanups.push(() => window.removeEventListener("languagechange", onLangChange)); }
 
   await glue.instantiate(null, { env: makeEnv(instanceGen) });
   api = glue;

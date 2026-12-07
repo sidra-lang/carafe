@@ -65,6 +65,11 @@ static int32_t carafe_platform_present_scroll(
     float deltaY, float thumbY, int32_t inOverlay
 );
 int32_t carafe_host_reduced_motion(void);
+const char *carafe_host_system_locale(void) {
+    static char buf[64];
+    @autoreleasepool { NSString *l = NSLocale.preferredLanguages.firstObject ?: NSLocale.currentLocale.localeIdentifier ?: @""; strlcpy(buf, l.UTF8String ?: "", sizeof(buf)); }
+    return buf;
+}
 
 // Adaptive ProMotion frame rate pacing: full 120Hz for interaction/motion, paced down for ambient loops.
 static inline void carafe_update_display_link_rate(CADisplayLink *link, float *lastPacedHz) {
