@@ -549,12 +549,18 @@ assert(lastStrs.includes("tick 1s"));
     export function carafe_ime_info(f) {
       if (f === 8) return st.gen;
       if (!st.focused) return f === 1 ? -1 : 0;
-      if (f === 0 || f === 1 || f === 4) return 1;
+      if (f === 0 || f === 1) return 1;
+      if (f === 4) return st.multi === undefined ? 1 : st.multi;
       if (f === 2) return selLo();
       if (f === 3) return selHi();
       if (f === 5) return st.anchor;
       if (f === 6) return st.cursor;
-      return f === 7 ? 220 : 0;
+      if (f === 7) return 220;
+      if (f === 9) return st.box ? st.box[0] : 10;
+      if (f === 10) return st.box ? st.box[1] : 700;
+      if (f === 11) return st.box ? st.box[2] : 340;
+      if (f === 12) return st.box ? st.box[3] : 80;
+      return 0;
     }
     export function carafe_ime_text() { return st.focused ? st.text : ""; }
     export function carafe_ime_set_selection(a, c) { st.anchor = a; st.cursor = c; st.gen += 1; st.setSelEvents.push([a, c]); }
@@ -618,23 +624,56 @@ assert(lastStrs.includes("tick 1s"));
     mockCanvas.dispatch("wheel", { clientX: 100, clientY: 200, deltaX: 0, deltaY: 3, deltaMode: 1 });
     assert.deepEqual(st.wheelEvents[0], [100, 200, 0, 48]);
 
-    // Tap input synchronously focuses mirrored `<textarea>` + continuous iOS trackpad drag (zero DOM resets!)
+    // Unfocused mirror starts parked (`pointer-events: none`) with selectable text style
+    assert.equal(createdTa.style.pointerEvents, "none");
+    assert.equal(createdTa.style.userSelect, "text");
+    assert.equal(createdTa.style.webkitUserSelect, "text");
+
+    // Tap input synchronously focuses mirrored `<textarea>` + activates hit-testing for iOS spacebar trackpad
     mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 720 }] });
     mockCanvas.dispatch("touchend", { changedTouches: [{ clientX: 40, clientY: 720 }] });
     assert.equal(mockDoc.activeElement, createdTa);
+    assert.equal(createdTa.style.pointerEvents, "auto", "focused mirror must be hit-testable for WebKit visiblePositionForPoint");
+    assert.equal(createdTa.style.zIndex, "2");
+    assert.equal(createdTa.style.whiteSpace, "pre-wrap");
+    assert.equal(createdTa.style.overflowY, "auto");
     assert.equal(createdTa.value, "你好😀\nworld");
     assert.equal(createdTa.selectionStart, 10);
 
+    // Keyboard open / auto-grow updates mirror box even when `imeStateGen` is unchanged
+    st.box = [14, 420, 360, 112];
+    mounted.redraw();
+    assert.equal(createdTa.style.left, "14px");
+    assert.equal(createdTa.style.top, "420px");
+    assert.equal(createdTa.style.width, "360px");
+    assert.equal(createdTa.style.height, "112px");
+
+    // Direct touch on focused mirror prevents native loupe/callout and forwards to Carafe
+    const prevTouches = st.touchEvents.length;
+    const imeTs = createdTa.dispatch("touchstart", { touches: [{ clientX: 50, clientY: 440 }] });
+    assert.equal(imeTs.defaultPrevented, true, "touchstart on focused mirror must prevent native iOS loupe/handles");
+    assert.equal(st.touchEvents.length, prevTouches + 1);
+
+    // Continuous iOS spacebar-trackpad drag fires selectionchange on document OR textarea with zero DOM resets
     valueWrites = 0; setSelCalls = 0;
-    for (const pos of [9, 5, 2, 1]) {
+    for (const [idx, pos] of [9, 5, 2, 1].entries()) {
       nowMs += 16;
       createdTa.selectionStart = createdTa.selectionEnd = pos;
-      mockDoc.dispatch("selectionchange", {});
+      (idx % 2 === 0 ? createdTa : mockDoc).dispatch("selectionchange", {});
       mounted.redraw();
       assert.equal(st.cursor, pos);
     }
     assert.equal(valueWrites, 0, "iOS trackpad drag must NEVER rewrite textarea.value");
     assert.equal(setSelCalls, 0, "iOS trackpad drag must NEVER call setSelectionRange");
+
+    // Blur immediately disarms pointer-events so next tap hits canvas cleanly
+    createdTa.dispatch("blur", {});
+    assert.equal(createdTa.style.pointerEvents, "none");
+    assert.equal(createdTa.style.zIndex, "-1");
+    // Refocus for subsequent IME & paste assertions
+    mockCanvas.dispatch("touchstart", { touches: [{ clientX: 40, clientY: 720 }] });
+    mockCanvas.dispatch("touchend", { changedTouches: [{ clientX: 40, clientY: 720 }] });
+    assert.equal(createdTa.style.pointerEvents, "auto");
 
     // Safari CJK composition (`deleteCompositionText -> insertFromComposition -> compositionend`) commits once
     nowMs += 100;
