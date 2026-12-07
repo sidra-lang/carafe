@@ -87,18 +87,14 @@ static inline void carafe_update_display_link_rate(CADisplayLink *link, float *l
 // Allocate a Sidra GC String (`{ int64_t byte_len; char utf8[len + 1]; }`) from a C string.
 static const void *gs_dup_cstr(const char *src) {
     if (!src) src = "";
-    size_t len = strlen(src);
+    size_t len = strlen(src); int64_t slen = (int64_t)len;
     char *dst = (char *)gc_alloc_atomic((int64_t)(8 + len + 1));
-    int64_t slen = (int64_t)len;
-    memcpy(dst, &slen, 8);
-    memcpy(dst + 8, src, len + 1);
+    memcpy(dst, &slen, 8); memcpy(dst + 8, src, len + 1);
     return (const void *)dst;
 }
 
 static CGColorSpaceRef carafe_srgb_colorspace(void) {
-    static CGColorSpaceRef cs = NULL;
-    if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    return cs;
+    static CGColorSpaceRef cs = NULL; if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); return cs;
 }
 
 // ============================================================================
@@ -108,44 +104,17 @@ static CGColorSpaceRef carafe_srgb_colorspace(void) {
 static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     static NSMutableDictionary<NSNumber *, id> *cache = nil;
     if (!cache) cache = [[NSMutableDictionary alloc] init];
-    uint32_t szKey = (uint32_t)llroundf(sizePx * 4.0f);
-    uint64_t key = (((uint64_t)(familyId & 0xFF)) << 44)
-                 | (((uint64_t)(weight & 0xFFF)) << 32)
-                 | (uint64_t)szKey;
-    NSNumber *keyObj = @(key);
-    id cached = cache[keyObj];
+    uint64_t key = (((uint64_t)(familyId & 0xFF)) << 44) | (((uint64_t)(weight & 0xFFF)) << 32) | (uint64_t)(uint32_t)llroundf(sizePx * 4.0f);
+    NSNumber *keyObj = @(key); id cached = cache[keyObj];
     if (cached) return (__bridge CTFontRef)cached;
-
 #if CARAFE_IOS
-    UIFontWeight w = UIFontWeightRegular;
-    if (weight >= 700) w = UIFontWeightBold;
-    else if (weight >= 600) w = UIFontWeightSemibold;
-    else if (weight >= 500) w = UIFontWeightMedium;
-    UIFont *f = (familyId == 1)
-        ? [UIFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w]
-        : [UIFont systemFontOfSize:(CGFloat)sizePx weight:w];
-    if (familyId == 2 && f) {
-        UIFontDescriptor *desc = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic)];
-        if (desc) {
-            UIFont *it = [UIFont fontWithDescriptor:desc size:(CGFloat)sizePx];
-            if (it) f = it;
-        }
-    }
+    UIFontWeight w = weight >= 700 ? UIFontWeightBold : weight >= 600 ? UIFontWeightSemibold : weight >= 500 ? UIFontWeightMedium : UIFontWeightRegular;
+    UIFont *f = (familyId == 1) ? [UIFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w] : [UIFont systemFontOfSize:(CGFloat)sizePx weight:w];
+    if (familyId == 2 && f) { UIFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic)]; if (d) { UIFont *it = [UIFont fontWithDescriptor:d size:(CGFloat)sizePx]; if (it) f = it; } }
 #else
-    NSFontWeight w = NSFontWeightRegular;
-    if (weight >= 700) w = NSFontWeightBold;
-    else if (weight >= 600) w = NSFontWeightSemibold;
-    else if (weight >= 500) w = NSFontWeightMedium;
-    NSFont *f = (familyId == 1)
-        ? [NSFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w]
-        : [NSFont systemFontOfSize:(CGFloat)sizePx weight:w];
-    if (familyId == 2 && f) {
-        NSFontDescriptor *desc = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic)];
-        if (desc) {
-            NSFont *it = [NSFont fontWithDescriptor:desc size:(CGFloat)sizePx];
-            if (it) f = it;
-        }
-    }
+    NSFontWeight w = weight >= 700 ? NSFontWeightBold : weight >= 600 ? NSFontWeightSemibold : weight >= 500 ? NSFontWeightMedium : NSFontWeightRegular;
+    NSFont *f = (familyId == 1) ? [NSFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w] : [NSFont systemFontOfSize:(CGFloat)sizePx weight:w];
+    if (familyId == 2 && f) { NSFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic)]; if (d) { NSFont *it = [NSFont fontWithDescriptor:d size:(CGFloat)sizePx]; if (it) f = it; } }
 #endif
     if (f && cache.count < 256) cache[keyObj] = f;
     return (__bridge CTFontRef)f;
@@ -466,7 +435,7 @@ static NSString * const kCarafeMetalShaders = @""
 "            c = float4(c0, max(float2(0.0), c1 - c0));\n"
 "        }\n"
 "        rad *= ls;\n"
-"        if (mode < 0.5) { borders *= ls; fill.a *= u.layerXf.w; borderCol.a *= u.layerXf.w; }\n"
+"        if (mode < 0.5 || mode > 3.5) { borders *= ls; fill.a *= u.layerXf.w; borderCol.a *= u.layerXf.w; }\n"
 "        else { borderCol.a *= u.layerXf.w; }\n"
 "    }\n"
 "    float pad = (mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;\n"
@@ -492,6 +461,13 @@ static NSString * const kCarafeMetalShaders = @""
 "    texture2d<float> imgTex [[texture(2)]],\n"
 "    sampler smp [[sampler(0)]]\n"
 ") {\n"
+"    if (in.mode > 3.5) {\n"
+"        float2 a = in.borders.xy, ba = in.borders.zw - a, pa = in.localPos - a;\n"
+"        float d = length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0)) - in.radius;\n"
+"        float aa = 0.65 / max(1.0, u.dpr), al = in.fill.a * (1.0 - smoothstep(-aa, aa, d));\n"
+"        if (al <= 0.001) discard_fragment();\n"
+"        return float4(in.fill.rgb * al, al);\n"
+"    }\n"
 "    if (in.mode < 0.5) {\n"
 "        if (in.radius <= 0.001 && in.borderColor.a <= 0.001) {\n"
 "            float a = in.fill.a;\n"
@@ -1059,10 +1035,19 @@ typedef struct {
             }
         } else if (op == 3 && fi + 13 <= f32Count) {
             float x1 = f32s[fi], y1 = f32s[fi + 1], x2 = f32s[fi + 2], y2 = f32s[fi + 3], th = f32s[fi + 4];
+            float dxL = fabsf(x2 - x1), dyL = fabsf(y2 - y1);
             UberInstCPU q; memset(&q, 0, sizeof(q));
-            q.bounds[0] = fminf(x1, x2); q.bounds[1] = fminf(y1, y2) - th * 0.5f;
-            q.bounds[2] = fmaxf(fabsf(x2 - x1), th); q.bounds[3] = fmaxf(fabsf(y2 - y1), th);
             memcpy(q.fill, &f32s[fi + 5], 16); memcpy(q.clip, &f32s[fi + 9], 16);
+            if (dxL >= 0.01f && dyL >= 0.01f) {
+                float lp = th * 0.5f + 1.5f, bx = fminf(x1, x2) - lp, by = fminf(y1, y2) - lp;
+                q.bounds[0] = bx; q.bounds[1] = by; q.bounds[2] = dxL + lp * 2.0f; q.bounds[3] = dyL + lp * 2.0f;
+                q.borders[0] = x1 - bx; q.borders[1] = y1 - by; q.borders[2] = x2 - bx; q.borders[3] = y2 - by;
+                q.extra[0] = th * 0.5f; q.extra[1] = 4.0f;
+            } else {
+                q.bounds[0] = dxL < 0.01f ? (x1 - th * 0.5f) : fminf(x1, x2);
+                q.bounds[1] = dyL < 0.01f ? (y1 - th * 0.5f) : fminf(y1, y2);
+                q.bounds[2] = fmaxf(dxL, th); q.bounds[3] = fmaxf(dyL, th);
+            }
             carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
             fi += 13;
         } else if (op == 5 && ii + 4 <= i32Count) {
@@ -1189,14 +1174,18 @@ typedef struct {
         CarafeMetalLayer *ent = _layers[@(fl.layerId)];
         if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->lastBuf) continue;
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
-        BOOL hasSc = ((fl.flags & 10) != 0);
+        BOOL isOvSlide = (fl.layerId == 1 && (fl.flags & 8) != 0), isPromSlide = (fl.layerId >= 16 && (fl.flags & 8) != 0), hasSc = ((fl.flags & 2) != 0) || isOvSlide;
         if (compScroll) {
-            if (isCompSlide && fl.layerId == 1) { hasSc = YES; scX = 0; scY = 0; scW = -1; scH = h; shX = dy; shY = ty; }
+            isOvSlide = NO; isPromSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
+            if (isCompSlide && fl.layerId == 1) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
+            else if (isCompSlide && fl.layerId >= 16 && (fl.flags & 64) != 0) { isPromSlide = YES; shX = dy; }
             else if (!isCompSlide && ((inOv && fl.layerId == 1) || (!inOv && fl.layerId == 0))) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
             else if (!isCompSlide && fl.layerId >= 16 && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
                 hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
-            } else { hasSc = NO; scX = scY = scW = scH = shX = shY = 0; }
+            }
         }
+        float slideDx = isPromSlide ? (roundf(shX * dpr) * invDpr) : 0.0f;
+        float effTx = fl.tx + slideDx, effCx = (fl.cw > 0.0f) ? (fl.cx + slideDx) : fl.cx;
         float snapShX = hasSc ? (roundf(shX * dpr) * invDpr) : 0.0f;
         float snapShY = (hasSc && scW >= 0.0f && shY > -9000.0f) ? (roundf(shY * dpr) * invDpr) : shY;
         float lcw = (fl.layerId >= 16 && fl.cw > 0.0f) ? fl.cw : 0.0f;
@@ -1204,8 +1193,8 @@ typedef struct {
             { w, h }, dpr, 0.0f,
             { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
             { snapShX, hasSc ? snapShY : 0.0f }, { 0, 0 },
-            { fl.tx, fl.ty, fl.sc, fl.op },
-            { lcw > 0.0f ? fl.cx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
+            { effTx, fl.ty, fl.sc, fl.op },
+            { lcw > 0.0f ? effCx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
         };
         [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
         BOOL cullSc = hasSc && scW > 0.0f;

@@ -324,6 +324,16 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(r.fboBakes, bakes0 + 2, "cached promoted FBO must never re-bake on transform/opacity animation");
     assert(r.fboLayerBlits >= blits0 + 4);
     assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500]);
+    // Promoted overlay layer (lid=24, flags|=64) slides rigidly with overlay via presentCompScroll + diagonal OP_LINE uses mode=4 SDF
+    r.present([6, 1, 6, 1, 6, 3], 6, new Float32Array([
+      ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600),
+      ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600),
+      ...mkHdr(10, 20, 10, 10, 0, 0, 1, 1, 0, 0), 10, 20, 15, 25, 1.65, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+    ]), 117, [0, 102, 1, 22, 0, 4, 1, 202, 1, 22, 0, 0, 24, 302, 1, 13, 0, 64], 18, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    assert.equal(r.ovBuf[17], 4.0, "diagonal OP_LINE must pack mode=4.0 anti-aliased SDF segment");
+    drawLog.length = 0;
+    assert.equal(r.presentCompScroll(0, 0, -1, 600, 180, 0.5, true), true);
+    assert.equal(drawLog[drawLog.length - 1].layerXf[0], 180, "promoted overlay layer must translate rigidly with overlay slide dx");
     delete mockGl.createFramebuffer; delete mockGl.framebufferTexture2D;
     drawLog.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 500, -32, 80, false), true);

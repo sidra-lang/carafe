@@ -98,7 +98,7 @@ void main() {
       c = vec4(c0, max(vec2(0.0), c1 - c0));
     }
     rad *= ls;
-    if (mode < 0.5) { borders *= ls; fill.a *= u_layerXf.w; borderCol.a *= u_layerXf.w; }
+    if (mode < 0.5 || mode > 3.5) { borders *= ls; fill.a *= u_layerXf.w; borderCol.a *= u_layerXf.w; }
     else { borderCol.a *= u_layerXf.w; }
   }
   float pad = (mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;
@@ -144,6 +144,14 @@ float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
 }
 
 void main() {
+  if (v_mode > 3.5) {
+    vec2 a = v_borders.xy, ba = v_borders.zw - a, pa = v_localPos - a;
+    float d = length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0)) - v_radius;
+    float aa = 0.65 / max(1.0, u_dpr), al = v_fill.a * (1.0 - smoothstep(-aa, aa, d));
+    if (al <= 0.001) discard;
+    fragColor = vec4(v_fill.rgb * al, al);
+    return;
+  }
   if (v_mode < 0.5) {
     if (v_radius <= 0.001 && v_borderColor.a <= 0.001) {
       float a = v_fill.a;
@@ -547,13 +555,21 @@ export class CarafeWebGLRenderer {
       } else if (op === 3 && fi + 13 <= f32Count) {
         if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
         const x1 = f32s[fi], y1 = f32s[fi + 1], x2 = f32s[fi + 2], y2 = f32s[fi + 3], th = f32s[fi + 4];
-        b[len + 0] = Math.min(x1, x2); b[len + 1] = Math.min(y1, y2) - th * 0.5;
-        b[len + 2] = Math.max(Math.abs(x2 - x1), th); b[len + 3] = Math.max(Math.abs(y2 - y1), th);
+        const dxL = Math.abs(x2 - x1), dyL = Math.abs(y2 - y1);
         b[len + 4] = f32s[fi + 5]; b[len + 5] = f32s[fi + 6]; b[len + 6] = f32s[fi + 7]; b[len + 7] = f32s[fi + 8];
         b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = 0;
-        b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
-        b[len + 16] = 0; b[len + 17] = 0;
         b[len + 18] = f32s[fi + 9]; b[len + 19] = f32s[fi + 10]; b[len + 20] = f32s[fi + 11]; b[len + 21] = f32s[fi + 12];
+        if (dxL >= 0.01 && dyL >= 0.01) {
+          const lp = th * 0.5 + 1.5, bx = Math.min(x1, x2) - lp, by = Math.min(y1, y2) - lp;
+          b[len + 0] = bx; b[len + 1] = by; b[len + 2] = dxL + lp * 2; b[len + 3] = dyL + lp * 2;
+          b[len + 12] = x1 - bx; b[len + 13] = y1 - by; b[len + 14] = x2 - bx; b[len + 15] = y2 - by;
+          b[len + 16] = th * 0.5; b[len + 17] = 4.0;
+        } else {
+          b[len + 0] = dxL < 0.01 ? (x1 - th * 0.5) : Math.min(x1, x2);
+          b[len + 1] = dyL < 0.01 ? (y1 - th * 0.5) : Math.min(y1, y2);
+          b[len + 2] = Math.max(dxL, th); b[len + 3] = Math.max(dyL, th);
+          b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0; b[len + 16] = 0; b[len + 17] = 0;
+        }
         pushBatchInst(null, 0);
         len += 22; fi += 13;
       } else if (op === 4 && fi + 10 <= f32Count && ii + 2 <= i32Count) {
@@ -733,14 +749,14 @@ export class CarafeWebGLRenderer {
       for (let i = 0; i < frameLayers.length; i++) {
         const fl = frameLayers[i], ent = fl.ent;
         if (fl.op <= 0.001 || ent.count <= 0) continue;
-        const isBase = ent.id === 0, isSlide = (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0;
+        const isBase = ent.id === 0, isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0;
         const wantFbo = (isBase && hasOtherAnim && !isScroll && pxW <= this.atlasSize && pxH <= this.atlasSize)
-          || (isSlide && pxW <= this.atlasSize && pxH <= this.atlasSize)
+          || (isOvSlide && pxW <= this.atlasSize && pxH <= this.atlasSize)
           || (!isBase && ent.id >= 16 && !isScroll && fl.bw > 0 && fl.bh > 0 && ((fl.flags & 16) !== 0 || fl.op < 0.999) && ent.count >= 2);
         if (!wantFbo) continue;
-        const ox = (isBase || isSlide) ? 0 : (Math.floor(fl.bx) - 1), oy = (isBase || isSlide) ? 0 : (Math.floor(fl.by) - 1);
-        const fboW = (isBase || isSlide) ? pxW : Math.max(1, Math.ceil((fl.bx + fl.bw - ox + 1) * dpr));
-        const fboH = (isBase || isSlide) ? pxH : Math.max(1, Math.ceil((fl.by + fl.bh - oy + 1) * dpr));
+        const ox = (isBase || isOvSlide) ? 0 : (Math.floor(fl.bx) - 1), oy = (isBase || isOvSlide) ? 0 : (Math.floor(fl.by) - 1);
+        const fboW = (isBase || isOvSlide) ? pxW : Math.max(1, Math.ceil((fl.bx + fl.bw - ox + 1) * dpr));
+        const fboH = (isBase || isOvSlide) ? pxH : Math.max(1, Math.ceil((fl.by + fl.bh - oy + 1) * dpr));
         if (fboW > Math.min(this.atlasSize, pxW + 64) || fboH > Math.min(this.atlasSize, pxH + 64)) continue;
         const s = this.acquireFbo(ent.fbo, fboW, fboH);
         if (!s) continue;
@@ -754,7 +770,7 @@ export class CarafeWebGLRenderer {
           if (isBase) { const u = bgColor >>> 0; gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255); this.glClearBg = u; }
           else { gl.clearColor(0, 0, 0, 0); this.glClearBg = -1; }
           gl.clear(gl.COLOR_BUFFER_BIT);
-          this.setScrollUniform(isSlide, 0, 0, isSlide ? -1 : 0, isSlide ? h : 0, 0, 0);
+          this.setScrollUniform(isOvSlide, 0, 0, isOvSlide ? -1 : 0, isOvSlide ? h : 0, 0, 0);
           this.setLayerUniform(ox !== 0 || oy !== 0, -ox, -oy, 1.0, 1.0, 0, 0, 0, 0);
           this.bindAtlasTextures(); this.drawLayerBatches(ent.slot, ent.batches);
           s.ver = ent.vboVer; s.bg = bgColor; s.ox = ox; s.oy = oy; this.fboBakes += 1;
@@ -772,7 +788,10 @@ export class CarafeWebGLRenderer {
     for (let i = 0; i < frameLayers.length; i++) {
       const fl = frameLayers[i], ent = fl.ent;
       if (fl.op <= 0.001 || ent.count <= 0) continue;
-      const isSlide = (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0, s = useFbo[i];
+      const isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromotedSlide = ent.id >= 16 && (fl.flags & 8) !== 0;
+      const isScroll = (fl.flags & 2) !== 0, s = useFbo[i];
+      const slideDx = isPromotedSlide ? Math.round(fl.shX * dpr) * invDpr : 0;
+      const effTx = fl.tx + slideDx, effCx = fl.cw > 0 ? (fl.cx + slideDx) : fl.cx;
       if (s) {
         this.setLayerUniform(false);
         if (ent.id === 0 && baseBlit) {
@@ -780,7 +799,7 @@ export class CarafeWebGLRenderer {
           if (typeof gl.disable === "function") gl.disable(gl.BLEND);
           this.blitQuad(s.tex, 0, 0, vpW, vpH, 0, 1, 1, 0, 1.0, 3.0, 0, 0, vpW, vpH);
           gl.enable(gl.BLEND); this.fboLayerBlits += 1;
-        } else if (isSlide) {
+        } else if (isOvSlide) {
           const [sr, sg, sb, sa] = ent.scrim, snapDx = Math.round(fl.shX * dpr) * invDpr;
           this.setScrollUniform(true, 0, 0, -1, vpH, snapDx, fl.shY);
           if (sa * fl.shY > 0.001) this.blitQuad(null, -2, 0, vpW + 4, vpH, sr, sg, sb, sa, 0, 0.0, 0, 0, vpW, vpH);
@@ -788,18 +807,18 @@ export class CarafeWebGLRenderer {
           this.fboSlideBlits += 1;
         } else {
           this.setScrollUniform(false);
-          const dx0 = s.ox * fl.sc + fl.tx, dy0 = s.oy * fl.sc + fl.ty;
+          const dx0 = s.ox * fl.sc + effTx, dy0 = s.oy * fl.sc + fl.ty;
           const dx = fl.sc === 1.0 ? Math.round(dx0 * dpr) * invDpr : dx0;
           const dy = fl.sc === 1.0 ? Math.round(dy0 * dpr) * invDpr : dy0;
-          this.blitQuad(s.tex, dx, dy, s.w * invDpr * fl.sc, s.h * invDpr * fl.sc, 0, 1, 1, 0, fl.op, 3.0, fl.cx, fl.cy, fl.cw, fl.ch);
+          this.blitQuad(s.tex, dx, dy, s.w * invDpr * fl.sc, s.h * invDpr * fl.sc, 0, 1, 1, 0, fl.op, 3.0, effCx, fl.cy, fl.cw, fl.ch);
           this.fboLayerBlits += 1;
         }
       } else {
-        const snapShX = (isScroll || isSlide) ? Math.round(fl.shX * dpr) * invDpr : 0;
+        const snapShX = (isScroll || isOvSlide) ? Math.round(fl.shX * dpr) * invDpr : 0;
         const snapShY = (isScroll && fl.scW >= 0 && fl.shY > -9000) ? Math.round(fl.shY * dpr) * invDpr : fl.shY;
-        this.setScrollUniform(isScroll || isSlide, fl.scX, fl.scY, fl.scW, fl.scH, snapShX, snapShY);
-        const hasXf = fl.tx !== 0 || fl.ty !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);
-        this.setLayerUniform(hasXf, fl.tx, fl.ty, fl.sc, fl.op, fl.cx, fl.cy, fl.cw, fl.ch);
+        this.setScrollUniform(isScroll || isOvSlide, fl.scX, fl.scY, fl.scW, fl.scH, snapShX, snapShY);
+        const hasXf = effTx !== 0 || fl.ty !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);
+        this.setLayerUniform(hasXf, effTx, fl.ty, fl.sc, fl.op, effCx, fl.cy, fl.cw, fl.ch);
         this.drawLayerBatches(ent.slot, ent.batches, isScroll ? fl.scX : 0, isScroll ? fl.scY : 0, isScroll ? fl.scW : 0, isScroll ? fl.scH : 0, isScroll ? snapShX : 0);
       }
     }
@@ -896,6 +915,7 @@ export class CarafeWebGLRenderer {
     const next = this.activeFrameLayers.map((fl) => {
       const id = fl.ent.id;
       if (isSlide && id === 1) return { ...fl, flags: (fl.flags & ~2) | 8 | 16, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
+      if (isSlide && id >= 16 && (fl.flags & 64) !== 0) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
       if (!isSlide && ((inOverlay && id === 1) || (!inOverlay && id === 0))) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
       if (!isSlide && id >= 16 && (fl.flags & 32) !== 0 && fl.cx >= clipX - 0.5 && fl.cy >= clipY - 0.5 && fl.cx + fl.cw <= scR + 0.5 && fl.cy + fl.ch <= scB + 0.5) {
         return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
