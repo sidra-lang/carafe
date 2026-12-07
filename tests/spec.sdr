@@ -26,7 +26,8 @@ use carafe.{
     projectLanding, snapDetent,
     scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     focusController, bindFocus, focusInput, focusInputEnd,
-    SelectionAction, selectionAction, selectionActionKeep,
+    SelectionAction, selectionAction, selectionActionKeep, selectionActionMarkdown,
+    markdownToHtml, markdownToPlainText, plainTextToHtml,
     col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList,
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
@@ -67,7 +68,7 @@ use carafe.{
     testerKey, testerType, testerImePreedit, testerImeCommit,
     testerResolveHttp, testerPushSse, testerAdvanceMs, testerSettleAnims,
     testerIsAnimating, testerActiveAnimCount, testerSetReducedMotion,
-    testerClipboard, testerSetClipboard, testerOpenedUrls, testerHttpQueue, testerSseSubs,
+    testerClipboard, testerClipboardHtml, testerSetClipboard, testerOpenedUrls, testerHttpQueue, testerSseSubs,
     testerScrollFaults, testerHasDrawnText, testerImageCount,
     testerImeHint, testerImeText, testerImeSelection, testerImeSetSelection, testerEdgeSwipeStart, testerEdgeSwipe,
     testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile,
@@ -3463,6 +3464,153 @@ def testCrossLineAndMultiNodeSelection(): Void = {
     printLn("[PASS] cross-line & multi-node selection (plain/richText SoftBreak, desktop/mobile handles, gap drag, table TSV, scope isolation, edge auto-scroll)")
 }
 
+def testRichHtmlAndMarkdownClipboardExport(): Void = {
+    // 1. Standalone `markdownToHtml` + `markdownToPlainText` (clean semantic HTML, zero background/style pollution)
+    let rawMd = "# Title & <Safe>\n\nHello **bold** and *italic* and ~~strike~~ and `code` and [Carafe](https://example.com).\n\n- Alpha\n- Beta\n\n1. One\n2. Two\n\n- [x] Done task\n- [ ] Open task\n\n> Quoted line\n\n```rust\nlet x = 1 < 2;\n```\n\n| Key | Val |\n| --- | --- |\n| A | B |";
+    let htmlOut = markdownToHtml(rawMd);
+    assert(strContains(htmlOut, "<h1>Title &amp; &lt;Safe&gt;</h1>"));
+    assert(strContains(htmlOut, "<strong>bold</strong>"));
+    assert(strContains(htmlOut, "<em>italic</em>"));
+    assert(strContains(htmlOut, "<s>strike</s>"));
+    assert(strContains(htmlOut, "<code>code</code>"));
+    assert(strContains(htmlOut, "<a href=\"https://example.com\">Carafe</a>"));
+    assert(strContains(htmlOut, "<ul><li>Alpha</li><li>Beta</li></ul>"));
+    assert(strContains(htmlOut, "<ol><li>One</li><li>Two</li></ol>"));
+    assert(strContains(htmlOut, "<input type=\"checkbox\" disabled checked> Done task"));
+    assert(strContains(htmlOut, "<blockquote><p>Quoted line</p></blockquote>"));
+    assert(strContains(htmlOut, "<pre><code class=\"language-rust\">let x = 1 &lt; 2;"));
+    assert(strContains(htmlOut, "<table><thead><tr><th>Key</th><th>Val</th></tr></thead><tbody><tr><td>A</td><td>B</td></tr></tbody></table>"));
+    assert(!strContains(htmlOut, "background"));
+    assert(!strContains(htmlOut, "style="));
+    let plainOut = markdownToPlainText(rawMd);
+    assert(strContains(plainOut, "Hello bold and italic"));
+    assert(!strContains(plainOut, "**bold**"));
+
+    // 2. Selection Rich HTML Copy (`Cmd+C` + floating `Copy`) and `Copy MD` (`selectionActionMarkdown`)
+    let copiedMdCell = cell "";
+    let richDoc = "# Heading One\n\nIntro **bold words that wrap across visual lines cleanly** plus *italic* and ~~old~~ and `fn()` and [Docs](https://sidra.dev).\n\n- First bullet\n- Second bullet\n\n1. Ordered one\n2. Ordered two\n\n> Wise quote\n\n```sh\necho hi\n```\n\n| ColA | ColB |\n| --- | --- |\n| Val1 | Val2 |";
+    let inpDoc = signal("Editable input");
+    let t = testerNew(420.0, 560.0, () -> {
+        let _ = col(() -> {
+            let _ = scrollBox(() -> {
+                let _ = col(() -> {
+                    let _ = markdownView(richDoc) |> fillW;
+                    ()
+                })
+                    |> fillW
+                    |> alignStretch
+                    |> selectionActions([
+                        selectionAction("Quote", _ -> ()),
+                        selectionActionMarkdown("Copy MD", md -> {
+                            copiedMdCell <- md;
+                            carafe.async.copyText(md)
+                        }),
+                    ]);
+                ()
+            }) |> fillW |> height(460.0) |> pad(10.0) |> testId("rich-scroll");
+            let _ = textInput(inpDoc, "") |> fillW |> height(36.0) |> testId("plain-inp");
+            ()
+        }) |> fill |> pad(8.0) |> gap(8.0);
+        ()
+    });
+    let _ = testerStep(t);
+
+    let findNodeBy = (needle: String) -> {
+        let nodes = t.rt.tree.nodes;
+        let nn = vecLen(nodes);
+        let i = cell 0;
+        let found: Cell (Option carafe.flex.Node) = cell None;
+        while (@i < nn && match @found { Some(_) -> false, None -> true }) {
+            match vecGet(nodes, @i) {
+                Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput) && strContains((@n.editState).text, needle)) ->
+                    found <- Some(n),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        match @found {
+            Some(n) -> n,
+            None -> { assert(false); match vecGet(nodes, 0) { Some(n0) -> n0, None -> panic("empty") } },
+        }
+    };
+
+    let nH1 = findNodeBy("Heading One");
+    let nIntro = findNodeBy("bold words");
+    let nBull1 = findNodeBy("First bullet");
+    let nBull2 = findNodeBy("Second bullet");
+    let nOrd2 = findNodeBy("Ordered two");
+    let nQuote = findNodeBy("Wise quote");
+    let nCode = findNodeBy("echo hi");
+    let nVal2 = findNodeBy("Val2");
+
+    // 2a. Partial inline selection inside a wrapped rich paragraph -> merges soft-wrapped bold into ONE `**...**` and emits inline HTML
+    let ir = @nIntro.innerRect;
+    testerDrag(t, ir.x + 28.0, ir.y + 8.0, ir.x + ir.w, ir.y + ir.h - 4.0);
+    testerKey(t, "c", false, true);
+    let partialPlain = testerClipboard(t);
+    let partialHtml = testerClipboardHtml(t);
+    assert(strContains(partialPlain, "bold words"));
+    assert(strContains(partialHtml, "<strong>"));
+    assert(strContains(partialHtml, "<em>italic</em>"));
+    assert(strContains(partialHtml, "<s>old</s>"));
+    assert(strContains(partialHtml, "<code>fn()</code>"));
+    assert(strContains(partialHtml, "<a href=\"https://sidra.dev\">Docs</a>"));
+    assert(!strContains(partialHtml, "<p>")); // partial inline selection must NOT force block `<p>`
+    assert(!strContains(partialHtml, "background"));
+
+    // Click floating `Copy MD` -> restores exact inline Markdown (merged wrapped bold + italic + strike + code + link!)
+    let mdBtn = match testerFindSelectionAction(t, "Copy MD") {
+        Some(r) -> r,
+        None -> { assert(false); ir },
+    };
+    testerClickAt(t, mdBtn.x + mdBtn.w * 0.5, mdBtn.y + mdBtn.h * 0.5);
+    assert(strContains(@copiedMdCell, "**"));
+    assert(!strContains(@copiedMdCell, "****"));
+    assert(strContains(@copiedMdCell, "*italic*"));
+    assert(strContains(@copiedMdCell, "~~old~~"));
+    assert(strContains(@copiedMdCell, "`fn()`"));
+    assert(strContains(@copiedMdCell, "[Docs](https://sidra.dev)"));
+    assert(testerClipboard(t) == @copiedMdCell);
+    assert(testerClipboardHtml(t) == ""); // plain Copy MD writes clean text/plain without HTML wrapper
+
+    // 2b. Full multi-block selection: Heading -> Rich Paragraph -> Bullet List -> Ordered List -> Quote -> Code Block -> Table
+    let h1R = @nH1.innerRect;
+    let val2R = @nVal2.innerRect;
+    assert((@nBull1.innerRect).h > 0.0 && (@nBull2.innerRect).h > 0.0 && (@nOrd2.innerRect).h > 0.0 && (@nQuote.innerRect).h > 0.0 && (@nCode.innerRect).h > 0.0);
+    testerDrag(t, h1R.x, h1R.y + 8.0, val2R.x + val2R.w, val2R.y + 8.0);
+    testerKey(t, "c", false, true);
+    let fullHtml = testerClipboardHtml(t);
+    assert(strContains(fullHtml, "<h1>Heading One</h1>"));
+    assert(strContains(fullHtml, "<ul><li>First bullet</li><li>Second bullet</li></ul>"));
+    assert(strContains(fullHtml, "<ol><li>Ordered one</li><li>Ordered two</li></ol>"));
+    assert(strContains(fullHtml, "<blockquote><p>Wise quote</p></blockquote>"));
+    assert(strContains(fullHtml, "<pre><code class=\"language-sh\">echo hi</code></pre>"));
+    assert(strContains(fullHtml, "<table><thead><tr><th>ColA</th><th>ColB</th></tr></thead><tbody><tr><td>Val1</td><td>Val2</td></tr></tbody></table>"));
+    assert(!strContains(fullHtml, "background"));
+
+    // Click floating `Copy MD` on full multi-block selection -> restores complete valid Markdown
+    let mdBtn2 = match testerFindSelectionAction(t, "Copy MD") {
+        Some(r) -> r,
+        None -> { assert(false); h1R },
+    };
+    testerClickAt(t, mdBtn2.x + mdBtn2.w * 0.5, mdBtn2.y + mdBtn2.h * 0.5);
+    assert(strContains(@copiedMdCell, "# Heading One"));
+    assert(strContains(@copiedMdCell, "- First bullet\n- Second bullet"));
+    assert(strContains(@copiedMdCell, "1. Ordered one\n2. Ordered two"));
+    assert(strContains(@copiedMdCell, "> Wise quote"));
+    assert(strContains(@copiedMdCell, "```sh\necho hi\n```"));
+    assert(strContains(@copiedMdCell, "| ColA | ColB |\n| --- | --- |\n| Val1 | Val2 |"));
+
+    // 2c. Editable TextInput Cmd+C stays plain text only (zero HTML)
+    assert(testerClickTag(t, "plain-inp"));
+    testerKey(t, "a", false, true);
+    testerKey(t, "c", false, true);
+    assert(testerClipboard(t) == "Editable input");
+    assert(testerClipboardHtml(t) == "");
+
+    printLn("[PASS] rich HTML clipboard export, partial & multi-block Markdown restoration (Copy MD), and clean plain fallback")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -3491,5 +3639,6 @@ def main(): Void = {
     testPureSidraScrollPhysicsAndGestures();
     testInvarParityPhysicsPaintCacheAndPacing();
     testCrossLineAndMultiNodeSelection();
+    testRichHtmlAndMarkdownClipboardExport();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

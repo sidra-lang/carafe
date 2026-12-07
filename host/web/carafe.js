@@ -1492,6 +1492,28 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // ============================================================================
   // Wasm Host Extern Bridge (`src/host.sdr`)
   // ============================================================================
+  const writeClipboard = (plain, html) => {
+    const str = plain || "", h = html || "";
+    const fb = () => {
+      try {
+        if (h && typeof document.addEventListener === "function") {
+          const onCopy = (ev) => { if (!ev.clipboardData) return; ev.preventDefault(); ev.clipboardData.setData("text/html", h); ev.clipboardData.setData("text/plain", str); };
+          document.addEventListener("copy", onCopy, { once: true });
+          const ok = document.execCommand("copy");
+          document.removeEventListener("copy", onCopy);
+          if (ok) return;
+        }
+        const ta = document.createElement("textarea"); ta.value = str; ta.setAttribute("readonly", "");
+        Object.assign(ta.style, { position: "fixed", left: "-9999px", top: "-9999px", opacity: "0" });
+        document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, str.length);
+        document.execCommand("copy"); document.body.removeChild(ta);
+      } catch (_) {}
+    };
+    if (h && navigator.clipboard && typeof navigator.clipboard.write === "function" && typeof ClipboardItem === "function") {
+      navigator.clipboard.write([new ClipboardItem({ "text/html": new Blob([h], { type: "text/html" }), "text/plain": new Blob([str], { type: "text/plain" }) })]).catch(fb);
+    } else if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(str).catch(fb);
+    else fb();
+  };
   const baseHref = (typeof window !== "undefined" && window.location && window.location.href) ? window.location.href : "http://localhost/";
   const resolveUrl = (u) => { try { return new URL(u, baseHref).href; } catch (_) { return u; } };
   const deriveWasmUrl = (gUrl) => {
@@ -1607,21 +1629,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       const t = timerMap.get(timerId);
       if (t) { if (t.repeat) clearInterval(t.handle); else clearTimeout(t.handle); timerMap.delete(timerId); }
     },
-    carafe_host_clipboard_write: (text) => {
-      if (gen !== instanceGen) return;
-      const str = text || "";
-      const fallbackCopy = () => {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = str; ta.setAttribute("readonly", "");
-          Object.assign(ta.style, { position: "fixed", left: "-9999px", top: "-9999px", opacity: "0" });
-          document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, str.length);
-          document.execCommand("copy"); document.body.removeChild(ta);
-        } catch (_) {}
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(str).catch(fallbackCopy);
-      else fallbackCopy();
-    },
+    carafe_host_clipboard_write: (text) => { if (gen === instanceGen) writeClipboard(text, ""); },
+    carafe_host_clipboard_write_rich: (plain, html) => { if (gen === instanceGen) writeClipboard(plain, html); },
     carafe_host_clipboard_read: () => {
       if (gen === instanceGen && navigator.clipboard && navigator.clipboard.readText) {
         navigator.clipboard.readText().then((txt) => {
@@ -2070,6 +2079,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
         metricsDirty = true;
         scheduleRedraw();
+        if (typeof reconcileHmr === "function") reconcileHmr();
       }
     });
   }
@@ -2091,8 +2101,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // Stateful Hot Module Replacement (Dev-Only Activation via `opts.hmr` or `<meta>`)
   // ============================================================================
   let hmrOverlayEl = null, hmrPillEl = null, hmrPillTimer = null;
-  let hmrStream = null, hmrReconnectTimer = null, hmrClosed = false;
-  let hmrInFlight = false, hmrPendingReload = null, hmrCount = 0;
+  let hmrStream = null, hmrReconnectTimer = null, hmrClosed = false, hmrDisconnected = false;
+  let hmrInFlight = false, hmrPendingReload = null, hmrCount = 0, hmrVer = null, hmrHostEtag = "", hmrWasmEtag = "";
 
   const hideHmrOverlay = () => {
     if (hmrOverlayEl && hmrOverlayEl.parentNode) hmrOverlayEl.parentNode.removeChild(hmrOverlayEl);
@@ -2100,26 +2110,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
   const showHmrOverlay = (title, message) => {
     hideHmrOverlay();
-    const wrap = document.createElement("div");
+    const mk = (tag, css, txt) => { const el = document.createElement(tag); el.style.cssText = css; if (txt != null) el.textContent = txt; return el; };
+    const wrap = mk("div", "position:fixed;inset:0;z-index:2147483646;background:rgba(17,18,20,.84);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace");
     wrap.id = "carafe-hmr-overlay";
-    wrap.style.cssText = "position:fixed;inset:0;z-index:2147483646;background:rgba(17,18,20,.84);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
-    const box = document.createElement("div");
-    box.style.cssText = "width:min(780px,100%);max-height:82vh;display:flex;flex-direction:column;background:#18191C;color:#F4F4F5;border:1px solid #DC2626;border-radius:4px;overflow:hidden";
-    const hdr = document.createElement("div");
-    hdr.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:#221518;border-bottom:1px solid #DC2626;font-size:13px;font-weight:600;color:#FCA5A5";
-    const hdrTitle = document.createElement("span");
-    hdrTitle.textContent = title || "Carafe HMR Build Error";
-    const btn = document.createElement("button");
-    btn.textContent = "Dismiss (Esc)";
-    btn.style.cssText = "background:#18191C;color:#F4F4F5;border:1px solid #4E5360;border-radius:3px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit";
+    const box = mk("div", "width:min(780px,100%);max-height:82vh;display:flex;flex-direction:column;background:#18191C;color:#F4F4F5;border:1px solid #DC2626;border-radius:4px;overflow:hidden");
+    const hdr = mk("div", "display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:#221518;border-bottom:1px solid #DC2626;font-size:13px;font-weight:600;color:#FCA5A5");
+    const btn = mk("button", "background:#18191C;color:#F4F4F5;border:1px solid #4E5360;border-radius:3px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit", "Dismiss (Esc)");
     btn.addEventListener("click", hideHmrOverlay);
-    hdr.appendChild(hdrTitle); hdr.appendChild(btn);
-    const pre = document.createElement("pre");
-    pre.textContent = String(message || "Unknown build failure");
-    pre.style.cssText = "margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:#F4F4F5;background:#18191C;user-select:text;-webkit-user-select:text";
-    box.appendChild(hdr); box.appendChild(pre); wrap.appendChild(box);
-    document.body.appendChild(wrap);
-    hmrOverlayEl = wrap;
+    hdr.appendChild(mk("span", "", title || "Carafe HMR Build Error")); hdr.appendChild(btn);
+    box.appendChild(hdr); box.appendChild(mk("pre", "margin:0;padding:14px;overflow:auto;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:#F4F4F5;background:#18191C;user-select:text;-webkit-user-select:text", String(message || "Unknown build failure")));
+    wrap.appendChild(box); document.body.appendChild(wrap); hmrOverlayEl = wrap;
   };
   const showHmrPill = (text, tone) => {
     if (hmrPillTimer) { clearTimeout(hmrPillTimer); hmrPillTimer = null; }
@@ -2196,32 +2196,48 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (meta && meta.getAttribute("content")) hmrEndpoint = meta.getAttribute("content");
   }
 
+  const headEtag = async (u) => { try { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return (r.ok && r.headers && r.headers.get("etag")) || ""; } catch (_) { return ""; } };
+  const hmrHasFullReloadFile = (arr) => Array.isArray(arr) && arr.some((p) => /\.(js|html|css)$/i.test(String(p || "")));
+  const reconcileHmr = async (nextVer) => {
+    if (!hmrEndpoint || hmrClosed) return;
+    const hostEtag = await headEtag(resolveUrl("/host.js"));
+    if (hmrHostEtag && hostEtag && hostEtag !== hmrHostEtag) { window.location.reload(); return; }
+    if (hostEtag) hmrHostEtag = hostEtag;
+    const wasmEtag = await headEtag(deriveWasmUrl(glueUrl));
+    const wasmChanged = !!(hmrWasmEtag && wasmEtag && wasmEtag !== hmrWasmEtag);
+    if (wasmEtag) hmrWasmEtag = wasmEtag;
+    let ver = typeof nextVer === "number" ? nextVer : null;
+    if (ver === null) { try { const r = await fetch(`${hmrEndpoint}/status`, { cache: "no-store" }); if (r.ok) { const j = await r.json(); if (typeof j.version === "number") ver = j.version; } } catch (_) {} }
+    const verChanged = hmrVer !== null && ver !== null && ver !== hmrVer;
+    if (ver !== null) hmrVer = ver;
+    if (wasmChanged || verChanged) hotReload(glueUrl);
+  };
   const connectHmr = () => {
     if (!hmrEndpoint || hmrClosed) return;
     if (hmrStream) { try { hmrStream.close(); } catch (_) {} }
     hmrStream = openSseStream(hmrEndpoint, {
       onEvent: (evType, payload) => {
-        let info = {};
-        try { if (payload) info = JSON.parse(payload); } catch (_) {}
+        let info = {}; try { if (payload) info = JSON.parse(payload); } catch (_) {}
         if (evType === "connected") {
-          if (info.status === "error" && info.error) showHmrOverlay("Sidra Compile Error", info.error);
-          else hideHmrOverlay();
-        } else if (evType === "building") {
-          showHmrPill("HMR · rebuilding…", "building");
-        } else if (evType === "reload") {
-          hotReload(info.glueUrl || glueUrl);
-        } else if (evType === "full-reload") {
-          window.location.reload();
-        } else if (evType === "error") {
+          const wasDisc = hmrDisconnected; hmrDisconnected = false;
+          if (info.status === "error" && info.error) showHmrOverlay("Sidra Compile Error", info.error); else hideHmrOverlay();
+          if (hmrVer === null) {
+            if (typeof info.version === "number") hmrVer = info.version;
+            headEtag(resolveUrl("/host.js")).then((e) => { if (e && !hmrHostEtag) hmrHostEtag = e; });
+            headEtag(deriveWasmUrl(glueUrl)).then((e) => { if (e && !hmrWasmEtag) hmrWasmEtag = e; });
+          } else if (wasDisc || (typeof info.version === "number" && info.version !== hmrVer)) reconcileHmr(info.version);
+        } else if (evType === "building") { showHmrPill("HMR · rebuilding…", "building"); }
+        else if (evType === "reload") {
+          if (typeof info.version === "number") hmrVer = info.version;
+          if (hmrHasFullReloadFile(info.changed)) window.location.reload();
+          else { headEtag(deriveWasmUrl(glueUrl)).then((e) => { if (e) hmrWasmEtag = e; }); hotReload(info.glueUrl || glueUrl); }
+        } else if (evType === "full-reload") { window.location.reload(); }
+        else if (evType === "error") {
           showHmrOverlay(info.durationMs ? `Sidra Compile Error (${info.durationMs}ms)` : "Sidra Compile Error", info.message || info.error || payload);
           showHmrPill("HMR · build error", "error");
         }
       },
-      onError: () => {
-        if (hmrClosed) return;
-        if (hmrReconnectTimer) clearTimeout(hmrReconnectTimer);
-        hmrReconnectTimer = setTimeout(connectHmr, 1200);
-      },
+      onError: () => { if (hmrClosed) return; hmrDisconnected = true; if (hmrReconnectTimer) clearTimeout(hmrReconnectTimer); hmrReconnectTimer = setTimeout(connectHmr, 1200); },
     });
   };
   if (hmrEndpoint) connectHmr();
