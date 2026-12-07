@@ -30,12 +30,31 @@ use carafe.text.{
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanLink, SpanChip
 }
 use carafe.paint.{
-    Painter, PaintSegment, drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawLine, drawImage,
+    Painter, PaintSegment, PaintTransform, paintTransformIdentity,
+    drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawLine, drawImage,
     pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
     currentOpacity, pushOpacity, popOpacity,
     currentTransform, pushTransform, popTransform, transformRect,
     painterBeginLayeredBase, painterCommitBase, painterRewindToBase, painterHasBase,
+    layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll,
+    painterBeginUnifiedFrame, painterHasLayerCached, painterCachedLayerBounds, painterNextBaseGen,
+    painterEmitLayerCached, painterBeginLayerInline, painterEndLayerInline,
     painterMark, painterCaptureSegment, painterBlitSegment
+}
+
+/// Active compositor scroll override passed into `paintTreeUnified` for zero-upload concurrent scroll + layer animation.
+pub data CompScrollSpec {
+    scrollNodeId: Int,
+    scrollInOverlay: Bool,
+    scrollClip: Rect,
+    scrollDeltaY: Float,
+    scrollThumbY: Float,
+}
+
+/// Active overlay horizontal slide override passed into `paintTreeUnified`.
+pub data OvSlideSpec {
+    dx: Float,
+    scrimAlpha: Float,
 }
 
 /// Cached laid-out inline rich text run relative to a node's `innerRect` origin.
@@ -245,6 +264,14 @@ pub data Node {
     subtreeLayoutDirty: Cell Bool,
     subtreePaintDirty: Cell Bool,
     paintCache: Cell (Option PaintSegment),
+    isLayer: Cell Bool,
+    layerContentDirty: Cell Bool,
+    layerContentGen: Cell Int,
+    layerGlobalPaintGen: Cell Int,
+    layerLastBounds: Cell Rect,
+    layerTightBounds: Cell Rect,
+    layerEmpty: Cell Bool,
+    layerChildLayers: Vec Int,
     fitCached: Cell Bool,
     layoutValid: Cell Bool,
     fitW: Cell Float,
@@ -298,6 +325,18 @@ pub data UiTree {
     paintDirty: Cell Bool,
     rootPaintDirty: Cell Bool,
     overlayPaintDirty: Cell Bool,
+    selPaintDirty: Cell Bool,
+    layersDirty: Cell Bool,
+    compositorDirty: Cell Bool,
+    baseContentGen: Cell Int,
+    overlayContentGen: Cell Int,
+    selContentGen: Cell Int,
+    selEmpty: Cell Bool,
+    nextLayerContentGen: Cell Int,
+    rootPromotedLayers: Vec Int,
+    overlayPromotedLayers: Vec Int,
+    activeLayerCollect: Cell (Option (Vec Int)),
+    layerRootPaintId: Cell Int,
     globalPaintGen: Cell Int,
     hoveredId: Cell Int,
     pressedId: Cell Int,
@@ -501,6 +540,14 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     subtreeLayoutDirty: cell true,
     subtreePaintDirty: cell true,
     paintCache: cell None,
+    isLayer: cell false,
+    layerContentDirty: cell true,
+    layerContentGen: cell 0,
+    layerGlobalPaintGen: cell 0,
+    layerLastBounds: cell rectZero(),
+    layerTightBounds: cell rectZero(),
+    layerEmpty: cell false,
+    layerChildLayers: vecNew(),
     fitCached: cell false,
     layoutValid: cell false,
     fitW: cell 0.0,
@@ -561,6 +608,18 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         paintDirty: cell true,
         rootPaintDirty: cell true,
         overlayPaintDirty: cell true,
+        selPaintDirty: cell true,
+        layersDirty: cell true,
+        compositorDirty: cell true,
+        baseContentGen: cell 0,
+        overlayContentGen: cell 0,
+        selContentGen: cell 0,
+        selEmpty: cell true,
+        nextLayerContentGen: cell 1,
+        rootPromotedLayers: vecNew(),
+        overlayPromotedLayers: vecNew(),
+        activeLayerCollect: cell None,
+        layerRootPaintId: cell (-1),
         globalPaintGen: cell 1,
         hoveredId: cell (-1),
         pressedId: cell (-1),
@@ -656,6 +715,52 @@ pub def treeGetGen(tree: UiTree, id: Int, expectedGen: Int): Option Node =
         _ -> None,
     }
 
+def isLayoutBoundary(p: Node): Bool =
+    @p.layoutValid
+    && match @p.width { SizeFit -> false, _ -> true }
+    && match @p.height { SizeFit -> false, _ -> true }
+    && (@p.dir == DirStack || vecLen(@p.children) <= 1)
+
+def findIsolatedLayerBoundary(tree: UiTree, id: Int): Option (Node, Node) = {
+    let cur = cell id;
+    let found: Cell (Option (Node, Node)) = cell None;
+    while (@cur >= 0 && match @found { None -> true, Some(_) -> false }) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (@n.isLayer && n.id != tree.rootId && n.id != tree.overlayRootId) {
+                    let pid = @n.parent;
+                    match treeGet(tree, pid) {
+                        Some(p) if (isLayoutBoundary(p)) -> found <- Some((n, p)),
+                        _ -> cur <- pid,
+                    }
+                } else {
+                    cur <- @n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+def findEnclosingPromotedLayer(tree: UiTree, id: Int): Option Node = {
+    let cur = cell id;
+    let found: Cell (Option Node) = cell None;
+    while (@cur >= 0 && match @found { None -> true, Some(_) -> false }) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (@n.isLayer && n.id != tree.rootId && n.id != tree.overlayRootId) {
+                    found <- Some(n)
+                } else {
+                    cur <- @n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
 /// Mark full tree layout + paint dirty (forces full-tree re-measure & re-layout).
 pub def markLayoutDirty(tree: UiTree): Void = {
     tree.layoutDirty <- true;
@@ -663,49 +768,110 @@ pub def markLayoutDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
     tree.rootPaintDirty <- true;
     tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
+    tree.layersDirty <- true;
     tree.globalPaintGen <- @tree.globalPaintGen + 1;
     notifyDirty()
 }
 
 /// Mark a single node and its ancestor chain layout-dirty so clean sibling subtrees are skipped in O(1).
+/// When `id` resides inside a promoted compositor layer whose parent is a strict layout boundary
+/// (e.g. `present` inside `DirStack` or single-child `fill` container), isolates layout & paint
+/// strictly to that layer so `rootPaintDirty` stays `false` (0 Base rebuilds during concurrent scroll!).
 pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
     let isOv = match treeGet(tree, id) {
         Some(n) -> @n.inOverlay,
         None -> false,
     };
-    let treeWasDirty = @tree.layoutDirty;
-    let cur = cell id;
-    while (@cur >= 0) {
-        match treeGet(tree, @cur) {
-            Some(n) -> {
-                if (treeWasDirty && @n.layoutValid && @n.subtreeLayoutDirty && @n.subtreePaintDirty && !(@n.fitCached) && @n.fitHGen == 0) {
-                    cur <- -1
-                } else {
-                    n.subtreeLayoutDirty <- true;
-                    n.subtreePaintDirty <- true;
-                    n.fitCached <- false;
-                    n.fitHGen <- 0;
-                    cur <- @n.parent
+    match findIsolatedLayerBoundary(tree, id) {
+        Some((layerNode, parentBoundary)) -> {
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        n.subtreeLayoutDirty <- true;
+                        n.subtreePaintDirty <- true;
+                        n.fitCached <- false;
+                        n.fitHGen <- 0;
+                        if (@n.isLayer) {
+                            n.layerContentDirty <- true
+                        };
+                        if (n.id == layerNode.id) {
+                            cur <- -1
+                        } else {
+                            cur <- @n.parent
+                        }
+                    },
+                    None -> cur <- -1,
                 }
-            },
-            None -> cur <- -1,
-        }
-    };
-    tree.layoutDirty <- true;
-    tree.paintDirty <- true;
-    if (isOv) {
-        tree.overlayPaintDirty <- true
-    } else {
-        tree.rootPaintDirty <- true
-    };
-    notifyDirty()
+            };
+            layerNode.layerContentDirty <- true;
+            // Propagate ONLY `subtreeLayoutDirty` upward from `parentBoundary` so `layoutTree`
+            // reaches `layerNode` while skipping all clean siblings in O(1) and keeping Base clean!
+            let up = cell parentBoundary.id;
+            while (@up >= 0) {
+                match treeGet(tree, @up) {
+                    Some(an) -> {
+                        if (@an.subtreeLayoutDirty) {
+                            up <- -1
+                        } else {
+                            an.subtreeLayoutDirty <- true;
+                            up <- @an.parent
+                        }
+                    },
+                    None -> up <- -1,
+                }
+            };
+            tree.layoutDirty <- true;
+            tree.paintDirty <- true;
+            tree.layersDirty <- true;
+            if (isOv) {
+                tree.overlayPaintDirty <- true
+            };
+            notifyDirty()
+        },
+        None -> {
+            let treeWasDirty = @tree.layoutDirty;
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        if (@n.isLayer) {
+                            n.layerContentDirty <- true;
+                            tree.layersDirty <- true
+                        };
+                        if (treeWasDirty && @n.layoutValid && @n.subtreeLayoutDirty && @n.subtreePaintDirty && !(@n.fitCached) && @n.fitHGen == 0) {
+                            cur <- -1
+                        } else {
+                            n.subtreeLayoutDirty <- true;
+                            n.subtreePaintDirty <- true;
+                            n.fitCached <- false;
+                            n.fitHGen <- 0;
+                            cur <- @n.parent
+                        }
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            tree.layoutDirty <- true;
+            tree.paintDirty <- true;
+            if (isOv) {
+                tree.overlayPaintDirty <- true
+            } else {
+                tree.rootPaintDirty <- true
+            };
+            notifyDirty()
+        },
+    }
 }
 
-/// Mark tree paint dirty across both root and overlay layers (no re-layout needed).
+/// Mark tree paint dirty across all layers (no re-layout needed).
 pub def markPaintDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
     tree.rootPaintDirty <- true;
     tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
+    tree.layersDirty <- true;
     tree.globalPaintGen <- @tree.globalPaintGen + 1;
     notifyDirty()
 }
@@ -714,32 +880,85 @@ pub def markPaintDirty(tree: UiTree): Void = {
 pub def markOverlayPaintDirty(tree: UiTree): Void = {
     tree.paintDirty <- true;
     tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
     notifyDirty()
 }
 
-/// Mark only the owning layer (`root` or `overlay`) of `id` paint-dirty and propagate `subtreePaintDirty`
-/// upward so clean sibling subtrees can blit from their retained `PaintSegment` cache in O(1).
+/// Mark only the top selection/caret layer paint-dirty (zero Base or Overlay repaints!).
+pub def markSelectionPaintDirty(tree: UiTree): Void = {
+    tree.paintDirty <- true;
+    tree.selPaintDirty <- true;
+    notifyDirty()
+}
+
+/// Mark ONLY a promoted compositor layer's transform/opacity dirty (0 layout, 0 Base repaint, 0 layer content repaint!).
+pub def markLayerTransformDirty(tree: UiTree, id: Int): Void = {
+    match treeGet(tree, id) {
+        Some(n) if (@n.alive && @n.isLayer && id != tree.rootId && id != tree.overlayRootId) -> {
+            tree.compositorDirty <- true;
+            notifyDirty()
+        },
+        _ -> markNodePaintDirty(tree, id),
+    }
+}
+
+/// Promote a node into an independent Compositor Layer (if already mounted, marks owning layer once to detach from Base).
+pub def promoteNodeLayer(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
+    Some(n) if (@n.alive && !(@n.isLayer) && id != tree.rootId && id != tree.overlayRootId && !(@n.scrollable)) -> {
+        n.isLayer <- true;
+        n.layerContentDirty <- true;
+        tree.layersDirty <- true;
+        if (@n.layoutValid) {
+            if (@n.inOverlay) { tree.overlayPaintDirty <- true } else { tree.rootPaintDirty <- true };
+            tree.paintDirty <- true;
+            notifyDirty()
+        }
+    },
+    _ -> (),
+}
+
+/// Mark only the owning layer (promoted layer, `overlay`, or `root`) of `id` paint-dirty and propagate
+/// `subtreePaintDirty` upward only to that layer boundary so Base stays 0-repaint when a promoted layer updates.
 pub def markNodePaintDirty(tree: UiTree, id: Int): Void = {
     tree.paintDirty <- true;
-    let cur = cell id;
-    while (@cur >= 0) {
-        match treeGet(tree, @cur) {
-            Some(n) -> {
-                if (@n.subtreePaintDirty) {
-                    cur <- -1
-                } else {
-                    n.subtreePaintDirty <- true;
-                    cur <- @n.parent
+    match findEnclosingPromotedLayer(tree, id) {
+        Some(layerNode) -> {
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        n.subtreePaintDirty <- true;
+                        if (n.id == layerNode.id) { cur <- -1 } else { cur <- @n.parent }
+                    },
+                    None -> cur <- -1,
                 }
-            },
-            None -> cur <- -1,
-        }
-    };
-    match treeGet(tree, id) {
-        Some(n) if (@n.inOverlay) -> tree.overlayPaintDirty <- true,
-        _ -> tree.rootPaintDirty <- true,
-    };
-    notifyDirty()
+            };
+            layerNode.layerContentDirty <- true;
+            tree.layersDirty <- true;
+            notifyDirty()
+        },
+        None -> {
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        if (@n.subtreePaintDirty) {
+                            cur <- -1
+                        } else {
+                            n.subtreePaintDirty <- true;
+                            cur <- @n.parent
+                        }
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            match treeGet(tree, id) {
+                Some(n) if (@n.inOverlay) -> tree.overlayPaintDirty <- true,
+                _ -> tree.rootPaintDirty <- true,
+            };
+            notifyDirty()
+        },
+    }
 }
 
 /// Whether `overlayRootId` currently has at least one alive, visible floating overlay child.
@@ -2725,17 +2944,31 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
 
 def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id) {
     None -> true,
-    Some(n) -> if (!(@n.alive) || !(@n.visible)) {
-        n.subtreePaintDirty <- false;
-        true
-    } else {
+    Some(n) -> {
+        let isRootOrOv = id == tree.rootId || id == tree.overlayRootId;
+        let isLayerRoot = id == @tree.layerRootPaintId;
+        if (!(@n.alive)) {
+            n.subtreePaintDirty <- false;
+            true
+        } else if (!isRootOrOv && !isLayerRoot && @n.isLayer && match @tree.activeLayerCollect { Some(_) -> true, None -> false }) {
+            // Promoted compositor layer: skip painting into enclosing layer and register in paint order
+            // (even if `!visible` right now, so toggling visibility later requires 0 Base repaints!)
+            match @tree.activeLayerCollect {
+                Some(dst) -> vecPush(dst, id),
+                None -> (),
+            };
+            false
+        } else if (!(@n.visible)) {
+            n.subtreePaintDirty <- false;
+            true
+        } else {
         let curC0 = currentClip(p);
         let curXf0 = currentTransform(p);
         let curOp0 = currentOpacity(p);
         let cMargin0 = currentCullMarginY(p);
-        let isRootOrOv = id == tree.rootId || id == tree.overlayRootId;
         let hasCustom = match @n.customPaint { Some(_) -> true, None -> false };
         let nodeEligible = !isRootOrOv
+            && !isLayerRoot
             && !hasCustom
             && !(@n.isTextInput)
             && !(@n.scrollable)
@@ -2762,14 +2995,16 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         } else {
         let mark = painterMark(p);
         let childrenSafe = cell true;
-        let nodeOp = @n.opacity;
+        // When painting a promoted layer root, omit its own opacity/offset/scale from local draw ops:
+        // the compositor applies them via `OP_LAYER_DEF` for zero-upload 120Hz animation!
+        let nodeOp = if (isLayerRoot) 1.0 else @n.opacity;
         if (nodeOp > 0.001 && curOp0 * nodeOp > 0.001) {
             let pushedOp = nodeOp < 0.9999;
             if (pushedOp) { pushOpacity(p, nodeOp) };
             let r = @n.layoutRect;
-            let ox = @n.offsetX;
-            let oy = @n.offsetY;
-            let sc = @n.scale;
+            let ox = if (isLayerRoot) 0.0 else @n.offsetX;
+            let oy = if (isLayerRoot) 0.0 else @n.offsetY;
+            let sc = if (isLayerRoot) 1.0 else @n.scale;
             let pushedXf = ox != 0.0 || oy != 0.0 || sc != 1.0;
             if (pushedXf) {
                 pushTransform(p, ox, oy, sc, r.x + r.w * 0.5, r.y + r.h * 0.5)
@@ -2953,12 +3188,36 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         } else if (strLen(@n.imageUrl) == 0) {
             let chs = @n.children;
             let len = vecLen(chs);
+            let isStack = @n.dir == DirStack;
+            let stackSawPromoted = cell false;
             let i = cell 0;
             while (@i < len) {
                 match vecGet(chs, @i) {
                     Some(cid) -> {
+                        // Exact z-order guard for DirStack: if an earlier child contained a promoted layer,
+                        // auto-promote subsequent visible non-scrollable siblings so they stay strictly on top.
+                        if (isStack && @stackSawPromoted) {
+                            match treeGet(tree, cid) {
+                                Some(cn) if (@cn.alive && @cn.visible && !(@cn.isLayer) && !(@cn.scrollable)) -> {
+                                    cn.isLayer <- true;
+                                    cn.layerContentDirty <- true
+                                },
+                                _ -> (),
+                            }
+                        };
+                        let preLen = match @tree.activeLayerCollect {
+                            Some(dst) -> vecLen(dst),
+                            None -> 0,
+                        };
                         if (!paintNode(tree, p, cid)) {
                             childrenSafe <- false
+                        };
+                        if (isStack) {
+                            let postLen = match @tree.activeLayerCollect {
+                                Some(dst) -> vecLen(dst),
+                                None -> 0,
+                            };
+                            if (postLen > preLen) { stackSawPromoted <- true }
                         }
                     },
                     None -> (),
@@ -3007,6 +3266,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             n.paintCache <- None
         };
         canCache
+        }
         }
     },
 }
@@ -4380,6 +4640,8 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
 
 /// Paint the full retained tree (main root + floating overlay layer + active selection handles/toolbar) into `p`.
 pub def paintTree(tree: UiTree, p: Painter): Void = {
+    tree.activeLayerCollect <- None;
+    tree.layerRootPaintId <- -1;
     let _ = paintNode(tree, p, tree.rootId);
     if (hasVisibleOverlay(tree)) {
         let _ = paintNode(tree, p, tree.overlayRootId);
@@ -4388,30 +4650,339 @@ pub def paintTree(tree: UiTree, p: Painter): Void = {
     paintSelectionOverlay(tree, p);
     tree.paintDirty <- false;
     tree.rootPaintDirty <- false;
-    tree.overlayPaintDirty <- false
+    tree.overlayPaintDirty <- false;
+    tree.selPaintDirty <- false;
+    tree.layersDirty <- false;
+    tree.compositorDirty <- false
 }
 
-/// Two-layer incremental paint into reusable `Painter`:
-/// When `rootId` is clean and `p` holds a committed base snapshot, rewinds in O(1) and paints
-/// ONLY the overlay + selection layers, emitting `OP_LAYER_META` so the GPU host skips re-uploading the base VBO.
-/// Returns `true` if the base layer was repainted, `false` if the base layer was reused in O(1).
-pub def paintTreeLayered(tree: UiTree, p: Painter, w: Float, h: Float, forceBase: Bool): Bool = {
-    let repaintedBase = if (!forceBase && !(@tree.rootPaintDirty) && @tree.overlayPaintDirty && painterHasBase(p)) {
-        painterRewindToBase(p);
+def freshLayerContentGen(tree: UiTree): Int = {
+    let g = @tree.nextLayerContentGen;
+    tree.nextLayerContentGen <- g + 1;
+    g
+}
+
+def transformRectByXf(t: PaintTransform, r: Rect): Rect =
+    if (t.scale == 1.0 && t.tx == 0.0 && t.ty == 0.0) r
+    else rect(r.x * t.scale + t.tx, r.y * t.scale + t.ty, r.w * t.scale, r.h * t.scale)
+
+def composeNodeXf(pt: PaintTransform, n: Node): PaintTransform = {
+    let ox = @n.offsetX;
+    let oy = @n.offsetY;
+    let sc = maxFloat(0.001, @n.scale);
+    if (ox == 0.0 && oy == 0.0 && sc == 1.0) pt
+    else {
+        let r = @n.layoutRect;
+        let ax = r.x + r.w * 0.5;
+        let ay = r.y + r.h * 0.5;
+        PaintTransform {
+            tx: pt.tx + pt.scale * (ax * (1.0 - sc) + ox),
+            ty: pt.ty + pt.scale * (ay * (1.0 - sc) + oy),
+            scale: pt.scale * sc,
+        }
+    }
+}
+
+def computeLayerWorldState(
+    tree: UiTree,
+    n: Node,
+    vp: Rect,
+    ovSlide: Option OvSlideSpec
+): (PaintTransform, Float, Rect, Int, Rect, Bool) = {
+    let chain: Vec Int = vecNew();
+    let cur = cell @n.parent;
+    while (@cur >= 0) {
+        vecPush(chain, @cur);
+        match treeGet(tree, @cur) {
+            Some(an) -> cur <- @an.parent,
+            None -> cur <- -1,
+        }
+    };
+    let xf = cell paintTransformIdentity();
+    let op = cell 1.0;
+    let clip = cell vp;
+    let scrollOwner = cell (-1);
+    let scrollClip = cell rectZero();
+    let inOverscan = cell false;
+    let vis = cell (@n.alive && @n.visible);
+    let idx = cell (vecLen(chain) - 1);
+    while (@idx >= 0 && @vis) {
+        match vecGet(chain, @idx) {
+            Some(aid) -> match treeGet(tree, aid) {
+                Some(a) -> {
+                    if (!(@a.alive) || !(@a.visible)) {
+                        vis <- false
+                    } else {
+                        op <- @op * clampFloat(0.0, 1.0, @a.opacity);
+                        xf <- composeNodeXf(@xf, a);
+                        let ar = @a.layoutRect;
+                        let aInner = @a.innerRect;
+                        let shouldClip = @a.clip || @a.scrollable || @a.scrollXEnabled || @a.isTextInput;
+                        if (shouldClip) {
+                            if (@a.scrollable) {
+                                let sr = transformRectByXf(@xf, ar);
+                                clip <- rectIntersect(@clip, sr);
+                                if (!(@a.scrollXEnabled) && !(@a.isVirtualScroll) && @a.contentH > ar.h + 1.0) {
+                                    scrollOwner <- a.id;
+                                    scrollClip <- sr;
+                                    inOverscan <- true
+                                } else {
+                                    inOverscan <- false
+                                }
+                            } else if (@inOverscan) {
+                                let cr = if (@a.scrollXEnabled) ar else aInner;
+                                let sr = transformRectByXf(@xf, cr);
+                                let curC = @clip;
+                                let x0 = if (sr.x > curC.x) sr.x else curC.x;
+                                let x1 = if (sr.x + sr.w < curC.x + curC.w) sr.x + sr.w else curC.x + curC.w;
+                                clip <- if (x1 <= x0 || curC.h <= 0.0) rect(x0, curC.y, 0.0, 0.0)
+                                        else rect(x0, curC.y, x1 - x0, curC.h)
+                            } else {
+                                let cr = if (@a.scrollXEnabled) ar else aInner;
+                                clip <- rectIntersect(@clip, transformRectByXf(@xf, cr))
+                            }
+                        }
+                    }
+                },
+                None -> vis <- false,
+            },
+            None -> (),
+        };
+        idx <- @idx - 1
+    };
+    let worldOp = @op * clampFloat(0.0, 1.0, @n.opacity);
+    let baseXf = composeNodeXf(@xf, n);
+    let (finalXf, finalClip) = if (@n.inOverlay) {
+        match ovSlide {
+            Some(os) -> (
+                PaintTransform { tx: baseXf.tx + os.dx, ty: baseXf.ty, scale: baseXf.scale },
+                rect((@clip).x + os.dx, (@clip).y, (@clip).w, (@clip).h)
+            ),
+            None -> (baseXf, @clip),
+        }
+    } else {
+        (baseXf, @clip)
+    };
+    (finalXf, worldOp, finalClip, @scrollOwner, @scrollClip, @vis)
+}
+
+def emitPromotedLayer(
+    tree: UiTree,
+    p: Painter,
+    nodeId: Int,
+    vp: Rect,
+    forceFull: Bool,
+    compScroll: Option CompScrollSpec,
+    ovSlide: Option OvSlideSpec
+): Void = match treeGet(tree, nodeId) {
+    None -> (),
+    Some(n) -> if (@n.alive && @n.visible) {
+        let (wXf, wOp, wClip, scrollOwner, scrollClip, effVis) = computeLayerWorldState(tree, n, vp, ovSlide);
+        if (effVis) {
+            let r = @n.layoutRect;
+            let lid = n.id + 16;
+            let (hasScroll, scClip, scDx, scTy) = match compScroll {
+                Some(cs) if (scrollOwner >= 0 && scrollOwner == cs.scrollNodeId) ->
+                    (true, cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
+                _ -> (false, rectZero(), 0.0, 0.0),
+            };
+            let isAnim = wXf.tx != 0.0 || wXf.ty != 0.0 || wXf.scale != 1.0 || wOp < 0.999;
+            let lFlags = (if (hasScroll) layerFlagHasScroll() else 0)
+                | (if (scrollOwner >= 0) layerFlagInScroll() else 0)
+                | (if (isAnim) layerFlagAnimating() else 0);
+            let contentChanged = forceFull
+                || @n.layerContentDirty
+                || @n.layerGlobalPaintGen != @tree.globalPaintGen
+                || @n.layerLastBounds != r
+                || (!(@n.layerEmpty) && !painterHasLayerCached(p, lid, @n.layerContentGen));
+
+            if (contentChanged) {
+                let nextGen = freshLayerContentGen(tree);
+                vecClear(n.layerChildLayers);
+                let lm = painterBeginLayerInline(
+                    p, lid, nextGen, lFlags, r,
+                    wXf.tx, wXf.ty, wXf.scale, wOp, wClip,
+                    scClip, scDx, scTy, true
+                );
+                if (scrollOwner >= 0 && !rectIsEmpty(scrollClip)) {
+                    pushClip(p, scrollClip);
+                    setCullMarginY(p, minFloat(2400.0, scrollClip.h * 3.0))
+                };
+                tree.activeLayerCollect <- Some(n.layerChildLayers);
+                tree.layerRootPaintId <- n.id;
+                let _ = paintNode(tree, p, n.id);
+                tree.layerRootPaintId <- -1;
+                tree.activeLayerCollect <- None;
+                let (tb, hasPrims) = painterEndLayerInline(p, lm, r);
+                n.layerContentDirty <- false;
+                n.layerContentGen <- nextGen;
+                n.layerGlobalPaintGen <- @tree.globalPaintGen;
+                n.layerLastBounds <- r;
+                n.layerTightBounds <- tb;
+                n.layerEmpty <- !hasPrims
+            } else if (!(@n.layerEmpty)) {
+                painterEmitLayerCached(
+                    p, lid, @n.layerContentGen, lFlags, @n.layerTightBounds,
+                    wXf.tx, wXf.ty, wXf.scale, wOp, wClip,
+                    scClip, scDx, scTy
+                )
+            };
+
+            let nc = vecLen(n.layerChildLayers);
+            let ci = cell 0;
+            while (@ci < nc) {
+                match vecGet(n.layerChildLayers, @ci) {
+                    Some(cid) -> emitPromotedLayer(tree, p, cid, vp, forceFull, compScroll, ovSlide),
+                    None -> (),
+                };
+                ci <- @ci + 1
+            }
+        }
+    },
+}
+
+def emitPromotedList(
+    tree: UiTree,
+    p: Painter,
+    list: Vec Int,
+    vp: Rect,
+    forceFull: Bool,
+    compScroll: Option CompScrollSpec,
+    ovSlide: Option OvSlideSpec
+): Void = {
+    let n = vecLen(list);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(list, @i) {
+            Some(cid) -> emitPromotedLayer(tree, p, cid, vp, forceFull, compScroll, ovSlide),
+            None -> (),
+        };
+        i <- @i + 1
+    }
+}
+
+/// Unified Retained Compositor Layer paint:
+/// Emits z-ordered `OP_LAYER_DEF` layers (`0`=Base, promoted root layers, `1`=Overlay, promoted overlay layers,
+/// `2`=Selection/Caret). Clean layers emit zero-upload `LAYER_FLAG_CACHED` headers with live transforms/scroll uniforms,
+/// using compact delta buffers whenever Base is cached so WasmGC->JS marshaling skips all Base strings & floats.
+/// Returns `true` if the Base layer (`layerId = 0`) was repainted, `false` if Base was reused in O(1).
+pub def paintTreeUnified(
+    tree: UiTree,
+    p: Painter,
+    w: Float,
+    h: Float,
+    forceBase: Bool,
+    compScroll: Option CompScrollSpec,
+    ovSlide: Option OvSlideSpec
+): Bool = {
+    let vp = rect(0.0, 0.0, w, h);
+    let baseCached = !forceBase
+        && !(@tree.rootPaintDirty)
+        && painterHasLayerCached(p, 0, @tree.baseContentGen);
+    painterBeginUnifiedFrame(p, w, h, @tree.bgColor, baseCached);
+
+    // 1. Base Layer (`layerId = 0`)
+    let (baseScroll, baseScClip, baseScDx, baseScTy) = match compScroll {
+        Some(cs) if (!cs.scrollInOverlay) -> (true, cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
+        _ -> (false, rectZero(), 0.0, 0.0),
+    };
+    let baseFlags = layerFlagOpaqueBg() | (if (baseScroll) layerFlagHasScroll() else 0);
+    let repaintedBase = if (baseCached) {
+        painterEmitLayerCached(
+            p, 0, @tree.baseContentGen, baseFlags, vp,
+            0.0, 0.0, 1.0, 1.0, vp, baseScClip, baseScDx, baseScTy
+        );
         false
     } else {
-        let _ = painterBeginLayeredBase(p, w, h, @tree.bgColor);
+        let nextBaseGen = painterNextBaseGen(p);
+        tree.baseContentGen <- nextBaseGen;
+        vecClear(tree.rootPromotedLayers);
+        let bm = painterBeginLayerInline(
+            p, 0, nextBaseGen, baseFlags, vp,
+            0.0, 0.0, 1.0, 1.0, vp, baseScClip, baseScDx, baseScTy, false
+        );
+        tree.activeLayerCollect <- Some(tree.rootPromotedLayers);
+        tree.layerRootPaintId <- -1;
         let _ = paintNode(tree, p, tree.rootId);
-        painterCommitBase(p);
+        tree.activeLayerCollect <- None;
+        let _ = painterEndLayerInline(p, bm, vp);
         true
     };
+
+    // 2. Promoted Root Layers (exact z-order on top of Base)
+    emitPromotedList(tree, p, tree.rootPromotedLayers, vp, forceBase, compScroll, None);
+
+    // 3. Overlay Layer (`layerId = 1`) + Promoted Overlay Layers
     if (hasVisibleOverlay(tree)) {
-        let _ = paintNode(tree, p, tree.overlayRootId);
-        ()
+        let (ovFlags, ovScClip, ovScDx, ovScTy) = match ovSlide {
+            Some(os) -> (layerFlagOverlaySlide() | layerFlagAnimating(), rect(0.0, 0.0, -1.0, h), os.dx, os.scrimAlpha),
+            None -> match compScroll {
+                Some(cs) if (cs.scrollInOverlay) -> (layerFlagHasScroll(), cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
+                _ -> (0, rectZero(), 0.0, 0.0),
+            },
+        };
+        let ovCached = !forceBase
+            && !(@tree.overlayPaintDirty)
+            && painterHasLayerCached(p, 1, @tree.overlayContentGen);
+        if (ovCached) {
+            painterEmitLayerCached(
+                p, 1, @tree.overlayContentGen, ovFlags, vp,
+                0.0, 0.0, 1.0, 1.0, vp, ovScClip, ovScDx, ovScTy
+            )
+        } else {
+            let nextOvGen = freshLayerContentGen(tree);
+            tree.overlayContentGen <- nextOvGen;
+            vecClear(tree.overlayPromotedLayers);
+            let om = painterBeginLayerInline(
+                p, 1, nextOvGen, ovFlags, vp,
+                0.0, 0.0, 1.0, 1.0, vp, ovScClip, ovScDx, ovScTy, false
+            );
+            tree.activeLayerCollect <- Some(tree.overlayPromotedLayers);
+            tree.layerRootPaintId <- -1;
+            let _ = paintNode(tree, p, tree.overlayRootId);
+            tree.activeLayerCollect <- None;
+            let _ = painterEndLayerInline(p, om, vp);
+            ()
+        };
+        emitPromotedList(tree, p, tree.overlayPromotedLayers, vp, forceBase, compScroll, ovSlide)
     };
-    paintSelectionOverlay(tree, p);
+
+    // 4. Top Selection / Caret Layer (`layerId = 2`)
+    let selCached = !forceBase
+        && !(@tree.selPaintDirty)
+        && !(@tree.rootPaintDirty)
+        && !(@tree.overlayPaintDirty)
+        && (@tree.selEmpty || painterHasLayerCached(p, 2, @tree.selContentGen));
+    if (selCached) {
+        if (!(@tree.selEmpty)) {
+            painterEmitLayerCached(
+                p, 2, @tree.selContentGen, 0, vp,
+                0.0, 0.0, 1.0, 1.0, vp, rectZero(), 0.0, 0.0
+            )
+        }
+    } else {
+        let selGen = freshLayerContentGen(tree);
+        tree.selContentGen <- selGen;
+        let sm = painterBeginLayerInline(
+            p, 2, selGen, 0, vp,
+            0.0, 0.0, 1.0, 1.0, vp, rectZero(), 0.0, 0.0, false
+        );
+        tree.activeLayerCollect <- None;
+        tree.layerRootPaintId <- -1;
+        paintSelectionOverlay(tree, p);
+        let (_, hasSelPrims) = painterEndLayerInline(p, sm, vp);
+        tree.selEmpty <- !hasSelPrims
+    };
+
     tree.paintDirty <- false;
     tree.rootPaintDirty <- false;
     tree.overlayPaintDirty <- false;
+    tree.selPaintDirty <- false;
+    tree.layersDirty <- false;
+    tree.compositorDirty <- false;
     repaintedBase
 }
+
+/// Multi-layer incremental paint entry point (delegates to Unified Retained Compositor Layer Pipeline).
+pub def paintTreeLayered(tree: UiTree, p: Painter, w: Float, h: Float, forceBase: Bool): Bool =
+    paintTreeUnified(tree, p, w, h, forceBase, None, None)

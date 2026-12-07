@@ -22,8 +22,17 @@
 //                       i32s: [urlStrIdx, fitMode]  (0 = Contain, 1 = Cover, 2 = Fill)
 //   5 = OP_LAYER_META : 0 Float32s, 4 Int32s in `i32s`
 //                       i32s: [baseGen, baseOpEnd, baseF32End, baseI32End]
+//   6 = OP_LAYER_DEF  : 20 Float32s in `f32s`, 6 Int32s in `i32s`
+//                       f32s: [boundsX, boundsY, boundsW, boundsH,
+//                              tx, ty, scale, opacity,
+//                              anchorX, anchorY,
+//                              clipX, clipY, clipW, clipH,
+//                              scrollClipX, scrollClipY, scrollClipW, scrollClipH,
+//                              scrollShiftX, scrollShiftY]
+//                       i32s: [layerId, contentGen, payloadOpCount, payloadF32Count, payloadI32Count, flags]
 
 use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use std.map.{Map, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear}
 use carafe.geom.{
     Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero, edgesTRBL,
@@ -37,6 +46,43 @@ pub def opText(): Int32 = 2i32
 pub def opLine(): Int32 = 3i32
 pub def opImage(): Int32 = 4i32
 pub def opLayerMeta(): Int32 = 5i32
+pub def opLayerDef(): Int32 = 6i32
+
+pub def layerFlagCached(): Int = 1
+pub def layerFlagHasScroll(): Int = 2
+pub def layerFlagOpaqueBg(): Int = 4
+pub def layerFlagOverlaySlide(): Int = 8
+pub def layerFlagAnimating(): Int = 16
+pub def layerFlagInScroll(): Int = 32
+
+/// Retained metadata & string table for a cached compositor layer (supports O(1) zero-upload reuse & Tester queries).
+pub data LayerStats {
+    contentGen: Int,
+    quadCount: Int,
+    textCount: Int,
+    lineCount: Int,
+    imageCount: Int,
+    bounds: Rect,
+    strs: Vec String,
+}
+
+/// Active inline layer recording cursor for `painterBeginLayerInline` / `painterEndLayerInline`.
+pub data LayerMark {
+    layerId: Int,
+    contentGen: Int,
+    headerF32Idx: Int,
+    headerI32Idx: Int,
+    opStart: Int,
+    f32Start: Int,
+    i32Start: Int,
+    strStart: Int,
+    quadStart: Int,
+    textStart: Int,
+    lineStart: Int,
+    imageStart: Int,
+    opacity: Float,
+    trackBounds: Bool,
+}
 
 /// Image aspect scaling mode for `OP_IMAGE`.
 pub data ImageFit : Eq {
@@ -152,6 +198,27 @@ pub opaque data Painter {
 
     // Subtree paint cache telemetry
     segCacheHits: Cell Int,
+
+    // Unified Multi-Layer Compositor buffers (compact delta buffers keep Wasm->JS marshaling tiny on cached-base frames)
+    fullOpsBuf: Cell (MutArray Int32),
+    fullF32Buf: Cell (MutArray Float32),
+    fullI32Buf: Cell (MutArray Int32),
+    fullStrBuf: Cell (MutArray String),
+    deltaOpsBuf: Cell (MutArray Int32),
+    deltaF32Buf: Cell (MutArray Float32),
+    deltaI32Buf: Cell (MutArray Int32),
+    deltaStrBuf: Cell (MutArray String),
+    emptyStrs: MutArray String,
+    usingDelta: Cell Bool,
+    unifiedValid: Cell Bool,
+    layerStats: Map Int LayerStats,
+    activeLayers: Vec (Int, Float),
+    layerTrackBounds: Cell Bool,
+    layerMinX: Cell Float,
+    layerMinY: Cell Float,
+    layerMaxX: Cell Float,
+    layerMaxY: Cell Float,
+    layerHasPrimitives: Cell Bool,
 }
 
 /// Create a new `Painter` covering `viewport` with background clear color `bg`.
@@ -160,14 +227,18 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
     let clips = arrayNew(16, vp);
     let opsSt = arrayNew(16, 1.0);
     let xfs = arrayNew(16, paintTransformIdentity());
+    let fOps = arrayNew(256, 0i32);
+    let fF32 = arrayNew(4096, 0.0f32);
+    let fI32 = arrayNew(512, 0i32);
+    let fStr = arrayNew(256, "");
     Painter {
-        opsBuf: cell arrayNew(256, 0i32),
+        opsBuf: cell fOps,
         opCount: cell 0,
-        f32Buf: cell arrayNew(4096, 0.0f32),
+        f32Buf: cell fF32,
         f32Count: cell 0,
-        i32Buf: cell arrayNew(512, 0i32),
+        i32Buf: cell fI32,
         i32Count: cell 0,
-        strBuf: cell arrayNew(256, ""),
+        strBuf: cell fStr,
         strCount: cell 0,
         strMap: mapWithCapacity(256),
         remapBuf: cell arrayNew(64, 0),
@@ -205,6 +276,26 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         baseVisHash: cell 0,
 
         segCacheHits: cell 0,
+
+        fullOpsBuf: cell fOps,
+        fullF32Buf: cell fF32,
+        fullI32Buf: cell fI32,
+        fullStrBuf: cell fStr,
+        deltaOpsBuf: cell arrayNew(64, 0i32),
+        deltaF32Buf: cell arrayNew(512, 0.0f32),
+        deltaI32Buf: cell arrayNew(256, 0i32),
+        deltaStrBuf: cell arrayNew(16, ""),
+        emptyStrs: arrayNew(0, ""),
+        usingDelta: cell false,
+        unifiedValid: cell false,
+        layerStats: mapWithCapacity(32),
+        activeLayers: vecNew(),
+        layerTrackBounds: cell false,
+        layerMinX: cell 0.0,
+        layerMinY: cell 0.0,
+        layerMaxX: cell 0.0,
+        layerMaxY: cell 0.0,
+        layerHasPrimitives: cell false,
     }
 }
 
@@ -220,6 +311,17 @@ def resetStacks(p: Painter, vp: Rect): Void = {
 
 /// Reset all buffers in-place for a fresh full-tree frame (zero heap allocations once warmed).
 pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
+    if (@p.usingDelta) {
+        p.deltaOpsBuf <- @p.opsBuf;
+        p.deltaF32Buf <- @p.f32Buf;
+        p.deltaI32Buf <- @p.i32Buf;
+        p.deltaStrBuf <- @p.strBuf;
+        p.opsBuf <- @p.fullOpsBuf;
+        p.f32Buf <- @p.fullF32Buf;
+        p.i32Buf <- @p.fullI32Buf;
+        p.strBuf <- @p.fullStrBuf;
+        p.usingDelta <- false
+    };
     let vp = rect(0.0, 0.0, w, h);
     p.viewport <- vp;
     p.bgColor <- bg;
@@ -233,6 +335,9 @@ pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
     p.lineCount <- 0;
     p.imageCount <- 0;
     p.baseValid <- false;
+    p.unifiedValid <- false;
+    vecClear(p.activeLayers);
+    p.layerTrackBounds <- false;
     p.visHash <- 0;
     p.visHashOpIdx <- 0;
     p.visHashF32Idx <- 0;
@@ -242,7 +347,360 @@ pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
 
 /// Invalidate retained base-layer cache (e.g. on theme or layout change).
 pub def painterInvalidateBase(p: Painter): Void = {
-    p.baseValid <- false
+    p.baseValid <- false;
+    p.unifiedValid <- false;
+    mapClear(p.layerStats)
+}
+
+/// Begin a Unified Multi-Layer Compositor frame (`OP_LAYER_DEF`).
+/// When `useCompact == true` (Base is cached, only transforms or small dirty layers emitted),
+/// binds the compact delta buffers so WasmGC->JS marshaling copies only a few dozen bytes & 0 Base strings!
+pub def painterBeginUnifiedFrame(p: Painter, w: Float, h: Float, bg: Color, useCompact: Bool): Void = {
+    if (@p.usingDelta && !useCompact) {
+        p.deltaOpsBuf <- @p.opsBuf;
+        p.deltaF32Buf <- @p.f32Buf;
+        p.deltaI32Buf <- @p.i32Buf;
+        p.deltaStrBuf <- @p.strBuf;
+        p.opsBuf <- @p.fullOpsBuf;
+        p.f32Buf <- @p.fullF32Buf;
+        p.i32Buf <- @p.fullI32Buf;
+        p.strBuf <- @p.fullStrBuf;
+        p.usingDelta <- false
+    } else if (!(@p.usingDelta) && useCompact) {
+        p.fullOpsBuf <- @p.opsBuf;
+        p.fullF32Buf <- @p.f32Buf;
+        p.fullI32Buf <- @p.i32Buf;
+        p.fullStrBuf <- @p.strBuf;
+        p.opsBuf <- @p.deltaOpsBuf;
+        p.f32Buf <- @p.deltaF32Buf;
+        p.i32Buf <- @p.deltaI32Buf;
+        p.strBuf <- @p.deltaStrBuf;
+        p.usingDelta <- true
+    };
+    let vp = rect(0.0, 0.0, w, h);
+    p.viewport <- vp;
+    p.bgColor <- bg;
+    p.opCount <- 0;
+    p.f32Count <- 0;
+    p.i32Count <- 0;
+    p.strCount <- 0;
+    mapClear(p.strMap);
+    p.quadCount <- 0;
+    p.textCount <- 0;
+    p.lineCount <- 0;
+    p.imageCount <- 0;
+    vecClear(p.activeLayers);
+    p.layerTrackBounds <- false;
+    p.visHash <- 0;
+    p.visHashOpIdx <- 0;
+    p.visHashF32Idx <- 0;
+    p.visHashI32Idx <- 0;
+    p.unifiedValid <- true;
+    resetStacks(p, vp)
+}
+
+/// Whether `p` holds a valid cached layer snapshot for `layerId` at `contentGen`.
+pub def painterHasLayerCached(p: Painter, layerId: Int, contentGen: Int): Bool =
+    if (!(@p.unifiedValid) || contentGen <= 0) false
+    else match mapGet(p.layerStats, layerId) {
+        Some(st) -> st.contentGen == contentGen,
+        None -> false,
+    }
+
+/// Cached local paint bounds for `layerId`, or `fallback` if not yet cached.
+pub def painterCachedLayerBounds(p: Painter, layerId: Int, fallback: Rect): Rect =
+    match mapGet(p.layerStats, layerId) {
+        Some(st) -> st.bounds,
+        None -> fallback,
+    }
+
+/// Increment and return the next Base layer (`layerId = 0`) content generation.
+pub def painterNextBaseGen(p: Painter): Int = {
+    let g = @p.baseGen + 1;
+    p.baseGen <- g;
+    g
+}
+
+def emitLayerDefRaw(
+    p: Painter,
+    layerId: Int,
+    contentGen: Int,
+    flags: Int,
+    bounds: Rect,
+    tx: Float,
+    ty: Float,
+    sc: Float,
+    opacity: Float,
+    clip: Rect,
+    scClip: Rect,
+    scShiftX: Float,
+    scShiftY: Float
+): (Int, Int) = {
+    pushOp(p, opLayerDef());
+    ensureF32(p, 20);
+    let f = @p.f32Buf;
+    let fo = @p.f32Count;
+    arraySet(f, fo + 0, floatToF32(bounds.x));
+    arraySet(f, fo + 1, floatToF32(bounds.y));
+    arraySet(f, fo + 2, floatToF32(bounds.w));
+    arraySet(f, fo + 3, floatToF32(bounds.h));
+    arraySet(f, fo + 4, floatToF32(tx));
+    arraySet(f, fo + 5, floatToF32(ty));
+    arraySet(f, fo + 6, floatToF32(sc));
+    arraySet(f, fo + 7, floatToF32(opacity));
+    arraySet(f, fo + 8, floatToF32(bounds.x + bounds.w * 0.5));
+    arraySet(f, fo + 9, floatToF32(bounds.y + bounds.h * 0.5));
+    arraySet(f, fo + 10, floatToF32(clip.x));
+    arraySet(f, fo + 11, floatToF32(clip.y));
+    arraySet(f, fo + 12, floatToF32(clip.w));
+    arraySet(f, fo + 13, floatToF32(clip.h));
+    arraySet(f, fo + 14, floatToF32(scClip.x));
+    arraySet(f, fo + 15, floatToF32(scClip.y));
+    arraySet(f, fo + 16, floatToF32(scClip.w));
+    arraySet(f, fo + 17, floatToF32(scClip.h));
+    arraySet(f, fo + 18, floatToF32(scShiftX));
+    arraySet(f, fo + 19, floatToF32(scShiftY));
+    p.f32Count <- fo + 20;
+
+    ensureI32(p, 6);
+    let ib = @p.i32Buf;
+    let io = @p.i32Count;
+    arraySet(ib, io + 0, intToI32(layerId));
+    arraySet(ib, io + 1, intToI32(contentGen));
+    arraySet(ib, io + 2, 0i32);
+    arraySet(ib, io + 3, 0i32);
+    arraySet(ib, io + 4, 0i32);
+    arraySet(ib, io + 5, intToI32(flags));
+    p.i32Count <- io + 6;
+    (fo, io)
+}
+
+/// Emit a zero-upload cached `OP_LAYER_DEF` header referencing the host's retained VBO/FBO for `layerId`.
+pub def painterEmitLayerCached(
+    p: Painter,
+    layerId: Int,
+    contentGen: Int,
+    flags: Int,
+    bounds: Rect,
+    tx: Float,
+    ty: Float,
+    sc: Float,
+    opacity: Float,
+    clip: Rect,
+    scClip: Rect,
+    scShiftX: Float,
+    scShiftY: Float
+): Void = {
+    let effBounds = painterCachedLayerBounds(p, layerId, bounds);
+    let _ = emitLayerDefRaw(
+        p, layerId, contentGen, flags | layerFlagCached(),
+        effBounds, tx, ty, sc, opacity, clip, scClip, scShiftX, scShiftY
+    );
+    vecPush(p.activeLayers, (layerId, opacity));
+    if (opacity > 0.001) {
+        match mapGet(p.layerStats, layerId) {
+            Some(st) -> {
+                p.quadCount <- @p.quadCount + st.quadCount;
+                p.textCount <- @p.textCount + st.textCount;
+                p.lineCount <- @p.lineCount + st.lineCount;
+                p.imageCount <- @p.imageCount + st.imageCount
+            },
+            None -> (),
+        }
+    }
+}
+
+/// Begin recording an inline compositor layer (`OP_LAYER_DEF` followed by its local draw ops).
+pub def painterBeginLayerInline(
+    p: Painter,
+    layerId: Int,
+    contentGen: Int,
+    flags: Int,
+    bounds: Rect,
+    tx: Float,
+    ty: Float,
+    sc: Float,
+    opacity: Float,
+    clip: Rect,
+    scClip: Rect,
+    scShiftX: Float,
+    scShiftY: Float,
+    trackBounds: Bool
+): LayerMark = {
+    let (fo, io) = emitLayerDefRaw(
+        p, layerId, contentGen, flags & (-2),
+        bounds, tx, ty, sc, opacity, clip, scClip, scShiftX, scShiftY
+    );
+    resetStacks(p, @p.viewport);
+    p.layerTrackBounds <- trackBounds;
+    p.layerMinX <- bounds.x;
+    p.layerMinY <- bounds.y;
+    p.layerMaxX <- bounds.x + bounds.w;
+    p.layerMaxY <- bounds.y + bounds.h;
+    p.layerHasPrimitives <- false;
+    LayerMark {
+        layerId: layerId,
+        contentGen: contentGen,
+        headerF32Idx: fo,
+        headerI32Idx: io,
+        opStart: @p.opCount,
+        f32Start: @p.f32Count,
+        i32Start: @p.i32Count,
+        strStart: @p.strCount,
+        quadStart: @p.quadCount,
+        textStart: @p.textCount,
+        lineStart: @p.lineCount,
+        imageStart: @p.imageCount,
+        opacity: opacity,
+        trackBounds: trackBounds,
+    }
+}
+
+/// Seal an inline compositor layer, patching payload counts and tight paint bounds in-place,
+/// and retaining `LayerStats` for future zero-upload cached frames and `Tester` inspection.
+/// Returns `(tightBounds, hasPrimitives)`. When `opN == 0`, rewinds the empty header cleanly.
+pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (Rect, Bool) = {
+    p.layerTrackBounds <- false;
+    let opN = @p.opCount - m.opStart;
+    let fN = @p.f32Count - m.f32Start;
+    let iN = @p.i32Count - m.i32Start;
+    if (opN <= 0) {
+        p.opCount <- m.opStart - 1;
+        p.f32Count <- m.f32Start - 20;
+        p.i32Count <- m.i32Start - 6;
+        (fallbackBounds, false)
+    } else {
+        let ib = @p.i32Buf;
+        arraySet(ib, m.headerI32Idx + 2, intToI32(opN));
+        arraySet(ib, m.headerI32Idx + 3, intToI32(fN));
+        arraySet(ib, m.headerI32Idx + 4, intToI32(iN));
+
+        let tight = if (m.trackBounds && @p.layerHasPrimitives) {
+            let bx = @p.layerMinX;
+            let by = @p.layerMinY;
+            let bw = maxFloat(1.0, @p.layerMaxX - bx);
+            let bh = maxFloat(1.0, @p.layerMaxY - by);
+            rect(bx, by, bw, bh)
+        } else {
+            fallbackBounds
+        };
+        let fb = @p.f32Buf;
+        arraySet(fb, m.headerF32Idx + 0, floatToF32(tight.x));
+        arraySet(fb, m.headerF32Idx + 1, floatToF32(tight.y));
+        arraySet(fb, m.headerF32Idx + 2, floatToF32(tight.w));
+        arraySet(fb, m.headerF32Idx + 3, floatToF32(tight.h));
+        arraySet(fb, m.headerF32Idx + 8, floatToF32(tight.x + tight.w * 0.5));
+        arraySet(fb, m.headerF32Idx + 9, floatToF32(tight.y + tight.h * 0.5));
+
+        // Collect strings referenced by OP_TEXT in this layer for Tester inspection
+        let lStrs: Vec String = vecNew();
+        let ops = @p.opsBuf;
+        let strs = @p.strBuf;
+        let oi = cell m.opStart;
+        let ii = cell m.i32Start;
+        let opEnd = @p.opCount;
+        let iEnd = @p.i32Count;
+        while (@oi < opEnd) {
+            let op = arrayGet(ops, @oi);
+            if (op == opText() && @ii + 3 <= iEnd) {
+                let sid = i32ToInt(arrayGet(ib, @ii));
+                if (sid >= 0 && sid < @p.strCount) { vecPush(lStrs, arrayGet(strs, sid)) };
+                ii <- @ii + 3
+            } else if (op == opImage() && @ii + 2 <= iEnd) {
+                ii <- @ii + 2
+            };
+            oi <- @oi + 1
+        };
+
+        let qN = @p.quadCount - m.quadStart;
+        let tN = @p.textCount - m.textStart;
+        let lN = @p.lineCount - m.lineStart;
+        let imN = @p.imageCount - m.imageStart;
+        mapInsert(p.layerStats, m.layerId, LayerStats {
+            contentGen: m.contentGen,
+            quadCount: qN,
+            textCount: tN,
+            lineCount: lN,
+            imageCount: imN,
+            bounds: tight,
+            strs: lStrs,
+        });
+        vecPush(p.activeLayers, (m.layerId, m.opacity));
+        if (m.opacity <= 0.001) {
+            p.quadCount <- m.quadStart;
+            p.textCount <- m.textStart;
+            p.lineCount <- m.lineStart;
+            p.imageCount <- m.imageStart
+        };
+        (tight, true)
+    }
+}
+
+/// Remove retained stats for a disposed compositor layer.
+pub def painterDropLayer(p: Painter, layerId: Int): Void = {
+    let _ = mapRemove(p.layerStats, layerId);
+    ()
+}
+
+/// Check whether `needle` is drawn in any currently visible (`opacity > 0.001`) active layer.
+pub def painterHasDrawnText(p: Painter, needle: String): Bool = {
+    let nAct = vecLen(p.activeLayers);
+    if (nAct > 0) {
+        let found = cell false;
+        let i = cell 0;
+        while (@i < nAct && !(@found)) {
+            match vecGet(p.activeLayers, @i) {
+                Some((lid, op)) if (op > 0.001) -> match mapGet(p.layerStats, lid) {
+                    Some(st) -> {
+                        let ns = vecLen(st.strs);
+                        let j = cell 0;
+                        while (@j < ns && !(@found)) {
+                            match vecGet(st.strs, @j) {
+                                Some(s) if (s == needle) -> found <- true,
+                                _ -> (),
+                            };
+                            j <- @j + 1
+                        }
+                    },
+                    None -> (),
+                },
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    } else {
+        let sc = @p.strCount;
+        let sb = @p.strBuf;
+        let i = cell 0;
+        let found = cell false;
+        while (@i < sc && !(@found)) {
+            if (arrayGet(sb, @i) == needle) { found <- true };
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+def trackLayerBounds(p: Painter, x0: Float, y0: Float, x1: Float, y1: Float): Void = {
+    if (@p.layerTrackBounds) {
+        let px0 = x0 - 2.0;
+        let py0 = y0 - 2.0;
+        let px1 = x1 + 2.0;
+        let py1 = y1 + 2.0;
+        if (!(@p.layerHasPrimitives)) {
+            p.layerHasPrimitives <- true;
+            if (px0 < @p.layerMinX) { p.layerMinX <- px0 };
+            if (py0 < @p.layerMinY) { p.layerMinY <- py0 };
+            if (px1 > @p.layerMaxX) { p.layerMaxX <- px1 };
+            if (py1 > @p.layerMaxY) { p.layerMaxY <- py1 }
+        } else {
+            if (px0 < @p.layerMinX) { p.layerMinX <- px0 };
+            if (py0 < @p.layerMinY) { p.layerMinY <- py0 };
+            if (px1 > @p.layerMaxX) { p.layerMaxX <- px1 };
+            if (py1 > @p.layerMaxY) { p.layerMaxY <- py1 }
+        }
+    }
 }
 
 /// Whether `p` holds a valid retained base-layer (`rootId`) snapshot ready for overlay-only rewind.
@@ -606,7 +1064,8 @@ pub def drawQuadFlagged(
                     arraySet(f, o + 20, floatToF32(clip.w));
                     arraySet(f, o + 21, floatToF32(clip.h));
                     p.f32Count <- o + 22;
-                    p.quadCount <- @p.quadCount + 1
+                    p.quadCount <- @p.quadCount + 1;
+                    trackLayerBounds(p, sb.x, sb.y, sb.x + sb.w, sb.y + sb.h)
                 }
             }
         }
@@ -675,7 +1134,8 @@ pub def drawTextRun(
                 arraySet(ib, io + 1, intToI32(fontFamilyId(font.family)));
                 arraySet(ib, io + 2, intToI32(font.weight));
                 p.i32Count <- io + 3;
-                p.textCount <- @p.textCount + 1
+                p.textCount <- @p.textCount + 1;
+                trackLayerBounds(p, sx, sy, sx + (if (maxW > 0.0) maxW * xf.scale else font.size * intToFloat(strLen(text)) * xf.scale), sy + estH)
             }
         }
     }
@@ -726,7 +1186,8 @@ pub def drawLine(
                 arraySet(f, o + 11, floatToF32(clip.w));
                 arraySet(f, o + 12, floatToF32(clip.h));
                 p.f32Count <- o + 13;
-                p.lineCount <- @p.lineCount + 1
+                p.lineCount <- @p.lineCount + 1;
+                trackLayerBounds(p, lx0, ly0, lx1, ly1)
             }
         }
     }
@@ -770,7 +1231,8 @@ pub def drawImage(
                 arraySet(ib, io + 0, intToI32(sid));
                 arraySet(ib, io + 1, intToI32(fitMode));
                 p.i32Count <- io + 2;
-                p.imageCount <- @p.imageCount + 1
+                p.imageCount <- @p.imageCount + 1;
+                trackLayerBounds(p, sb.x, sb.y, sb.x + sb.w, sb.y + sb.h)
             }
         }
     }
@@ -784,7 +1246,7 @@ pub def painterFinish(p: Painter): FrameBuffers = FrameBuffers {
     f32Count: @p.f32Count,
     i32s: @p.i32Buf,
     i32Count: @p.i32Count,
-    strs: @p.strBuf,
+    strs: if (@p.strCount == 0) p.emptyStrs else @p.strBuf,
     strCount: @p.strCount,
     bgColor: @p.bgColor,
     quadCount: @p.quadCount,
@@ -1078,8 +1540,17 @@ def hashOpsRolling(
                 oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)));
                 fi <- @fi + 10;
                 ii <- @ii + 2
+            } else if (op == opLayerDef() && @fi + 20 <= fEnd && @ii + 6 <= iEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 20);
+                let lFlags = i32ToInt(arrayGet(i32s, @ii + 5));
+                oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 0)));
+                if ((lFlags & 1) != 0) {
+                    oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)))
+                };
+                oh <- fnvMix(@oh, lFlags);
+                fi <- @fi + 20;
+                ii <- @ii + 6
             };
-            h <- @h * base + @oh;
             pow <- @pow * base
         };
         oi <- @oi + 1

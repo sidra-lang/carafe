@@ -193,55 +193,28 @@ void carafe_host_present(
     const int32_t *src_i32 = (const int32_t *)((const char *)i32s_arr + 8);
     const char * const *src_strs = (const char * const *)((const char *)strs_arr + 8);
 
-    if (op_count > g_op_cap) {
-        g_op_cap = op_count * 2 + 256;
-        g_ops = (int32_t *)realloc(g_ops, (size_t)g_op_cap * sizeof(int32_t));
-    }
+    if (op_count > g_op_cap) { g_op_cap = op_count * 2 + 256; g_ops = (int32_t *)realloc(g_ops, (size_t)g_op_cap * sizeof(int32_t)); }
     if (op_count > 0) memcpy(g_ops, src_ops, (size_t)op_count * sizeof(int32_t));
     g_op_count = op_count;
-
-    if (f32_count > g_f32_cap) {
-        g_f32_cap = f32_count * 2 + 1024;
-        g_f32s = (float *)realloc(g_f32s, (size_t)g_f32_cap * sizeof(float));
-    }
+    if (f32_count > g_f32_cap) { g_f32_cap = f32_count * 2 + 1024; g_f32s = (float *)realloc(g_f32s, (size_t)g_f32_cap * sizeof(float)); }
     if (f32_count > 0) memcpy(g_f32s, src_f32, (size_t)f32_count * sizeof(float));
     g_f32_count = f32_count;
-
-    if (i32_count > g_i32_cap) {
-        g_i32_cap = i32_count * 2 + 256;
-        g_i32s = (int32_t *)realloc(g_i32s, (size_t)g_i32_cap * sizeof(int32_t));
-    }
+    if (i32_count > g_i32_cap) { g_i32_cap = i32_count * 2 + 256; g_i32s = (int32_t *)realloc(g_i32s, (size_t)g_i32_cap * sizeof(int32_t)); }
     if (i32_count > 0) memcpy(g_i32s, src_i32, (size_t)i32_count * sizeof(int32_t));
     g_i32_count = i32_count;
-
     if (!g_strs) g_strs = [NSMutableArray arrayWithCapacity:128];
     [g_strs removeAllObjects];
     for (int32_t i = 0; i < str_count; i++) {
-        const void *sp = src_strs[i];
-        NSString *ns = @"";
-        if (sp) {
-            int64_t slen = 0;
-            memcpy(&slen, sp, 8);
-            if (slen > 0) {
-                ns = [[NSString alloc] initWithBytes:((const char *)sp + 8)
-                                              length:(NSUInteger)slen
-                                            encoding:NSUTF8StringEncoding] ?: @"";
-            }
-        }
+        const void *sp = src_strs[i]; NSString *ns = @"";
+        if (sp) { int64_t slen = 0; memcpy(&slen, sp, 8); if (slen > 0) ns = [[NSString alloc] initWithBytes:((const char *)sp + 8) length:(NSUInteger)slen encoding:NSUTF8StringEncoding] ?: @""; }
         [g_strs addObject:ns];
     }
-    g_bg_color = (uint32_t)bg_color;
-    g_frame_seq++;
+    g_bg_color = (uint32_t)bg_color; g_frame_seq++;
 }
 
-void carafe_host_request_redraw(void) {
-    carafe_platform_schedule_redraw();
-}
+void carafe_host_request_redraw(void) { carafe_platform_schedule_redraw(); }
 
-int32_t carafe_host_present_scroll(
-    float clipX, float clipY, float clipW, float clipH,
-    float deltaY, float thumbY, int32_t inOverlay
-) {
+int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float clipH, float deltaY, float thumbY, int32_t inOverlay) {
     return carafe_platform_present_scroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay);
 }
 
@@ -383,32 +356,21 @@ void carafe_host_http_send(int32_t reqId, const char *method, const char *url, c
 void carafe_host_sse_open(int32_t subId, const char *url) {
     @autoreleasepool {
         if (!g_sse_map) g_sse_map = [[NSMutableDictionary alloc] init];
-        NSString *u = url ? [NSString stringWithUTF8String:url] : @"";
-        CarafeSseStream *st = [[CarafeSseStream alloc] initWithSubId:subId url:u];
-        g_sse_map[@(subId)] = st;
+        g_sse_map[@(subId)] = [[CarafeSseStream alloc] initWithSubId:subId url:(url ? [NSString stringWithUTF8String:url] : @"")];
     }
 }
 
 void carafe_host_sse_close(int32_t subId) {
-    @autoreleasepool {
-        CarafeSseStream *st = g_sse_map[@(subId)];
-        if (st) {
-            [st close];
-            [g_sse_map removeObjectForKey:@(subId)];
-        }
-    }
+    @autoreleasepool { CarafeSseStream *st = g_sse_map[@(subId)]; if (st) { [st close]; [g_sse_map removeObjectForKey:@(subId)]; } }
 }
 
 void carafe_host_timer_start(int32_t timerId, int32_t delayMs, int32_t repeat) {
     @autoreleasepool {
         if (!g_timer_map) g_timer_map = [[NSMutableDictionary alloc] init];
-        NSTimeInterval sec = fmax(0.001, (double)delayMs / 1000.0);
-        BOOL rep = repeat != 0;
+        NSTimeInterval sec = fmax(0.001, (double)delayMs / 1000.0); BOOL rep = repeat != 0;
         NSTimer *tm = [NSTimer scheduledTimerWithTimeInterval:sec repeats:rep block:^(NSTimer *t) {
-            (void)t;
-            if (!rep) [g_timer_map removeObjectForKey:@(timerId)];
-            carafe_on_timer(timerId, NULL);
-            carafe_platform_schedule_redraw();
+            (void)t; if (!rep) [g_timer_map removeObjectForKey:@(timerId)];
+            carafe_on_timer(timerId, NULL); carafe_platform_schedule_redraw();
         }];
         tm.tolerance = fmin(0.05, sec * 0.1);
         [[NSRunLoop mainRunLoop] addTimer:tm forMode:NSRunLoopCommonModes];
@@ -417,13 +379,7 @@ void carafe_host_timer_start(int32_t timerId, int32_t delayMs, int32_t repeat) {
 }
 
 void carafe_host_timer_stop(int32_t timerId) {
-    @autoreleasepool {
-        NSTimer *tm = g_timer_map[@(timerId)];
-        if (tm) {
-            [tm invalidate];
-            [g_timer_map removeObjectForKey:@(timerId)];
-        }
-    }
+    @autoreleasepool { NSTimer *tm = g_timer_map[@(timerId)]; if (tm) { [tm invalidate]; [g_timer_map removeObjectForKey:@(timerId)]; } }
 }
 
 // ============================================================================
@@ -441,6 +397,8 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 scrollClip;\n"
 "    float2 scrollShift;\n"
 "    float2 _pad2;\n"
+"    float4 layerXf;\n"
+"    float4 layerClip;\n"
 "};\n"
 "\n"
 "struct UberInstance {\n"
@@ -478,29 +436,20 @@ static NSString * const kCarafeMetalShaders = @""
 ") {\n"
 "    UberInstance q = insts[iid];\n"
 "    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));\n"
-"    float4 b = q.bounds;\n"
-"    float4 c = q.clip;\n"
-"    float4 fill = q.fill;\n"
-"    float mode = q.extra.y;\n"
+"    float4 b = q.bounds, c = q.clip, fill = q.fill, borderCol = q.borderColor, borders = q.borders;\n"
+"    float rad = q.extra.x, mode = q.extra.y;\n"
 "    if (u.scrollClip.z > 0.0) {\n"
-"        float scR = u.scrollClip.x + u.scrollClip.z;\n"
-"        float scB = u.scrollClip.y + u.scrollClip.w;\n"
-"        bool inScroll = (c.x >= u.scrollClip.x - 0.5)\n"
-"                     && (c.y >= u.scrollClip.y - 0.5)\n"
-"                     && (c.x + c.z <= scR + 0.5)\n"
-"                     && (c.y + c.w <= scB + 0.5);\n"
+"        float scR = u.scrollClip.x + u.scrollClip.z, scB = u.scrollClip.y + u.scrollClip.w;\n"
+"        bool inScroll = (c.x >= u.scrollClip.x - 0.5) && (c.y >= u.scrollClip.y - 0.5)\n"
+"                     && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5);\n"
 "        if (inScroll) {\n"
-"            bool isThumb = (mode < -0.5)\n"
-"                        || ((mode < 0.5) && (b.z <= 5.0) && (b.x >= scR - 9.0) && (b.w >= 20.0));\n"
-"            if (isThumb) {\n"
-"                b.y = u.scrollShift.y;\n"
-"            } else {\n"
+"            bool isThumb = (mode < -0.5) || ((mode < 0.5) && (b.z <= 5.0) && (b.x >= scR - 9.0) && (b.w >= 20.0));\n"
+"            if (isThumb) { b.y = u.scrollShift.y; }\n"
+"            else {\n"
 "                b.y += u.scrollShift.x;\n"
 "                if (c.y > u.scrollClip.y + 0.5 || (c.y + c.w) < scB - 0.5) {\n"
-"                    float ny0 = max(u.scrollClip.y, c.y + u.scrollShift.x);\n"
-"                    float ny1 = min(scB, c.y + c.w + u.scrollShift.x);\n"
-"                    c.y = ny0;\n"
-"                    c.w = max(0.0, ny1 - ny0);\n"
+"                    float ny0 = max(u.scrollClip.y, c.y + u.scrollShift.x), ny1 = min(scB, c.y + c.w + u.scrollShift.x);\n"
+"                    c.y = ny0; c.w = max(0.0, ny1 - ny0);\n"
 "                }\n"
 "            }\n"
 "        }\n"
@@ -508,26 +457,30 @@ static NSString * const kCarafeMetalShaders = @""
 "        if (mode < 0.5 && b.x < -0.5 && b.w >= u.viewport.y - 0.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
 "        else { b.x += u.scrollShift.x; c.x += u.scrollShift.x; }\n"
 "    }\n"
-"    float pad = (mode < 0.5 && (q.extra.x > 0.001 || q.borderColor.a > 0.001)) ? 1.0 : 0.0;\n"
-"    float2 visMin = max(b.xy - pad, c.xy);\n"
-"    float2 visMax = min(b.xy + b.zw + pad, c.xy + c.zw);\n"
+"    if (u.layerXf.z != 1.0 || u.layerXf.x != 0.0 || u.layerXf.y != 0.0 || u.layerXf.w < 0.999 || u.layerClip.z > 0.0) {\n"
+"        float ls = u.layerXf.z;\n"
+"        b.xy = b.xy * ls + u.layerXf.xy; b.zw *= ls;\n"
+"        c.xy = c.xy * ls + u.layerXf.xy; c.zw *= ls;\n"
+"        if (u.layerClip.z > 0.0) {\n"
+"            float2 c0 = max(c.xy, u.layerClip.xy), c1 = min(c.xy + c.zw, u.layerClip.xy + u.layerClip.zw);\n"
+"            c = float4(c0, max(float2(0.0), c1 - c0));\n"
+"        }\n"
+"        rad *= ls;\n"
+"        if (mode < 0.5) { borders *= ls; fill.a *= u.layerXf.w; borderCol.a *= u.layerXf.w; }\n"
+"        else { borderCol.a *= u.layerXf.w; }\n"
+"    }\n"
+"    float pad = (mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;\n"
+"    float2 visMin = max(b.xy - pad, c.xy), visMax = min(b.xy + b.zw + pad, c.xy + c.zw);\n"
 "    UberOut o;\n"
 "    if (c.z <= 0.0 || c.w <= 0.0 || visMin.x >= visMax.x || visMin.y >= visMax.y) {\n"
-"        o.pos = float4(-2.0, -2.0, 0.0, 1.0);\n"
-"        o.uv = float2(0.0); o.localPos = float2(0.0); o.size = float2(0.0);\n"
-"        o.fill = float4(0.0); o.borderColor = float4(0.0); o.borders = float4(0.0);\n"
-"        o.radius = 0.0; o.mode = 0.0;\n"
-"        return o;\n"
+"        o.pos = float4(-2.0, -2.0, 0.0, 1.0); o.uv = o.localPos = o.size = float2(0.0);\n"
+"        o.fill = o.borderColor = o.borders = float4(0.0); o.radius = o.mode = 0.0; return o;\n"
 "    }\n"
 "    float2 p = mix(visMin, visMax, corner);\n"
-"    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,\n"
-"                        1.0 - (p.y / u.viewport.y) * 2.0);\n"
-"    o.pos = float4(ndc, 0.0, 1.0);\n"
-"    o.localPos = p - b.xy; o.size = b.zw; o.fill = fill; o.borderColor = q.borderColor; o.borders = q.borders;\n"
-"    o.radius = q.extra.x;\n"
-"    o.mode = mode;\n"
-"    float2 uvT = (p - b.xy) / max(b.zw, float2(0.00001));\n"
-"    o.uv = mix(q.fill.xy, q.fill.zw, uvT);\n"
+"    o.pos = float4((p.x / u.viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u.viewport.y) * 2.0, 0.0, 1.0);\n"
+"    o.localPos = p - b.xy; o.size = b.zw; o.fill = fill; o.borderColor = borderCol; o.borders = borders;\n"
+"    o.radius = rad; o.mode = mode;\n"
+"    o.uv = mix(q.fill.xy, q.fill.zw, (p - b.xy) / max(b.zw, float2(0.00001)));\n"
 "    return o;\n"
 "}\n"
 "\n"
@@ -596,6 +549,8 @@ typedef struct {
     float scrollClip[4];
     float scrollShift[2];
     float _pad2[2];
+    float layerXf[4];
+    float layerClip[4];
 } UniformsCPU;
 
 typedef struct {
@@ -693,45 +648,63 @@ static inline void carafe_push_uber(
 #endif
 #define CARAFE_MAX_IN_FLIGHT 3
 
+typedef struct {
+    int32_t layerId, flags;
+    float tx, ty, sc, op;
+    float cx, cy, cw, ch;
+    float scX, scY, scW, scH, shX, shY;
+} MetalFrameLayer;
+
+@interface CarafeMetalLayer : NSObject {
+@public
+    int32_t layerId, contentGen, atlasGen, count, batchCount, batchCap, ringSlot;
+    uint64_t lastFrame;
+    id<MTLBuffer> ring[CARAFE_MAX_IN_FLIGHT];
+    size_t ringCaps[CARAFE_MAX_IN_FLIGHT];
+    id<MTLBuffer> lastBuf;
+    UberBatchCPU *batches;
+    NSMutableArray<id<MTLTexture>> *imgTexs;
+    int32_t *rawOps, rawOpCount, *rawI32s, rawI32Count;
+    float *rawF32s;
+    int32_t rawF32Count;
+    NSArray<NSString *> *rawStrs;
+}
+@end
+@implementation CarafeMetalLayer
+- (instancetype)initWithId:(int32_t)lid {
+    if (!(self = [super init])) return nil;
+    layerId = lid; contentGen = -1; atlasGen = -1;
+    batchCap = (lid == 0) ? 32 : 8;
+    batches = (UberBatchCPU *)malloc(sizeof(UberBatchCPU) * (size_t)batchCap);
+    imgTexs = [NSMutableArray arrayWithCapacity:4];
+    return self;
+}
+- (void)dealloc { free(batches); free(rawOps); free(rawF32s); free(rawI32s); }
+@end
+
 @interface CarafeMetalRenderer : NSObject {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
     id<MTLRenderPipelineState> _uberPipe;
     id<MTLSamplerState> _sampler;
-    id<MTLTexture> _atlasTex[2];
-    id<MTLTexture> _dummyTex;
-    int _activePage;
+    id<MTLTexture> _atlasTex[2], _dummyTex;
+    int _activePage, _shelfX, _shelfY, _shelfH;
     BOOL _pageUsed[2];
-    int _shelfX, _shelfY, _shelfH;
     int32_t _atlasGen;
     NSMutableDictionary<NSString *, CarafeAtlasEntry *> *_textCache[2];
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
     float _cachedDpr;
 
     dispatch_semaphore_t _inFlightSem;
-    id<MTLBuffer> _baseRing[CARAFE_MAX_IN_FLIGHT];
-    size_t _baseRingCaps[CARAFE_MAX_IN_FLIGHT];
-    int _baseRingSlot;
-    id<MTLBuffer> _lastBaseBuf;
-    int32_t _baseCount, _baseBatchCount, _cachedBaseGen, _cachedBaseAtlasGen;
-    UberBatchCPU *_baseBatches;
-    int32_t _baseBatchCap;
-    NSMutableArray<id<MTLTexture>> *_baseImgTexs;
-
-    id<MTLBuffer> _ovRing[CARAFE_MAX_IN_FLIGHT];
-    size_t _ovRingCaps[CARAFE_MAX_IN_FLIGHT];
-    int _ovRingSlot;
-    id<MTLBuffer> _lastOvBuf;
-    int32_t _ovCount, _ovBatchCount;
-    UberBatchCPU *_ovBatches;
-    int32_t _ovBatchCap;
-    NSMutableArray<id<MTLTexture>> *_ovImgTexs;
+    NSMutableDictionary<NSNumber *, CarafeMetalLayer *> *_layers;
+    MetalFrameLayer *_frameLayers;
+    int32_t _frameLayerCount, _frameLayerCap;
+    uint64_t _frameCounter;
 
     float _lastW, _lastH, _lastDpr;
     uint32_t _lastBgColor;
     uint64_t _uploadedFrameSeq;
     id<MTLCommandBuffer> _lastCmd;
-
     UberInstCPU *_instBuf;
     int32_t _instCap;
     uint8_t *_glyphScratch;
@@ -770,12 +743,10 @@ static inline void carafe_push_uber(
     _activePage = 0; _pageUsed[0] = NO; _pageUsed[1] = NO;
     _atlasGen = 1;
     _inFlightSem = dispatch_semaphore_create(CARAFE_MAX_IN_FLIGHT);
-    _baseRingSlot = 0; _ovRingSlot = 0;
-    _cachedBaseGen = -1; _cachedBaseAtlasGen = -1;
-    for (int i = 0; i < CARAFE_MAX_IN_FLIGHT; i++) {
-        _baseRing[i] = nil; _baseRingCaps[i] = 0;
-        _ovRing[i] = nil; _ovRingCaps[i] = 0;
-    }
+    _layers = [[NSMutableDictionary alloc] initWithCapacity:16];
+    _frameLayerCap = 16;
+    _frameLayers = (MetalFrameLayer *)malloc(sizeof(MetalFrameLayer) * (size_t)_frameLayerCap);
+    _frameLayerCount = 0; _frameCounter = 0;
 
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:kCarafeMetalShaders options:nil error:&err];
@@ -816,12 +787,6 @@ static inline void carafe_push_uber(
 
     _instCap = 512;
     _instBuf = (UberInstCPU *)malloc(sizeof(UberInstCPU) * (size_t)_instCap);
-    _baseBatchCap = 32;
-    _baseBatches = (UberBatchCPU *)malloc(sizeof(UberBatchCPU) * (size_t)_baseBatchCap);
-    _ovBatchCap = 16;
-    _ovBatches = (UberBatchCPU *)malloc(sizeof(UberBatchCPU) * (size_t)_ovBatchCap);
-    _baseImgTexs = [NSMutableArray arrayWithCapacity:4];
-    _ovImgTexs = [NSMutableArray arrayWithCapacity:4];
     _glyphScratch = NULL; _glyphScratchCap = 0;
     [self resetAtlasWithDpr:2.0f];
     return self;
@@ -829,21 +794,23 @@ static inline void carafe_push_uber(
 
 - (void)dealloc {
     if (_lastCmd) { [_lastCmd waitUntilCompleted]; _lastCmd = nil; }
-    free(_instBuf); free(_baseBatches); free(_ovBatches); free(_glyphScratch);
+    free(_instBuf); free(_frameLayers); free(_glyphScratch);
 }
 
 - (void)waitForPendingGpuBeforeAtlasOverwrite {
     if (_lastCmd) { [_lastCmd waitUntilCompleted]; _lastCmd = nil; }
 }
 
+- (void)invalidateAllLayers {
+    for (CarafeMetalLayer *ent in _layers.allValues) { ent->contentGen = -1; ent->atlasGen = -1; }
+}
+
 - (void)resetAtlasWithDpr:(float)dpr {
     if (_pageUsed[0] || _pageUsed[1]) [self waitForPendingGpuBeforeAtlasOverwrite];
     _activePage = 0; _pageUsed[0] = NO; _pageUsed[1] = NO;
-    _shelfX = 2; _shelfY = 2; _shelfH = 0;
-    _cachedDpr = dpr;
-    _atlasGen++; _cachedBaseGen = -1;
-    [_textCache[0] removeAllObjects];
-    [_textCache[1] removeAllObjects];
+    _shelfX = 2; _shelfY = 2; _shelfH = 0; _cachedDpr = dpr; _atlasGen++;
+    [self invalidateAllLayers];
+    [_textCache[0] removeAllObjects]; [_textCache[1] removeAllObjects];
 }
 
 - (void)rotateAtlasPage {
@@ -851,8 +818,7 @@ static inline void carafe_push_uber(
     if (!_atlasTex[nextPage]) _atlasTex[nextPage] = [self createAtlasTexture];
     else if (_pageUsed[nextPage]) [self waitForPendingGpuBeforeAtlasOverwrite];
     _activePage = nextPage; _pageUsed[nextPage] = NO;
-    _shelfX = 2; _shelfY = 2; _shelfH = 0;
-    _atlasGen++; _cachedBaseGen = -1;
+    _shelfX = 2; _shelfY = 2; _shelfH = 0; _atlasGen++;
     [_textCache[nextPage] removeAllObjects];
 }
 
@@ -933,7 +899,7 @@ static inline void carafe_push_uber(
                 e.height = h;
                 e.loading = NO;
                 if (tex) {
-                    strongSelf->_cachedBaseGen = -1;
+                    [strongSelf invalidateAllLayers];
                     carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), w, h, NULL);
                     carafe_platform_schedule_redraw();
                 }
@@ -1044,144 +1010,147 @@ static inline void carafe_push_uber(
     return entry;
 }
 
-- (int32_t)packRangeStartOi:(int32_t)startOi endOi:(int32_t)endOi
-                    startFi:(int32_t *)ioFi startIi:(int32_t *)ioIi dpr:(float)dpr
-                    batches:(UberBatchCPU **)batches batchCount:(int32_t *)outBatchCount batchCap:(int32_t *)batchCap
-                    imgTexs:(NSMutableArray<id<MTLTexture>> *)imgTexs {
-    int32_t fi = *ioFi, ii = *ioIi;
-    int32_t instCount = 0, batchCount = 0, curBatchImgIdx = -1;
-    [imgTexs removeAllObjects];
+- (CarafeMetalLayer *)layerForId:(int32_t)lid {
+    NSNumber *k = @(lid);
+    CarafeMetalLayer *ent = _layers[k];
+    if (!ent) { ent = [[CarafeMetalLayer alloc] initWithId:lid]; _layers[k] = ent; }
+    return ent;
+}
+
+- (int32_t)packOps:(const int32_t *)ops startOi:(int32_t)startOi endOi:(int32_t)endOi
+              f32s:(const float *)f32s f32Count:(int32_t)f32Count startFi:(int32_t *)ioFi
+              i32s:(const int32_t *)i32s i32Count:(int32_t)i32Count startIi:(int32_t *)ioIi
+              strs:(NSArray<NSString *> *)strs dpr:(float)dpr layer:(CarafeMetalLayer *)ent {
+    int32_t fi = *ioFi, ii = *ioIi, instCount = 0, batchCount = 0, curBatchImgIdx = -1;
+    int32_t strCount = (int32_t)strs.count;
+    [ent->imgTexs removeAllObjects];
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
 
     for (int32_t oi = startOi; oi < endOi; oi++) {
-        int32_t op = g_ops[oi];
-        if (op == 1 && fi + 22 <= g_f32_count) {
-            UberInstCPU q;
-            memset(&q, 0, sizeof(q));
-            memcpy(q.bounds,      &g_f32s[fi + 0],  16);
-            memcpy(q.fill,        &g_f32s[fi + 4],  16);
-            memcpy(q.borderColor, &g_f32s[fi + 8],  16);
-            memcpy(q.borders,     &g_f32s[fi + 12], 16);
-            q.extra[0] = g_f32s[fi + 16];
-            q.extra[1] = g_f32s[fi + 17] < -0.5f ? -1.0f : 0.0f;
-            memcpy(q.clip,        &g_f32s[fi + 18], 16);
-            carafe_push_uber(&_instBuf, &instCount, &_instCap, batches, &batchCount, batchCap, &curBatchImgIdx, &q, -1);
+        int32_t op = ops[oi];
+        if (op == 1 && fi + 22 <= f32Count) {
+            UberInstCPU q; memset(&q, 0, sizeof(q));
+            memcpy(q.bounds, &f32s[fi], 16); memcpy(q.fill, &f32s[fi + 4], 16);
+            memcpy(q.borderColor, &f32s[fi + 8], 16); memcpy(q.borders, &f32s[fi + 12], 16);
+            q.extra[0] = f32s[fi + 16]; q.extra[1] = f32s[fi + 17] < -0.5f ? -1.0f : 0.0f;
+            memcpy(q.clip, &f32s[fi + 18], 16);
+            carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
             fi += 22;
-        } else if (op == 2 && fi + 12 <= g_f32_count && ii + 3 <= g_i32_count) {
-            float tx = g_f32s[fi + 0], ty = g_f32s[fi + 1];
-            float tScale = (g_f32s[fi + 2] > 0.001f) ? g_f32s[fi + 2] : 1.0f;
-            float sz = g_f32s[fi + 3];
-            float r  = g_f32s[fi + 4], g = g_f32s[fi + 5], b = g_f32s[fi + 6], a = g_f32s[fi + 7];
-            float cx = g_f32s[fi + 8], cy = g_f32s[fi + 9], cw = g_f32s[fi + 10], ch = g_f32s[fi + 11];
-            int32_t sid = g_i32s[ii + 0], fid = g_i32s[ii + 1], wt = g_i32s[ii + 2];
+        } else if (op == 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
+            float tx = f32s[fi], ty = f32s[fi + 1], tScale = (f32s[fi + 2] > 0.001f) ? f32s[fi + 2] : 1.0f, sz = f32s[fi + 3];
+            float r = f32s[fi + 4], g = f32s[fi + 5], b = f32s[fi + 6], a = f32s[fi + 7];
+            float cx = f32s[fi + 8], cy = f32s[fi + 9], cw = f32s[fi + 10], ch = f32s[fi + 11];
+            int32_t sid = i32s[ii], fid = i32s[ii + 1], wt = i32s[ii + 2];
             fi += 12; ii += 3;
-            if (sid >= 0 && sid < (int32_t)g_strs.count && a > 0.001f) {
-                CarafeAtlasEntry *e = [self atlasEntryForText:g_strs[(NSUInteger)sid]
-                                                     familyId:fid sizePx:sz weight:wt r:r g:g b:b dpr:dpr];
+            if (sid >= 0 && sid < strCount && a > 0.001f) {
+                CarafeAtlasEntry *e = [self atlasEntryForText:strs[(NSUInteger)sid] familyId:fid sizePx:sz weight:wt r:r g:g b:b dpr:dpr];
                 if (e) {
-                    UberInstCPU gi;
-                    memset(&gi, 0, sizeof(gi));
+                    UberInstCPU gi; memset(&gi, 0, sizeof(gi));
                     gi.bounds[0] = (tScale == 1.0f) ? (roundf(tx * dpr) * invDpr) : tx;
                     gi.bounds[1] = (tScale == 1.0f) ? (roundf(ty * dpr) * invDpr) : ty;
                     gi.bounds[2] = e.logicalW * tScale; gi.bounds[3] = e.logicalH * tScale;
-                    gi.fill[0]   = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
-                    gi.borderColor[0] = e.tinted ? r : 1.0f;
-                    gi.borderColor[1] = e.tinted ? g : 1.0f;
-                    gi.borderColor[2] = e.tinted ? b : 1.0f;
-                    gi.borderColor[3] = a;
-                    gi.borders[0] = e.tinted ? 1.0f : 0.0f;
-                    gi.extra[1]   = (float)(1 + e.page);
-                    gi.clip[0]    = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
-                    carafe_push_uber(&_instBuf, &instCount, &_instCap, batches, &batchCount, batchCap, &curBatchImgIdx, &gi, -1);
+                    gi.fill[0] = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
+                    gi.borderColor[0] = e.tinted ? r : 1.0f; gi.borderColor[1] = e.tinted ? g : 1.0f;
+                    gi.borderColor[2] = e.tinted ? b : 1.0f; gi.borderColor[3] = a;
+                    gi.borders[0] = e.tinted ? 1.0f : 0.0f; gi.extra[1] = (float)(1 + e.page);
+                    gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
+                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1);
                 }
             }
-        } else if (op == 3 && fi + 13 <= g_f32_count) {
-            float x1 = g_f32s[fi + 0], y1 = g_f32s[fi + 1], x2 = g_f32s[fi + 2], y2 = g_f32s[fi + 3], th = g_f32s[fi + 4];
-            UberInstCPU q;
-            memset(&q, 0, sizeof(q));
+        } else if (op == 3 && fi + 13 <= f32Count) {
+            float x1 = f32s[fi], y1 = f32s[fi + 1], x2 = f32s[fi + 2], y2 = f32s[fi + 3], th = f32s[fi + 4];
+            UberInstCPU q; memset(&q, 0, sizeof(q));
             q.bounds[0] = fminf(x1, x2); q.bounds[1] = fminf(y1, y2) - th * 0.5f;
             q.bounds[2] = fmaxf(fabsf(x2 - x1), th); q.bounds[3] = fmaxf(fabsf(y2 - y1), th);
-            memcpy(q.fill, &g_f32s[fi + 5], 16);
-            memcpy(q.clip, &g_f32s[fi + 9], 16);
-            carafe_push_uber(&_instBuf, &instCount, &_instCap, batches, &batchCount, batchCap, &curBatchImgIdx, &q, -1);
+            memcpy(q.fill, &f32s[fi + 5], 16); memcpy(q.clip, &f32s[fi + 9], 16);
+            carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
             fi += 13;
-        } else if (op == 5 && ii + 4 <= g_i32_count) {
+        } else if (op == 5 && ii + 4 <= i32Count) {
             ii += 4;
-        } else if (op == 4 && fi + 10 <= g_f32_count && ii + 2 <= g_i32_count) {
-            float ix = g_f32s[fi + 0], iy = g_f32s[fi + 1], iw = g_f32s[fi + 2], ih = g_f32s[fi + 3];
-            float rad = g_f32s[fi + 4], alpha = g_f32s[fi + 5];
-            float cx = g_f32s[fi + 6], cy = g_f32s[fi + 7], cw = g_f32s[fi + 8], ch = g_f32s[fi + 9];
-            int32_t uid = g_i32s[ii + 0], fit = g_i32s[ii + 1];
+        } else if (op == 4 && fi + 10 <= f32Count && ii + 2 <= i32Count) {
+            float ix = f32s[fi], iy = f32s[fi + 1], iw = f32s[fi + 2], ih = f32s[fi + 3], rad = f32s[fi + 4], alpha = f32s[fi + 5];
+            float cx = f32s[fi + 6], cy = f32s[fi + 7], cw = f32s[fi + 8], ch = f32s[fi + 9];
+            int32_t uid = i32s[ii], fit = i32s[ii + 1];
             fi += 10; ii += 2;
-            if (uid >= 0 && uid < (int32_t)g_strs.count && alpha > 0.001f) {
-                CarafeImgEntry *ie = [self imageEntryForUrl:g_strs[(NSUInteger)uid]];
+            if (uid >= 0 && uid < strCount && alpha > 0.001f) {
+                CarafeImgEntry *ie = [self imageEntryForUrl:strs[(NSUInteger)uid]];
                 if (ie && ie.tex && ie.width > 0.0f && ie.height > 0.0f) {
                     float dx = ix, dy = iy, dw = iw, dh = ih, u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
                     float srcAsp = ie.width / ie.height, dstAsp = (ih > 0.0f) ? (iw / ih) : 1.0f;
-                    if (fit == 0) {
-                        if (srcAsp > dstAsp) { dh = iw / srcAsp; dy = iy + (ih - dh) * 0.5f; }
-                        else { dw = ih * srcAsp; dx = ix + (iw - dw) * 0.5f; }
-                    } else if (fit == 1) {
-                        if (srcAsp > dstAsp) { float keep = dstAsp / srcAsp; u0 = (1.0f - keep) * 0.5f; u1 = 1.0f - u0; }
-                        else { float keep = srcAsp / dstAsp; v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0; }
-                    }
+                    if (fit == 0) { if (srcAsp > dstAsp) { dh = iw / srcAsp; dy = iy + (ih - dh) * 0.5f; } else { dw = ih * srcAsp; dx = ix + (iw - dw) * 0.5f; } }
+                    else if (fit == 1) { if (srcAsp > dstAsp) { float k = dstAsp / srcAsp; u0 = (1.0f - k) * 0.5f; u1 = 1.0f - u0; } else { float k = srcAsp / dstAsp; v0 = (1.0f - k) * 0.5f; v1 = 1.0f - v0; } }
                     int32_t imgIdx = -1;
-                    for (NSUInteger ti = 0; ti < imgTexs.count; ti++) {
-                        if (imgTexs[ti] == ie.tex) { imgIdx = (int32_t)ti; break; }
-                    }
-                    if (imgIdx < 0) { imgIdx = (int32_t)imgTexs.count; [imgTexs addObject:ie.tex]; }
-                    UberInstCPU imgInst;
-                    memset(&imgInst, 0, sizeof(imgInst));
+                    for (NSUInteger ti = 0; ti < ent->imgTexs.count; ti++) if (ent->imgTexs[ti] == ie.tex) { imgIdx = (int32_t)ti; break; }
+                    if (imgIdx < 0) { imgIdx = (int32_t)ent->imgTexs.count; [ent->imgTexs addObject:ie.tex]; }
+                    UberInstCPU imgInst; memset(&imgInst, 0, sizeof(imgInst));
                     imgInst.bounds[0] = dx; imgInst.bounds[1] = dy; imgInst.bounds[2] = dw; imgInst.bounds[3] = dh;
                     imgInst.fill[0] = u0; imgInst.fill[1] = v0; imgInst.fill[2] = u1; imgInst.fill[3] = v1;
                     imgInst.borderColor[3] = alpha; imgInst.extra[0] = rad; imgInst.extra[1] = 3.0f;
                     imgInst.clip[0] = cx; imgInst.clip[1] = cy; imgInst.clip[2] = cw; imgInst.clip[3] = ch;
-                    carafe_push_uber(&_instBuf, &instCount, &_instCap, batches, &batchCount, batchCap, &curBatchImgIdx, &imgInst, imgIdx);
+                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &imgInst, imgIdx);
                 }
             }
         }
     }
-    *ioFi = fi; *ioIi = ii; *outBatchCount = batchCount;
+    *ioFi = fi; *ioIi = ii; ent->batchCount = batchCount; ent->count = instCount;
     return instCount;
 }
 
-- (id<MTLBuffer>)uploadRing:(id<MTLBuffer> __strong *)ring caps:(size_t *)caps slot:(int *)slotPtr count:(int32_t)count {
-    if (count <= 0) return nil;
-    int slot = *slotPtr;
-    *slotPtr = (slot + 1) % CARAFE_MAX_IN_FLIGHT;
-    size_t needBytes = (size_t)count * sizeof(UberInstCPU);
-    if (!ring[slot] || caps[slot] < needBytes) {
-        size_t allocBytes = needBytes < 65536u ? 65536u : needBytes * 2u;
-        ring[slot] = [_device newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
-        caps[slot] = ring[slot] ? allocBytes : 0;
+- (void)uploadLayer:(CarafeMetalLayer *)ent contentGen:(int32_t)gen {
+    if (ent->count <= 0) { ent->lastBuf = nil; ent->contentGen = gen; ent->atlasGen = _atlasGen; return; }
+    int slot = ent->ringSlot; ent->ringSlot = (slot + 1) % CARAFE_MAX_IN_FLIGHT;
+    size_t needBytes = (size_t)ent->count * sizeof(UberInstCPU);
+    if (!ent->ring[slot] || ent->ringCaps[slot] < needBytes) {
+        size_t allocBytes = needBytes < 16384u ? 16384u : needBytes * 2u;
+        ent->ring[slot] = [_device newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
+        ent->ringCaps[slot] = ent->ring[slot] ? allocBytes : 0;
     }
-    if (ring[slot]) memcpy([ring[slot] contents], _instBuf, needBytes);
-    return ring[slot];
+    if (ent->ring[slot]) memcpy([ent->ring[slot] contents], _instBuf, needBytes);
+    ent->lastBuf = ent->ring[slot]; ent->contentGen = gen; ent->atlasGen = _atlasGen;
 }
 
-- (void)encodeLayer:(id<MTLRenderCommandEncoder>)enc buf:(id<MTLBuffer>)buf
-            batches:(UberBatchCPU *)batches batchCount:(int32_t)batchCount
-            imgTexs:(NSArray<id<MTLTexture>> *)imgTexs
+- (void)saveRawLayer:(CarafeMetalLayer *)ent oi:(int32_t)oi opN:(int32_t)opN fi:(int32_t)fi f32N:(int32_t)f32N ii:(int32_t)ii i32N:(int32_t)i32N {
+    free(ent->rawOps); free(ent->rawF32s); free(ent->rawI32s);
+    ent->rawOps = NULL; ent->rawF32s = NULL; ent->rawI32s = NULL; ent->rawStrs = nil;
+    ent->rawOpCount = opN; ent->rawF32Count = f32N; ent->rawI32Count = i32N;
+    if (opN <= 0) return;
+    ent->rawOps = (int32_t *)malloc((size_t)opN * sizeof(int32_t)); memcpy(ent->rawOps, &g_ops[oi], (size_t)opN * sizeof(int32_t));
+    if (f32N > 0) { ent->rawF32s = (float *)malloc((size_t)f32N * sizeof(float)); memcpy(ent->rawF32s, &g_f32s[fi], (size_t)f32N * sizeof(float)); }
+    if (i32N > 0) { ent->rawI32s = (int32_t *)malloc((size_t)i32N * sizeof(int32_t)); memcpy(ent->rawI32s, &g_i32s[ii], (size_t)i32N * sizeof(int32_t)); }
+    ent->rawStrs = g_strs ? [g_strs copy] : @[];
+}
+
+- (void)repackLayerRaw:(CarafeMetalLayer *)ent dpr:(float)dpr {
+    if (!ent->rawOps || ent->rawOpCount <= 0) { ent->atlasGen = _atlasGen; return; }
+    int32_t fi = 0, ii = 0;
+    [self packOps:ent->rawOps startOi:0 endOi:ent->rawOpCount f32s:ent->rawF32s f32Count:ent->rawF32Count startFi:&fi
+             i32s:ent->rawI32s i32Count:ent->rawI32Count startIi:&ii strs:ent->rawStrs dpr:dpr layer:ent];
+    [self uploadLayer:ent contentGen:ent->contentGen];
+}
+
+- (void)pushFrameLayer:(MetalFrameLayer)fl {
+    if (_frameLayerCount >= _frameLayerCap) {
+        _frameLayerCap = _frameLayerCap > 0 ? _frameLayerCap * 2 : 16;
+        _frameLayers = (MetalFrameLayer *)realloc(_frameLayers, sizeof(MetalFrameLayer) * (size_t)_frameLayerCap);
+    }
+    _frameLayers[_frameLayerCount++] = fl;
+}
+
+- (void)encodeLayer:(id<MTLRenderCommandEncoder>)enc layer:(CarafeMetalLayer *)ent
            boundImg:(id<MTLTexture> __strong *)boundImg
                scX:(float)scX scY:(float)scY scW:(float)scW scH:(float)scH shiftY:(float)shiftY {
-    if (!buf || batchCount <= 0) return;
+    if (!ent->lastBuf || ent->batchCount <= 0) return;
     BOOL cullScroll = (scW > 0.0f && scH > 0.0f);
     float scR = scX + scW, scB = scY + scH;
-    [enc setVertexBuffer:buf offset:0 atIndex:1];
-    for (int32_t bi = 0; bi < batchCount; bi++) {
-        UberBatchCPU b = batches[bi];
+    [enc setVertexBuffer:ent->lastBuf offset:0 atIndex:1];
+    for (int32_t bi = 0; bi < ent->batchCount; bi++) {
+        UberBatchCPU b = ent->batches[bi];
         if (b.count <= 0) continue;
-        if (cullScroll && !b.hasThumb
-            && b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
+        if (cullScroll && !b.hasThumb && b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
             && b.maxClipR <= scR + 0.5f && b.maxClipB <= scB + 0.5f
-            && (b.maxY + shiftY < scY - 2.0f || b.minY + shiftY > scB + 2.0f)) {
-            continue;
-        }
-        id<MTLTexture> wantImg = (b.imgIdx >= 0 && b.imgIdx < (int32_t)imgTexs.count) ? imgTexs[(NSUInteger)b.imgIdx] : _dummyTex;
-        if (wantImg != *boundImg) {
-            [enc setFragmentTexture:wantImg atIndex:2];
-            *boundImg = wantImg;
-        }
+            && (b.maxY + shiftY < scY - 2.0f || b.minY + shiftY > scB + 2.0f)) continue;
+        id<MTLTexture> wantImg = (b.imgIdx >= 0 && b.imgIdx < (int32_t)ent->imgTexs.count) ? ent->imgTexs[(NSUInteger)b.imgIdx] : _dummyTex;
+        if (wantImg != *boundImg) { [enc setFragmentTexture:wantImg atIndex:2]; *boundImg = wantImg; }
         [enc setVertexBufferOffset:(NSUInteger)b.start * sizeof(UberInstCPU) atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:(NSUInteger)b.count];
     }
@@ -1189,9 +1158,8 @@ static inline void carafe_push_uber(
 
 - (void)submitTarget:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable
              bgColor:(uint32_t)bgColor w:(float)w h:(float)h dpr:(float)dpr
-       hasScrollBase:(BOOL)hasScrollBase hasScrollOv:(BOOL)hasScrollOv
-               clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
-              deltaY:(float)dy thumbY:(float)ty syncTransaction:(BOOL)syncTx {
+         compScroll:(BOOL)compScroll clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
+             deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv syncTransaction:(BOOL)syncTx {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1209,24 +1177,40 @@ static inline void carafe_push_uber(
     [enc setFragmentTexture:(_atlasTex[1] ?: _dummyTex) atIndex:1];
     [enc setFragmentTexture:_dummyTex atIndex:2];
 
-    UniformsCPU uniZero = { { w, h }, dpr, 0.0f, { 0, 0, 0, 0 }, { 0, 0 }, { 0, 0 } };
-    UniformsCPU uniScroll = { { w, h }, dpr, 0.0f, { cx, cy, cw, ch }, { dy, ty }, { 0, 0 } };
-    [enc setFragmentBytes:&uniZero length:sizeof(uniZero) atIndex:0];
-
+    UniformsCPU uniFrag = { { w, h }, dpr, 0.0f, { 0, 0, 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0, 1, 1 }, { 0, 0, 0, 0 } };
+    [enc setFragmentBytes:&uniFrag length:sizeof(uniFrag) atIndex:0];
     id<MTLTexture> boundImg = _dummyTex;
-    if (_baseCount > 0 && _lastBaseBuf) {
-        [enc setVertexBytes:(hasScrollBase ? &uniScroll : &uniZero) length:sizeof(UniformsCPU) atIndex:0];
-        [self encodeLayer:enc buf:_lastBaseBuf batches:_baseBatches batchCount:_baseBatchCount
-                  imgTexs:_baseImgTexs boundImg:&boundImg
-                      scX:(hasScrollBase ? cx : 0) scY:(hasScrollBase ? cy : 0)
-                      scW:(hasScrollBase ? cw : 0) scH:(hasScrollBase ? ch : 0) shiftY:(hasScrollBase ? dy : 0)];
-    }
-    if (_ovCount > 0 && _lastOvBuf) {
-        [enc setVertexBytes:(hasScrollOv ? &uniScroll : &uniZero) length:sizeof(UniformsCPU) atIndex:0];
-        [self encodeLayer:enc buf:_lastOvBuf batches:_ovBatches batchCount:_ovBatchCount
-                  imgTexs:_ovImgTexs boundImg:&boundImg
-                      scX:(hasScrollOv ? cx : 0) scY:(hasScrollOv ? cy : 0)
-                      scW:(hasScrollOv ? cw : 0) scH:(hasScrollOv ? ch : 0) shiftY:(hasScrollOv ? dy : 0)];
+    float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
+    BOOL isCompSlide = compScroll && inOv && cw < -0.5f;
+    float scR = cx + cw, scB = cy + ch;
+
+    for (int32_t i = 0; i < _frameLayerCount; i++) {
+        MetalFrameLayer fl = _frameLayers[i];
+        CarafeMetalLayer *ent = _layers[@(fl.layerId)];
+        if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->lastBuf) continue;
+        float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
+        BOOL hasSc = ((fl.flags & 10) != 0);
+        if (compScroll) {
+            if (isCompSlide && fl.layerId == 1) { hasSc = YES; scX = 0; scY = 0; scW = -1; scH = h; shX = dy; shY = ty; }
+            else if (!isCompSlide && ((inOv && fl.layerId == 1) || (!inOv && fl.layerId == 0))) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
+            else if (!isCompSlide && fl.layerId >= 16 && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
+                hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+            } else { hasSc = NO; scX = scY = scW = scH = shX = shY = 0; }
+        }
+        float snapShX = hasSc ? (roundf(shX * dpr) * invDpr) : 0.0f;
+        float snapShY = (hasSc && scW >= 0.0f && shY > -9000.0f) ? (roundf(shY * dpr) * invDpr) : shY;
+        float lcw = (fl.layerId >= 16 && fl.cw > 0.0f) ? fl.cw : 0.0f;
+        UniformsCPU uni = {
+            { w, h }, dpr, 0.0f,
+            { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
+            { snapShX, hasSc ? snapShY : 0.0f }, { 0, 0 },
+            { fl.tx, fl.ty, fl.sc, fl.op },
+            { lcw > 0.0f ? fl.cx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
+        };
+        [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
+        BOOL cullSc = hasSc && scW > 0.0f;
+        [self encodeLayer:enc layer:ent boundImg:&boundImg scX:(cullSc ? scX : 0) scY:(cullSc ? scY : 0)
+                      scW:(cullSc ? scW : 0) scH:(cullSc ? scH : 0) shiftY:(cullSc ? snapShX : 0)];
     }
     [enc endEncoding];
 
@@ -1237,89 +1221,101 @@ static inline void carafe_push_uber(
         [blit endEncoding];
     }
 #endif
-
     dispatch_semaphore_t sem = _inFlightSem;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; dispatch_semaphore_signal(sem); }];
-
     if (drawable) {
-        if (syncTx) {
-            _lastCmd = cmd;
-            [cmd commit];
-            [cmd waitUntilScheduled];
-            [drawable present];
-        } else {
-            [cmd presentDrawable:drawable];
-            _lastCmd = cmd;
-            [cmd commit];
-        }
-    } else {
-        _lastCmd = nil;
-        [cmd commit];
-        [cmd waitUntilCompleted];
-    }
+        if (syncTx) { _lastCmd = cmd; [cmd commit]; [cmd waitUntilScheduled]; [drawable present]; }
+        else { [cmd presentDrawable:drawable]; _lastCmd = cmd; [cmd commit]; }
+    } else { _lastCmd = nil; [cmd commit]; [cmd waitUntilCompleted]; }
 }
 
 - (BOOL)canCompScroll:(BOOL)inOverlay {
     if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) return YES;
-    return inOverlay ? (_ovCount > 0 && _lastOvBuf != nil && _ovBatchCount > 0)
-                     : (_baseCount > 0 && _lastBaseBuf != nil && _baseBatchCount > 0);
+    CarafeMetalLayer *ent = _layers[inOverlay ? @(1) : @(0)];
+    return ent && ent->count > 0 && ent->lastBuf != nil && ent->batchCount > 0;
 }
 
 - (void)uploadCapturedFrameW:(float)w h:(float)h dpr:(float)dpr {
-    BOOL hasMeta = (g_op_count > 0 && g_ops[0] == 5 && g_i32_count >= 4);
-    int32_t startOi = hasMeta ? 1 : 0;
-    int32_t startIi = hasMeta ? 4 : 0;
-    int32_t baseGen = hasMeta ? g_i32s[0] : 0;
-    int32_t baseOpEnd = hasMeta ? (g_i32s[1] < g_op_count ? (g_i32s[1] > 1 ? g_i32s[1] : 1) : g_op_count) : g_op_count;
-    int32_t baseF32End = hasMeta ? (g_i32s[2] < g_f32_count ? (g_i32s[2] > 0 ? g_i32s[2] : 0) : g_f32_count) : g_f32_count;
-    int32_t baseI32End = hasMeta ? (g_i32s[3] < g_i32_count ? (g_i32s[3] > 4 ? g_i32s[3] : 4) : g_i32_count) : g_i32_count;
-
-    BOOL baseHit = hasMeta && baseGen == _cachedBaseGen && _atlasGen == _cachedBaseAtlasGen
-        && fabsf(w - _lastW) < 0.01f && fabsf(h - _lastH) < 0.01f && fabsf(dpr - _lastDpr) < 0.01f;
-
-    int32_t ovFi = baseF32End, ovIi = baseI32End;
-    if (!baseHit) {
-        int32_t preGen = _atlasGen;
-        int32_t fi = 0, ii = startIi;
-        _baseCount = [self packRangeStartOi:startOi endOi:baseOpEnd startFi:&fi startIi:&ii dpr:dpr
-                                    batches:&_baseBatches batchCount:&_baseBatchCount batchCap:&_baseBatchCap
-                                    imgTexs:_baseImgTexs];
-        if (_atlasGen != preGen) {
-            fi = 0; ii = startIi;
-            _baseCount = [self packRangeStartOi:startOi endOi:baseOpEnd startFi:&fi startIi:&ii dpr:dpr
-                                        batches:&_baseBatches batchCount:&_baseBatchCount batchCap:&_baseBatchCap
-                                        imgTexs:_baseImgTexs];
+    _frameCounter++; _frameLayerCount = 0;
+    BOOL sameVp = fabsf(w - _lastW) < 0.01f && fabsf(h - _lastH) < 0.01f && fabsf(dpr - _lastDpr) < 0.01f;
+    if (g_op_count > 0 && g_ops[0] == 6) {
+        int32_t oi = 0, fi = 0, ii = 0;
+        while (oi < g_op_count && g_ops[oi] == 6 && fi + 20 <= g_f32_count && ii + 6 <= g_i32_count) {
+            MetalFrameLayer fl = {
+                g_i32s[ii], g_i32s[ii + 5],
+                g_f32s[fi + 4], g_f32s[fi + 5], g_f32s[fi + 6], g_f32s[fi + 7],
+                g_f32s[fi + 10], g_f32s[fi + 11], g_f32s[fi + 12], g_f32s[fi + 13],
+                g_f32s[fi + 14], g_f32s[fi + 15], g_f32s[fi + 16], g_f32s[fi + 17], g_f32s[fi + 18], g_f32s[fi + 19]
+            };
+            int32_t contentGen = g_i32s[ii + 1], pOpN = g_i32s[ii + 2], pF32N = g_i32s[ii + 3], pI32N = g_i32s[ii + 4];
+            oi += 1; fi += 20; ii += 6;
+            CarafeMetalLayer *ent = [self layerForId:fl.layerId];
+            ent->lastFrame = _frameCounter;
+            BOOL isCached = (fl.flags & 1) != 0;
+            if (isCached || (sameVp && ent->contentGen == contentGen && ent->atlasGen == _atlasGen)) {
+                if (ent->atlasGen != _atlasGen) [self repackLayerRaw:ent dpr:dpr];
+                if (!isCached) { oi += pOpN; fi += pF32N; ii += pI32N; }
+            } else {
+                int32_t endOi = (oi + pOpN < g_op_count) ? (oi + pOpN) : g_op_count;
+                int32_t endFi = (fi + pF32N < g_f32_count) ? (fi + pF32N) : g_f32_count;
+                int32_t endIi = (ii + pI32N < g_i32_count) ? (ii + pI32N) : g_i32_count;
+                [self saveRawLayer:ent oi:oi opN:(endOi - oi) fi:fi f32N:(endFi - fi) ii:ii i32N:(endIi - ii)];
+                int32_t preGen = _atlasGen, pfi = fi, pii = ii;
+                [self packOps:g_ops startOi:oi endOi:endOi f32s:g_f32s f32Count:g_f32_count startFi:&pfi
+                         i32s:g_i32s i32Count:g_i32_count startIi:&pii strs:g_strs dpr:dpr layer:ent];
+                if (_atlasGen != preGen) {
+                    pfi = fi; pii = ii;
+                    [self packOps:g_ops startOi:oi endOi:endOi f32s:g_f32s f32Count:g_f32_count startFi:&pfi
+                             i32s:g_i32s i32Count:g_i32_count startIi:&pii strs:g_strs dpr:dpr layer:ent];
+                }
+                [self uploadLayer:ent contentGen:contentGen];
+                oi = endOi; fi = endFi; ii = endIi;
+            }
+            [self pushFrameLayer:fl];
         }
-        _lastBaseBuf = [self uploadRing:_baseRing caps:_baseRingCaps slot:&_baseRingSlot count:_baseCount];
-        _cachedBaseGen = hasMeta ? baseGen : -1;
-        _cachedBaseAtlasGen = _atlasGen;
-        ovFi = fi; ovIi = ii;
-    }
-
-    if (baseOpEnd < g_op_count) {
-        int32_t preGen = _atlasGen;
-        int32_t fi = ovFi, ii = ovIi;
-        _ovCount = [self packRangeStartOi:baseOpEnd endOi:g_op_count startFi:&fi startIi:&ii dpr:dpr
-                                  batches:&_ovBatches batchCount:&_ovBatchCount batchCap:&_ovBatchCap
-                                  imgTexs:_ovImgTexs];
-        if (_atlasGen != preGen) {
-            int32_t bfi = 0, bii = startIi;
-            _baseCount = [self packRangeStartOi:startOi endOi:baseOpEnd startFi:&bfi startIi:&bii dpr:dpr
-                                        batches:&_baseBatches batchCount:&_baseBatchCount batchCap:&_baseBatchCap
-                                        imgTexs:_baseImgTexs];
-            _lastBaseBuf = [self uploadRing:_baseRing caps:_baseRingCaps slot:&_baseRingSlot count:_baseCount];
-            _cachedBaseGen = hasMeta ? baseGen : -1;
-            _cachedBaseAtlasGen = _atlasGen;
-            fi = ovFi; ii = ovIi;
-            _ovCount = [self packRangeStartOi:baseOpEnd endOi:g_op_count startFi:&fi startIi:&ii dpr:dpr
-                                      batches:&_ovBatches batchCount:&_ovBatchCount batchCap:&_ovBatchCap
-                                      imgTexs:_ovImgTexs];
+        for (int32_t i = 0; i < _frameLayerCount; i++) {
+            CarafeMetalLayer *ent = _layers[@(_frameLayers[i].layerId)];
+            if (ent && ent->atlasGen != _atlasGen) [self repackLayerRaw:ent dpr:dpr];
         }
-        _lastOvBuf = [self uploadRing:_ovRing caps:_ovRingCaps slot:&_ovRingSlot count:_ovCount];
+        if ((_frameCounter & 63u) == 0) {
+            NSMutableArray<NSNumber *> *stale = nil;
+            for (NSNumber *k in _layers) {
+                CarafeMetalLayer *e = _layers[k];
+                if (e->layerId >= 16 && _frameCounter - e->lastFrame > 60) { if (!stale) stale = [NSMutableArray array]; [stale addObject:k]; }
+            }
+            if (stale) [_layers removeObjectsForKeys:stale];
+        }
     } else {
-        _ovCount = 0; _ovBatchCount = 0; _lastOvBuf = nil;
+        BOOL hasMeta = (g_op_count > 0 && g_ops[0] == 5 && g_i32_count >= 4);
+        int32_t startOi = hasMeta ? 1 : 0, startIi = hasMeta ? 4 : 0, baseGen = hasMeta ? g_i32s[0] : -1;
+        int32_t baseOpEnd = hasMeta ? (g_i32s[1] < g_op_count ? (g_i32s[1] > 1 ? g_i32s[1] : 1) : g_op_count) : g_op_count;
+        int32_t ovFi = hasMeta ? (g_i32s[2] < g_f32_count ? (g_i32s[2] > 0 ? g_i32s[2] : 0) : g_f32_count) : g_f32_count;
+        int32_t ovIi = hasMeta ? (g_i32s[3] < g_i32_count ? (g_i32s[3] > 4 ? g_i32s[3] : 4) : g_i32_count) : g_i32_count;
+        CarafeMetalLayer *bEnt = [self layerForId:0], *oEnt = [self layerForId:1];
+        if (!(hasMeta && baseGen == bEnt->contentGen && _atlasGen == bEnt->atlasGen && sameVp)) {
+            int32_t preGen = _atlasGen, fi = 0, ii = startIi;
+            [self packOps:g_ops startOi:startOi endOi:baseOpEnd f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:bEnt];
+            if (_atlasGen != preGen) { fi = 0; ii = startIi; [self packOps:g_ops startOi:startOi endOi:baseOpEnd f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:bEnt]; }
+            [self uploadLayer:bEnt contentGen:baseGen];
+            ovFi = fi; ovIi = ii;
+        }
+        MetalFrameLayer bfl = { 0, 4, 0, 0, 1, 1, 0, 0, w, h, 0, 0, 0, 0, 0, 0 };
+        [self pushFrameLayer:bfl];
+        if (baseOpEnd < g_op_count) {
+            int32_t preGen = _atlasGen, fi = ovFi, ii = ovIi;
+            [self packOps:g_ops startOi:baseOpEnd endOi:g_op_count f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:oEnt];
+            if (_atlasGen != preGen) {
+                int32_t bfi = 0, bii = startIi;
+                [self packOps:g_ops startOi:startOi endOi:baseOpEnd f32s:g_f32s f32Count:g_f32_count startFi:&bfi i32s:g_i32s i32Count:g_i32_count startIi:&bii strs:g_strs dpr:dpr layer:bEnt];
+                [self uploadLayer:bEnt contentGen:baseGen];
+                fi = ovFi; ii = ovIi;
+                [self packOps:g_ops startOi:baseOpEnd endOi:g_op_count f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:oEnt];
+            }
+            [self uploadLayer:oEnt contentGen:(int32_t)_frameCounter];
+            MetalFrameLayer ofl = { 1, 0, 0, 0, 1, 1, 0, 0, w, h, 0, 0, 0, 0, 0, 0 };
+            [self pushFrameLayer:ofl];
+        } else { oEnt->count = 0; oEnt->batchCount = 0; oEnt->lastBuf = nil; }
     }
-
     _lastBgColor = g_bg_color; _lastW = w; _lastH = h; _lastDpr = dpr;
     _uploadedFrameSeq = g_frame_seq;
 }
@@ -1330,21 +1326,11 @@ static inline void carafe_push_uber(
     if (!target || !_uberPipe || ![self canCompScroll:inOv]) return NO;
     @autoreleasepool {
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
-        if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) {
-            [self uploadCapturedFrameW:_lastW h:_lastH dpr:_lastDpr];
-        }
-        BOOL ready = inOv ? (_ovCount > 0 && _lastOvBuf != nil && _ovBatchCount > 0)
-                          : (_baseCount > 0 && _lastBaseBuf != nil && _baseBatchCount > 0);
-        if (!ready) {
-            dispatch_semaphore_signal(_inFlightSem);
-            return NO;
-        }
-        float invDpr = _lastDpr > 0.0f ? (1.0f / _lastDpr) : 1.0f;
-        float snapDy = roundf(dy * _lastDpr) * invDpr;
-        float snapTy = (cw >= 0.0f && ty > -9000.0f) ? (roundf(ty * _lastDpr) * invDpr) : ty;
+        if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) [self uploadCapturedFrameW:_lastW h:_lastH dpr:_lastDpr];
+        CarafeMetalLayer *ent = _layers[inOv ? @(1) : @(0)];
+        if (!ent || ent->count <= 0 || !ent->lastBuf || ent->batchCount <= 0) { dispatch_semaphore_signal(_inFlightSem); return NO; }
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:_lastW h:_lastH dpr:_lastDpr
-             hasScrollBase:!inOv hasScrollOv:inOv clipX:cx clipY:cy clipW:cw clipH:ch
-                    deltaY:snapDy thumbY:snapTy syncTransaction:NO];
+                compScroll:YES clipX:cx clipY:cy clipW:cw clipH:ch deltaY:dy thumbY:ty inOverlay:inOv syncTransaction:NO];
         return YES;
     }
 }
@@ -1363,7 +1349,7 @@ static inline void carafe_push_uber(
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
         [self uploadCapturedFrameW:w h:h dpr:dpr];
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:w h:h dpr:dpr
-             hasScrollBase:NO hasScrollOv:NO clipX:0 clipY:0 clipW:0 clipH:0 deltaY:0 thumbY:0 syncTransaction:syncTx];
+                compScroll:NO clipX:0 clipY:0 clipW:0 clipH:0 deltaY:0 thumbY:0 inOverlay:NO syncTransaction:syncTx];
     }
 }
 @end
