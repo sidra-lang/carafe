@@ -1252,23 +1252,23 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // Mirrored Hidden `<textarea>` CJK IME & iOS Spacebar-Trackpad Adapter
   // ============================================================================
   const imeInput = document.createElement("textarea");
-  imeInput.autocomplete = "off";
-  imeInput.autocapitalize = "off";
-  imeInput.autocorrect = "off";
-  imeInput.spellcheck = false;
-  imeInput.rows = 1;
-  imeInput.wrap = "soft";
+  imeInput.className = "carafe-ime";
+  imeInput.autocomplete = "off"; imeInput.autocapitalize = "off"; imeInput.autocorrect = "off";
+  imeInput.spellcheck = false; imeInput.rows = 1; imeInput.wrap = "soft";
   Object.assign(imeInput.style, {
-    position: "fixed", opacity: "0", color: "transparent", caretColor: "transparent",
-    background: "transparent", border: "0", outline: "0", padding: "0", margin: "0",
-    resize: "none", overflow: "hidden", pointerEvents: "none",
+    position: "fixed", opacity: "0", color: "transparent", webkitTextFillColor: "transparent",
+    caretColor: "transparent", background: "transparent", border: "0", outline: "0",
+    boxSizing: "border-box", padding: "2px 6px", margin: "0", resize: "none",
+    overflowX: "hidden", overflowY: "auto", pointerEvents: "none", zIndex: "-1",
+    userSelect: "text", webkitUserSelect: "text", webkitTouchCallout: "none", touchAction: "none",
     left: "0px", top: "0px", width: "20px", height: "24px", fontSize: "16px", lineHeight: "normal",
     fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
-    whiteSpace: "pre-wrap", wordBreak: "break-word",
+    whiteSpace: "pre-wrap", overflowWrap: "break-word",
   });
   document.body.appendChild(imeInput);
 
-  let composing = false, syncingIme = false, lastImeStateGen = -1;
+  let composing = false, syncingIme = false, lastImeStateGen = -1, imeHitActive = false;
+  let lastImeBox = ["", "", "", "", -1];
   let lastPreedit = "", lastNonEmptyPreedit = "", compositionClearedByDelete = false;
   let lastCompCommitText = "", lastCompCommitTs = -1e9;
   let lastInputCommitText = "", lastInputCommitTs = -1e9;
@@ -1279,6 +1279,30 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let mirrorText = "", mirrorStart = 0, mirrorEnd = 0;
   let lastWasmText = "", lastWasmStart = 0, lastWasmEnd = 0;
   let compPrefix = "", compSuffix = "";
+
+  const setImeHitActive = (on) => {
+    const want = !!on;
+    if (imeHitActive === want) return;
+    imeHitActive = want;
+    imeInput.style.pointerEvents = want ? "auto" : "none";
+    imeInput.style.zIndex = want ? "2" : "-1";
+  };
+
+  const placeImeBox = (x, y, w, h, multi) => {
+    const box = [
+      `${rectLeft + Math.max(0, Math.min(curW - 20, x))}px`, `${rectTop + Math.max(0, Math.min(curH - 20, y))}px`,
+      `${Math.max(20, Math.min(curW, w))}px`, `${Math.max(24, Math.min(curH, h))}px`, multi ? 1 : 0,
+    ];
+    const props = ["left", "top", "width", "height"];
+    for (let i = 0; i < 4; i++) if (box[i] !== lastImeBox[i]) { lastImeBox[i] = box[i]; imeInput.style[props[i]] = box[i]; }
+    if (box[4] !== lastImeBox[4]) {
+      lastImeBox[4] = box[4];
+      Object.assign(imeInput.style, {
+        whiteSpace: multi ? "pre-wrap" : "pre", overflowWrap: multi ? "break-word" : "normal",
+        overflowX: multi ? "hidden" : "auto", overflowY: multi ? "auto" : "hidden",
+      });
+    }
+  };
 
   const extractCompDelta = (val) => {
     if (val.startsWith(compPrefix) && val.endsWith(compSuffix) && val.length >= compPrefix.length + compSuffix.length) {
@@ -1293,23 +1317,22 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
 
   const resetImeTransient = () => {
-    composing = false;
-    lastPreedit = "";
-    lastNonEmptyPreedit = "";
-    compositionClearedByDelete = false;
-    lastCompCommitText = "";
-    lastInputCommitText = "";
+    composing = compositionClearedByDelete = false;
+    lastPreedit = lastNonEmptyPreedit = lastCompCommitText = lastInputCommitText = "";
   };
 
   const syncImeMirror = (force) => {
     if (!api || composing || syncingIme) return;
     if (typeof api.carafe_ime_info !== "function" || typeof api.carafe_ime_text !== "function") return;
-    if (document.activeElement !== imeInput && !force) return;
-    if ((api.carafe_ime_info(0) | 0) !== 1) return;
+    if ((api.carafe_ime_info(0) | 0) !== 1) { setImeHitActive(false); return; }
+    const isFocused = document.activeElement === imeInput;
+    setImeHitActive(isFocused);
+    if (!isFocused && !force) return;
+    const rw = api.carafe_ime_info(11) | 0, rh = api.carafe_ime_info(12) | 0;
+    if (rw > 0 && rh > 0) placeImeBox(api.carafe_ime_info(9) | 0, api.carafe_ime_info(10) | 0, rw, rh, (api.carafe_ime_info(4) | 0) !== 0);
     const gen = api.carafe_ime_info(8) | 0;
     if (!force && gen > 0 && gen === lastImeStateGen) return;
     lastImeStateGen = gen;
-
     const lhTenths = api.carafe_ime_info(7) | 0;
     if (lhTenths > 0) {
       const wantLh = `${(lhTenths / 10).toFixed(1)}px`;
@@ -1319,9 +1342,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const wStart = Math.max(0, Math.min(wText.length, api.carafe_ime_info(2) | 0));
     const wEnd = Math.max(wStart, Math.min(wText.length, api.carafe_ime_info(3) | 0));
     if (!force && wText === lastWasmText && wStart === lastWasmStart && wEnd === lastWasmEnd && imeInput.value === wText) return;
-    lastWasmText = mirrorText = wText;
-    lastWasmStart = mirrorStart = wStart;
-    lastWasmEnd = mirrorEnd = wEnd;
+    lastWasmText = mirrorText = wText; lastWasmStart = mirrorStart = wStart; lastWasmEnd = mirrorEnd = wEnd;
     const curStart = typeof imeInput.selectionStart === "number" ? imeInput.selectionStart : -1;
     const curEnd = typeof imeInput.selectionEnd === "number" ? imeInput.selectionEnd : -1;
     if (imeInput.value === wText && curStart === wStart && curEnd === wEnd) return;
@@ -1329,9 +1350,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     try {
       if (imeInput.value !== wText) imeInput.value = wText;
       try { imeInput.setSelectionRange(wStart, wEnd); } catch (_) {}
-    } finally {
-      syncingIme = false;
-    }
+      const sy = Math.max(0, api.carafe_ime_info(13) | 0);
+      if (Math.abs((imeInput.scrollTop || 0) - sy) > 2) imeInput.scrollTop = sy;
+    } finally { syncingIme = false; }
   };
 
   // ============================================================================
@@ -1549,30 +1570,26 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     },
     carafe_host_present_scroll: (clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay) =>
       (gen === instanceGen && renderer.presentCompScroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay !== 0)) ? 1 : 0,
-    carafe_host_set_cursor: (cursor) => { if (gen === instanceGen) canvas.style.cursor = cursor || "default"; },
+    carafe_host_set_cursor: (cursor) => { if (gen === instanceGen) canvas.style.cursor = imeInput.style.cursor = cursor || "default"; },
     carafe_host_focus_ime: (_id, _text, x, y, w, h, enterKeyHint) => {
       if (gen !== instanceGen) return;
       refreshMetrics();
-      imeInput.style.left = `${rectLeft + Math.max(0, Math.min(curW - 20, x))}px`;
-      imeInput.style.top = `${rectTop + Math.max(0, Math.min(curH - 20, y))}px`;
-      imeInput.style.width = `${Math.max(20, Math.min(curW, w))}px`;
-      imeInput.style.height = `${Math.max(24, Math.min(curH, h))}px`;
+      const multi = api && typeof api.carafe_ime_info === "function" ? (api.carafe_ime_info(4) | 0) !== 0 : true;
+      placeImeBox(x, y, w, h, multi);
       const hint = typeof enterKeyHint === "string" ? enterKeyHint : "";
-      if (hint) {
-        if (typeof imeInput.setAttribute === "function") imeInput.setAttribute("enterkeyhint", hint);
-        imeInput.enterKeyHint = hint;
-      } else {
-        if (typeof imeInput.removeAttribute === "function") imeInput.removeAttribute("enterkeyhint");
-        imeInput.enterKeyHint = "";
-      }
+      if (hint && typeof imeInput.setAttribute === "function") imeInput.setAttribute("enterkeyhint", hint);
+      else if (!hint && typeof imeInput.removeAttribute === "function") imeInput.removeAttribute("enterkeyhint");
+      imeInput.enterKeyHint = hint;
       if (document.activeElement !== imeInput) {
         syncingIme = true;
         try { imeInput.focus({ preventScroll: true }); } finally { syncingIme = false; }
       }
+      setImeHitActive(document.activeElement === imeInput);
       if (!composing) syncImeMirror(true);
     },
     carafe_host_blur_ime: () => {
       if (gen !== instanceGen) return;
+      setImeHitActive(false);
       if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") {
         api.carafe_ime_preedit("");
       }
@@ -1695,51 +1712,87 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // ============================================================================
   // Thin Pointer, Touch, Edge-Swipe & Wheel Forwarders (Physics/Gestures in Sidra)
   // ============================================================================
-  addEvt(canvas, "pointermove", (ev) => {
+  const onSurfacePointerMove = (ev) => {
     if (ev.pointerType === "touch") return;
     const [x, y] = localXY(ev.clientX, ev.clientY);
-    if (pointerDown) { pendingDrag = { x, y }; scheduleRedraw(); }
-    else api.carafe_pointer_move(x, y);
-  }, { passive: true });
-  addEvt(window, "pointermove", (ev) => {
-    if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas) return;
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    pendingDrag = { x, y }; scheduleRedraw();
-  }, { passive: true });
-  addEvt(canvas, "pointerdown", (ev) => {
-    if (ev.pointerType === "touch") return;
-    if (isCoarseTouch && performance.now() - lastTouchEventTs < 800) return;
+    if (pointerDown) { pendingDrag = { x, y }; scheduleRedraw(); } else api.carafe_pointer_move(x, y);
+  };
+  const onSurfacePointerDown = (ev) => {
+    if (ev.pointerType === "touch" || (isCoarseTouch && performance.now() - lastTouchEventTs < 800)) return;
     if (ev.isPrimary !== false) recordPickPoint(ev.clientX, ev.clientY);
     pendingDrag = null; refreshMetrics(); pointerDown = true;
     const [x, y] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_down(x, y);
+    api.carafe_pointer_down(x, y); scheduleRedraw();
+  };
+  const onSurfaceDblClick = (ev) => {
+    const [x, y] = localXY(ev.clientX, ev.clientY);
+    if (typeof api.carafe_touch_double_tap === "function") api.carafe_touch_double_tap(x, y);
     scheduleRedraw();
-  });
+  };
+  const onSurfaceTouchStart = (ev) => {
+    if (ev.touches.length !== 1) return;
+    lastTouchEventTs = performance.now();
+    const t = ev.touches[0]; recordPickPoint(t.clientX, t.clientY);
+    const [x, y] = localXY(t.clientX, t.clientY);
+    api.carafe_touch_start(x, y);
+  };
+  const onSurfaceTouchMove = (ev) => {
+    if (ev.touches.length !== 1) return;
+    ev.preventDefault();
+    const [x, y] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
+    api.carafe_touch_move(x, y);
+  };
+  const onSurfaceTouchEnd = (ev) => {
+    const t = ev.changedTouches[0]; if (!t) return;
+    recordPickPoint(t.clientX, t.clientY);
+    const [x, y] = localXY(t.clientX, t.clientY);
+    api.carafe_touch_end(x, y);
+    if (typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling()) scheduleRedraw();
+    else redraw();
+  };
+  const onSurfaceTouchCancel = () => {
+    if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel(); else api.carafe_blur();
+    scheduleRedraw();
+  };
+  const onSurfaceWheel = (ev) => {
+    ev.preventDefault();
+    const [x, y] = localXY(ev.clientX, ev.clientY);
+    const dy = ev.deltaMode === 1 ? ev.deltaY * 16.0 : (ev.deltaMode === 2 ? ev.deltaY * curH : ev.deltaY);
+    const dx = ev.deltaMode === 1 ? ev.deltaX * 16.0 : (ev.deltaMode === 2 ? ev.deltaX * curW : ev.deltaX);
+    api.carafe_scroll_wheel(x, y, dx, dy); scheduleRedraw();
+  };
+  addEvt(canvas, "touchstart", onSurfaceTouchStart, { passive: true });
+  addEvt(imeInput, "touchstart", (ev) => { ev.preventDefault(); onSurfaceTouchStart(ev); }, { passive: false });
+  addEvt(imeInput, "mousedown", (ev) => ev.preventDefault());
+  addEvt(imeInput, "contextmenu", (ev) => ev.preventDefault());
+  for (const surf of [canvas, imeInput]) {
+    addEvt(surf, "pointermove", onSurfacePointerMove, { passive: true });
+    addEvt(surf, "pointerdown", onSurfacePointerDown);
+    addEvt(surf, "dblclick", onSurfaceDblClick);
+    addEvt(surf, "touchmove", onSurfaceTouchMove, { passive: false });
+    addEvt(surf, "touchend", onSurfaceTouchEnd);
+    addEvt(surf, "touchcancel", onSurfaceTouchCancel);
+    addEvt(surf, "wheel", onSurfaceWheel, { passive: false });
+  }
+  addEvt(window, "pointermove", (ev) => {
+    if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas || ev.target === imeInput) return;
+    const [x, y] = localXY(ev.clientX, ev.clientY);
+    pendingDrag = { x, y }; scheduleRedraw();
+  }, { passive: true });
   addEvt(window, "pointerup", (ev) => {
     if (ev.pointerType === "touch" || !pointerDown) return;
     pointerDown = false;
     if (pendingDrag) { const pd = pendingDrag; pendingDrag = null; api.carafe_pointer_drag(pd.x, pd.y); }
     const [x, y] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_up(x, y);
-    scheduleRedraw();
+    api.carafe_pointer_up(x, y); scheduleRedraw();
   }, { passive: true });
-  addEvt(canvas, "dblclick", (ev) => {
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    if (typeof api.carafe_touch_double_tap === "function") api.carafe_touch_double_tap(x, y);
-    scheduleRedraw();
-  });
 
   // Thin Edge-Swipe capture hook: Sidra owns zone arbitration, deadzone, axis lock & velocity
   let edgeSwipeLocked = false, edgeSwipeAttached = false;
   const finishEdgeSwipe = (ev, cancelled) => {
-    const wasLocked = edgeSwipeLocked;
-    edgeSwipeLocked = false;
-    detachEdgeSwipe();
+    const wasLocked = edgeSwipeLocked; edgeSwipeLocked = false; detachEdgeSwipe();
     if (!api || typeof api.carafe_edge_swipe_end !== "function") return;
-    if (wasLocked && ev) {
-      if (typeof ev.preventDefault === "function") ev.preventDefault();
-      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
-    }
+    if (wasLocked && ev) { ev.preventDefault?.(); ev.stopPropagation?.(); }
     api.carafe_edge_swipe_end(0, !!cancelled);
     if (wasLocked) redraw();
   };
@@ -1748,78 +1801,27 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
     const state = api.carafe_edge_swipe_move(lx, ly) | 0;
     if (state === 0) { edgeSwipeLocked = false; detachEdgeSwipe(); return; }
-    if (state === 2) {
-      edgeSwipeLocked = true;
-      ev.preventDefault();
-      ev.stopPropagation();
-      scheduleRedraw();
-    }
+    if (state === 2) { edgeSwipeLocked = true; ev.preventDefault(); ev.stopPropagation(); scheduleRedraw(); }
   };
   const onEdgeEnd = (ev) => finishEdgeSwipe(ev, false);
   const onEdgeCancel = (ev) => finishEdgeSwipe(ev, true);
+  const EDGE_EVTS = [["touchmove", onEdgeMove], ["touchend", onEdgeEnd], ["touchcancel", onEdgeCancel]];
   const attachEdgeSwipe = () => {
-    if (edgeSwipeAttached) return;
-    edgeSwipeAttached = true;
-    window.addEventListener("touchmove", onEdgeMove, { capture: true, passive: false });
-    window.addEventListener("touchend", onEdgeEnd, { capture: true, passive: false });
-    window.addEventListener("touchcancel", onEdgeCancel, { capture: true, passive: false });
+    if (edgeSwipeAttached) return; edgeSwipeAttached = true;
+    for (const [t, fn] of EDGE_EVTS) window.addEventListener(t, fn, { capture: true, passive: false });
   };
   const detachEdgeSwipe = () => {
-    if (!edgeSwipeAttached) return;
-    edgeSwipeAttached = false;
-    try { window.removeEventListener("touchmove", onEdgeMove, { capture: true, passive: false }); } catch (_) {}
-    try { window.removeEventListener("touchend", onEdgeEnd, { capture: true, passive: false }); } catch (_) {}
-    try { window.removeEventListener("touchcancel", onEdgeCancel, { capture: true, passive: false }); } catch (_) {}
+    if (!edgeSwipeAttached) return; edgeSwipeAttached = false;
+    for (const [t, fn] of EDGE_EVTS) { try { window.removeEventListener(t, fn, { capture: true, passive: false }); } catch (_) {} }
   };
   addEvt(window, "touchstart", (ev) => {
     if (!api || typeof api.carafe_edge_swipe_start !== "function") return;
     if (!ev.touches || ev.touches.length !== 1) { if (edgeSwipeAttached) finishEdgeSwipe(null, true); return; }
-    if (ev.target !== canvas) return;
+    if (ev.target !== canvas && ev.target !== imeInput) return;
     const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
     const mode = api.carafe_edge_swipe_start(lx, ly) | 0;
     if (mode === 1 || mode === 2) { edgeSwipeLocked = false; attachEdgeSwipe(); }
   }, { capture: true, passive: true });
-
-  // Thin Touch forwarders: all pan deadzone, double-tap, long-press, velocity & inertia run in Sidra
-  addEvt(canvas, "touchstart", (ev) => {
-    if (ev.touches.length !== 1) return;
-    lastTouchEventTs = performance.now();
-    const t = ev.touches[0];
-    recordPickPoint(t.clientX, t.clientY);
-    const [x, y] = localXY(t.clientX, t.clientY);
-    api.carafe_touch_start(x, y);
-  }, { passive: true });
-  addEvt(canvas, "touchmove", (ev) => {
-    if (ev.touches.length !== 1) return;
-    ev.preventDefault();
-    const [x, y] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
-    api.carafe_touch_move(x, y);
-  }, { passive: false });
-  addEvt(canvas, "touchend", (ev) => {
-    const t = ev.changedTouches[0];
-    if (!t) return;
-    recordPickPoint(t.clientX, t.clientY);
-    const [x, y] = localXY(t.clientX, t.clientY);
-    api.carafe_touch_end(x, y);
-    // Run sync redraw on non-scrolling taps so iOS Safari opens keyboard inside the touchend gesture
-    if (typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling()) scheduleRedraw();
-    else redraw();
-  });
-  addEvt(canvas, "touchcancel", () => {
-    if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel();
-    else api.carafe_blur();
-    scheduleRedraw();
-  });
-
-  // Thin Wheel forwarder: compositor target & settle timer run in Sidra
-  addEvt(canvas, "wheel", (ev) => {
-    ev.preventDefault();
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    const dy = ev.deltaMode === 1 ? ev.deltaY * 16.0 : (ev.deltaMode === 2 ? ev.deltaY * curH : ev.deltaY);
-    const dx = ev.deltaMode === 1 ? ev.deltaX * 16.0 : (ev.deltaMode === 2 ? ev.deltaX * curW : ev.deltaX);
-    api.carafe_scroll_wheel(x, y, dx, dy);
-    scheduleRedraw();
-  }, { passive: false });
 
   // ============================================================================
   // Mirrored `<textarea>` IME & Keyboard Events
@@ -1862,6 +1864,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     scheduleRedraw();
   });
   addEvt(imeInput, "blur", () => {
+    setImeHitActive(false);
     if ((composing || lastPreedit.length > 0) && api && typeof api.carafe_ime_preedit === "function") {
       api.carafe_ime_preedit(""); scheduleRedraw();
     }
@@ -1994,7 +1997,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   });
 
   // Continuous iOS spacebar-trackpad cursor sliding (zero value/selection resets during drag)
-  addEvt(document, "selectionchange", () => {
+  const onSelectionChange = () => {
     if (composing || syncingIme || document.activeElement !== imeInput || imeInput.value !== mirrorText) return;
     if (typeof api.carafe_ime_set_selection !== "function") return;
     const s = typeof imeInput.selectionStart === "number" ? imeInput.selectionStart : 0;
@@ -2005,7 +2008,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     mirrorEnd = lastWasmEnd = e;
     api.carafe_ime_set_selection(back ? e : s, back ? s : e);
     scheduleRedraw();
-  });
+  };
+  addEvt(document, "selectionchange", onSelectionChange);
+  addEvt(imeInput, "selectionchange", onSelectionChange);
 
   addEvt(window, "paste", (ev) => {
     const raw = ev.clipboardData && (ev.clipboardData.getData("text/plain") || ev.clipboardData.getData("text"));
