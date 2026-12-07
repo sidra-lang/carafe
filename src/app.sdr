@@ -11,7 +11,7 @@ use std.math.sqrt
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
 use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
-use carafe.anim.{Ease, CubicBezier, evalEase, animInstallClock, animDisposeClock, animHasActive, animTick, animMinStepMs, animResetClock, reducedMotion, setReducedMotion}
+use carafe.anim.{evalSpring1, animInstallClock, animDisposeClock, animHasActive, animTick, animMinStepMs, animResetClock, reducedMotion, setReducedMotion}
 use carafe.hmr.{
     hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
     hmrCollectMap, hmrEncodeJsonMap
@@ -85,10 +85,15 @@ pub data Runtime {
     ovSlideAnimDurMs: Cell Float,
     ovSlideFromDx: Cell Float,
     ovSlideToDx: Cell Float,
+    ovSlideFromVel: Cell Float,
+    ovSlideVelPx: Cell Float,
+    ovSlideOmega: Cell Float,
     ovSlideFromScrim: Cell Float,
     ovSlideToScrim: Cell Float,
     ovSlideOnDone: Cell (Option (() -> Void)),
     ovSlideReplayCount: Cell Int,
+    inEdgeSwipeEnd: Cell Bool,
+    lastEdgeSwipeVx: Cell Float,
 }
 
 def activeOverlaySlideRt: Cell (Option Runtime) = cell None
@@ -294,10 +299,15 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         ovSlideAnimDurMs: cell 0.0,
         ovSlideFromDx: cell 0.0,
         ovSlideToDx: cell 0.0,
+        ovSlideFromVel: cell 0.0,
+        ovSlideVelPx: cell 0.0,
+        ovSlideOmega: cell 22.0,
         ovSlideFromScrim: cell 0.0,
         ovSlideToScrim: cell 0.0,
         ovSlideOnDone: cell None,
         ovSlideReplayCount: cell 0,
+        inEdgeSwipeEnd: cell false,
+        lastEdgeSwipeVx: cell 0.0,
     };
     activeOverlaySlideRt <- Some(rt);
     rt
@@ -579,6 +589,7 @@ pub def runtimeAnimStepMs(rt: Runtime): Float = {
 pub def runtimeSetOverlaySlide(rt: Runtime, active: Bool, dx: Float, scrimAlpha: Float): Void = {
     rt.ovSlideAnimActive <- false;
     rt.ovSlideOnDone <- None;
+    rt.ovSlideVelPx <- 0.0;
     if (active) {
         let clampedScrim = clampFloat(0.0, 1.0, scrimAlpha);
         let wasActive = @rt.ovSlideActive;
@@ -603,8 +614,71 @@ pub def runtimeSetOverlaySlide(rt: Runtime, active: Bool, dx: Float, scrimAlpha:
     }
 }
 
-/// Animate the GPU overlay slide smoothly using high-refresh frame timestamps (`CubicBezier(0.22, 1.0, 0.36, 1.0)`).
-/// Snaps instantaneously and invokes `onDone` when `reducedMotion()` is enabled or `durationMs <= 0.0`.
+/// Animate the GPU overlay slide smoothly with an analytical critically-damped spring seeded with
+/// initial velocity `velPxPerSec` (`px/s`, e.g. real finger release speed).
+/// Mathematically guarantees zero overshoot past target, anchors its clock after any Frame-0 VBO
+/// upload (eliminating first-frame teleport), and snaps instantaneously under `reducedMotion()`.
+pub def runtimeAnimateOverlaySlideWithVel(
+    rt: Runtime,
+    toDx: Float,
+    toScrim: Float,
+    durationMs: Float,
+    velPxPerSec: Float,
+    onDone: () -> Void
+): Void = {
+    let clampedScrim = clampFloat(0.0, 1.0, toScrim);
+    if (reducedMotion() || durationMs <= 0.0) {
+        rt.ovSlideAnimActive <- false;
+        rt.ovSlideOnDone <- None;
+        rt.ovSlideVelPx <- 0.0;
+        rt.ovSlideDx <- toDx;
+        rt.ovSlideScrim <- clampedScrim;
+        onDone()
+    } else {
+        let curDx = @rt.ovSlideDx;
+        let curScrim = @rt.ovSlideScrim;
+        if (absFloat(toDx - curDx) <= 0.35 && absFloat(clampedScrim - curScrim) <= 0.006) {
+            rt.ovSlideAnimActive <- false;
+            rt.ovSlideOnDone <- None;
+            rt.ovSlideVelPx <- 0.0;
+            rt.ovSlideDx <- toDx;
+            rt.ovSlideScrim <- clampedScrim;
+            onDone()
+        } else {
+            let d = curDx - toDx;
+            let baseW = clampFloat(16.0, 32.0, 4800.0 / maxFloat(120.0, durationMs));
+            let towardTarget = (d > 0.0 && velPxPerSec < 0.0) || (d < 0.0 && velPxPerSec > 0.0);
+            let (wEff, effV0) = if (towardTarget) {
+                let absD = maxFloat(1.0, absFloat(d));
+                let absV = absFloat(velPxPerSec);
+                let wNext = clampFloat(baseW, 44.0, absV / absD);
+                let maxV = wNext * absD;
+                let clampedMag = minFloat(absV, maxV);
+                (wNext, if (velPxPerSec < 0.0) 0.0 - clampedMag else clampedMag)
+            } else {
+                (baseW, clampFloat(-2200.0, 2200.0, velPxPerSec))
+            };
+            let t = rt.tree;
+            let needsUpload = @t.layoutDirty || @t.rootPaintDirty || @t.overlayPaintDirty;
+            rt.ovSlideActive <- true;
+            rt.ovSlideFromDx <- curDx;
+            rt.ovSlideToDx <- toDx;
+            rt.ovSlideFromVel <- effV0;
+            rt.ovSlideVelPx <- effV0;
+            rt.ovSlideOmega <- wEff;
+            rt.ovSlideFromScrim <- curScrim;
+            rt.ovSlideToScrim <- clampedScrim;
+            rt.ovSlideAnimStartMs <- if (needsUpload) -1.0 else (rt.host.nowMs)();
+            rt.ovSlideAnimDurMs <- durationMs;
+            rt.ovSlideOnDone <- Some(onDone);
+            rt.ovSlideAnimActive <- true;
+            (rt.host.asyncHost.requestRedraw)()
+        }
+    }
+}
+
+/// Animate the GPU overlay slide smoothly using an analytical critically-damped spring.
+/// Automatically preserves continuous velocity from mid-flight interruptions or `onEdgeSwipe` release!
 pub def runtimeAnimateOverlaySlide(
     rt: Runtime,
     toDx: Float,
@@ -612,35 +686,10 @@ pub def runtimeAnimateOverlaySlide(
     durationMs: Float,
     onDone: () -> Void
 ): Void = {
-    let clampedScrim = clampFloat(0.0, 1.0, toScrim);
-    if (reducedMotion() || durationMs <= 0.0) {
-        rt.ovSlideAnimActive <- false;
-        rt.ovSlideOnDone <- None;
-        rt.ovSlideDx <- toDx;
-        rt.ovSlideScrim <- clampedScrim;
-        onDone()
-    } else {
-        let curDx = @rt.ovSlideDx;
-        let curScrim = @rt.ovSlideScrim;
-        if (absFloat(toDx - curDx) <= 0.05 && absFloat(clampedScrim - curScrim) <= 0.005) {
-            rt.ovSlideAnimActive <- false;
-            rt.ovSlideOnDone <- None;
-            rt.ovSlideDx <- toDx;
-            rt.ovSlideScrim <- clampedScrim;
-            onDone()
-        } else {
-            rt.ovSlideActive <- true;
-            rt.ovSlideFromDx <- curDx;
-            rt.ovSlideToDx <- toDx;
-            rt.ovSlideFromScrim <- curScrim;
-            rt.ovSlideToScrim <- clampedScrim;
-            rt.ovSlideAnimStartMs <- (rt.host.nowMs)();
-            rt.ovSlideAnimDurMs <- durationMs;
-            rt.ovSlideOnDone <- Some(onDone);
-            rt.ovSlideAnimActive <- true;
-            (rt.host.asyncHost.requestRedraw)()
-        }
-    }
+    let autoVel = if (@rt.ovSlideAnimActive) @rt.ovSlideVelPx
+        else if (@rt.inEdgeSwipeEnd) @rt.lastEdgeSwipeVx
+        else 0.0;
+    runtimeAnimateOverlaySlideWithVel(rt, toDx, toScrim, durationMs, autoVel, onDone)
 }
 
 pub def runtimeOverlaySlideReplayCount(rt: Runtime): Int = @rt.ovSlideReplayCount
@@ -653,6 +702,11 @@ pub def setOverlaySlide(active: Bool, dx: Float, scrimAlpha: Float): Void = matc
 
 pub def animateOverlaySlide(toDx: Float, toScrim: Float, durationMs: Float, onDone: () -> Void): Void = match @activeOverlaySlideRt {
     Some(rt) -> runtimeAnimateOverlaySlide(rt, toDx, toScrim, durationMs, onDone),
+    None -> onDone(),
+}
+
+pub def animateOverlaySlideWithVel(toDx: Float, toScrim: Float, durationMs: Float, velPxPerSec: Float, onDone: () -> Void): Void = match @activeOverlaySlideRt {
+    Some(rt) -> runtimeAnimateOverlaySlideWithVel(rt, toDx, toScrim, durationMs, velPxPerSec, onDone),
     None -> onDone(),
 }
 
@@ -744,15 +798,36 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
     let compPostClampedY = cell 0.0;
     let compShortCircuit = cell 0; // 0=continue to paint, 1=return true (presented), 2=return false (still)
 
-    // 1b. Advance pure-Sidra high-refresh GPU Overlay Slide animation & zero-upload replay
-    if (@rt.ovSlideActive && @rt.ovSlideAnimActive) {
-        let dur = @rt.ovSlideAnimDurMs;
-        let elapsed = now - @rt.ovSlideAnimStartMs;
-        let u = if (reducedMotion() || dur <= 0.0) 1.0 else clampFloat(0.0, 1.0, elapsed / dur);
-        let e = evalEase(CubicBezier(0.22, 1.0, 0.36, 1.0), u);
-        rt.ovSlideDx <- @rt.ovSlideFromDx + (@rt.ovSlideToDx - @rt.ovSlideFromDx) * e;
-        rt.ovSlideScrim <- clampFloat(0.0, 1.0, @rt.ovSlideFromScrim + (@rt.ovSlideToScrim - @rt.ovSlideFromScrim) * e);
-        if (u >= 1.0) {
+    // 1b. Advance pure-Sidra high-refresh GPU Overlay Slide spring & zero-upload replay.
+    // Non-visual Signal mutations (e.g. activeView/navStack on swipe release) set `rt.dirty`/`paintDirty`
+    // without dirtying layout, rootPaint, or overlayPaint — clear them so release stays 0-upload!
+    if (@rt.ovSlideActive && !resized && !(@t.layoutDirty) && !(@t.rootPaintDirty) && !(@t.overlayPaintDirty)) {
+        rt.dirty <- false;
+        t.paintDirty <- false
+    };
+
+    if (@rt.ovSlideActive && @rt.ovSlideAnimActive && @rt.ovSlideAnimStartMs >= 0.0) {
+        let tSec = maxFloat(0.0, (now - @rt.ovSlideAnimStartMs) * 0.001);
+        let w = @rt.ovSlideOmega;
+        let k = w * w;
+        let c = 2.0 * w;
+        let (nextDx, nextVel) = evalSpring1(@rt.ovSlideFromDx, @rt.ovSlideFromVel, @rt.ovSlideToDx, k, c, 1.0, tSec);
+        let spanDx = @rt.ovSlideToDx - @rt.ovSlideFromDx;
+        let prog = if (absFloat(spanDx) > 0.5) {
+            clampFloat(0.0, 1.0, (nextDx - @rt.ovSlideFromDx) / spanDx)
+        } else {
+            clampFloat(0.0, 1.0, tSec * w * 0.35)
+        };
+        let nextScrim = clampFloat(0.0, 1.0, @rt.ovSlideFromScrim + (@rt.ovSlideToScrim - @rt.ovSlideFromScrim) * prog);
+        let settled = reducedMotion()
+            || tSec >= 1.2
+            || (absFloat(nextDx - @rt.ovSlideToDx) <= 0.45
+                && absFloat(nextVel) <= 14.0
+                && absFloat(nextScrim - @rt.ovSlideToScrim) <= 0.008);
+        if (settled) {
+            rt.ovSlideDx <- @rt.ovSlideToDx;
+            rt.ovSlideScrim <- @rt.ovSlideToScrim;
+            rt.ovSlideVelPx <- 0.0;
             rt.ovSlideAnimActive <- false;
             let cbOpt = @rt.ovSlideOnDone;
             rt.ovSlideOnDone <- None;
@@ -760,10 +835,17 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                 Some(cb) -> cb(),
                 None -> (),
             }
+        } else {
+            rt.ovSlideDx <- nextDx;
+            rt.ovSlideVelPx <- nextVel;
+            rt.ovSlideScrim <- nextScrim
         }
     };
 
-    if (@rt.ovSlideActive && !resized && !(@t.layoutDirty) && !(@t.paintDirty) && !(@rt.dirty)) {
+    if (@rt.ovSlideActive && !resized && !(@t.layoutDirty) && !(@t.rootPaintDirty) && !(@t.overlayPaintDirty)) {
+        if (@rt.ovSlideAnimActive && @rt.ovSlideAnimStartMs < 0.0) {
+            rt.ovSlideAnimStartMs <- now
+        };
         let slideChanged = @rt.ovSlideAnimActive
             || absFloat(@rt.ovSlideDx - @rt.ovSlideRenderedDx) > 0.04
             || absFloat(@rt.ovSlideScrim - @rt.ovSlideRenderedScrim) > 0.004;
@@ -1001,13 +1083,17 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             };
 
             // If GPU overlay slide is active during a VBO upload (e.g. Push Frame 0), apply horizontal
-            // GPU uniform in the exact same frame so the page never flashes at x=0.
+            // GPU uniform in the exact same frame so the page never flashes at x=0, then anchor the
+            // spring start timestamp AFTER the upload finishes so Frame 1 never teleports!
             if (@rt.ovSlideActive) {
                 if ((rt.host.presentScroll)(0.0, 0.0, -1.0, h, @rt.ovSlideDx, @rt.ovSlideScrim, true)) {
                     rt.ovSlideRenderedDx <- @rt.ovSlideDx;
                     rt.ovSlideRenderedScrim <- @rt.ovSlideScrim;
                     rt.ovSlideReplayCount <- @rt.ovSlideReplayCount + 1;
                     rt.lastPresentHashValid <- false
+                };
+                if (@rt.ovSlideAnimActive && @rt.ovSlideAnimStartMs < 0.0) {
+                    rt.ovSlideAnimStartMs <- (rt.host.nowMs)()
                 }
             };
 
@@ -1721,7 +1807,10 @@ pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int = {
 
 pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool = {
     let effVx = if (absFloat(vx) > 0.0001) vx else edgeSwipeEstimateVx(rt.scroll, (rt.host.nowMs)());
+    rt.lastEdgeSwipeVx <- clampFloat(-3500.0, 3500.0, effVx * 1000.0);
+    rt.inEdgeSwipeEnd <- true;
     let consumed = handleEdgeSwipeEnd(rt.tree, effVx, cancelled);
+    rt.inEdgeSwipeEnd <- false;
     if (consumed) {
         rt.scroll.touchPanned <- false;
         rt.scroll.longPressFired <- false;
