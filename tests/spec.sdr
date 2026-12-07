@@ -63,7 +63,7 @@ use carafe.{
     httpGet, sseSubscribe, setTimeout, setInterval,
     runtimeStepFrame, runtimeScrollInfo, runtimeWheelTarget, runtimeTouchStart, runtimeTouchMove, runtimeTouchEnd, runtimeTouchCancel, runtimeTouchLongPress, runtimeScrollWheel, runtimeScrollSetY, runtimeAnimStepMs, runtimeResetAnimClock,
     runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd,
-    runtimeSetOverlaySlide, runtimeAnimateOverlaySlide,
+    runtimeSetOverlaySlide, runtimeAnimateOverlaySlide, runtimeAnimateOverlaySlideWithVel,
     runtimeFilePickerInfo, runtimeFilePickerAccept, runtimeOnNodeFilePicked,
     runtimeFilePasteInfo, runtimeOnFilePasted,
     runtimeImeInfo, runtimeImeText, runtimeImeSetSelection,
@@ -3737,10 +3737,14 @@ def testGpuOverlaySlideFastPath(): Void = {
     assert(testerOverlaySlideReplayCount(t) >= replaysBeforeDrag + 10);
     assert(absFloat(@(t.rt.ovSlideDx) - 195.0) < 0.01);
 
-    // Release -> animate slide-out to off-screen right (+390px) at full 120Hz with ZERO uploads!
+    // Release with non-visual app-state Signal mutation -> STILL 0 VBO uploads & 0 base repaints during flight,
+    // and critically-damped spring with real flick velocity (`+1600 px/s`) has ZERO overshoot past 390px!
+    let appRouteSig = signal(1);
     let presentsBeforeAnim = testerPresentCount(t);
+    let baseBeforeAnim = @(t.rt.baseRepaintCount);
     let replaysBeforeAnim = testerOverlaySlideReplayCount(t);
-    runtimeAnimateOverlaySlide(t.rt, 390.0, 0.0, 160.0, () -> {
+    appRouteSig := 2; // non-visual Signal write must NOT trigger VBO upload or base repaint!
+    runtimeAnimateOverlaySlideWithVel(t.rt, 390.0, 0.0, 190.0, 1600.0, () -> {
         settledCount <- @settledCount + 1;
         runtimeSetOverlaySlide(t.rt, false, 0.0, 0.0);
         showOv := false
@@ -3748,8 +3752,13 @@ def testGpuOverlaySlideFastPath(): Void = {
     assert(testerIsAnimating(t));
     assert(runtimeAnimStepMs(t.rt) == 0.0);
     let f = cell 0;
-    while (@(t.rt.ovSlideAnimActive) && @f < 30) {
-        testerAdvanceMs(t, 16);
+    while (@(t.rt.ovSlideAnimActive) && @f < 60) {
+        testerAdvanceMs(t, 8);
+        if (@(t.rt.ovSlideAnimActive)) {
+            assert(@(t.rt.ovSlideDx) <= 390.1); // zero overshoot
+            assert(testerPresentCount(t) == presentsBeforeAnim);
+            assert(@(t.rt.baseRepaintCount) == baseBeforeAnim)
+        };
         f <- @f + 1
     };
     assert(@settledCount == 1);
@@ -3758,22 +3767,54 @@ def testGpuOverlaySlideFastPath(): Void = {
     assert(!(@(t.rt.ovSlideActive)));
     assert(!testerHasDrawnText(t, "Secondary Overlay Page"));
 
-    // Reduced motion snaps animateOverlaySlide immediately
+    // Post-upload Frame-0 clock anchor: mounting new overlay + starting slide does NOT teleport on Frame 0!
     pulseOn := false;
     let _ = testerStep(t);
-    setReducedMotion(true);
     showOv := true;
-    let _ = testerStep(t);
     runtimeSetOverlaySlide(t.rt, true, 390.0, 0.0);
     runtimeAnimateOverlaySlide(t.rt, 0.0, 1.0, 220.0, () -> {
         settledCount <- @settledCount + 1;
         runtimeSetOverlaySlide(t.rt, false, 0.0, 0.0)
     });
+    assert(@(t.rt.ovSlideAnimStartMs) < 0.0); // deferred until after Frame-0 upload!
+    let _ = testerStep(t); // Frame 0 uploads & replays at exact starting edge (390px)
+    assert(absFloat(@(t.rt.ovSlideDx) - 390.0) < 0.1);
+    assert(@(t.rt.ovSlideAnimStartMs) >= 0.0); // anchored cleanly post-upload!
+    testerAdvanceMs(t, 16); // Frame 1 advances smoothly from 390px (no 60% teleport!)
+    assert(@(t.rt.ovSlideDx) > 350.0 && @(t.rt.ovSlideDx) < 389.0);
+    let _ = testerSettleAnims(t);
     assert(@settledCount == 2);
+    assert(!(@(t.rt.ovSlideActive)));
+
+    // Cancel snap-back with outward momentum (+400 px/s at dx=80 -> toDx=0): C1 momentum curves smoothly with 0 negative overshoot!
+    runtimeSetOverlaySlide(t.rt, true, 80.0, 0.8);
+    testerAdvanceMs(t, 8);
+    runtimeAnimateOverlaySlideWithVel(t.rt, 0.0, 1.0, 170.0, 400.0, () -> {
+        settledCount <- @settledCount + 1;
+        runtimeSetOverlaySlide(t.rt, false, 0.0, 0.0)
+    });
+    testerAdvanceMs(t, 8);
+    assert(@(t.rt.ovSlideDx) > 80.0); // preserves outward velocity on frame 1!
+    let cf = cell 0;
+    while (@(t.rt.ovSlideAnimActive) && @cf < 80) {
+        testerAdvanceMs(t, 8);
+        assert(@(t.rt.ovSlideDx) >= -0.05); // zero negative overshoot!
+        cf <- @cf + 1
+    };
+    assert(@settledCount == 3);
+
+    // Reduced motion snaps animateOverlaySlide immediately
+    setReducedMotion(true);
+    runtimeSetOverlaySlide(t.rt, true, 390.0, 0.0);
+    runtimeAnimateOverlaySlide(t.rt, 0.0, 1.0, 220.0, () -> {
+        settledCount <- @settledCount + 1;
+        runtimeSetOverlaySlide(t.rt, false, 0.0, 0.0)
+    });
+    assert(@settledCount == 4);
     assert(!(@(t.rt.ovSlideActive)));
     setReducedMotion(false);
 
-    printLn("[PASS] 120Hz GPU overlay slide fast-path (zero VBO uploads, zero base repaints, ambient VBO shield, reducedMotion snap)")
+    printLn("[PASS] 120Hz GPU overlay slide fast-path (critically-damped spring + release velocity + post-upload anchor + zero-dirty release + reducedMotion)")
 }
 
 def testFilePasteRoutingIsolationAndOcclusion(): Void = {

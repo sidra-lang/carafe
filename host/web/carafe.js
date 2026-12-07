@@ -1824,7 +1824,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (!api || typeof api.carafe_edge_swipe_end !== "function") return;
     if (wasLocked && ev) { ev.preventDefault?.(); ev.stopPropagation?.(); }
     api.carafe_edge_swipe_end(0, !!cancelled);
-    if (wasLocked) redraw();
+    if (wasLocked) scheduleRedraw();
   };
   const onEdgeMove = (ev) => {
     if (!api || typeof api.carafe_edge_swipe_move !== "function" || !ev.touches || ev.touches.length !== 1) return;
