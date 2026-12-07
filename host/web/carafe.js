@@ -1748,16 +1748,11 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (pointerDown) { pendingDrag = { x, y }; scheduleRedraw(); } else api.carafe_pointer_move(x, y);
   };
   const onSurfacePointerDown = (ev) => {
-    if (ev.pointerType === "touch" || (isCoarseTouch && performance.now() - lastTouchEventTs < 800)) return;
+    if (ev.pointerType === "touch" || (typeof ev.button === "number" && ev.button !== 0) || (isCoarseTouch && performance.now() - lastTouchEventTs < 800)) return;
     if (ev.isPrimary !== false) recordPickPoint(ev.clientX, ev.clientY);
     pendingDrag = null; refreshMetrics(); pointerDown = true;
     const [x, y] = localXY(ev.clientX, ev.clientY);
     api.carafe_pointer_down(x, y); scheduleRedraw();
-  };
-  const onSurfaceDblClick = (ev) => {
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    if (typeof api.carafe_touch_double_tap === "function") api.carafe_touch_double_tap(x, y);
-    scheduleRedraw();
   };
   const onSurfaceTouchStart = (ev) => {
     if (ev.touches.length !== 1) return;
@@ -1798,7 +1793,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   for (const surf of [canvas, imeInput]) {
     addEvt(surf, "pointermove", onSurfacePointerMove, { passive: true });
     addEvt(surf, "pointerdown", onSurfacePointerDown);
-    addEvt(surf, "dblclick", onSurfaceDblClick);
     addEvt(surf, "touchmove", onSurfaceTouchMove, { passive: false });
     addEvt(surf, "touchend", onSurfaceTouchEnd);
     addEvt(surf, "touchcancel", onSurfaceTouchCancel);

@@ -1008,8 +1008,17 @@ pub def editSetRange(e: TextEdit, anchorPos: Int, cursorPos: Int): TextEdit = {
     }
 }
 
+def isAsciiDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def isAsciiAlphaByte(b: Int): Bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
 def isAsciiWordByte(b: Int): Bool =
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+    isAsciiDigitByte(b) || isAsciiAlphaByte(b) || b == 95
+
+def isHorizSpaceByte(b: Int): Bool = b == 32 || b == 9
+
+def isLineBreakByte(b: Int): Bool = b == 10 || b == 13
 
 def isWhitespaceByte(b: Int): Bool = b == 32 || b == 9 || b == 10 || b == 13
 
@@ -1023,43 +1032,112 @@ def isCjkPunctCp(cp: Int): Bool =
     || cp == 0x300D || cp == 0x300E || cp == 0x300F || cp == 0x3000 || cp == 0xFF0E
     || cp == 0xFF5E || cp == 0xFF3B || cp == 0xFF3D || cp == 0xFF5B || cp == 0xFF5D
 
+def isWordLetterOrDigitAt(s: String, bytePos: Int): Bool = {
+    let n = strLen(s);
+    if (bytePos < 0 || bytePos >= n) false
+    else {
+        let b = strByteAt(s, bytePos);
+        if (b < 0x80) isAsciiWordByte(b)
+        else if (utf8LeadLen(b) == 2) {
+            let cp = cpAt(s, bytePos);
+            cp >= 0x00C0 && cp != 0x00D7 && cp != 0x00F7 && cp != 0x00B7
+        } else {
+            false
+        }
+    }
+}
+
+def isWordConnectorAt(s: String, bytePos: Int): Bool = {
+    let n = strLen(s);
+    if (bytePos <= 0 || bytePos + 1 >= n) false
+    else {
+        let b = strByteAt(s, bytePos);
+        if (b == 46) {
+            isAsciiDigitByte(strByteAt(s, bytePos - 1)) && isAsciiDigitByte(strByteAt(s, bytePos + 1))
+        } else if (b == 39) {
+            isAsciiAlphaByte(strByteAt(s, bytePos - 1)) && isAsciiAlphaByte(strByteAt(s, bytePos + 1))
+        } else {
+            false
+        }
+    }
+}
+
+def isWordTokenAt(s: String, bytePos: Int): Bool =
+    isWordLetterOrDigitAt(s, bytePos) || isWordConnectorAt(s, bytePos)
+
 def isCjkWordAt(s: String, bytePos: Int): Bool = {
     let n = strLen(s);
     if (bytePos < 0 || bytePos >= n) false
     else {
         let lead = utf8LeadLen(strByteAt(s, bytePos));
-        lead >= 3 && !isCjkPunctCp(cpAt(s, bytePos))
+        if (lead != 3) false
+        else {
+            let cp = cpAt(s, bytePos);
+            !isCjkPunctCp(cp) && !(cp >= 0x2000 && cp <= 0x2BFF)
+        }
     }
 }
 
-/// Select a natural word (ASCII identifier) or short CJK clause around byte offset `pos`.
-/// CJK punctuation marks act as strict word boundaries and select individually when targeted.
-pub def editSelectWordAt(e: TextEdit, pos: Int): TextEdit = {
-    let ce = editClamp(e);
-    let s = ce.text;
+/// Compute the byte range `(lo, hi)` of the word/token around byte offset `pos`.
+/// Supports ASCII/Latin identifiers, numbers (`3.14`), contractions (`don't`), CJK 2–3 char segments,
+/// CJK punctuation boundaries, horizontal whitespace runs, and safe end-of-line snapping without crossing `\n`.
+pub def wordRangeAt(s: String, pos: Int): (Int, Int) = {
     let n = strLen(s);
-    if (n == 0) ce
+    if (n == 0) (0, 0)
     else {
         let p = clampInt(0, n, pos);
-        let probe = if (p >= n) utf8Prev(s, n) else p;
-        let b = strByteAt(s, probe);
-        let lead = utf8LeadLen(b);
-        let cp = cpAt(s, probe);
-        if (isAsciiWordByte(b)) {
-            let lo = cell probe;
-            while (@lo > 0 && isAsciiWordByte(strByteAt(s, @lo - 1))) {
-                lo <- @lo - 1
+        let probe0 = if (p >= n) utf8Prev(s, n) else p;
+        let b0 = strByteAt(s, probe0);
+        // Handle line breaks: snap back to last character on the same line if non-empty, else stay empty
+        if (isLineBreakByte(b0)) {
+            let lineEnd = if (b0 == 10 && probe0 > 0 && strByteAt(s, probe0 - 1) == 13) probe0 - 1 else probe0;
+            if (lineEnd > 0 && !isLineBreakByte(strByteAt(s, lineEnd - 1))) {
+                wordRangeAt(s, utf8Prev(s, lineEnd))
+            } else {
+                (p, p)
+            }
+        } else if (isHorizSpaceByte(b0)) {
+            // Single space right after a non-whitespace token (common when caret-style hit-test snaps past a word's last char):
+            // snap onto the preceding token; otherwise select the full contiguous horizontal whitespace run.
+            let prevNonWs = probe0 > 0 && !isWhitespaceByte(strByteAt(s, probe0 - 1));
+            let nextIsSpace = probe0 + 1 < n && isHorizSpaceByte(strByteAt(s, probe0 + 1));
+            if (prevNonWs && !nextIsSpace) {
+                wordRangeAt(s, utf8Prev(s, probe0))
+            } else {
+                let lo = cell probe0;
+                while (@lo > 0 && isHorizSpaceByte(strByteAt(s, @lo - 1))) {
+                    lo <- @lo - 1
+                };
+                let hi = cell (probe0 + 1);
+                while (@hi < n && isHorizSpaceByte(strByteAt(s, @hi))) {
+                    hi <- @hi + 1
+                };
+                (@lo, @hi)
+            }
+        } else if (isWordTokenAt(s, probe0)) {
+            let lo = cell probe0;
+            let scanL = cell true;
+            while (@lo > 0 && @scanL) {
+                let prev = utf8Prev(s, @lo);
+                if (isWordTokenAt(s, prev)) {
+                    lo <- prev
+                } else {
+                    scanL <- false
+                }
             };
-            let hi = cell (utf8Next(s, probe));
-            while (@hi < n && isAsciiWordByte(strByteAt(s, @hi))) {
-                hi <- @hi + 1
+            let hi = cell (utf8Next(s, probe0));
+            let scanR = cell true;
+            while (@hi < n && @scanR) {
+                if (isWordTokenAt(s, @hi)) {
+                    hi <- utf8Next(s, @hi)
+                } else {
+                    scanR <- false
+                }
             };
-            editSetRange(ce, @lo, @hi)
-        } else if (isCjkPunctCp(cp)) {
-            editSetRange(ce, probe, utf8Next(s, probe))
-        } else if (lead >= 3) {
-            // Select a natural 2–3 CJK character segment without crossing CJK punctuation or ASCII boundaries
-            let lo = cell probe;
+            (@lo, @hi)
+        } else if (isCjkWordAt(s, probe0)) {
+            // Select a natural 2–3 CJK character segment without crossing CJK punctuation, emoji, or ASCII boundaries
+            let lo = cell probe0;
             let leftSteps = cell 0;
             while (@lo > 0 && @leftSteps < 1) {
                 let prev = utf8Prev(s, @lo);
@@ -1071,7 +1149,7 @@ pub def editSelectWordAt(e: TextEdit, pos: Int): TextEdit = {
                 }
             };
             let maxRight = if (@leftSteps >= 1) 1 else 2;
-            let hi = cell (utf8Next(s, probe));
+            let hi = cell (utf8Next(s, probe0));
             let rightSteps = cell 0;
             while (@hi < n && @rightSteps < maxRight) {
                 if (isCjkWordAt(s, @hi)) {
@@ -1081,16 +1159,54 @@ pub def editSelectWordAt(e: TextEdit, pos: Int): TextEdit = {
                     rightSteps <- 99
                 }
             };
-            editSetRange(ce, @lo, @hi)
-        } else if (isWhitespaceByte(b)) {
-            // Snap to adjacent non-whitespace character if present
-            let lo = if (probe > 0) utf8Prev(s, probe) else probe;
-            let hi = utf8Next(s, probe);
-            editSetRange(ce, lo, hi)
+            (@lo, @hi)
         } else {
-            editSetRange(ce, probe, utf8Next(s, probe))
+            (probe0, utf8Next(s, probe0))
         }
     }
+}
+
+/// Select a natural word (ASCII/Latin identifier) or short CJK clause around byte offset `pos`.
+/// CJK punctuation marks act as strict word boundaries and select individually when targeted.
+pub def editSelectWordAt(e: TextEdit, pos: Int): TextEdit = {
+    let ce = editClamp(e);
+    let (lo, hi) = wordRangeAt(ce.text, pos);
+    editSetRange(ce, lo, hi)
+}
+
+/// Return the byte range `(lo, hi)` of the logical `\n`-delimited paragraph containing `pos`.
+/// Soft-wrapped multi-line paragraphs without embedded `\n` return `(0, strLen(s))`.
+/// Excludes enclosing `\n` / `\r\n` delimiters so copying or quoting stays clean.
+pub def paragraphRangeAt(s: String, pos: Int): (Int, Int) = {
+    let n = strLen(s);
+    if (n == 0) (0, 0)
+    else {
+        let rawP = clampInt(0, n, pos);
+        let p = if (rawP > 0 && rawP < n && strByteAt(s, rawP) == 10 && strByteAt(s, rawP - 1) == 13) {
+            rawP - 1
+        } else {
+            rawP
+        };
+        let lo = cell p;
+        while (@lo > 0 && strByteAt(s, @lo - 1) != 10) {
+            lo <- @lo - 1
+        };
+        let hi = cell p;
+        while (@hi < n && strByteAt(s, @hi) != 10) {
+            hi <- @hi + 1
+        };
+        if (@hi > @lo && strByteAt(s, @hi - 1) == 13) {
+            hi <- @hi - 1
+        };
+        (@lo, @hi)
+    }
+}
+
+/// Select the entire logical paragraph (delimited by `\n`) containing byte offset `pos`.
+pub def editSelectParagraphAt(e: TextEdit, pos: Int): TextEdit = {
+    let ce = editClamp(e);
+    let (lo, hi) = paragraphRangeAt(ce.text, pos);
+    editSetRange(ce, lo, hi)
 }
 
 /// Extract compact single-line `(beforeCaret, afterCaret)` slices around `pos` for touch cursor loupe.
