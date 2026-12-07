@@ -32,7 +32,7 @@ use carafe.{
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, gap, alignStart, alignMid, alignStretch, justifyStart, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     visible, opacity, offset, offsetX, offsetY, scale, pointerEvents, layer,
-    bg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
+    bg, hoverBg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
     theme, setDarkTheme,
     UiLabels, defaultUiLabels, uiLabelsZh, systemLocale, peekSystemLocale, setSystemLocale, uiLabels, peekUiLabels, setUiLabels,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
@@ -5073,6 +5073,151 @@ def testUnifiedCompositorLayerPipeline(): Void = {
     printLn("[PASS] Unified Retained Compositor Layer pipeline (0 Base repaints, live CompScroll + concurrent pill anim, overlay promoted slide & clock anchoring)")
 }
 
+def testHoverBgPaintCacheInvalidation(): Void = {
+    // Regression: hovering a row inside a scrollBox whose op count crosses the 6-op PaintSegment
+    // threshold (e.g. 5 ops unhovered -> 6 ops hovered with hoverBg quad) MUST NOT leave a stale
+    // hoverBg PaintSegment behind when unhovered and resurrected on subsequent pointer moves.
+    let hoverCol = rgb(230, 232, 236);
+    let hoverR = 230.0 / 255.0;
+    let hoverG = 232.0 / 255.0;
+    let hoverB = 236.0 / 255.0;
+    let mkTaskRow = (tid: String, extraOp: Bool) -> {
+        let _ = row(() -> {
+            let _ = emptyBox() |> width(6.0) |> height(6.0) |> bg(rgb(59, 130, 246)) |> radius(3.0);
+            let _ = col(() -> {
+                let _ = text("Task " + tid) |> size(13.0);
+                let _ = row(() -> {
+                    let _ = text("Done") |> size(11.0);
+                    let _ = text("·") |> size(11.0);
+                    let _ = text("loom") |> size(11.0);
+                    if (extraOp) {
+                        let _ = text("extra") |> size(11.0);
+                        ()
+                    }
+                }) |> gap(4.0);
+                ()
+            }) |> fillW |> gap(2.0);
+            ()
+        })
+            |> fillW
+            |> height(48.0)
+            |> pad(6.0)
+            |> gap(8.0)
+            |> bg(transparent())
+            |> hoverBg(hoverCol)
+            |> radius(7.0)
+            |> onClick(() -> ())
+            |> testId(tid);
+        ()
+    };
+    let t = testerNew(300.0, 400.0, () -> {
+        let _ = col(() -> {
+            let _ = scrollBox(() -> {
+                let _ = col(() -> {
+                    mkTaskRow("row-a", false);
+                    mkTaskRow("row-b", false);
+                    mkTaskRow("row-c", false);
+                    mkTaskRow("row-d", true);
+                    ()
+                }) |> fillW |> gap(4.0);
+                ()
+            }) |> fillW |> height(260.0);
+            let _ = emptyBox() |> fillW |> height(120.0) |> testId("empty-zone");
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(t);
+    let ra = match testerFindTag(t, "row-a") { Some(n) -> @n.layoutRect, None -> panic("missing row-a") };
+    let rb = match testerFindTag(t, "row-b") { Some(n) -> @n.layoutRect, None -> panic("missing row-b") };
+    let rc = match testerFindTag(t, "row-c") { Some(n) -> @n.layoutRect, None -> panic("missing row-c") };
+    let rd = match testerFindTag(t, "row-d") { Some(n) -> @n.layoutRect, None -> panic("missing row-d") };
+    let re = match testerFindTag(t, "empty-zone") { Some(n) -> @n.layoutRect, None -> panic("missing empty-zone") };
+
+    let hasHoverQuadIn = (fb: carafe.paint.FrameBuffers, box: carafe.geom.Rect) -> {
+        let hit = cell false;
+        let oi = cell 0;
+        let fi = cell 0;
+        let ii = cell 0;
+        while (@oi < fb.opCount) {
+            let op = arrayGet(fb.ops, @oi);
+            if (op == opQuad()) {
+                let qx = f32ToFloat(arrayGet(fb.f32s, @fi));
+                let qy = f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+                let qw = f32ToFloat(arrayGet(fb.f32s, @fi + 2));
+                let qh = f32ToFloat(arrayGet(fb.f32s, @fi + 3));
+                let qr = f32ToFloat(arrayGet(fb.f32s, @fi + 4));
+                let qg = f32ToFloat(arrayGet(fb.f32s, @fi + 5));
+                let qb = f32ToFloat(arrayGet(fb.f32s, @fi + 6));
+                let qa = f32ToFloat(arrayGet(fb.f32s, @fi + 7));
+                if (absFloat(qx - box.x) < 1.0 && absFloat(qy - box.y) < 1.0
+                    && absFloat(qw - box.w) < 1.0 && absFloat(qh - box.h) < 1.0
+                    && absFloat(qr - hoverR) < 0.02 && absFloat(qg - hoverG) < 0.02
+                    && absFloat(qb - hoverB) < 0.02 && qa > 0.9) {
+                    hit <- true
+                };
+                fi <- @fi + 22
+            } else if (op == opText()) {
+                fi <- @fi + 12;
+                ii <- @ii + 3
+            } else if (op == opLine()) {
+                fi <- @fi + 13
+            } else if (op == opImage()) {
+                fi <- @fi + 10;
+                ii <- @ii + 2
+            } else if (op == opLayerMeta()) {
+                ii <- @ii + 4
+            } else if (op == opLayerDef()) {
+                fi <- @fi + 20;
+                ii <- @ii + 6
+            };
+            oi <- @oi + 1
+        };
+        @hit
+    };
+
+    // 0. Initial: no row has hoverBg (inspect live painter buffer via painterFinish so PaintSegment caches are NOT flushed!)
+    let fb0 = painterFinish(t.rt.painter);
+    assert(!hasHoverQuadIn(fb0, ra) && !hasHoverQuadIn(fb0, rb) && !hasHoverQuadIn(fb0, rc) && !hasHoverQuadIn(fb0, rd));
+
+    // 1. Hover row-a: ONLY row-a draws hoverBg
+    carafe.app.runtimePointerMove(t.rt, ra.x + 20.0, ra.y + 20.0);
+    let _ = testerStep(t);
+    let fb1 = painterFinish(t.rt.painter);
+    assert(hasHoverQuadIn(fb1, ra));
+    assert(!hasHoverQuadIn(fb1, rb) && !hasHoverQuadIn(fb1, rc) && !hasHoverQuadIn(fb1, rd));
+
+    // 2. Move to row-b: row-a MUST clear hoverBg immediately, ONLY row-b draws hoverBg
+    carafe.app.runtimePointerMove(t.rt, rb.x + 20.0, rb.y + 20.0);
+    let _ = testerStep(t);
+    let fb2 = painterFinish(t.rt.painter);
+    assert(!hasHoverQuadIn(fb2, ra));
+    assert(hasHoverQuadIn(fb2, rb));
+    assert(!hasHoverQuadIn(fb2, rc) && !hasHoverQuadIn(fb2, rd));
+
+    // 3. Move to row-c: BOTH row-a (previously 5->6->5 ops!) and row-b MUST stay clean (no PaintSegment resurrection!)
+    carafe.app.runtimePointerMove(t.rt, rc.x + 20.0, rc.y + 20.0);
+    let _ = testerStep(t);
+    let fb3 = painterFinish(t.rt.painter);
+    assert(!hasHoverQuadIn(fb3, ra));
+    assert(!hasHoverQuadIn(fb3, rb));
+    assert(hasHoverQuadIn(fb3, rc));
+    assert(!hasHoverQuadIn(fb3, rd));
+
+    // 4. Move to row-d (>=6 ops even when unhovered) and back out to empty zone: all rows MUST clear hoverBg
+    carafe.app.runtimePointerMove(t.rt, rd.x + 20.0, rd.y + 20.0);
+    let _ = testerStep(t);
+    let fb4 = painterFinish(t.rt.painter);
+    assert(!hasHoverQuadIn(fb4, ra) && !hasHoverQuadIn(fb4, rb) && !hasHoverQuadIn(fb4, rc) && hasHoverQuadIn(fb4, rd));
+
+    carafe.app.runtimePointerMove(t.rt, re.x + 20.0, re.y + 20.0);
+    let _ = testerStep(t);
+    let fb5 = painterFinish(t.rt.painter);
+    assert(!hasHoverQuadIn(fb5, ra) && !hasHoverQuadIn(fb5, rb) && !hasHoverQuadIn(fb5, rc) && !hasHoverQuadIn(fb5, rd));
+
+    printLn("[PASS] hoverBg PaintSegment cache invalidation (5->6->5 op rows & >=6 op rows never retain ghost hover highlights)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -5111,5 +5256,6 @@ def main(): Void = {
     testIosTrackpadFloatingCaretAndZeroBaseRebuild();
     testSelectionOverlayZOrderOcclusionAndFlatMenu();
     testUnifiedCompositorLayerPipeline();
+    testHoverBgPaintCacheInvalidation();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
