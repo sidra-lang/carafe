@@ -28,9 +28,9 @@ use carafe.{
     focusController, bindFocus, focusInput, focusInputEnd,
     SelectionAction, selectionAction, selectionActionKeep, selectionActionMarkdown,
     markdownToHtml, markdownToPlainText, plainTextToHtml,
-    col, row, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList, overlay,
+    col, row, stack, emptyBox, scrollBox, scrollBoxX, text, image, when, switchView, each, eachEq, virtualList, overlay,
     present, presentOverlay, presentOverlayWarm,
-    fill, fillW, fillH, width, height, pad, gap, alignMid, alignStretch, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
+    fill, fillW, fillH, width, height, pad, gap, alignStart, alignMid, alignStretch, justifyStart, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     visible, opacity, offset, offsetX, offsetY, scale, pointerEvents,
     bg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, onClick, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
     theme, setDarkTheme,
@@ -2535,11 +2535,11 @@ def testIosNativeSelectionGesturesAndActions(): Void = {
     runtimeTouchMove(t.rt, rb.x + 19.0, rb.y + 10.0);
     let _ = testerStep(t);
     assert(@(t.rt.tree.longPressPendingMove));
-    // Lift finger -> floating iOS edit menu (`38px` height) appears with [Quote | Pin | Copy | All]
+    // Lift finger -> floating pure-flat edit menu (`34px` height) appears with [Quote | Pin | Copy | All]
     runtimeTouchEnd(t.rt, rb.x + 19.0, rb.y + 10.0);
     let _ = testerStep(t);
     assert(!(@(t.rt.tree.longPressPendingMove)));
-    assert((@(t.rt.tree.selMenuRect)).h == 38.0);
+    assert((@(t.rt.tree.selMenuRect)).h == 34.0);
     assert(testerHasDrawnText(t, "Quote"));
     assert(testerHasDrawnText(t, "Pin"));
     assert(testerHasDrawnText(t, "Copy"));
@@ -4537,6 +4537,279 @@ def testIosTrackpadFloatingCaretAndZeroBaseRebuild(): Void = {
     printLn("[PASS] iOS spacebar-trackpad floating caret (120Hz smooth glide, 0 base rebuilds, 1:1 innerRect meta, auto-scroll & idle blink)")
 }
 
+def testSelectionOverlayZOrderOcclusionAndFlatMenu(): Void = {
+    let drawerOpen = signal(false);
+    let secPageOpen = signal(false);
+    let baseQuoted = cell "";
+    let ovActed = cell "";
+    let drawerClicks = cell 0;
+    let draft = signal("hello");
+
+    let baseActs = Cons(
+        selectionAction("QuoteSel", (s: String) -> { baseQuoted <- s }),
+        Nil
+    );
+    let ovActs = Cons(
+        selectionAction("OvAct", (s: String) -> { ovActed <- s }),
+        Nil
+    );
+
+    let t = testerNew(390.0, 844.0, () -> {
+        let _ = col(() -> {
+            let _ = emptyBox() |> fillW |> height(140.0);
+            let _ = selectableText("Base chat paragraph for overlay occlusion check")
+                |> fillW
+                |> selectionActions(baseActs)
+                |> testId("base-sel-text");
+            let _ = textInput(draft, "Type...")
+                |> fillW |> height(36.0)
+                |> testId("base-input");
+
+            // Lower overlay: mobile secondary page with its own selectable text
+            let _ = presentOverlayWarm(secPageOpen, () -> secPageOpen := false, Instant, Instant, _p -> {
+                let _ = col(() -> {
+                    let _ = emptyBox() |> fillW |> height(120.0);
+                    let _ = selectableText("Secondary overlay selectable content")
+                        |> fillW
+                        |> selectionActions(ovActs)
+                        |> testId("ov-sel-text");
+                    ()
+                }) |> fill |> bg(rgb(255, 255, 255)) |> testId("sec-page-ov");
+                ()
+            });
+
+            // Higher overlay: mobile drawer + scrim stacked ABOVE both base & secondary page
+            let _ = presentOverlayWarm(drawerOpen, () -> drawerOpen := false, Instant, Instant, _p -> {
+                let _ = stack(() -> {
+                    let _ = emptyBox()
+                        |> fill
+                        |> bg(rgba(9, 9, 11, 110))
+                        |> onClick(() -> drawerClicks <- @drawerClicks + 1)
+                        |> testId("drawer-scrim");
+                    let _ = col(() -> {
+                        let _ = text("Drawer Header") |> height(40.0);
+                        ()
+                    })
+                        |> width(288.0) |> fillH
+                        |> bg(rgb(247, 247, 248))
+                        |> onClick(() -> drawerClicks <- @drawerClicks + 1)
+                        |> testId("drawer-panel");
+                    ()
+                }) |> fill |> alignStart |> justifyStart;
+                ()
+            });
+            ()
+        }) |> fill |> pad(16.0) |> gap(12.0);
+        ()
+    });
+    let _ = testerStep(t);
+
+    // 1. Select text in Base layer (touch long-press) -> pure-flat floating menu & handles appear
+    let bb = testerBounds(t, "base-sel-text");
+    testerTouchLongPress(t, bb.x + 24.0, bb.y + 10.0);
+    let menuR = @(t.rt.tree.selMenuRect);
+    assert(menuR.w > 80.0 && menuR.h == 34.0);
+    assert(testerHasDrawnText(t, "QuoteSel"));
+    assert(vecLen(t.rt.tree.selMenuItems) == 3);
+    assert((@(t.rt.tree.selStartHandleRect)).w > 10.0);
+    assert((@(t.rt.tree.selEndHandleRect)).w > 10.0);
+
+    // Inspect FrameBuffers quads around `menuR`: verify exact 1px flat border, ZERO outer halo/shadow, ZERO beak slices
+    let foundMenuQuad = cell false;
+    let foundHaloOrShadow = cell false;
+    let foundBeakSlice = cell false;
+    match @(t.rt.lastFrame) {
+        Some(fb) -> {
+            let fi = cell 0;
+            let oi = cell 0;
+            while (@oi < fb.opCount) {
+                let op = arrayGet(fb.ops, @oi);
+                if (op == opQuad()) {
+                    let qx = f32ToFloat(arrayGet(fb.f32s, @fi));
+                    let qy = f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+                    let qw = f32ToFloat(arrayGet(fb.f32s, @fi + 2));
+                    let qh = f32ToFloat(arrayGet(fb.f32s, @fi + 3));
+                    let bt = f32ToFloat(arrayGet(fb.f32s, @fi + 12));
+                    let br = f32ToFloat(arrayGet(fb.f32s, @fi + 13));
+                    let bbot = f32ToFloat(arrayGet(fb.f32s, @fi + 14));
+                    let bl = f32ToFloat(arrayGet(fb.f32s, @fi + 15));
+                    let rad = f32ToFloat(arrayGet(fb.f32s, @fi + 16));
+                    if (absFloat(qx - menuR.x) < 0.1 && absFloat(qy - menuR.y) < 0.1 && absFloat(qw - menuR.w) < 0.1 && absFloat(qh - menuR.h) < 0.1) {
+                        foundMenuQuad <- true;
+                        assert(bt <= 1.01 && br <= 1.01 && bbot <= 1.01 && bl <= 1.01);
+                        assert(bt >= 0.99 && rad >= 8.9 && rad <= 9.1)
+                    } else if (qx >= menuR.x - 4.0 && qx <= menuR.x + 4.0 && qy >= menuR.y - 4.0 && qy <= menuR.y + 4.0 && absFloat(qw - menuR.w) <= 6.0 && absFloat(qh - menuR.h) <= 6.0) {
+                        // Any second halo/shadow quad surrounding or offset from the menu capsule is forbidden
+                        foundHaloOrShadow <- true
+                    } else if (qx >= menuR.x && qx + qw <= menuR.x + menuR.w && qw <= 16.0 && qh <= 2.0 && ((qy >= menuR.y + menuR.h - 1.5 && qy <= menuR.y + menuR.h + 7.0) || (qy + qh <= menuR.y + 1.5 && qy >= menuR.y - 7.0))) {
+                        foundBeakSlice <- true
+                    };
+                    fi <- @fi + 22
+                } else if (op == opText()) {
+                    fi <- @fi + 12
+                } else if (op == opLine()) {
+                    fi <- @fi + 13
+                } else if (op == opImage()) {
+                    fi <- @fi + 10
+                };
+                oi <- @oi + 1
+            }
+        },
+        None -> assert(false),
+    };
+    assert(@foundMenuQuad);
+    assert(!(@foundHaloOrShadow));
+    assert(!(@foundBeakSlice));
+
+    // Remember the exact center of the QuoteSel button & start handle before opening drawer
+    let qRect = match testerFindSelectionAction(t, "QuoteSel") {
+        Some(r) -> r,
+        None -> { assert(false); menuR },
+    };
+    let qx = qRect.x + qRect.w * 0.5;
+    let qy = qRect.y + qRect.h * 0.5;
+    let shR = @(t.rt.tree.selStartHandleRect);
+    let shX = shR.x + shR.w * 0.5;
+    let shY = shR.y + shR.h * 0.5;
+
+    // 2. Open mobile drawer overlay -> Base selection handles & menu MUST NOT bleed over drawer & ZERO base rebuild
+    let baseBeforeDrawer = @(t.rt.baseRepaintCount);
+    drawerOpen := true;
+    // Even BEFORE the next paint frame, occluded Base selection menu/handles must NOT intercept input
+    runtimeTouchStart(t.rt, qx, qy);
+    assert(testerTouchMode(t) != 8 && testerTouchMode(t) != 5 && testerTouchMode(t) != 6);
+    runtimeTouchCancel(t.rt);
+    let _ = testerStep(t);
+    assert(@(t.rt.baseRepaintCount) == baseBeforeDrawer);
+    assert(!testerHasDrawnText(t, "QuoteSel"));
+    assert((@(t.rt.tree.selMenuRect)).w == 0.0);
+    assert(vecLen(t.rt.tree.selMenuItems) == 0);
+    assert((@(t.rt.tree.selStartHandleRect)).w == 0.0);
+    assert((@(t.rt.tree.selEndHandleRect)).w == 0.0);
+
+    // 2b. Close drawer without clearing selection -> Base selection menu & handles cleanly reappear (still zero base rebuild!)
+    let baseBeforeClose = @(t.rt.baseRepaintCount);
+    drawerOpen := false;
+    let _ = testerStep(t);
+    assert(@(t.rt.baseRepaintCount) == baseBeforeClose);
+    assert(testerHasDrawnText(t, "QuoteSel"));
+    assert(vecLen(t.rt.tree.selMenuItems) == 3);
+    assert((@(t.rt.tree.selStartHandleRect)).w > 10.0);
+
+    // 2c. Re-open drawer and tap exact old menu & handle coordinates -> hits drawer overlay, NEVER occluded Base selection
+    drawerOpen := true;
+    let _ = testerStep(t);
+    runtimeTouchStart(t.rt, qx, qy);
+    runtimeTouchEnd(t.rt, qx, qy);
+    let _ = testerStep(t);
+    assert(@baseQuoted == "");
+    assert(@drawerClicks == 1);
+    runtimeTouchStart(t.rt, shX, shY);
+    assert(testerTouchMode(t) != 5 && testerTouchMode(t) != 6);
+    runtimeTouchEnd(t.rt, shX, shY);
+    let _ = testerStep(t);
+    drawerOpen := false;
+    let _ = testerStep(t);
+
+    // 3b. Desktop drag selection -> hovering over menu items highlights with ZERO base repaint
+    testerDrag(t, bb.x + 2.0, bb.y + 10.0, bb.x + 80.0, bb.y + 10.0);
+    let deskQ = match testerFindSelectionAction(t, "QuoteSel") {
+        Some(r) -> r,
+        None -> { assert(false); menuR },
+    };
+    let baseBeforeHover = @(t.rt.baseRepaintCount);
+    testerMoveTo(t, deskQ.x + deskQ.w * 0.5, deskQ.y + deskQ.h * 0.5);
+    assert(@(t.rt.tree.selectionBarHoveredIdx) == 0);
+    assert(@(t.rt.baseRepaintCount) == baseBeforeHover);
+
+    // 4. Overlay-layer selection (`inOverlay == true`) paints & executes normally on top of its overlay
+    secPageOpen := true;
+    let _ = testerStep(t);
+    assert(!testerHasDrawnText(t, "QuoteSel")); // base selection occluded by secondary page
+    let ob = testerBounds(t, "ov-sel-text");
+    testerTouchLongPress(t, ob.x + 24.0, ob.y + 10.0);
+    assert(testerHasDrawnText(t, "OvAct"));
+    assert((@(t.rt.tree.selMenuRect)).h == 34.0);
+    assert(vecLen(t.rt.tree.selMenuItems) == 3);
+    let ovRect = match testerFindSelectionAction(t, "OvAct") {
+        Some(r) -> r,
+        None -> { assert(false); ob },
+    };
+
+    // 4b. Higher overlay (drawer) stacked above secondary page occludes the lower overlay's selection too!
+    drawerOpen := true;
+    let _ = testerStep(t);
+    assert(!testerHasDrawnText(t, "OvAct"));
+    assert(vecLen(t.rt.tree.selMenuItems) == 0);
+    // Closing upper drawer without clicking cleanly restores lower overlay's selection menu
+    drawerOpen := false;
+    let _ = testerStep(t);
+    assert(testerHasDrawnText(t, "OvAct"));
+    // Re-open upper drawer and click exact old OvAct coordinates -> hits drawer, NEVER OvAct
+    drawerOpen := true;
+    let _ = testerStep(t);
+    let clicksBeforeOv = @drawerClicks;
+    testerClickAt(t, ovRect.x + ovRect.w * 0.5, ovRect.y + ovRect.h * 0.5);
+    assert(@ovActed == "");
+    assert(@drawerClicks == clicksBeforeOv + 1);
+    drawerOpen := false;
+    let _ = testerStep(t);
+
+    // Selecting & tapping OvAct directly inside secondary overlay executes cleanly
+    testerTouchLongPress(t, ob.x + 24.0, ob.y + 10.0);
+    let ovRect2 = match testerFindSelectionAction(t, "OvAct") {
+        Some(r) -> r,
+        None -> { assert(false); ob },
+    };
+    testerTouchDrag(t, ovRect2.x + ovRect2.w * 0.5, ovRect2.y + ovRect2.h * 0.5, ovRect2.x + ovRect2.w * 0.5, ovRect2.y + ovRect2.h * 0.5);
+    assert(strLen(@ovActed) > 0);
+    secPageOpen := false;
+    let _ = testerStep(t);
+
+    // 5. Focused Base TextInput caret does not bleed through an open overlay
+    assert(testerClickTag(t, "base-input"));
+    let _ = testerStep(t);
+    let inpB = testerBounds(t, "base-input");
+    let countCaretQuads = () -> match @(t.rt.lastFrame) {
+        Some(fb) -> {
+            let cnt = cell 0;
+            let fi = cell 0;
+            let oi = cell 0;
+            while (@oi < fb.opCount) {
+                let op = arrayGet(fb.ops, @oi);
+                if (op == opQuad()) {
+                    let qx = f32ToFloat(arrayGet(fb.f32s, @fi));
+                    let qy = f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+                    let qw = f32ToFloat(arrayGet(fb.f32s, @fi + 2));
+                    let qh = f32ToFloat(arrayGet(fb.f32s, @fi + 3));
+                    if (qx >= inpB.x && qx <= inpB.x + inpB.w && qy >= inpB.y && qy <= inpB.y + inpB.h && qw >= 1.2 && qw <= 3.0 && qh >= 12.0 && qh <= 26.0) {
+                        cnt <- @cnt + 1
+                    };
+                    fi <- @fi + 22
+                } else if (op == opText()) {
+                    fi <- @fi + 12
+                } else if (op == opLine()) {
+                    fi <- @fi + 13
+                } else if (op == opImage()) {
+                    fi <- @fi + 10
+                };
+                oi <- @oi + 1
+            };
+            @cnt
+        },
+        None -> 0,
+    };
+    assert(countCaretQuads() == 1);
+    drawerOpen := true;
+    let _ = testerStep(t);
+    assert(countCaretQuads() == 0);
+    drawerOpen := false;
+    let _ = testerStep(t);
+    assert(countCaretQuads() == 1);
+
+    printLn("[PASS] layer-aware selection z-order occlusion (base + multi-overlay), ghost hit prevention, caret occlusion & pure-flat hairline menu")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -4573,5 +4846,6 @@ def main(): Void = {
     testDesktopMultiClickSelection();
     testScrollBoxXOverscanAndGpuPresentScroll();
     testIosTrackpadFloatingCaretAndZeroBaseRebuild();
+    testSelectionOverlayZOrderOcclusionAndFlatMenu();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
