@@ -88,6 +88,7 @@ use carafe.scroll.{
 }
 use carafe.geom.{absFloat, rect}
 use carafe.flex.{Node, treeGet}
+use carafe.paint.{painterFinish, opQuad, opText, opLine, opImage, opLayerMeta}
 use carafe.anim.{animTick, animHasActive, animInstallClock}
 use carafe.paint.{painterSegCacheHits, painterVisualHash, frameVisualHash}
 use carafe.app.{runtimePointerDown, runtimePointerDrag, runtimePointerUp}
@@ -4231,6 +4232,171 @@ def testDesktopMultiClickSelection(): Void = {
     printLn("[PASS] Desktop multi-click text selection (2x word, 3x paragraph, 4x reset, word/para drag, RichText MD, TextArea IME, button immunity)")
 }
 
+def testScrollBoxXOverscanAndGpuPresentScroll(): Void = {
+    let mdDoc = "### 实测对比\n\n"
+        + "| 指标 | 数值 (ms) | 备注说明列宽超出移动端视口 |\n"
+        + "| --- | --- | --- |\n"
+        + "| RowOneMetric | 21.90 | baseline-1 |\n"
+        + "| RowTwoMetric | 2.19 | baseline-2 |\n"
+        + "| RowThreeMetric | 18.40 | lower-half-3 |\n"
+        + "| RowFourMetric | 14.20 | lower-half-4 |\n"
+        + "| RowFiveMetric | 9.80 | lower-half-5 |\n"
+        + "| RowSixMetric | 6.40 | lower-half-6 |\n"
+        + "| RowSevenMetric | 3.10 | lower-half-7 |\n"
+        + "| RowEightMetric | 0.90 | lower-half-8 |\n\n"
+        + "```sidra\n"
+        + "let code_line_01 = 1\nlet code_line_02 = 2\nlet code_line_03 = 3\n"
+        + "let code_line_04 = 4\nlet code_line_05 = 5\nlet code_line_06 = 6\n"
+        + "let code_line_07 = 7\nlet code_line_08 = 8\nlet code_line_09 = 9\n"
+        + "let code_line_10 = 10\nlet code_line_11 = 11\nlet code_line_12 = 12\n"
+        + "```\n\n"
+        + "### 验证状态\n\n- 全部通过";
+    let inpVal = signal("OffscreenInputVal");
+    let sc = scrollController();
+    let t = testerNew(390.0, 620.0, () -> {
+        let _ = col(() -> {
+            let _ = emptyBox() |> fillW |> height(48.0);
+            let _ = scrollBox(() -> {
+                // Place a height-constrained overflowing scrollBoxX at the top to verify vertical clipping stays strict
+                let _ = scrollBoxX(() -> {
+                    let _ = col(() -> {
+                        let _ = text("CappedVisibleRow") |> height(28.0);
+                        let _ = emptyBox() |> fillW |> height(140.0);
+                        let _ = text("CappedOverflowRow") |> height(28.0);
+                        ()
+                    }) |> width(460.0);
+                    ()
+                }) |> fillW |> height(44.0) |> testId("capped-scrollx");
+                // Push the Markdown table to straddle the bottom of the 524px scroll viewport (header + ~2 rows visible)
+                let _ = emptyBox() |> fillW |> height(350.0);
+                let _ = markdownView(mdDoc) |> fillW;
+                let _ = textInput(inpVal, "") |> fillW |> height(36.0) |> testId("offscreen-inp");
+                ()
+            }) |> bindScroll(sc) |> fill |> pad(12.0) |> testId("outer-vscroll");
+            let _ = emptyBox() |> fillW |> height(48.0);
+            ()
+        }) |> fill;
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    let _ = testerStep(t);
+
+    let scR = testerBounds(t, "outer-vscroll");
+    let capR = testerBounds(t, "capped-scrollx");
+    assert(scR.h > 400.0);
+
+    // Helper: inspect emitted OP_TEXT in the cached GPU VBO for `needle` -> (found, ty, clipX, clipY, clipW, clipH)
+    let findTextCmd = (needle: String) -> {
+        let fb = painterFinish(t.rt.painter);
+        let ops = fb.ops;
+        let f32s = fb.f32s;
+        let i32s = fb.i32s;
+        let strs = fb.strs;
+        let oi = cell 0;
+        let fi = cell 0;
+        let ii = cell 0;
+        let found = cell false;
+        let resY = cell 0.0;
+        let resCx = cell 0.0;
+        let resCy = cell 0.0;
+        let resCw = cell 0.0;
+        let resCh = cell 0.0;
+        while (@oi < fb.opCount) {
+            let op = arrayGet(ops, @oi);
+            if (op == opQuad()) {
+                fi <- @fi + 22
+            } else if (op == opText()) {
+                let sid = i32ToInt(arrayGet(i32s, @ii));
+                if (!(@found) && sid >= 0 && sid < fb.strCount && strContains(arrayGet(strs, sid), needle)) {
+                    found <- true;
+                    resY <- f32ToFloat(arrayGet(f32s, @fi + 1));
+                    resCx <- f32ToFloat(arrayGet(f32s, @fi + 8));
+                    resCy <- f32ToFloat(arrayGet(f32s, @fi + 9));
+                    resCw <- f32ToFloat(arrayGet(f32s, @fi + 10));
+                    resCh <- f32ToFloat(arrayGet(f32s, @fi + 11))
+                };
+                fi <- @fi + 12;
+                ii <- @ii + 3
+            } else if (op == opLine()) {
+                fi <- @fi + 13
+            } else if (op == opImage()) {
+                fi <- @fi + 10;
+                ii <- @ii + 2
+            } else if (op == opLayerMeta()) {
+                ii <- @ii + 4
+            };
+            oi <- @oi + 1
+        };
+        (@found, @resY, @resCx, @resCy, @resCw, @resCh)
+    };
+
+    // 1. Height-constrained overflowing scrollBoxX still clips vertically to its 44px bounds
+    let (capVisOk, _capVisY, _capVisCx, capVisCy, _capVisCw, capVisCh) = findTextCmd("CappedVisibleRow");
+    assert(capVisOk);
+    assert(capVisCy >= capR.y - 0.5 && capVisCh <= capR.h + 0.5);
+    let (capOvOk, _, _, _, _, _) = findTextCmd("CappedOverflowRow");
+    assert(!capOvOk);
+
+    // 2. Straddling Markdown table bottom rows, off-screen code block lines, and off-screen single-line input
+    //    MUST already be emitted in the initial VBO with the outer vertical scroll viewport's full vertical clip!
+    let (r1Ok, r1Y, _, _, _, _) = findTextCmd("RowOneMetric");
+    let (r6Ok, r6Y, r6Cx, r6Cy, r6Cw, r6Ch) = findTextCmd("RowSixMetric");
+    let (r8Ok, r8Y, r8Cx, r8Cy, r8Cw, r8Ch) = findTextCmd("RowEightMetric");
+    let (c12Ok, c12Y, c12Cx, c12Cy, c12Cw, c12Ch) = findTextCmd("code_line_12");
+    let (inOk, inY, _inCx, inCy, _inCw, inCh) = findTextCmd("OffscreenInputVal");
+    assert(r1Ok && r1Y < scR.y + scR.h);
+    assert(r6Ok && r6Y > scR.y + scR.h);
+    assert(r8Ok && r8Y > scR.y + scR.h);
+    assert(c12Ok && c12Y > scR.y + scR.h);
+    assert(inOk && inY > scR.y + scR.h);
+
+    // Clips preserve horizontal scrollBoxX bounds while keeping the exact outer vertical scroll clip [scR.y, scR.y + scR.h]
+    assert(r6Cx >= scR.x - 0.5 && r6Cx + r6Cw <= scR.x + scR.w + 0.5);
+    assert(absFloat(r6Cy - scR.y) < 0.5 && absFloat(r6Ch - scR.h) < 0.5);
+    assert(r8Cx >= scR.x - 0.5 && r8Cx + r8Cw <= scR.x + scR.w + 0.5);
+    assert(absFloat(r8Cy - scR.y) < 0.5 && absFloat(r8Ch - scR.h) < 0.5);
+    assert(c12Cx >= scR.x - 0.5 && c12Cx + c12Cw <= scR.x + scR.w + 0.5);
+    assert(absFloat(c12Cy - scR.y) < 0.5 && absFloat(c12Ch - scR.h) < 0.5);
+    assert(absFloat(inCy - scR.y) < 0.5 && absFloat(inCh - scR.h) < 0.5);
+
+    // 3. Active mobile upward drag (BEFORE releasing finger!): zero full uploads, GPU presentScroll shifts
+    //    the cached VBO upward and all lower-half table rows + code lines become visible inside [scR.y, scR.y + scR.h]!
+    let fullBefore = testerPresentCount(t);
+    let compBefore = testerPresentScrollCount(t);
+    testerAdvanceMs(t, 16);
+    runtimeTouchStart(t.rt, scR.x + 180.0, scR.y + scR.h - 40.0);
+    testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, scR.x + 180.0, scR.y + scR.h - 180.0);
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, scR.x + 180.0, scR.y + scR.h - 360.0);
+    let _ = testerStep(t);
+
+    // Still holding finger (no touchEnd yet): zero VBO re-uploads, pure GPU uniform scroll!
+    assert(testerPresentCount(t) == fullBefore);
+    assert(testerPresentScrollCount(t) > compBefore);
+    let (deltaY, _thumbY) = testerLastCompScroll(t);
+    assert(deltaY < -250.0);
+
+    // Verify shifted positions in GPU shader land cleanly inside their un-truncated vertical clip [scR.y, scR.y + scR.h]
+    let r6Shifted = r6Y + deltaY;
+    let r8Shifted = r8Y + deltaY;
+    assert(r6Shifted >= r6Cy && r6Shifted < r6Cy + r6Ch);
+    assert(r8Shifted >= r8Cy && r8Shifted < r8Cy + r8Ch);
+
+    // Release and settle inertia cleanly
+    runtimeTouchEnd(t.rt, scR.x + 180.0, scR.y + scR.h - 360.0);
+    let k = cell 0;
+    while (@k < 180) {
+        testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        k <- @k + 1
+    };
+    assert(scrollOffsetY(sc) > 250.0);
+    assert(testerHasDrawnText(t, "RowEightMetric"));
+    printLn("[PASS] scrollBoxX & single-line input overscan clip inside vertical scrollBox (zero-upload GPU presentScroll)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -4265,5 +4431,6 @@ def main(): Void = {
     testFilePasteRoutingIsolationAndOcclusion();
     testInlineChipWrappingHoverClickAndMarkdownHooks();
     testDesktopMultiClickSelection();
+    testScrollBoxXOverscanAndGpuPresentScroll();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
