@@ -45,6 +45,15 @@ extern void    carafe_touch_move(double x, double y, void *fv);
 extern void    carafe_touch_end(double x, double y, void *fv);
 __attribute__((weak)) void   carafe_touch_cancel(void *fv) { (void)fv; }
 __attribute__((weak)) double carafe_anim_step_ms(void *fv) { (void)fv; return 0.0; }
+__attribute__((weak)) void   carafe_set_safe_area(double t, double r, double b, double l, void *fv) { (void)t; (void)r; (void)b; (void)l; (void)fv; }
+__attribute__((weak)) void   carafe_set_keyboard_height(double h, void *fv) { (void)h; (void)fv; }
+__attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (void)dark; (void)fv; }
+__attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
+__attribute__((weak)) uint8_t carafe_on_image_request(const void *url, void *fv) { (void)url; (void)fv; return 0; }
+__attribute__((weak)) int32_t carafe_edge_swipe_start(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return 0; }
+__attribute__((weak)) int32_t carafe_edge_swipe_move(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return 0; }
+__attribute__((weak)) uint8_t carafe_edge_swipe_end(double vx, uint8_t cancelled, void *fv) { (void)vx; (void)cancelled; (void)fv; return 0; }
+__attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const void *name, const void *mime, int32_t sz, const void *b64, const void *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
 extern void    carafe_key_down(const void *key, uint8_t shift, uint8_t cmd, void *fv);
 extern void    carafe_text_input(const void *txt, void *fv);
@@ -693,7 +702,22 @@ typedef struct {
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 - (void)renderIntoTexture:(id<MTLTexture>)target logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 - (BOOL)renderCompScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv;
+- (void)uploadImageUrl:(NSString *)urlStr base64:(NSString *)b64;
 @end
+
+static __weak CarafeMetalRenderer *g_active_metal_renderer = nil;
+
+void carafe_host_upload_image(const char *url, const char *dataBase64) {
+    if (!url || url[0] == '\0') return;
+    @autoreleasepool {
+        NSString *u = [NSString stringWithUTF8String:url];
+        NSString *b64 = dataBase64 ? [NSString stringWithUTF8String:dataBase64] : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CarafeMetalRenderer *r = g_active_metal_renderer;
+            if (r) [r uploadImageUrl:u base64:b64];
+        });
+    }
+}
 
 @implementation CarafeMetalRenderer
 @synthesize device = _device;
@@ -765,6 +789,7 @@ typedef struct {
     _instBuf = (UberInstCPU *)malloc(sizeof(UberInstCPU) * (size_t)_instCap);
     _glyphScratch = NULL; _glyphScratchCap = 0;
     [self resetAtlasWithDpr:2.0f];
+    g_active_metal_renderer = self;
     return self;
 }
 
@@ -830,6 +855,29 @@ typedef struct {
     return tex;
 }
 
+- (void)uploadImageUrl:(NSString *)urlStr base64:(NSString *)b64 {
+    if (!urlStr || urlStr.length == 0) return;
+    CarafeImgEntry *e = _imgCache[urlStr];
+    if (!e) { e = [[CarafeImgEntry alloc] init]; _imgCache[urlStr] = e; }
+    if (!b64 || b64.length == 0) {
+        e.tex = nil; e.width = 0; e.height = 0; e.loading = NO;
+        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), -1.0, -1.0, NULL);
+        carafe_platform_schedule_redraw();
+        return;
+    }
+    NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    float w = 0, h = 0;
+    id<MTLTexture> tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
+    e.tex = tex; e.width = w; e.height = h; e.loading = NO;
+    if (tex) {
+        [self invalidateAllLayers];
+        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), w, h, NULL);
+    } else {
+        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), -1.0, -1.0, NULL);
+    }
+    carafe_platform_schedule_redraw();
+}
+
 - (CarafeImgEntry *)imageEntryForUrl:(NSString *)urlStr {
     if (!urlStr || urlStr.length == 0) return nil;
     CarafeImgEntry *e = _imgCache[urlStr];
@@ -838,6 +886,10 @@ typedef struct {
     e = [[CarafeImgEntry alloc] init];
     e.loading = YES;
     _imgCache[urlStr] = e;
+
+    if (![urlStr hasPrefix:@"data:"] && carafe_on_image_request(gs_dup_cstr(urlStr.UTF8String), NULL) != 0) {
+        return e;
+    }
 
     // Synchronously load local files & data: URIs so offscreen `--shot` works deterministically!
     if ([urlStr hasPrefix:@"data:"]) {

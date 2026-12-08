@@ -399,6 +399,28 @@ export class CarafeWebGLRenderer {
     return this.measureCtx.measureText(text).width;
   }
 
+  uploadImage(url, dataBase64) {
+    if (!url) return;
+    let entry = this.imgCache.get(url);
+    if (!entry) { entry = { tex: null, width: 0, height: 0, loading: true }; this.imgCache.set(url, entry); }
+    if (!dataBase64) { entry.tex = null; entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); return; }
+    const src = dataBase64.startsWith("data:") ? dataBase64 : `data:image/png;base64,${dataBase64}`;
+    const img = new Image();
+    img.onload = () => {
+      const gl = this.gl, tex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tex); this.boundImg = tex;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      entry.tex = tex; entry.texId = this.nextTexId++; entry.width = img.naturalWidth || img.width; entry.height = img.naturalHeight || img.height;
+      entry.loading = false; this.cachedBaseGen = -1;
+      if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height);
+    };
+    img.onerror = () => { entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); };
+    img.src = src;
+  }
+
   getImageEntry(url) {
     if (!url) return null;
     let entry = this.imgCache.get(url);
@@ -1678,6 +1700,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       fileDropEnabled = !!enabled;
       fileDropMaxBytes = (maxBytes | 0) > 0 ? (maxBytes | 0) : DEFAULT_MAX_FILE_BYTES;
       if (!fileDropEnabled) fileDragDepth = 0;
+    },
+    carafe_host_upload_image: (url, dataBase64) => {
+      if (gen === instanceGen) renderer.uploadImage(url, dataBase64);
     },
   });
 

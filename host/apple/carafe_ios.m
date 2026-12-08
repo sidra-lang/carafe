@@ -1,12 +1,34 @@
 // Carafe Native iOS UIKit Shell (`host/apple/carafe_ios.m`)
 //
-// Thin UIKit host (`UIApplicationDelegate`, `CAMetalLayer`, `UIKeyInput`, touch pan scrolling,
-// `UIPasteboard`, `UIApplication.openURL`, safe-area insets) sharing 100% of the Metal 4-primitive
-// shader, CoreText Glyph Atlas, `OP_IMAGE`, and `NSURLSession` HTTP/SSE/Timer core in `carafe_apple_core.h`.
+// Thin UIKit host (`UIApplicationDelegate`, `CAMetalLayer`, `<UITextInput>` CJK IME,
+// Safe Area insets, keyboard overlap height, `UIDocumentPickerViewController`, dark mode,
+// lifecycle events, edge-swipe forwarding, `UIPasteboard`, `UIApplication.openURL`) sharing
+// 100% of the Metal 4-primitive shader, CoreText Glyph Atlas, `OP_IMAGE`, and `NSURLSession`
+// core in `carafe_apple_core.h`.
 
 #import "carafe_apple_core.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-@interface CarafeIOSView : UIView <UIKeyInput> {
+@interface CarafeTextPos : UITextPosition
+@property (nonatomic) NSInteger index;
++ (instancetype)pos:(NSInteger)idx;
+@end
+@implementation CarafeTextPos
++ (instancetype)pos:(NSInteger)idx { CarafeTextPos *p = [CarafeTextPos new]; p.index = idx; return p; }
+@end
+
+@interface CarafeTextRng : UITextRange
+@property (nonatomic) NSRange range;
++ (instancetype)rng:(NSRange)r;
+@end
+@implementation CarafeTextRng
++ (instancetype)rng:(NSRange)r { CarafeTextRng *tr = [CarafeTextRng new]; tr.range = r; return tr; }
+- (UITextPosition *)start { return [CarafeTextPos pos:(NSInteger)_range.location]; }
+- (UITextPosition *)end { return [CarafeTextPos pos:(NSInteger)(_range.location + _range.length)]; }
+- (BOOL)isEmpty { return _range.length == 0; }
+@end
+
+@interface CarafeIOSView : UIView <UITextInput, UIDocumentPickerDelegate> {
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
@@ -14,11 +36,24 @@
     BOOL _inited;
     CGFloat _lastDpr;
     float _lastPacedHz;
+    NSMutableString *_markedText;
+    NSRange _markedSel;
+    CGRect _imeCaretRect;
+    UIReturnKeyType _returnKeyType;
+    BOOL _edgeSwiping;
+    int32_t _pickReqId;
+    int32_t _pickMaxBytes;
 }
+@property (nonatomic, weak) id<UITextInputDelegate> inputDelegate;
+@property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
+@property (nonatomic, copy) NSDictionary<NSAttributedStringKey, id> *markedTextStyle;
 - (void)redrawIfDirty:(BOOL)force;
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
+- (void)syncSafeAreaAndTheme;
+- (void)setImeRect:(CGRect)r enterKeyHint:(NSString *)hint;
+- (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes;
 @end
 
 static CarafeIOSView *g_ios_view = nil;
@@ -54,8 +89,12 @@ int32_t carafe_host_reduced_motion(void) {
 void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
-    (void)inputId; (void)text; (void)x; (void)y; (void)w; (void)h; (void)enterKeyHint;
-    if (g_ios_view) [g_ios_view becomeFirstResponder];
+    (void)inputId; (void)text;
+    if (!g_ios_view) return;
+    NSString *hint = enterKeyHint ? [NSString stringWithUTF8String:enterKeyHint] : @"";
+    [g_ios_view setImeRect:CGRectMake(x, y, w, h) enterKeyHint:hint];
+    if (![g_ios_view isFirstResponder]) [g_ios_view becomeFirstResponder];
+    else [g_ios_view reloadInputViews];
 }
 
 void carafe_host_blur_ime(void) {
@@ -83,7 +122,11 @@ void carafe_host_open_url(const char *url) {
 }
 
 void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple, int32_t maxBytes) {
-    (void)reqId; (void)accept; (void)multiple; (void)maxBytes;
+    if (!g_ios_view) return;
+    NSString *acc = accept ? [NSString stringWithUTF8String:accept] : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [g_ios_view presentFilePickerReqId:reqId accept:acc multiple:(multiple != 0) maxBytes:maxBytes];
+    });
 }
 
 void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
@@ -105,10 +148,20 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (dev) _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _inited = NO;
     _lastPacedHz = -1.0f;
+    _markedText = [[NSMutableString alloc] init];
+    _markedSel = NSMakeRange(0, 0);
+    _imeCaretRect = CGRectMake(0, 0, 2, 20);
+    _returnKeyType = UIReturnKeyDefault;
+    _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onKeyboardFrameChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
     return self;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (_displayLink) {
         [_displayLink invalidate];
         _displayLink = nil;
@@ -132,6 +185,92 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         _displayLink.paused = !_needsFrame;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
+    [self syncSafeAreaAndTheme];
+}
+
+- (void)syncSafeAreaAndTheme {
+    if (!_inited) return;
+    UIEdgeInsets sa = self.safeAreaInsets;
+    carafe_set_safe_area((double)sa.top, (double)sa.right, (double)sa.bottom, (double)sa.left, NULL);
+    uint8_t isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1 : 0;
+    carafe_set_system_dark(isDark, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self syncSafeAreaAndTheme];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+        [self syncSafeAreaAndTheme];
+    }
+}
+
+- (void)onKeyboardFrameChange:(NSNotification *)note {
+    if (!_inited) return;
+    NSValue *endVal = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+    if (!endVal) return;
+    CGRect endScreen = endVal.CGRectValue;
+    CGRect endLocal = [self convertRect:endScreen fromView:nil];
+    CGRect inter = CGRectIntersection(self.bounds, endLocal);
+    CGFloat kbH = CGRectIsNull(inter) ? 0.0 : inter.size.height;
+    carafe_set_keyboard_height((double)kbH, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)onKeyboardWillHide:(NSNotification *)note {
+    (void)note;
+    if (!_inited) return;
+    carafe_set_keyboard_height(0.0, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)setImeRect:(CGRect)r enterKeyHint:(NSString *)hint {
+    _imeCaretRect = r;
+    if ([hint isEqualToString:@"send"]) _returnKeyType = UIReturnKeySend;
+    else if ([hint isEqualToString:@"search"]) _returnKeyType = UIReturnKeySearch;
+    else if ([hint isEqualToString:@"done"]) _returnKeyType = UIReturnKeyDone;
+    else if ([hint isEqualToString:@"go"]) _returnKeyType = UIReturnKeyGo;
+    else if ([hint isEqualToString:@"next"]) _returnKeyType = UIReturnKeyNext;
+    else _returnKeyType = UIReturnKeyDefault;
+}
+
+- (UIReturnKeyType)returnKeyType { return _returnKeyType; }
+
+- (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes {
+    _pickReqId = reqId;
+    _pickMaxBytes = maxBytes > 0 ? maxBytes : (16 * 1024 * 1024);
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    if ([accept containsString:@"image"]) [types addObject:UTTypeImage];
+    if (types.count == 0) [types addObject:UTTypeItem];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = multiple;
+    UIViewController *root = self.window.rootViewController;
+    while (root.presentedViewController) root = root.presentedViewController;
+    [root presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    for (NSURL *u in urls) {
+        NSData *d = [NSData dataWithContentsOfURL:u];
+        NSString *name = u.lastPathComponent ?: @"file";
+        UTType *ut = [UTType typeWithFilenameExtension:u.pathExtension ?: @""];
+        NSString *mime = ut.preferredMIMEType ?: @"application/octet-stream";
+        if (!d) {
+            carafe_on_file_picked(_pickReqId, gs_dup_cstr(name.UTF8String), gs_dup_cstr(mime.UTF8String), 0, gs_dup_cstr(""), gs_dup_cstr("read failed"), NULL);
+        } else if ((int64_t)d.length > (int64_t)_pickMaxBytes) {
+            carafe_on_file_picked(_pickReqId, gs_dup_cstr(name.UTF8String), gs_dup_cstr(mime.UTF8String), (int32_t)d.length, gs_dup_cstr(""), gs_dup_cstr("file exceeds size limit"), NULL);
+        } else {
+            NSString *b64 = [d base64EncodedStringWithOptions:0];
+            carafe_on_file_picked(_pickReqId, gs_dup_cstr(name.UTF8String), gs_dup_cstr(mime.UTF8String), (int32_t)d.length, gs_dup_cstr(b64.UTF8String), gs_dup_cstr(""), NULL);
+        }
+    }
+    carafe_platform_schedule_redraw();
 }
 
 - (void)wakeDisplayLink {
@@ -162,6 +301,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     [self redrawIfDirty:YES];
+    [self syncSafeAreaAndTheme];
 }
 
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
@@ -195,6 +335,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!_inited) {
         _inited = YES;
         carafe_init((double)sz.width, (double)sz.height, NULL);
+        [self syncSafeAreaAndTheme];
     }
 
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
@@ -220,7 +361,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
-    carafe_touch_start((double)p.x, (double)p.y, NULL);
+    _edgeSwiping = (carafe_edge_swipe_start((double)p.x, (double)p.y, NULL) != 0);
+    if (!_edgeSwiping) carafe_touch_start((double)p.x, (double)p.y, NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -231,7 +373,11 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (coalesced.count == 0) coalesced = @[t];
     for (UITouch *ct in coalesced) {
         CGPoint p = [ct locationInView:self];
-        carafe_touch_move((double)p.x, (double)p.y, NULL);
+        if (_edgeSwiping) {
+            if (carafe_edge_swipe_move((double)p.x, (double)p.y, NULL) == 0) _edgeSwiping = NO;
+        } else {
+            carafe_touch_move((double)p.x, (double)p.y, NULL);
+        }
     }
     carafe_platform_schedule_redraw();
 }
@@ -241,20 +387,35 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
-    carafe_touch_end((double)p.x, (double)p.y, NULL);
+    if (_edgeSwiping) {
+        _edgeSwiping = NO;
+        carafe_edge_swipe_end(0.0, 0, NULL);
+    } else {
+        carafe_touch_end((double)p.x, (double)p.y, NULL);
+    }
     carafe_platform_schedule_redraw();
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    carafe_touch_cancel(NULL);
+    if (_edgeSwiping) {
+        _edgeSwiping = NO;
+        carafe_edge_swipe_end(0.0, 1, NULL);
+    } else {
+        carafe_touch_cancel(NULL);
+    }
     carafe_platform_schedule_redraw();
 }
 
-// UIKeyInput for iOS system & CJK keyboards
+// UITextInput + UIKeyInput for iOS CJK marked-text IME & system keyboards
 - (BOOL)hasText { return YES; }
 
 - (void)insertText:(NSString *)text {
+    if (_markedText.length > 0) {
+        [_markedText setString:@""];
+        _markedSel = NSMakeRange(0, 0);
+        carafe_ime_preedit(gs_dup_cstr(""), NULL);
+    }
     if ([text isEqualToString:@"\n"]) {
         carafe_key_down(gs_dup_cstr("Enter"), 0, 0, NULL);
     } else if (text.length > 0) {
@@ -264,9 +425,79 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)deleteBackward {
-    carafe_key_down(gs_dup_cstr("Backspace"), 0, 0, NULL);
+    if (_markedText.length > 0) {
+        [_markedText deleteCharactersInRange:NSMakeRange(_markedText.length - 1, 1)];
+        carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
+    } else {
+        carafe_key_down(gs_dup_cstr("Backspace"), 0, 0, NULL);
+    }
     [self redrawIfDirty:NO];
 }
+
+- (UITextRange *)markedTextRange {
+    return _markedText.length > 0 ? [CarafeTextRng rng:NSMakeRange(0, _markedText.length)] : nil;
+}
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange {
+    [_markedText setString:(markedText ?: @"")];
+    _markedSel = selectedRange;
+    carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
+    carafe_platform_schedule_redraw();
+}
+- (void)unmarkText {
+    if (_markedText.length > 0) {
+        NSString *committed = [_markedText copy];
+        [_markedText setString:@""];
+        _markedSel = NSMakeRange(0, 0);
+        carafe_ime_preedit(gs_dup_cstr(""), NULL);
+        carafe_ime_commit(gs_dup_cstr(committed.UTF8String), NULL);
+        carafe_platform_schedule_redraw();
+    }
+}
+- (NSString *)textInRange:(UITextRange *)range {
+    NSRange r = ((CarafeTextRng *)range).range;
+    if (r.location + r.length <= _markedText.length) return [_markedText substringWithRange:r];
+    return @"";
+}
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text { (void)range; [self insertText:text]; }
+- (UITextRange *)selectedTextRange { return [CarafeTextRng rng:_markedSel]; }
+- (void)setSelectedTextRange:(UITextRange *)selectedTextRange { _markedSel = ((CarafeTextRng *)selectedTextRange).range; }
+- (UITextPosition *)beginningOfDocument { return [CarafeTextPos pos:0]; }
+- (UITextPosition *)endOfDocument { return [CarafeTextPos pos:(NSInteger)_markedText.length]; }
+- (UITextRange *)textRangeFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to {
+    NSInteger a = ((CarafeTextPos *)from).index, b = ((CarafeTextPos *)to).index;
+    return [CarafeTextRng rng:NSMakeRange((NSUInteger)MIN(a, b), (NSUInteger)labs(b - a))];
+}
+- (UITextPosition *)positionFromPosition:(UITextPosition *)pos offset:(NSInteger)offset {
+    NSInteger v = ((CarafeTextPos *)pos).index + offset;
+    if (v < 0 || v > (NSInteger)_markedText.length) return nil;
+    return [CarafeTextPos pos:v];
+}
+- (UITextPosition *)positionFromPosition:(UITextPosition *)pos inDirection:(UITextLayoutDirection)dir offset:(NSInteger)off {
+    return [self positionFromPosition:pos offset:(dir == UITextLayoutDirectionLeft ? -off : off)];
+}
+- (NSComparisonResult)comparePosition:(UITextPosition *)p1 toPosition:(UITextPosition *)p2 {
+    NSInteger a = ((CarafeTextPos *)p1).index, b = ((CarafeTextPos *)p2).index;
+    return a < b ? NSOrderedAscending : (a > b ? NSOrderedDescending : NSOrderedSame);
+}
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to {
+    return ((CarafeTextPos *)to).index - ((CarafeTextPos *)from).index;
+}
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(UITextLayoutDirection)dir {
+    return (dir == UITextLayoutDirectionLeft) ? range.start : range.end;
+}
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)pos inDirection:(UITextLayoutDirection)dir {
+    (void)dir; return [CarafeTextRng rng:NSMakeRange((NSUInteger)((CarafeTextPos *)pos).index, 0)];
+}
+- (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition *)pos inDirection:(UITextStorageDirection)dir {
+    (void)pos; (void)dir; return NSWritingDirectionLeftToRight;
+}
+- (void)setBaseWritingDirection:(NSWritingDirection)writingDirection forRange:(UITextRange *)range { (void)writingDirection; (void)range; }
+- (CGRect)firstRectForRange:(UITextRange *)range { (void)range; return _imeCaretRect; }
+- (CGRect)caretRectForPosition:(UITextPosition *)position { (void)position; return _imeCaretRect; }
+- (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)range { (void)range; return @[]; }
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point { (void)point; return self.endOfDocument; }
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point withinRange:(UITextRange *)range { (void)point; return range.end; }
+- (UITextRange *)characterRangeAtPoint:(CGPoint)point { (void)point; return nil; }
 
 @end
 
@@ -289,6 +520,17 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     [self.window makeKeyAndVisible];
     [view redrawIfDirty:YES];
     return YES;
+}
+
+- (void)applicationWillEnterForeground:(UIApplication *)application {
+    (void)application;
+    carafe_on_lifecycle(1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    (void)application;
+    carafe_on_lifecycle(0, NULL);
 }
 
 @end

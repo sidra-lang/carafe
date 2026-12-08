@@ -26,8 +26,9 @@
      - Legacy dual-track compatibility shims for deprecated Wasm exports (e.g. legacy 2-space IME sentinels).
    - **Where new logic MUST go**: Every cross-platform interaction, gesture, timing, or physics feature belongs in pure Sidra (`src/scroll.sdr`, `src/headless.sdr`, `src/app.sdr`, etc.) and must be tested deterministically in `tests/spec.sdr`. Hosts may only forward raw OS/DOM events and execute minimal render/IO primitives declared in `src/host.sdr` (such as `carafe_host_present` and `carafe_host_present_scroll`).
    - **Hard CI Line Budgets** (`make check-host-budget`, enforced on every PR):
-     - `host/web/carafe.js` **≤ 2,300 lines** (comparable to the entire Apple host)
-     - `host/apple/*` combined **≤ 2,200 lines**
+     - `host/web/carafe.js` **≤ 2,300 lines**
+     - `host/apple/carafe_apple_core.h` + `host/apple/carafe_macos.m` **≤ 2,000 lines**
+     - `host/apple/carafe_ios.m` **≤ 650 lines**
      - `tests/web_wasm_smoke.mjs` **≤ 1,000 lines** (test UI/gesture/physics logic in `tests/spec.sdr`, not Node DOM mocks)
    - Any PR touching `host/` must explicitly justify why the change is strictly OS/WebGL2/DOM-specific and cannot live in pure Sidra.
 3. **Host ABI parity**:
