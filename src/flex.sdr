@@ -39,7 +39,7 @@ use carafe.paint.{
     layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll, layerFlagInOverlay,
     painterBeginUnifiedFrame, painterHasLayerCached, painterCachedLayerBounds, painterNextBaseGen,
     painterEmitLayerCached, painterBeginLayerInline, painterEndLayerInline, painterDropLayer,
-    painterMark, painterCaptureSegment, painterBlitSegment
+    painterMark, painterCaptureSegment, painterBlitSegment, painterBlitSegmentDy
 }
 
 /// Active compositor scroll override passed into `paintTreeUnified` for zero-upload concurrent scroll + layer animation.
@@ -280,6 +280,7 @@ pub data Node {
     layerEmpty: Cell Bool,
     layerChildLayers: Vec Int,
     fitCached: Cell Bool,
+    fitNeedW: Cell Bool,
     layoutValid: Cell Bool,
     fitW: Cell Float,
     fitH: Cell Float,
@@ -569,6 +570,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     layerEmpty: cell false,
     layerChildLayers: vecNew(),
     fitCached: cell false,
+    fitNeedW: cell false,
     layoutValid: cell false,
     fitW: cell 0.0,
     fitH: cell 0.0,
@@ -917,6 +919,48 @@ pub def markSelectionPaintDirty(tree: UiTree): Void = {
     notifyDirty()
 }
 
+/// Accumulated scroll offset `(sx, sy)` from strictly enclosing scrollable ancestors of `id`.
+pub def ancestorScrollOffset(tree: UiTree, id: Int): (Float, Float) = {
+    let sx = cell 0.0;
+    let sy = cell 0.0;
+    let cur = cell match treeGet(tree, id) {
+        Some(n) -> @n.parent,
+        None -> -1,
+    };
+    while (@cur >= 0) {
+        match treeGet(tree, @cur) {
+            Some(anc) -> {
+                if (@anc.scrollXEnabled) { sx <- @sx + @anc.scrollX };
+                if (@anc.scrollable) { sy <- @sy + @anc.scrollY };
+                cur <- @anc.parent
+            },
+            None -> cur <- -1,
+        }
+    };
+    (@sx, @sy)
+}
+
+/// Screen-space `layoutRect` of `n` (deducting all ancestor scroll offsets).
+pub def nodeScreenLayoutRect(tree: UiTree, n: Node): Rect = {
+    let (sx, sy) = ancestorScrollOffset(tree, n.id);
+    let r = @n.layoutRect;
+    if (sx == 0.0 && sy == 0.0) r else rect(r.x - sx, r.y - sy, r.w, r.h)
+}
+
+/// Screen-space `innerRect` of `n` (deducting all ancestor scroll offsets).
+pub def nodeScreenInnerRect(tree: UiTree, n: Node): Rect = {
+    let (sx, sy) = ancestorScrollOffset(tree, n.id);
+    let r = @n.innerRect;
+    if (sx == 0.0 && sy == 0.0) r else rect(r.x - sx, r.y - sy, r.w, r.h)
+}
+
+/// Screen-space `scrollbarTrackRect` of `n` (deducting all ancestor scroll offsets).
+pub def nodeScreenScrollbarTrackRect(tree: UiTree, n: Node): Rect = {
+    let (sx, sy) = ancestorScrollOffset(tree, n.id);
+    let r = @n.scrollbarTrackRect;
+    if (sx == 0.0 && sy == 0.0) r else rect(r.x - sx, r.y - sy, r.w, r.h)
+}
+
 /// Whether `n` (expanded for small transforms) intersects all clipping/scrollable ancestors and the viewport.
 def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
     if (!(@n.alive) || !(@n.visible)) {
@@ -924,7 +968,7 @@ def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
     } else if (!(@n.layoutValid) || @tree.layoutDirty) {
         true
     } else {
-        let r = @n.layoutRect;
+        let r = nodeScreenLayoutRect(tree, n);
         let ox = @n.offsetX;
         let oy = @n.offsetY;
         let pad = 64.0;
@@ -941,7 +985,7 @@ def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
                     if (!(@a.alive) || !(@a.visible)) {
                         vis <- false
                     } else if (@a.scrollable || @a.clip) {
-                        let ar = @a.layoutRect;
+                        let ar = nodeScreenLayoutRect(tree, a);
                         let marginY = if (inComp && @a.scrollable && !(@a.isVirtualScroll)) minFloat(2400.0, ar.h * 3.0) else 0.0;
                         if (rx1 <= ar.x || rx0 >= ar.x + ar.w || ry1 <= ar.y - marginY || ry0 >= ar.y + ar.h + marginY) {
                             vis <- false
@@ -1858,14 +1902,15 @@ pub verified def clampDim(v: Float, minV: Float, maxV: Float): Float = {
     clampFloat(lo, hi, v)
 }
 
-def intrinsicMeasure(tree: UiTree, id: Int, full: Bool): (Float, Float) = match treeGet(tree, id) {
+def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Float) = match treeGet(tree, id) {
     None -> (0.0, 0.0),
     Some(n) -> if (!(@n.alive) || !(@n.visible)) {
         n.fitW <- 0.0;
         n.fitH <- 0.0;
         n.fitCached <- true;
+        n.fitNeedW <- true;
         (0.0, 0.0)
-    } else if (!full && !(@n.subtreeLayoutDirty) && @n.fitCached) {
+    } else if (!full && !(@n.subtreeLayoutDirty) && @n.fitCached && (!needW || @n.fitNeedW)) {
         (@n.fitW, @n.fitH)
     } else {
         let p = @n.pad;
@@ -1873,66 +1918,116 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool): (Float, Float) = match 
         let padH = edgesVert(p);
         let contentW = cell 0.0;
         let contentH = cell 0.0;
+        let computedNeedW = cell needW;
 
         if (@n.isTextInput) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
-            let txt = editDisplayText(@n.editState);
-            let shown = if (strLen(txt) > 0) txt else @n.placeholder;
-            let tw = measureText(tree.measurer, f, shown);
-            contentW <- maxFloat(120.0, tw + 8.0);
-            contentH <- if (@n.multiline) lh * 4.0 else lh
+            if (!needW) {
+                contentW <- 120.0;
+                contentH <- if (@n.multiline) lh * 4.0 else lh
+            } else {
+                let txt = editDisplayText(@n.editState);
+                let shown = if (strLen(txt) > 0) txt else @n.placeholder;
+                if (@n.intrinsicValid && @n.intrinsicText == shown && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
+                    contentW <- @n.intrinsicW;
+                    contentH <- @n.intrinsicH
+                } else {
+                    let tw = measureText(tree.measurer, f, shown);
+                    let cw = maxFloat(120.0, tw + 8.0);
+                    let ch = if (@n.multiline) lh * 4.0 else lh;
+                    n.intrinsicValid <- true;
+                    n.intrinsicText <- shown;
+                    n.intrinsicFont <- f;
+                    n.intrinsicLineHeight <- lh;
+                    n.intrinsicW <- cw;
+                    n.intrinsicH <- ch;
+                    contentW <- cw;
+                    contentH <- ch
+                }
+            }
         } else if (@n.hasRichText) {
-            let (rw, rh) = measureRichIntrinsic(tree.measurer, @n.font, nodeLineHeight(n), @n.richSpans);
-            contentW <- rw;
-            contentH <- rh
-        } else if (@n.hasText) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
-            let txt = @n.text;
-            if (@n.intrinsicValid && @n.intrinsicText == txt && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
+            if (!needW) {
+                contentW <- 0.0;
+                contentH <- lh
+            } else if (@n.intrinsicValid && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
                 contentW <- @n.intrinsicW;
                 contentH <- @n.intrinsicH
             } else {
-                let lines = layoutVisualLines(tree.measurer, f, txt, 0.0);
-                let nl = vecLen(lines);
-                let maxW = cell 0.0;
-                let li = cell 0;
-                while (@li < nl) {
-                    match vecGet(lines, @li) {
-                        Some(vl) -> maxW <- maxFloat(@maxW, measureText(tree.measurer, f, vl.text)),
-                        None -> (),
-                    };
-                    li <- @li + 1
-                };
-                let cnt0 = if (nl > 0) nl else 1;
-                let ml = @n.maxLines;
-                let cnt = if (ml > 0 && cnt0 > ml) ml else cnt0;
-                let cw = @maxW;
-                let ch = intToFloat(cnt) * lh;
+                let (rw, rh) = measureRichIntrinsic(tree.measurer, f, lh, @n.richSpans);
                 n.intrinsicValid <- true;
-                n.intrinsicText <- txt;
                 n.intrinsicFont <- f;
                 n.intrinsicLineHeight <- lh;
-                n.intrinsicW <- cw;
-                n.intrinsicH <- ch;
-                contentW <- cw;
-                contentH <- ch
+                n.intrinsicW <- rw;
+                n.intrinsicH <- rh;
+                contentW <- rw;
+                contentH <- rh
+            }
+        } else if (@n.hasText) {
+            let f = @n.font;
+            let lh = nodeLineHeight(n);
+            if (!needW && (@n.wrap || @n.maxLines > 0)) {
+                contentW <- 0.0;
+                contentH <- lh
+            } else {
+                let txt = @n.text;
+                if (@n.intrinsicValid && @n.intrinsicText == txt && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
+                    contentW <- @n.intrinsicW;
+                    contentH <- @n.intrinsicH
+                } else {
+                    let lines = layoutVisualLines(tree.measurer, f, txt, 0.0);
+                    let nl = vecLen(lines);
+                    let maxW = cell 0.0;
+                    let li = cell 0;
+                    while (@li < nl) {
+                        match vecGet(lines, @li) {
+                            Some(vl) -> maxW <- maxFloat(@maxW, measureText(tree.measurer, f, vl.text)),
+                            None -> (),
+                        };
+                        li <- @li + 1
+                    };
+                    let cnt0 = if (nl > 0) nl else 1;
+                    let ml = @n.maxLines;
+                    let cnt = if (ml > 0 && cnt0 > ml) ml else cnt0;
+                    let cw = @maxW;
+                    let ch = intToFloat(cnt) * lh;
+                    n.intrinsicValid <- true;
+                    n.intrinsicText <- txt;
+                    n.intrinsicFont <- f;
+                    n.intrinsicLineHeight <- lh;
+                    n.intrinsicW <- cw;
+                    n.intrinsicH <- ch;
+                    contentW <- cw;
+                    contentH <- ch
+                };
+                computedNeedW <- true
             }
         } else if (strLen(@n.imageUrl) > 0) {
             contentW <- 160.0;
-            contentH <- 120.0
+            contentH <- 120.0;
+            computedNeedW <- true
         } else {
+            let selfNeedsW = needW || @n.scrollXEnabled || match @n.width { SizeFit -> true, _ -> false };
             let chs = @n.children;
             let len = vecLen(chs);
             let visCount = cell 0;
             let d = @n.dir;
+            let al = @n.align;
             let i = cell 0;
             while (@i < len) {
                 match vecGet(chs, @i) {
                     Some(cid) -> match treeGet(tree, cid) {
                         Some(cn) if (@cn.alive && @cn.visible) -> {
-                            let (cw, ch) = intrinsicMeasure(tree, cid, full);
+                            let childNeedW = selfNeedsW || match @cn.width {
+                                SizeFit -> match d {
+                                    DirCol -> al != AlignStretch,
+                                    _ -> true,
+                                },
+                                _ -> false,
+                            };
+                            let (cw, ch) = intrinsicMeasure(tree, cid, full, childNeedW);
                             visCount <- @visCount + 1;
                             match d {
                                 DirRow -> {
@@ -1962,7 +2057,8 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool): (Float, Float) = match 
                     DirCol -> contentH <- @contentH + gaps,
                     DirStack -> (),
                 }
-            }
+            };
+            computedNeedW <- selfNeedsW
         };
 
         let rawW = match @n.width {
@@ -1978,6 +2074,7 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool): (Float, Float) = match 
         n.fitW <- finalW;
         n.fitH <- finalH;
         n.fitCached <- true;
+        n.fitNeedW <- @computedNeedW;
         (finalW, finalH)
     },
 }
@@ -2286,10 +2383,10 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
 
                         let extra = if (isScrollX) 0.0 else maxFloat(0.0, inner.w - @usedW);
                         let startX = match @n.justify {
-                            JustifyStart -> inner.x - sx,
-                            JustifyMid -> inner.x + extra * 0.5 - sx,
-                            JustifyEnd -> inner.x + extra - sx,
-                            JustifyBetween -> inner.x - sx,
+                            JustifyStart -> inner.x,
+                            JustifyMid -> inner.x + extra * 0.5,
+                            JustifyEnd -> inner.x + extra,
+                            JustifyBetween -> inner.x,
                         };
                         let stepGap = match @n.justify {
                             JustifyBetween if (!isScrollX && vn > 1) -> g + extra / intToFloat(vn - 1),
@@ -2441,10 +2538,10 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
 
                         let extra = if (isScroll) 0.0 else maxFloat(0.0, inner.h - @usedH);
                         let startY = match @n.justify {
-                            JustifyStart -> inner.y - sy,
-                            JustifyMid -> inner.y + extra * 0.5 - sy,
-                            JustifyEnd -> inner.y + extra - sy,
-                            JustifyBetween -> inner.y - sy,
+                            JustifyStart -> inner.y,
+                            JustifyMid -> inner.y + extra * 0.5,
+                            JustifyEnd -> inner.y + extra,
+                            JustifyBetween -> inner.y,
                         };
                         let stepGap = match @n.justify {
                             JustifyBetween if (!isScroll && vn > 1) -> g + extra / intToFloat(vn - 1),
@@ -2459,10 +2556,10 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
                                         let cw = arrayGet(widths, @pi);
                                         let ch = arrayGet(heights, @pi);
                                         let cx = match @n.align {
-                                            AlignStart -> inner.x - sx,
-                                            AlignMid -> inner.x + (availW - cw) * 0.5 - sx,
-                                            AlignEnd -> inner.x + (availW - cw) - sx,
-                                            AlignStretch -> inner.x - sx,
+                                            AlignStart -> inner.x,
+                                            AlignMid -> inner.x + (availW - cw) * 0.5,
+                                            AlignEnd -> inner.x + (availW - cw),
+                                            AlignStretch -> inner.x,
                                         };
                                         layoutSubtree(tree, cid, rect(cx, @curY, cw, ch), full);
                                         curY <- @curY + ch + stepGap
@@ -2527,22 +2624,8 @@ def shiftSubtreeRec(tree: UiTree, id: Int, dx: Float, dy: Float): Void = match t
     },
 }
 
-/// O(descendants) pure-arithmetic scroll shift: translates a scroll container's children in place
-/// without re-running full-tree `intrinsicMeasure` or `layoutVisualLines`.
-pub def shiftScrollChildren(tree: UiTree, scrollNode: Node, dx: Float, dy: Float): Void = {
-    if (dx != 0.0 || dy != 0.0) {
-        let chs = @scrollNode.children;
-        let len = vecLen(chs);
-        let i = cell 0;
-        while (@i < len) {
-            match vecGet(chs, @i) {
-                Some(cid) -> shiftSubtreeRec(tree, cid, dx, dy),
-                None -> (),
-            };
-            i <- @i + 1
-        }
-    }
-}
+/// Deprecated no-op: scroll containers now use local content coordinates (O(1) scroll updates, zero subtree shifting).
+pub def shiftScrollChildren(_tree: UiTree, _scrollNode: Node, _dx: Float, _dy: Float): Void = ()
 
 /// Run two-pass layout on main root and floating overlay root when dirty (incremental for clean subtrees).
 pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
@@ -2577,9 +2660,9 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
             },
             None -> (),
         };
-        let _ = intrinsicMeasure(tree, tree.rootId, full);
+        let _ = intrinsicMeasure(tree, tree.rootId, full, false);
         layoutSubtree(tree, tree.rootId, rect(0.0, 0.0, w, h), full);
-        let _ = intrinsicMeasure(tree, tree.overlayRootId, full);
+        let _ = intrinsicMeasure(tree, tree.overlayRootId, full, false);
         layoutSubtree(tree, tree.overlayRootId, rect(0.0, 0.0, w, h), full)
     }
 }
@@ -2619,12 +2702,14 @@ def hitTestRec(
             if (nCh == 0) id
             else {
                 let nextClip = if (@n.clip || @n.scrollable || @n.scrollXEnabled) rectIntersect(sr, clipRect) else clipRect;
+                let childTx = if (@n.scrollXEnabled) ntx - nsc * @n.scrollX else ntx;
+                let childTy = if (@n.scrollable) nty - nsc * @n.scrollY else nty;
                 let i = cell (nCh - 1);
                 let hit = cell (-1);
                 while (@i >= 0 && @hit < 0) {
                     match vecGet(chs, @i) {
                         Some(cid) -> {
-                            let chHit = hitTestRec(tree, cid, px, py, nextClip, ntx, nty, nsc);
+                            let chHit = hitTestRec(tree, cid, px, py, nextClip, childTx, childTy, nsc);
                             if (chHit >= 0) { hit <- chHit }
                         },
                         None -> (),
@@ -3267,11 +3352,24 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             match @n.paintCache {
                 Some(seg) if (seg.segGen == @tree.globalPaintGen
                     && seg.segClip == curC0
-                    && seg.segXf == curXf0
                     && seg.segOpacity == curOp0
                     && seg.segCullMarginY == cMargin0) -> {
-                    painterBlitSegment(p, seg);
-                    true
+                    if (seg.segXf == curXf0) {
+                        painterBlitSegment(p, seg);
+                        true
+                    } else if (seg.segTranslatable && seg.segXf.scale == 1.0 && curXf0.scale == 1.0 && absFloat(curXf0.tx - seg.segXf.tx) < 0.001) {
+                        let rChk = @n.layoutRect;
+                        let sy0 = rChk.y + curXf0.ty;
+                        let sy1 = sy0 + rChk.h;
+                        if (sy0 >= curC0.y - cMargin0 && sy1 <= curC0.y + curC0.h + cMargin0) {
+                            painterBlitSegmentDy(p, seg, curXf0.ty - seg.segXf.ty);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 },
                 _ -> false,
             }
@@ -3283,6 +3381,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         } else {
         let mark = painterMark(p);
         let childrenSafe = cell true;
+        let fullyInCullBand = cell false;
         // When painting a promoted layer root, omit its own opacity/offset/scale from local draw ops:
         // the compositor applies them via `OP_LAYER_DEF` for zero-upload 120Hz animation!
         let nodeOp = if (isLayerRoot) 1.0 else @n.opacity;
@@ -3307,6 +3406,9 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                     && screenR.x < curC.x + curC.w && screenR.x + screenR.w > curC.x
                     && screenR.y < cullBot && screenR.y + screenR.h > cullTop);
             if (!culled) {
+                if (screenR.y >= cullTop && screenR.y + screenR.h <= cullBot && screenR.x >= curC.x && screenR.x + screenR.w <= curC.x + curC.w) {
+                    fullyInCullBand <- true
+                };
                 let inner = @n.innerRect;
         let isHover = @tree.hoveredId == id;
         let isPress = @tree.pressedId == id;
@@ -3474,6 +3576,12 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 li <- @li + 1
             }
         } else if (strLen(@n.imageUrl) == 0) {
+            let scOx = if (@n.scrollXEnabled) @n.scrollX else 0.0;
+            let scOy = if (@n.scrollable) @n.scrollY else 0.0;
+            let pushedScrollXf = scOx != 0.0 || scOy != 0.0;
+            if (pushedScrollXf) {
+                pushTransform(p, 0.0 - scOx, 0.0 - scOy, 1.0, 0.0, 0.0)
+            };
             let chs = @n.children;
             let len = vecLen(chs);
             let isStack = @n.dir == DirStack;
@@ -3512,6 +3620,9 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 };
                 i <- @i + 1
             };
+            if (pushedScrollXf) {
+                popTransform(p)
+            };
             // Vertical scrollbar thumb
             if (@n.scrollable && @n.contentH > inner.h && inner.h > 8.0) {
                 let trackH = inner.h;
@@ -3549,7 +3660,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         let (op0, _, _, _, _, _, _) = mark;
         let (op1, _, _, _, _, _, _) = painterMark(p);
         if (canCache && (op1 - op0) >= 6) {
-            n.paintCache <- Some(painterCaptureSegment(p, @tree.globalPaintGen, curC0, curXf0, curOp0, cMargin0, mark))
+            n.paintCache <- Some(painterCaptureSegment(p, @tree.globalPaintGen, curC0, curXf0, curOp0, cMargin0, @fullyInCullBand, mark))
         } else {
             n.paintCache <- None
         };
@@ -3563,7 +3674,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
 pub def textByteScreenPosAt(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Float, Float, Float) = {
     let f = @n.font;
     let lh = nodeLineHeight(n);
-    let inner = @n.innerRect;
+    let inner = nodeScreenInnerRect(tree, n);
     if (@n.isTextInput) {
         if (@n.multiline) {
             let (rowIdx, cx) = caretVisualPos(tree.measurer, f, @n.visualLines, bytePos);
@@ -3605,7 +3716,7 @@ def nodeEffectiveClip(tree: UiTree, id: Int): Rect = {
         match treeGet(tree, @cur) {
             Some(anc) -> {
                 if (@anc.clip || @anc.scrollable || @anc.scrollXEnabled) {
-                    clipR <- rectIntersect(@clipR, @anc.layoutRect)
+                    clipR <- rectIntersect(@clipR, nodeScreenLayoutRect(tree, anc))
                 };
                 cur <- @anc.parent
             },
@@ -3629,9 +3740,9 @@ def nodeHandleClip(tree: UiTree, id: Int): Rect = {
         match treeGet(tree, @cur) {
             Some(anc) -> {
                 if (@anc.scrollable) {
-                    clipR <- rectIntersect(@clipR, @anc.layoutRect)
+                    clipR <- rectIntersect(@clipR, nodeScreenLayoutRect(tree, anc))
                 } else if (@anc.scrollXEnabled) {
-                    let ar = @anc.layoutRect;
+                    let ar = nodeScreenLayoutRect(tree, anc);
                     let horizSoft = rect(ar.x, ar.y - 16.0, ar.w, ar.h + 32.0);
                     clipR <- rectIntersect(@clipR, horizSoft)
                 };
@@ -3924,7 +4035,7 @@ pub def collectSelectedText(tree: UiTree): String = {
                     Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
                         let seg = editSelected(editClamp(@n.editState));
                         if (strLen(seg) > 0) {
-                            let curY = (@n.innerRect).y;
+                            let curY = (nodeScreenInnerRect(tree, n)).y;
                             let curLh = nodeLineHeight(n);
                             if (@hasAny) {
                                 let rowTol = minFloat(curLh, @prevLh) * 0.5;
@@ -4690,7 +4801,7 @@ def paintFocusedCaret(tree: UiTree, p: Painter, dm: Int): Void = match treeGet(t
             };
             let visible = @tree.caretBlinkOn || floating;
             if (visible) {
-                let inner = @n.innerRect;
+                let inner = nodeScreenInnerRect(tree, n);
                 let padV = if (floating) 6.0 else 2.0;
                 let caretClip = rectIntersect(
                     nodeEffectiveClip(tree, n.id),
@@ -4756,7 +4867,7 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                     nodeEffectiveClip(tree, startNode.id)
                 } else if (@tree.selScopeId >= 0) {
                     match treeGet(tree, @tree.selScopeId) {
-                        Some(sc) -> rectIntersect(nodeEffectiveClip(tree, sc.id), @sc.layoutRect),
+                        Some(sc) -> rectIntersect(nodeEffectiveClip(tree, sc.id), nodeScreenLayoutRect(tree, sc)),
                         None -> rect(0.0, 0.0, @tree.viewportW, @tree.viewportH),
                     }
                 } else {
@@ -4858,8 +4969,8 @@ def paintSelectionOverlay(tree: UiTree, p: Painter): Void = {
                         let knobClear = if (isTouchSel) 11.0 else 0.0;
                         let visTopY = maxFloat(clipTop, startTop);
                         let visBotY = minFloat(clipBot, endBot);
-                        let sInner = @startNode.innerRect;
-                        let eInner = @endNode.innerRect;
+                        let sInner = nodeScreenInnerRect(tree, startNode);
+                        let eInner = nodeScreenInnerRect(tree, endNode);
                         let topMidX = if (singleLine) (sx + ex) * 0.5 else (sx + (sInner.x + sInner.w)) * 0.5;
                         let botMidX = if (singleLine) (sx + ex) * 0.5 else (eInner.x + ex) * 0.5;
                         let menuClip = if (isEditable) rect(0.0, 0.0, @tree.viewportW, @tree.viewportH) else effClip;
@@ -4954,13 +5065,13 @@ def transformRectByXf(t: PaintTransform, r: Rect): Rect =
     if (t.scale == 1.0 && t.tx == 0.0 && t.ty == 0.0) r
     else rect(r.x * t.scale + t.tx, r.y * t.scale + t.ty, r.w * t.scale, r.h * t.scale)
 
-def composeNodeXf(pt: PaintTransform, n: Node): PaintTransform = {
+def composeNodeXf(tree: UiTree, pt: PaintTransform, n: Node): PaintTransform = {
     let ox = @n.offsetX;
     let oy = @n.offsetY;
     let sc = maxFloat(0.001, @n.scale);
     if (ox == 0.0 && oy == 0.0 && sc == 1.0) pt
     else {
-        let r = @n.layoutRect;
+        let r = nodeScreenLayoutRect(tree, n);
         let ax = r.x + r.w * 0.5;
         let ay = r.y + r.h * 0.5;
         PaintTransform {
@@ -5002,9 +5113,9 @@ def computeLayerWorldState(
                         vis <- false
                     } else {
                         op <- @op * clampFloat(0.0, 1.0, @a.opacity);
-                        xf <- composeNodeXf(@xf, a);
-                        let ar = @a.layoutRect;
-                        let aInner = @a.innerRect;
+                        xf <- composeNodeXf(tree, @xf, a);
+                        let ar = nodeScreenLayoutRect(tree, a);
+                        let aInner = nodeScreenInnerRect(tree, a);
                         let shouldClip = @a.clip || @a.scrollable || @a.scrollXEnabled || @a.isTextInput;
                         if (shouldClip) {
                             if (@a.scrollable) {
@@ -5039,7 +5150,7 @@ def computeLayerWorldState(
         idx <- @idx - 1
     };
     let worldOp = @op * clampFloat(0.0, 1.0, @n.opacity);
-    let baseXf = composeNodeXf(@xf, n);
+    let baseXf = composeNodeXf(tree, @xf, n);
     (baseXf, worldOp, @clip, @scrollOwner, @scrollClip, @vis)
 }
 
@@ -5056,7 +5167,7 @@ def emitPromotedLayer(
     Some(n) -> if (@n.alive && @n.visible) {
         let (wXf, wOp, wClip, scrollOwner, scrollClip, effVis) = computeLayerWorldState(tree, n, vp, ovSlide);
         if (effVis) {
-            let r = @n.layoutRect;
+            let (asx, asy) = ancestorScrollOffset(tree, n.id);
             let lid = n.id + 16;
             let inOv = @n.inOverlay;
             let isOvSlide = inOv && match ovSlide { Some(_) -> true, None -> false };
@@ -5068,6 +5179,9 @@ def emitPromotedLayer(
                     _ -> (false, rectZero(), 0.0, 0.0),
                 },
             };
+            let bakeY = if (hasScroll) asy + scDx else asy;
+            let rawR = @n.layoutRect;
+            let r = if (asx == 0.0 && bakeY == 0.0) rawR else rect(rawR.x - asx, rawR.y - bakeY, rawR.w, rawR.h);
             let isAnim = wXf.tx != 0.0 || wXf.ty != 0.0 || wXf.scale != 1.0 || wOp < 0.999;
             let lFlags = (if (hasScroll) layerFlagHasScroll() else 0)
                 | (if (scrollOwner >= 0) layerFlagInScroll() else 0)
@@ -5092,11 +5206,18 @@ def emitPromotedLayer(
                     pushClip(p, scrollClip);
                     setCullMarginY(p, minFloat(2400.0, scrollClip.h * 3.0))
                 };
+                let pushedLayerScroll = asx != 0.0 || bakeY != 0.0;
+                if (pushedLayerScroll) {
+                    pushTransform(p, 0.0 - asx, 0.0 - bakeY, 1.0, 0.0, 0.0)
+                };
                 tree.activeLayerCollect <- Some(n.layerChildLayers);
                 tree.layerRootPaintId <- n.id;
                 let _ = paintNode(tree, p, n.id);
                 tree.layerRootPaintId <- -1;
                 tree.activeLayerCollect <- None;
+                if (pushedLayerScroll) {
+                    popTransform(p)
+                };
                 let (tb, hasPrims) = painterEndLayerInline(p, lm, r);
                 n.layerContentDirty <- false;
                 n.layerContentGen <- nextGen;

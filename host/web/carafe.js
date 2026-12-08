@@ -240,10 +240,16 @@ function cssFont(familyId, sizePx, weight) {
   return cached;
 }
 
-function hasSurrogatePair(str) {
-  for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); if (c >= 0xD800 && c <= 0xDFFF) return true; }
-  return false;
+function hasSurrogatePair(str) { for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); if (c >= 0xD800 && c <= 0xDFFF) return true; } return false; }
+function canTokText(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if ((c >= 0xD800 && c <= 0xDFFF) || (c >= 0x0300 && c <= 0x036F) || (c >= 0x0590 && c <= 0x1FFF) || (c >= 0x200B && c <= 0x200F) || (c >= 0xFE00 && c <= 0xFE0F)) return false;
+  }
+  return true;
 }
+function isCjkCode(c) { return (c >= 0x3000 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF); }
+const sliceArr = (a, s, e) => (a.subarray && (e - s) * 2 >= a.length) ? a.subarray(s, e) : a.slice(s, e);
 
 export class CarafeWebGLRenderer {
   constructor(canvas, onImageLoaded, opts) {
@@ -275,9 +281,12 @@ export class CarafeWebGLRenderer {
     this.atlasRasterizations = 0; this.culledBatches = 0; this.frameSeq = 0; this.atlasGen = 0; this.atlasEvictions = 0;
     this.fboBakes = 0; this.fboSlideBlits = 0; this.fboLayerBlits = 0;
     this.layers = new Map(); this.activeFrameLayers = []; this.fboPool = [];
+    const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+    const isWk = /iPhone|iPad|iPod/i.test(ua) || (/AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Android/i.test(ua));
     this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1536; this.scratchCanvas.height = 128;
-    this.scratchCtx = this.scratchCanvas.getContext("2d", { willReadFrequently: true });
+    this.scratchCtx = this.scratchCanvas.getContext("2d", isWk ? { willReadFrequently: true } : undefined);
     this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
+    this.mtHot = new Map(); this.mtWarm = new Map(); this.mtN = 0; this.atlasBatch = []; this.batchingAtlas = false;
     this.monoStyleCache = new Map(); this.emojiStyleCache = new Map(); this.imgCache = new Map();
     this.initGl();
   }
@@ -387,6 +396,7 @@ export class CarafeWebGLRenderer {
   }
 
   resetAllPages(dpr) {
+    this.atlasBatch.length = 0;
     for (let i = 0; i < this.pages.length; i++) if (this.pages[i]) this.clearAtlasPage(i, this.pages[i]);
     this.activePage = 0; this.cachedDpr = dpr; this.monoStyleCache.clear(); this.emojiStyleCache.clear();
     this.atlasGen += 1; this.cachedBaseGen = -1;
@@ -394,6 +404,7 @@ export class CarafeWebGLRenderer {
   }
 
   rotatePage() {
+    this.flushAtlas();
     const nextIdx = (this.activePage + 1) % this.pages.length;
     if (!this.pages[nextIdx]) this.pages[nextIdx] = this.makeAtlasPage(nextIdx);
     else { this.clearAtlasPage(nextIdx, this.pages[nextIdx]); this.atlasEvictions += 1; }
@@ -404,9 +415,21 @@ export class CarafeWebGLRenderer {
 
   measureText(text, familyId, sizePx, weight) {
     if (!text) return 0;
+    const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
+    const sk = ((familyId & 7) << 21) | ((w & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
+    let b = this.mtHot.get(sk), hit = b && b.get(text);
+    if (hit !== undefined) return hit;
+    const wb = this.mtWarm.get(sk); hit = wb && wb.get(text);
+    if (hit !== undefined) { if (!b) { b = new Map(); this.mtHot.set(sk, b); } b.set(text, hit); this.mtN++; return hit; }
     const font = cssFont(familyId, sizePx, weight);
     if (this.lastMeasureFont !== font) { this.measureCtx.font = font; this.lastMeasureFont = font; }
-    return this.measureCtx.measureText(text).width;
+    const adv = this.measureCtx.measureText(text).width;
+    if (text.length <= 512) {
+      if (this.mtN >= 4096) { this.mtWarm = this.mtHot; this.mtHot = new Map(); this.mtN = 0; b = null; }
+      if (!b) { b = new Map(); this.mtHot.set(sk, b); }
+      b.set(text, adv); this.mtN++;
+    }
+    return adv;
   }
 
   bindImgTex(img, entry) {
@@ -443,6 +466,45 @@ export class CarafeWebGLRenderer {
     return entry;
   }
 
+  flushAtlas() {
+    const batch = this.atlasBatch; if (batch.length === 0) return;
+    const gl = this.gl, sc = this.scratchCanvas, ctx = this.scratchCtx;
+    const flushBand = (start, end, pageIdx, bx, by, bw, bh) => {
+      const p = this.pages[pageIdx]; if (!p) return;
+      if (sc.width < bw) sc.width = bw; if (sc.height < bh) sc.height = bh;
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, bw, bh);
+      for (let i = start; i < end; i++) {
+        const it = batch[i], lx = it.x - bx, ly = it.y - by;
+        ctx.save(); ctx.beginPath(); ctx.rect(lx, ly, it.pxW, it.pxH); ctx.clip();
+        ctx.translate(lx, ly); ctx.scale(it.dpr, it.dpr); ctx.font = it.font; ctx.textBaseline = "middle";
+        ctx.fillStyle = it.colorStr;
+        ctx.fillText(it.str, Math.max(1, Math.round(0.5 * it.dpr)) * it.invDpr, Math.round(it.pxH * 0.5) * it.invDpr);
+        ctx.restore();
+      }
+      gl.activeTexture(gl.TEXTURE0 + pageIdx); gl.bindTexture(gl.TEXTURE_2D, p.tex);
+      if (pageIdx === 0) this.boundAtlas0 = p.tex; else this.boundAtlas1 = p.tex;
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, bx, by, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, sc);
+    };
+    let i = 0, firstY = batch[0].y;
+    while (i < batch.length) {
+      const s = i, pg = batch[i].page, isFirstRow = batch[i].y === firstY;
+      let bx = isFirstRow ? batch[i].x - 1 : 1, by = batch[i].y - 1;
+      let maxX = batch[i].x + batch[i].pxW + 1, maxY = batch[i].y + batch[i].pxH + 1;
+      i++;
+      while (i < batch.length && batch[i].page === pg) {
+        const it = batch[i];
+        if (isFirstRow) { if (it.y !== firstY) break; }
+        else if (Math.max(maxY, it.y + it.pxH + 1) - by > 512) break;
+        if (it.x - 1 < bx) bx = it.x - 1;
+        if (it.x + it.pxW + 1 > maxX) maxX = it.x + it.pxW + 1;
+        if (it.y + it.pxH + 1 > maxY) maxY = it.y + it.pxH + 1;
+        i++;
+      }
+      flushBand(s, i, pg, bx, by, maxX - bx, maxY - by);
+    }
+    batch.length = 0;
+  }
+
   getAtlasEntry(str, fid, sizePx, weight, r, g, b, dpr) {
     if (!str) return null;
     if (this.cachedDpr === 0) this.cachedDpr = dpr;
@@ -453,30 +515,17 @@ export class CarafeWebGLRenderer {
     let sub = outer.get(subKey); if (!sub) { sub = new Map(); outer.set(subKey, sub); }
     const hit = sub.get(str); if (hit) return hit;
 
-    const font = cssFont(fid, sizePx, weight);
-    if (this.lastMeasureFont !== font) { this.measureCtx.font = font; this.lastMeasureFont = font; }
-    const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0, adv = this.measureCtx.measureText(str).width;
-    const pxW = Math.max(1, Math.ceil((adv + 2) * dpr)), pxH = Math.max(1, Math.ceil((sizePx * 1.44 + 2) * dpr));
+    const font = cssFont(fid, sizePx, weight), invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+    const adv = this.measureText(str, fid, sizePx, weight), padExtra = fid === 2 ? Math.ceil(sizePx * 0.25) : 0;
+    const pxW = Math.max(1, Math.ceil((adv + 2 + padExtra) * dpr)), pxH = Math.max(1, Math.ceil((sizePx * 1.44 + 2) * dpr));
     if (pxW > this.atlasSize - 4 || pxH > this.atlasSize - 4) return null;
     let p = this.pages[this.activePage];
     if (p.shelfX + pxW + 2 >= this.atlasSize) { p.shelfX = 2; p.shelfY += p.shelfH + 2; p.shelfH = 0; }
     if (p.shelfY + pxH + 2 >= this.atlasSize) p = this.rotatePage();
 
-    const padW = pxW + 2, padH = pxH + 2, sc = this.scratchCanvas, ctx = this.scratchCtx;
-    if (sc.width < padW) sc.width = padW; if (sc.height < padH) sc.height = padH;
-    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, padW, padH);
-    ctx.save(); ctx.beginPath(); ctx.rect(1, 1, pxW, pxH); ctx.clip();
-    ctx.translate(1, 1); ctx.scale(dpr, dpr); ctx.font = font; ctx.textBaseline = "middle";
-    ctx.fillStyle = isColorEmoji ? `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})` : "#FFFFFF";
-    ctx.fillText(str, Math.max(1, Math.round(0.5 * dpr)) * invDpr, Math.round(pxH * 0.5) * invDpr);
-    ctx.restore();
-
-    const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + this.activePage); gl.bindTexture(gl.TEXTURE_2D, p.tex);
-    if (this.activePage === 0) this.boundAtlas0 = p.tex; else this.boundAtlas1 = p.tex;
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, p.shelfX - 1, p.shelfY - 1, padW, padH, gl.RGBA, gl.UNSIGNED_BYTE, sc);
+    const colorStr = isColorEmoji ? `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})` : "#FFFFFF";
+    this.atlasBatch.push({ page: this.activePage, x: p.shelfX, y: p.shelfY, pxW, pxH, str, font, colorStr, dpr, invDpr });
     this.atlasRasterizations += 1;
-
     const entry = {
       page: this.activePage, u0: p.shelfX / this.atlasSize, v0: p.shelfY / this.atlasSize,
       u1: (p.shelfX + pxW) / this.atlasSize, v1: (p.shelfY + pxH) / this.atlasSize,
@@ -484,6 +533,7 @@ export class CarafeWebGLRenderer {
     };
     p.shelfX += pxW + 2; if (pxH > p.shelfH) p.shelfH = pxH;
     sub.set(str, entry);
+    if (!this.batchingAtlas) this.flushAtlas();
     return entry;
   }
 
@@ -519,6 +569,8 @@ export class CarafeWebGLRenderer {
     };
 
     let fi = startFi, ii = startIi;
+    this.batchingAtlas = true;
+    try {
     for (let oi = startOi; oi < endOi; oi++) {
       const op = ops[oi];
       if (op === 1 && fi + 22 <= f32Count) {
@@ -552,26 +604,40 @@ export class CarafeWebGLRenderer {
             len += 22;
             return e.adv;
           };
-          if (fullStr && fullStr.length > 180 && !hasSurrogatePair(fullStr)) {
-            let pos = 0, curX = tx;
+          if (fullStr && canTokText(fullStr)) {
+            let pos = 0, curX = tx, spAdv = -1;
             const flen = fullStr.length;
+            while (pos < flen) {
+              const c = fullStr.charCodeAt(pos);
+              if (c === 32) {
+                let end = pos + 1; while (end < flen && fullStr.charCodeAt(end) === 32) end++;
+                if (spAdv < 0) spAdv = this.measureText(" ", fid, sz, wt);
+                curX += spAdv * (end - pos) * tScale; pos = end;
+              } else if (isCjkCode(c)) {
+                curX += emitChunk(fullStr[pos], curX) * tScale; pos++;
+              } else {
+                let end = pos + 1;
+                while (end < flen && end - pos < 24) {
+                  const cc = fullStr.charCodeAt(end);
+                  if (cc === 32 || isCjkCode(cc)) break;
+                  end++;
+                  if (end - pos >= 16 && (cc === 47 || cc === 46 || cc === 45 || cc === 95)) break;
+                }
+                curX += emitChunk(fullStr.slice(pos, end), curX) * tScale; pos = end;
+              }
+            }
+          } else if (fullStr && fullStr.length > 120) {
+            let pos = 0, curX = tx, flen = fullStr.length;
             while (pos < flen) {
               let end = Math.min(flen, pos + 120);
               if (end < flen) {
-                const sp = fullStr.indexOf(" ", end);
-                if (sp !== -1 && sp - pos <= 150) end = sp + 1;
-                else {
-                  const prevSp = fullStr.lastIndexOf(" ", end);
-                  if (prevSp > pos) end = prevSp + 1;
-                }
+                const sp = fullStr.lastIndexOf(" ", end);
+                if (sp > pos) end = sp + 1;
+                else if (fullStr.charCodeAt(end - 1) >= 0xD800 && fullStr.charCodeAt(end - 1) <= 0xDBFF) end--;
               }
-              if (end <= pos) end = Math.min(flen, pos + 120);
-              curX += emitChunk(fullStr.slice(pos, end), curX) * tScale;
-              pos = end;
+              curX += emitChunk(fullStr.slice(pos, end), curX) * tScale; pos = end;
             }
-          } else {
-            emitChunk(fullStr, tx);
-          }
+          } else if (fullStr) emitChunk(fullStr, tx);
         }
       } else if (op === 3 && fi + 13 <= f32Count) {
         if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
@@ -623,21 +689,16 @@ export class CarafeWebGLRenderer {
             len += 22;
           }
         }
-      } else if (op === 5 && ii + 4 <= i32Count) {
-        ii += 4;
-      }
+      } else if (op === 5 && ii + 4 <= i32Count) ii += 4;
     }
+    } finally { this.flushAtlas(); this.batchingAtlas = false; }
     return { len, batches, hasAnyImage, fi, ii };
   }
 
   uploadSlot(slot, srcBuf, len, usage) {
     if (len <= 0) return;
-    const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, slot.vbo);
-    if (len > slot.capFloats) {
-      slot.capFloats = srcBuf.length;
-      gl.bufferData(gl.ARRAY_BUFFER, srcBuf.byteLength, usage);
-    }
+    const gl = this.gl; gl.bindBuffer(gl.ARRAY_BUFFER, slot.vbo);
+    if (len > slot.capFloats) { slot.capFloats = srcBuf.length; gl.bufferData(gl.ARRAY_BUFFER, srcBuf.byteLength, usage); }
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, srcBuf, 0, len);
   }
 
@@ -872,7 +933,7 @@ export class CarafeWebGLRenderer {
           if (!isCached) { oi += pOpN; fi += pF32N; ii += pI32N; }
         } else {
           const endOi = Math.min(opCount, oi + pOpN), endFi = Math.min(f32Count, fi + pF32N), endIi = Math.min(i32Count, ii + pI32N);
-          ent.raw = pOpN > 0 ? { ops: ops.slice(oi, endOi), f32s: f32s.slice(fi, endFi), i32s: i32s.slice(ii, endIi), strs } : null;
+          ent.raw = pOpN > 0 ? { ops: sliceArr(ops, oi, endOi), f32s: sliceArr(f32s, fi, endFi), i32s: sliceArr(i32s, ii, endIi), strs } : null;
           const preEv = this.atlasEvictions;
           let res = this.packOpRange(ops, oi, endOi, f32s, f32Count, fi, i32s, i32Count, ii, strs, strCount, dpr, isOv);
           if (this.atlasEvictions !== preEv) res = this.packOpRange(ops, oi, endOi, f32s, f32Count, fi, i32s, i32Count, ii, strs, strCount, dpr, isOv);
@@ -946,28 +1007,22 @@ export class CarafeWebGLRenderer {
   }
 
   dispose() {
-    const gl = this.gl;
-    if (!gl) return;
+    const gl = this.gl; if (!gl) return;
     try {
-      for (const slot of [...this.baseRing, ...this.ovRing, this.quadSlot]) {
-        if (slot && slot.vao && typeof gl.deleteVertexArray === "function") gl.deleteVertexArray(slot.vao);
-        if (slot && slot.vbo && typeof gl.deleteBuffer === "function") gl.deleteBuffer(slot.vbo);
-      }
+      const delSlot = (sl) => { if (sl && sl.vao && gl.deleteVertexArray) gl.deleteVertexArray(sl.vao); if (sl && sl.vbo && gl.deleteBuffer) gl.deleteBuffer(sl.vbo); };
+      for (const slot of [...this.baseRing, ...this.ovRing, this.quadSlot]) delSlot(slot);
       for (const ent of this.layers.values()) {
-        if (ent.id >= 16) for (const sl of ent.ring) {
-          if (sl.vao && typeof gl.deleteVertexArray === "function") gl.deleteVertexArray(sl.vao);
-          if (sl.vbo && typeof gl.deleteBuffer === "function") gl.deleteBuffer(sl.vbo);
-        }
-        if (ent.fbo) { if (typeof gl.deleteFramebuffer === "function") gl.deleteFramebuffer(ent.fbo.fbo); if (typeof gl.deleteTexture === "function") gl.deleteTexture(ent.fbo.tex); }
+        if (ent.id >= 16) for (const sl of ent.ring) delSlot(sl);
+        if (ent.fbo) { if (gl.deleteFramebuffer) gl.deleteFramebuffer(ent.fbo.fbo); if (gl.deleteTexture) gl.deleteTexture(ent.fbo.tex); }
       }
       this.layers.clear();
-      for (const s of this.fboPool) { if (s.fbo && typeof gl.deleteFramebuffer === "function") gl.deleteFramebuffer(s.fbo); if (s.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(s.tex); }
+      for (const s of this.fboPool) { if (s.fbo && gl.deleteFramebuffer) gl.deleteFramebuffer(s.fbo); if (s.tex && gl.deleteTexture) gl.deleteTexture(s.tex); }
       this.fboPool.length = 0;
-      for (const p of this.pages) { if (p && p.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(p.tex); }
-      if (this.dummyTex && typeof gl.deleteTexture === "function") gl.deleteTexture(this.dummyTex);
-      for (const entry of this.imgCache.values()) { if (entry && entry.tex && typeof gl.deleteTexture === "function") gl.deleteTexture(entry.tex); }
+      for (const p of this.pages) if (p && p.tex && gl.deleteTexture) gl.deleteTexture(p.tex);
+      if (this.dummyTex && gl.deleteTexture) gl.deleteTexture(this.dummyTex);
+      for (const e of this.imgCache.values()) if (e && e.tex && gl.deleteTexture) gl.deleteTexture(e.tex);
       this.imgCache.clear();
-      if (this.uberProg && typeof gl.deleteProgram === "function") gl.deleteProgram(this.uberProg);
+      if (this.uberProg && gl.deleteProgram) gl.deleteProgram(this.uberProg);
     } catch (_) {}
   }
 }
@@ -1707,32 +1762,18 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const rmq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onRmChange = (ev) => {
-      if (api && typeof api.carafe_set_reduced_motion === "function") {
-        api.carafe_set_reduced_motion(!!ev.matches);
-        scheduleRedraw();
-      }
-    };
-    if (typeof rmq.addEventListener === "function") {
-      rmq.addEventListener("change", onRmChange);
-      cleanups.push(() => rmq.removeEventListener("change", onRmChange));
-    }
+    const onRmChange = (ev) => { if (api && typeof api.carafe_set_reduced_motion === "function") { api.carafe_set_reduced_motion(!!ev.matches); scheduleRedraw(); } };
+    if (typeof rmq.addEventListener === "function") { rmq.addEventListener("change", onRmChange); cleanups.push(() => rmq.removeEventListener("change", onRmChange)); }
   }
   const onLangChange = () => { if (api && typeof api.carafe_set_system_locale === "function") { api.carafe_set_system_locale((typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || ""); scheduleRedraw(); } };
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("languagechange", onLangChange); cleanups.push(() => window.removeEventListener("languagechange", onLangChange)); }
 
   await glue.instantiate(null, { env: makeEnv(instanceGen) });
   api = glue;
-  if (opts && typeof opts.initialSnapshot === "string" && opts.initialSnapshot.length > 0 && typeof api.carafe_hmr_restore === "function") {
-    api.carafe_hmr_restore(opts.initialSnapshot);
-  }
-  api.carafe_init(curW, curH);
-  redraw();
-  syncNativeFilePicker();
+  if (opts && typeof opts.initialSnapshot === "string" && opts.initialSnapshot.length > 0 && typeof api.carafe_hmr_restore === "function") api.carafe_hmr_restore(opts.initialSnapshot);
+  api.carafe_init(curW, curH); redraw(); syncNativeFilePicker();
 
-  // ============================================================================
   // Thin Pointer, Touch, Edge-Swipe & Wheel Forwarders (Physics/Gestures in Sidra)
-  // ============================================================================
   const onSurfacePointerMove = (ev) => {
     if (ev.pointerType === "touch") return;
     const [x, y] = localXY(ev.clientX, ev.clientY);
@@ -1743,75 +1784,47 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (ev.isPrimary !== false) recordPickPoint(ev.clientX, ev.clientY);
     releaseFileFocus(document.activeElement);
     pendingDrag = null; if (metricsDirty) { metricsDirty = false; refreshMetrics(); } pointerDown = true;
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_down(x, y); scheduleRedraw();
+    const [x, y] = localXY(ev.clientX, ev.clientY); api.carafe_pointer_down(x, y); scheduleRedraw();
   };
   const onSurfaceTouchStart = (ev) => {
-    touchActive = true; touchSeq += 1;
-    releaseFileFocus(document.activeElement);
+    touchActive = true; touchSeq += 1; releaseFileFocus(document.activeElement);
     if (ev.touches.length !== 1) return;
     lastTouchEventTs = performance.now();
     const t = ev.touches[0]; recordPickPoint(t.clientX, t.clientY);
-    const [x, y] = localXY(t.clientX, t.clientY);
-    api.carafe_touch_start(x, y);
+    const [x, y] = localXY(t.clientX, t.clientY); api.carafe_touch_start(x, y);
   };
-  const onSurfaceTouchMove = (ev) => {
-    if (ev.touches.length !== 1) return;
-    ev.preventDefault();
-    const [x, y] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
-    api.carafe_touch_move(x, y);
-  };
+  const onSurfaceTouchMove = (ev) => { if (ev.touches.length !== 1) return; ev.preventDefault(); const [x, y] = localXY(ev.touches[0].clientX, ev.touches[0].clientY); api.carafe_touch_move(x, y); };
   const onSurfaceTouchEnd = (ev) => {
     const t = ev.changedTouches[0];
-    if (t) {
-      recordPickPoint(t.clientX, t.clientY);
-      const [x, y] = localXY(t.clientX, t.clientY);
-      inTouchEndGesture = true;
-      try { api.carafe_touch_end(x, y); } finally { inTouchEndGesture = false; }
-    }
-    touchActive = !!(ev.touches && ev.touches.length > 0);
-    flushPendingKbdDismiss(true);
+    if (t) { recordPickPoint(t.clientX, t.clientY); const [x, y] = localXY(t.clientX, t.clientY); inTouchEndGesture = true; try { api.carafe_touch_end(x, y); } finally { inTouchEndGesture = false; } }
+    touchActive = !!(ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true);
     if (!t) return;
-    if ((typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling())
-      || (typeof api.carafe_is_animating === "function" && api.carafe_is_animating())) scheduleRedraw();
+    if ((typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling()) || (typeof api.carafe_is_animating === "function" && api.carafe_is_animating())) scheduleRedraw();
     else redraw();
   };
   const onSurfaceTouchCancel = (ev) => {
     if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel(); else api.carafe_blur();
-    touchActive = !!(ev && ev.touches && ev.touches.length > 0);
-    flushPendingKbdDismiss(true);
-    scheduleRedraw();
+    touchActive = !!(ev && ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true); scheduleRedraw();
   };
   const onSurfaceWheel = (ev) => {
-    ev.preventDefault();
-    const [x, y] = localXY(ev.clientX, ev.clientY);
+    ev.preventDefault(); const [x, y] = localXY(ev.clientX, ev.clientY);
     const dy = ev.deltaMode === 1 ? ev.deltaY * 16.0 : (ev.deltaMode === 2 ? ev.deltaY * curH : ev.deltaY);
     const dx = ev.deltaMode === 1 ? ev.deltaX * 16.0 : (ev.deltaMode === 2 ? ev.deltaX * curW : ev.deltaX);
     api.carafe_scroll_wheel(x, y, dx, dy); scheduleRedraw();
   };
   addEvt(canvas, "touchstart", onSurfaceTouchStart, { passive: true });
   addEvt(imeInput, "touchstart", (ev) => { if (!(isCoarseTouch && isSoftKbdClosed())) ev.preventDefault(); onSurfaceTouchStart(ev); }, { passive: false });
-  addEvt(imeInput, "mousedown", (ev) => ev.preventDefault());
-  addEvt(imeInput, "contextmenu", (ev) => ev.preventDefault());
+  addEvt(imeInput, "mousedown", (ev) => ev.preventDefault()); addEvt(imeInput, "contextmenu", (ev) => ev.preventDefault());
   for (const surf of [canvas, imeInput]) {
-    addEvt(surf, "pointermove", onSurfacePointerMove, { passive: true });
-    addEvt(surf, "pointerdown", onSurfacePointerDown);
-    addEvt(surf, "touchmove", onSurfaceTouchMove, { passive: false });
-    addEvt(surf, "touchend", onSurfaceTouchEnd);
-    addEvt(surf, "touchcancel", onSurfaceTouchCancel);
-    addEvt(surf, "wheel", onSurfaceWheel, { passive: false });
+    addEvt(surf, "pointermove", onSurfacePointerMove, { passive: true }); addEvt(surf, "pointerdown", onSurfacePointerDown);
+    addEvt(surf, "touchmove", onSurfaceTouchMove, { passive: false }); addEvt(surf, "touchend", onSurfaceTouchEnd);
+    addEvt(surf, "touchcancel", onSurfaceTouchCancel); addEvt(surf, "wheel", onSurfaceWheel, { passive: false });
   }
-  addEvt(window, "pointermove", (ev) => {
-    if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas || ev.target === imeInput) return;
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    pendingDrag = { x, y }; scheduleRedraw();
-  }, { passive: true });
+  addEvt(window, "pointermove", (ev) => { if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas || ev.target === imeInput) return; const [x, y] = localXY(ev.clientX, ev.clientY); pendingDrag = { x, y }; scheduleRedraw(); }, { passive: true });
   addEvt(window, "pointerup", (ev) => {
-    if (ev.pointerType === "touch" || !pointerDown) return;
-    pointerDown = false;
+    if (ev.pointerType === "touch" || !pointerDown) return; pointerDown = false;
     if (pendingDrag) { const pd = pendingDrag; pendingDrag = null; api.carafe_pointer_drag(pd.x, pd.y); }
-    const [x, y] = localXY(ev.clientX, ev.clientY);
-    api.carafe_pointer_up(x, y); flushPendingKbdDismiss(true); scheduleRedraw();
+    const [x, y] = localXY(ev.clientX, ev.clientY); api.carafe_pointer_up(x, y); flushPendingKbdDismiss(true); scheduleRedraw();
   }, { passive: true });
 
   // Thin Edge-Swipe capture hook: Sidra owns zone arbitration, deadzone, axis lock & velocity
@@ -1820,61 +1833,34 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const wasLocked = edgeSwipeLocked; edgeSwipeLocked = false; detachEdgeSwipe();
     if (!api || typeof api.carafe_edge_swipe_end !== "function") return;
     if (wasLocked && ev) { ev.preventDefault?.(); ev.stopPropagation?.(); }
-    api.carafe_edge_swipe_end(0, !!cancelled);
-    if (wasLocked) scheduleRedraw();
+    api.carafe_edge_swipe_end(0, !!cancelled); if (wasLocked) scheduleRedraw();
   };
   const onEdgeMove = (ev) => {
     if (!api || typeof api.carafe_edge_swipe_move !== "function" || !ev.touches || ev.touches.length !== 1) return;
-    const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
-    const state = api.carafe_edge_swipe_move(lx, ly) | 0;
+    const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY), state = api.carafe_edge_swipe_move(lx, ly) | 0;
     if (state === 0) { edgeSwipeLocked = false; detachEdgeSwipe(); return; }
     if (state === 2) { edgeSwipeLocked = true; ev.preventDefault(); ev.stopPropagation(); scheduleRedraw(); }
   };
-  const onEdgeEnd = (ev) => finishEdgeSwipe(ev, false);
-  const onEdgeCancel = (ev) => finishEdgeSwipe(ev, true);
-  const EDGE_EVTS = [["touchmove", onEdgeMove], ["touchend", onEdgeEnd], ["touchcancel", onEdgeCancel]];
-  const attachEdgeSwipe = () => {
-    if (edgeSwipeAttached) return; edgeSwipeAttached = true;
-    for (const [t, fn] of EDGE_EVTS) window.addEventListener(t, fn, { capture: true, passive: false });
-  };
-  const detachEdgeSwipe = () => {
-    if (!edgeSwipeAttached) return; edgeSwipeAttached = false;
-    for (const [t, fn] of EDGE_EVTS) { try { window.removeEventListener(t, fn, { capture: true, passive: false }); } catch (_) {} }
-  };
+  const EDGE_EVTS = [["touchmove", onEdgeMove], ["touchend", (ev) => finishEdgeSwipe(ev, false)], ["touchcancel", (ev) => finishEdgeSwipe(ev, true)]];
+  const attachEdgeSwipe = () => { if (edgeSwipeAttached) return; edgeSwipeAttached = true; for (const [t, fn] of EDGE_EVTS) window.addEventListener(t, fn, { capture: true, passive: false }); };
+  const detachEdgeSwipe = () => { if (!edgeSwipeAttached) return; edgeSwipeAttached = false; for (const [t, fn] of EDGE_EVTS) { try { window.removeEventListener(t, fn, { capture: true, passive: false }); } catch (_) {} } };
   addEvt(window, "touchstart", (ev) => {
     touchActive = true; touchSeq += 1;
     if (!api || typeof api.carafe_edge_swipe_start !== "function") return;
     if (!ev.touches || ev.touches.length !== 1) { if (edgeSwipeAttached) finishEdgeSwipe(null, true); return; }
     if (ev.target !== canvas && ev.target !== imeInput) return;
-    const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
-    const mode = api.carafe_edge_swipe_start(lx, ly) | 0;
+    const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY), mode = api.carafe_edge_swipe_start(lx, ly) | 0;
     if (mode === 1 || mode === 2) { edgeSwipeLocked = false; attachEdgeSwipe(); }
   }, { capture: true, passive: true });
-  const onWinTouchFinish = (ev) => {
-    if (ev && ev.touches && ev.touches.length > 0) return;
-    const seq = touchSeq;
-    queueMicrotask(() => { if (!disposed && touchSeq === seq) { touchActive = false; flushPendingKbdDismiss(false); } });
-  };
-  addEvt(window, "touchend", onWinTouchFinish, { capture: true, passive: true });
-  addEvt(window, "touchcancel", onWinTouchFinish, { capture: true, passive: true });
+  const onWinTouchFinish = (ev) => { if (ev && ev.touches && ev.touches.length > 0) return; const seq = touchSeq; queueMicrotask(() => { if (!disposed && touchSeq === seq) { touchActive = false; flushPendingKbdDismiss(false); } }); };
+  addEvt(window, "touchend", onWinTouchFinish, { capture: true, passive: true }); addEvt(window, "touchcancel", onWinTouchFinish, { capture: true, passive: true });
 
-  // ============================================================================
   // Mirrored `<textarea>` IME & Keyboard Events
-  // ============================================================================
-  addEvt(imeInput, "compositionstart", () => {
-    resetImeTransient();
-    composing = true;
-    compPrefix = mirrorText.slice(0, mirrorStart);
-    compSuffix = mirrorText.slice(mirrorEnd);
-  });
+  addEvt(imeInput, "compositionstart", () => { resetImeTransient(); composing = true; compPrefix = mirrorText.slice(0, mirrorStart); compSuffix = mirrorText.slice(mirrorEnd); });
   addEvt(imeInput, "compositionupdate", (ev) => {
-    composing = true;
-    const data = (ev && ev.data) || "";
-    lastPreedit = data;
-    if (data.length > 0) { lastNonEmptyPreedit = data; compositionClearedByDelete = false; }
-    else compositionClearedByDelete = true;
-    api.carafe_ime_preedit(data);
-    scheduleRedraw();
+    composing = true; const data = (ev && ev.data) || ""; lastPreedit = data;
+    if (data.length > 0) { lastNonEmptyPreedit = data; compositionClearedByDelete = false; } else compositionClearedByDelete = true;
+    api.carafe_ime_preedit(data); scheduleRedraw();
   });
   addEvt(imeInput, "compositionend", (ev) => {
     const wasCleared = compositionClearedByDelete;
