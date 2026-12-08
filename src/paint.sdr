@@ -148,6 +148,7 @@ pub data PaintSegment {
     segImageCount: Int,
     segHash: Int,
     segPow: Int,
+    segTranslatable: Bool,
 }
 
 /// Reusable zero-allocation painter recording clipped, transformed, opacity-modulated draw commands.
@@ -209,6 +210,8 @@ pub opaque data Painter {
     deltaF32Buf: Cell (MutArray Float32),
     deltaI32Buf: Cell (MutArray Int32),
     deltaStrBuf: Cell (MutArray String),
+    emptyI32: MutArray Int32,
+    emptyF32: MutArray Float32,
     emptyStrs: MutArray String,
     usingDelta: Cell Bool,
     unifiedValid: Cell Bool,
@@ -286,6 +289,8 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         deltaF32Buf: cell arrayNew(512, 0.0f32),
         deltaI32Buf: cell arrayNew(256, 0i32),
         deltaStrBuf: cell arrayNew(16, ""),
+        emptyI32: arrayNew(0, 0i32),
+        emptyF32: arrayNew(0, 0.0f32),
         emptyStrs: arrayNew(0, ""),
         usingDelta: cell false,
         unifiedValid: cell false,
@@ -1253,21 +1258,58 @@ pub def drawImage(
     }
 }
 
-/// Zero-copy O(1) view of the recorded GPU command buffers for 1-shot submission.
-pub def painterFinish(p: Painter): FrameBuffers = FrameBuffers {
-    ops: @p.opsBuf,
-    opCount: @p.opCount,
-    f32s: @p.f32Buf,
-    f32Count: @p.f32Count,
-    i32s: @p.i32Buf,
-    i32Count: @p.i32Count,
-    strs: if (@p.strCount == 0) p.emptyStrs else @p.strBuf,
-    strCount: @p.strCount,
-    bgColor: @p.bgColor,
-    quadCount: @p.quadCount,
-    textCount: @p.textCount,
-    lineCount: @p.lineCount,
-    imageCount: @p.imageCount,
+def trimI32(buf: MutArray Int32, count: Int, empty: MutArray Int32): MutArray Int32 =
+    if (count <= 0) empty
+    else if (arrayLen(buf) <= count) buf
+    else {
+        let out = arrayNew(count, 0i32);
+        let i = cell 0;
+        while (@i < count) { arraySet(out, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        out
+    }
+
+def trimF32(buf: MutArray Float32, count: Int, empty: MutArray Float32): MutArray Float32 =
+    if (count <= 0) empty
+    else if (arrayLen(buf) <= count) buf
+    else {
+        let out = arrayNew(count, 0.0f32);
+        let i = cell 0;
+        while (@i < count) { arraySet(out, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        out
+    }
+
+def trimStrs(buf: MutArray String, count: Int, empty: MutArray String): MutArray String =
+    if (count <= 0) empty
+    else if (arrayLen(buf) <= count) buf
+    else {
+        let out = arrayNew(count, "");
+        let i = cell 0;
+        while (@i < count) { arraySet(out, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        out
+    }
+
+/// Exact-sized view of the recorded GPU command buffers for 1-shot submission
+/// (eliminates WasmGC->JS high-water array over-copying and stale string marshaling).
+pub def painterFinish(p: Painter): FrameBuffers = {
+    let opN = @p.opCount;
+    let f32N = @p.f32Count;
+    let i32N = @p.i32Count;
+    let strN = @p.strCount;
+    FrameBuffers {
+        ops: trimI32(@p.opsBuf, opN, p.emptyI32),
+        opCount: opN,
+        f32s: trimF32(@p.f32Buf, f32N, p.emptyF32),
+        f32Count: f32N,
+        i32s: trimI32(@p.i32Buf, i32N, p.emptyI32),
+        i32Count: i32N,
+        strs: trimStrs(@p.strBuf, strN, p.emptyStrs),
+        strCount: strN,
+        bgColor: @p.bgColor,
+        quadCount: @p.quadCount,
+        textCount: @p.textCount,
+        lineCount: @p.lineCount,
+        imageCount: @p.imageCount,
+    }
 }
 
 /// Snapshot current command cursor `(opCount, f32Count, i32Count, quadCount, textCount, lineCount, imageCount)`
@@ -1283,6 +1325,7 @@ pub def painterCaptureSegment(
     xf: PaintTransform,
     opacity: Float,
     cullMarginY: Float,
+    fullyInCullBand: Bool,
     mark: (Int, Int, Int, Int, Int, Int, Int)
 ): PaintSegment = {
     let (op0, f0, i0, q0, t0, l0, im0) = mark;
@@ -1388,6 +1431,32 @@ pub def painterCaptureSegment(
         p.visHashI32Idx <- @p.i32Count
     };
 
+    // Check whether all ops share the outer vertical clip (required for zero-walk vertical scroll translation)
+    let canTranslateY = cell (fullyInCullBand && xf.scale == 1.0);
+    let cy0 = floatToF32(clip.y);
+    let ch0 = floatToF32(clip.h);
+    let toi = cell 0;
+    let tfi = cell 0;
+    while (@canTranslateY && @toi < opN) {
+        let op = arrayGet(segOps, @toi);
+        if (op == opQuad() && @tfi + 22 <= fN) {
+            if (arrayGet(segF32, @tfi + 19) != cy0 || arrayGet(segF32, @tfi + 21) != ch0) { canTranslateY <- false };
+            tfi <- @tfi + 22
+        } else if (op == opText() && @tfi + 12 <= fN) {
+            if (arrayGet(segF32, @tfi + 9) != cy0 || arrayGet(segF32, @tfi + 11) != ch0) { canTranslateY <- false };
+            tfi <- @tfi + 12
+        } else if (op == opLine() && @tfi + 13 <= fN) {
+            if (arrayGet(segF32, @tfi + 10) != cy0 || arrayGet(segF32, @tfi + 12) != ch0) { canTranslateY <- false };
+            tfi <- @tfi + 13
+        } else if (op == opImage() && @tfi + 10 <= fN) {
+            if (arrayGet(segF32, @tfi + 7) != cy0 || arrayGet(segF32, @tfi + 9) != ch0) { canTranslateY <- false };
+            tfi <- @tfi + 10
+        } else {
+            canTranslateY <- false
+        };
+        toi <- @toi + 1
+    };
+
     PaintSegment {
         segGen: globalGen,
         segClip: clip,
@@ -1408,7 +1477,89 @@ pub def painterCaptureSegment(
         segImageCount: @p.imageCount - im0,
         segHash: segH,
         segPow: segP,
+        segTranslatable: @canTranslateY,
     }
+}
+
+/// Blit a cached `PaintSegment` translated vertically by `dy` (for scroll-offset reuse without subtree walk).
+pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
+    flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
+    let sc = seg.segStrCount;
+    if (sc > arrayLen(@p.remapBuf)) {
+        let nc = cell (arrayLen(@p.remapBuf) * 2);
+        while (@nc < sc) { nc <- @nc * 2 };
+        p.remapBuf <- arrayNew(@nc, 0)
+    };
+    let remap = @p.remapBuf;
+    let si = cell 0;
+    while (@si < sc) {
+        arraySet(remap, @si, internStr(p, arrayGet(seg.segStrs, @si)));
+        si <- @si + 1
+    };
+
+    let opN = seg.segOpCount;
+    let fN = seg.segF32Count;
+    let iN = seg.segI32Count;
+    ensureOps(p, opN);
+    ensureF32(p, fN);
+    ensureI32(p, iN);
+
+    let dstOps = @p.opsBuf;
+    let dstF32 = @p.f32Buf;
+    let dstI32 = @p.i32Buf;
+    let op0 = @p.opCount;
+    let f0 = @p.f32Count;
+    let i0 = @p.i32Count;
+
+    let fk = cell 0;
+    while (@fk < fN) {
+        arraySet(dstF32, f0 + @fk, arrayGet(seg.segF32s, @fk));
+        fk <- @fk + 1
+    };
+    let ik = cell 0;
+    while (@ik < iN) {
+        arraySet(dstI32, i0 + @ik, arrayGet(seg.segI32s, @ik));
+        ik <- @ik + 1
+    };
+    let dy32 = floatToF32(dy);
+    let oi = cell 0;
+    let fi = cell 0;
+    let ii = cell 0;
+    while (@oi < opN) {
+        let op = arrayGet(seg.segOps, @oi);
+        arraySet(dstOps, op0 + @oi, op);
+        if (op == opQuad() && @fi + 22 <= fN) {
+            arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
+            fi <- @fi + 22
+        } else if (op == opText() && @fi + 12 <= fN && @ii + 3 <= iN) {
+            arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
+            let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
+            arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
+            fi <- @fi + 12;
+            ii <- @ii + 3
+        } else if (op == opLine() && @fi + 13 <= fN) {
+            arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
+            arraySet(dstF32, f0 + @fi + 3, arrayGet(seg.segF32s, @fi + 3) + dy32);
+            fi <- @fi + 13
+        } else if (op == opImage() && @fi + 10 <= fN && @ii + 2 <= iN) {
+            arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
+            let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
+            arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
+            fi <- @fi + 10;
+            ii <- @ii + 2
+        };
+        oi <- @oi + 1
+    };
+
+    p.opCount <- op0 + opN;
+    p.f32Count <- f0 + fN;
+    p.i32Count <- i0 + iN;
+    p.quadCount <- @p.quadCount + seg.segQuadCount;
+    p.textCount <- @p.textCount + seg.segTextCount;
+    p.lineCount <- @p.lineCount + seg.segLineCount;
+    p.imageCount <- @p.imageCount + seg.segImageCount;
+    flushVisHashTo(p, op0 + opN, f0 + fN, i0 + iN);
+    p.segCacheHits <- @p.segCacheHits + 1
 }
 
 /// Blit a previously captured `PaintSegment` straight into `p` without walking the UI subtree.

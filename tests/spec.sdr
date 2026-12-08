@@ -93,6 +93,11 @@ use carafe.scroll.{
     computeScrollThumbY, isDoubleTap, nextDesktopClickCount
 }
 use carafe.geom.{absFloat, rect, cursorName, edgesZero}
+use carafe.text.{measurerNew, measureText}
+use carafe.paint.painterSegCacheHits
+use carafe.flex.treeHasSelection
+use carafe.view.View
+use carafe.app.{runtimePointerMove, runtimePointerDown, runtimePointerDrag, runtimePointerUp}
 use carafe.flex.{Node, treeGet, hasVisibleOverlay, hasInteractiveOverlay, isNodeOccludedByOverlay, markNodePaintDirty}
 use carafe.paint.{painterFinish, opQuad, opText, opLine, opImage, opLayerMeta, opLayerDef, layerFlagCached, layerFlagOverlaySlide, layerFlagInOverlay}
 use carafe.anim.{animTick, animHasActive, animInstallClock}
@@ -3003,19 +3008,21 @@ def testPureSidraScrollPhysicsAndGestures(): Void = {
     };
     assert(scrollOffsetY(sc) > 200.0);
 
-    // Desktop vertical wheel fast-path drives presentScroll with 0 full uploads until 110ms settle
+    // Desktop vertical wheel fast-path drives presentScroll with 0 full uploads (even across inertia & wheel settle within overscan!)
     let fullBeforeWheel = testerPresentCount(t);
     let compBeforeWheel = testerPresentScrollCount(t);
+    let (preWheelDelta, _) = testerLastCompScroll(t);
     runtimeScrollWheel(t.rt, sb.x + 120.0, sb.y + 200.0, 0.0, -90.0);
     let _ = testerStep(t);
     assert(testerPresentCount(t) == fullBeforeWheel);
     assert(testerPresentScrollCount(t) == compBeforeWheel + 1);
     let (wDelta, _wThumb) = testerLastCompScroll(t);
-    assert(wDelta > 80.0);
+    assert(wDelta - preWheelDelta > 80.0);
     let preSettleY = scrollOffsetY(sc);
     testerAdvanceMs(t, 120);
     let _ = testerStep(t);
     assert(scrollOffsetY(sc) < preSettleY - 80.0);
+    assert(testerPresentCount(t) == fullBeforeWheel);
 
     // 3. Pure-Sidra 380ms long-press timer & double-tap detection (zero JS timers!)
     let t2 = testerNew(400.0, 300.0, () -> {
@@ -6803,6 +6810,217 @@ def testWave1LeakCachePacingAndPinnedBottom(): Void = {
     printLn("[PASS] Wave 1: EffectNode leak compaction, painterDropLayer, onPaintCacheable, offscreen animLoopFps, pinnedBottom=32px")
 }
 
+def testWave2LocalScrollSliceCopyAndMeasureCache(): Void = {
+    // 1. P0-3: Exact-sized transmit FrameBuffers (no high-water array over-copy after big->small frame)
+    let ovOpen = signal(false);
+    let tSlice = testerNew(400.0, 500.0, () -> {
+        let _ = scrollBox(() -> {
+            let i = cell 0;
+            while (@i < 40) {
+                let _ = row(() -> {
+                    let _ = text("Row item " + intToStr(@i));
+                    ()
+                }) |> fillW |> height(32.0) |> pad(6.0);
+                i <- @i + 1
+            };
+            ()
+        }) |> fill;
+        let _ = presentOverlay(ovOpen, () -> ovOpen := false, linear(0.0), linear(0.0), _p -> {
+            let _ = col(() -> {
+                let _ = text("TinyOverlay");
+                ()
+            }) |> width(120.0) |> height(40.0) |> bg(colorFromRaw(0xFFFFFFFF));
+            ()
+        });
+        ()
+    });
+    match @(tSlice.rt.lastFrame) {
+        Some(fb0) -> {
+            assert(arrayLen(fb0.ops) == fb0.opCount);
+            assert(arrayLen(fb0.f32s) == fb0.f32Count);
+            assert(arrayLen(fb0.i32s) == fb0.i32Count);
+            assert(arrayLen(fb0.strs) == fb0.strCount);
+            assert(fb0.f32Count > 500)
+        },
+        None -> assert(false),
+    };
+    ovOpen := true;
+    let _ = testerStep(tSlice);
+    match @(tSlice.rt.lastFrame) {
+        Some(fb1) -> {
+            assert(arrayLen(fb1.ops) == fb1.opCount);
+            assert(arrayLen(fb1.f32s) == fb1.f32Count);
+            assert(arrayLen(fb1.i32s) == fb1.i32Count);
+            assert(arrayLen(fb1.strs) == fb1.strCount);
+            assert(fb1.f32Count < 250)
+        },
+        None -> assert(false),
+    };
+
+    // 2. P0-5: measureText caches strings up to 2048B + fillW wrap text skips unconstrained measurement + richText intrinsic cache
+    let hostMtCalls = cell 0;
+    let m = measurerNew((s, _fid, sz, _wt) -> {
+        hostMtCalls <- @hostMtCalls + 1;
+        intToFloat(strLen(s)) * sz * 0.55
+    });
+    let longStr = cell "";
+    let k = cell 0;
+    while (@k < 40) {
+        longStr <- @longStr + "segment-alpha-0123456789 ";
+        k <- @k + 1
+    };
+    assert(strLen(@longStr) > 900 && strLen(@longStr) < 2048);
+    let f14 = fontSans(14.0);
+    let w1 = measureText(m, f14, @longStr);
+    let c1 = @hostMtCalls;
+    let w2 = measureText(m, f14, @longStr);
+    assert(absFloat(w1 - w2) < 0.001);
+    assert(@hostMtCalls == c1);
+
+    // 3. P0-6: Scroll local coordinates (hit-test, drag/long-press selection, PopoverAnchor, scrollIntoView, stickToBottom & PaintSegment reuse)
+    let sc = scrollController();
+    let popOpen = signal(false);
+    let popAnc = popoverAnchor();
+    let clickedIdx = cell (-1);
+    let targetItemView: Cell (Option View) = cell None;
+    let mkRange = (n: Int) -> {
+        let acc: Cell (List Int) = cell Nil;
+        let i = cell (n - 1);
+        while (@i >= 0) { acc <- Cons(@i, @acc); i <- @i - 1 };
+        @acc
+    };
+    let itemsSig = signal(mkRange(50));
+    let t = testerNew(390.0, 500.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = each(itemsSig, (idx: Int) -> idx, (idxSig) -> {
+                let idx = peek(idxSig);
+                let card = col(() -> {
+                    let _ = row(() -> {
+                        let _ = text("Header #" + intToStr(idx)) |> fillW;
+                        let btn = col(() -> {
+                            let _ = text("Tap" + intToStr(idx));
+                            ()
+                        }) |> width(64.0) |> height(26.0)
+                           |> bg(colorFromRaw(0xEEF2FFFF))
+                           |> border(1.0, colorFromRaw(0xCBD5E1FF))
+                           |> onClick(() -> { clickedIdx <- idx })
+                           |> testId("row-btn-" + intToStr(idx));
+                        if (idx == 25) { let _ = btn |> bindAnchor(popAnc); () };
+                        ()
+                    }) |> fillW |> gap(8.0);
+                    let _ = selectableText("Selectable content line number " + intToStr(idx) + " alpha beta gamma")
+                        |> fillW |> wrap |> testId("row-sel-" + intToStr(idx));
+                    let _ = text("Footer metadata " + intToStr(idx)) |> fillW;
+                    let _ = text("Tag " + intToStr(idx)) |> fillW;
+                    ()
+                }) |> fillW |> pad(8.0) |> gap(4.0)
+                   |> bg(colorFromRaw(0xFFFFFFFF))
+                   |> border(1.0, colorFromRaw(0xE2E8F0FF))
+                   |> testId("row-card-" + intToStr(idx));
+                if (idx == 25) { targetItemView <- Some(card) };
+                ()
+            });
+            ()
+        }) |> bindScroll(sc) |> stickToBottom |> fill |> testId("local-scroll");
+        let _ = presentAnchoredOverlay(
+            popOpen, popAnc, PopoverEnd, 140.0, 6.0, 8.0,
+            transparent(), "w2-pop-scrim", () -> popOpen := false,
+            linear(0.0), linear(0.0),
+            (_p, _maxH) -> {
+                let _ = col(() -> {
+                    let _ = text("AnchoredMenu");
+                    ()
+                }) |> fillW |> height(60.0) |> bg(colorFromRaw(0xFFFFFFFF)) |> testId("anchored-pop");
+                ()
+            }
+        );
+        ()
+    });
+    assert(vecLen(testerScrollFaults(t)) == 0);
+    // Starts pinned to bottom (stickToBottom)
+    let maxY0 = scrollMaxY(sc);
+    assert(maxY0 > 2000.0);
+    assert(scrollIsPinnedBottom(sc));
+    assert(absFloat(scrollOffsetY(sc) - maxY0) < 2.0);
+
+    // scrollIntoView item #25 -> sits near topOffset=48.0
+    match @targetItemView {
+        Some(tv) -> assert(scrollIntoView(sc, tv, 48.0)),
+        None -> assert(false),
+    };
+    let _ = testerStep(t);
+    let card25 = testerBounds(t, "row-card-25");
+    assert(absFloat(card25.y - 48.0) < 4.0);
+
+    // Click button inside scrolled container hits item #25 accurately
+    assert(testerClickTag(t, "row-btn-25"));
+    assert(@clickedIdx == 25);
+
+    // PopoverAnchor inside scrolled container returns exact screen coords & positions popover cleanly
+    match anchorRect(popAnc) {
+        Some(ar) -> {
+            let btn25 = testerBounds(t, "row-btn-25");
+            assert(absFloat(ar.x - btn25.x) < 0.5 && absFloat(ar.y - btn25.y) < 0.5);
+            assert(ar.y >= 40.0 && ar.y <= 120.0)
+        },
+        None -> assert(false),
+    };
+    popOpen := true;
+    let _ = testerStep(t);
+    let popR = testerBounds(t, "anchored-pop");
+    let btn25Now = testerBounds(t, "row-btn-25");
+    assert(popR.w >= 139.0 && popR.y >= btn25Now.y + btn25Now.h);
+    popOpen := false;
+    let _ = testerStep(t);
+
+    // Desktop drag selection on scrolled item #25 selects text & renders handles/menu in viewport
+    let sel25 = testerBounds(t, "row-sel-25");
+    runtimePointerMove(t.rt, sel25.x + 8.0, sel25.y + 8.0);
+    runtimePointerDown(t.rt, sel25.x + 8.0, sel25.y + 8.0);
+    runtimePointerDrag(t.rt, sel25.x + 120.0, sel25.y + 8.0);
+    runtimePointerUp(t.rt, sel25.x + 120.0, sel25.y + 8.0);
+    let _ = testerStep(t);
+    assert(treeHasSelection(t.rt.tree));
+    assert(strLen(collectSelectedText(t.rt.tree)) > 4);
+
+    // Touch long-press selection on scrolled item #26 places floating edit menu in viewport
+    let sel26 = testerBounds(t, "row-sel-26");
+    testerTouchLongPress(t, sel26.x + 24.0, sel26.y + 8.0);
+    assert(treeHasSelection(t.rt.tree));
+    assert((@(t.rt.tree.selMenuRect)).w > 10.0);
+    assert((@(t.rt.tree.selMenuRect)).y >= 0.0 && (@(t.rt.tree.selMenuRect)).y < 500.0);
+
+    // stickToBottom append keeps pinned bottom & reuses PaintSegment via vertical translation (segCacheHits increases!)
+    scrollToBottom(sc);
+    let _ = testerStep(t);
+    assert(scrollIsPinnedBottom(sc));
+    let hitsBeforeAppend = painterSegCacheHits(t.rt.painter);
+    itemsSig := mkRange(51);
+    let _ = testerStep(t);
+    assert(scrollIsPinnedBottom(sc));
+    assert(scrollMaxY(sc) > maxY0 + 50.0);
+    assert(absFloat(scrollOffsetY(sc) - scrollMaxY(sc)) < 2.0);
+    assert(painterSegCacheHits(t.rt.painter) > hitsBeforeAppend);
+
+    // Clear selection, then wheel settle within overscan keeps carriedVbo (0 full present!) & opening overlay does 0 Base repaints
+    testerKey(t, "Escape", false, false);
+    assert(!treeHasSelection(t.rt.tree));
+    testerSetCompScrollEnabled(t, true);
+    let sb = testerBounds(t, "local-scroll");
+    let presBeforeWheel = testerPresentCount(t);
+    let baseBeforeWheel = @(t.rt.baseRepaintCount);
+    runtimeScrollWheel(t.rt, sb.x + 100.0, sb.y + 200.0, 0.0, -160.0);
+    let _ = testerStep(t);
+    testerAdvanceMs(t, 120);
+    let _ = testerStep(t);
+    assert(testerPresentCount(t) == presBeforeWheel);
+    popOpen := true;
+    let _ = testerStep(t);
+    assert(@(t.rt.baseRepaintCount) == baseBeforeWheel);
+
+    printLn("[PASS] Wave 2: exact FrameBuffers slice, 2048B measureText/fillW skip, local scroll coords (hit/sel/anchor/intoView/stickToBottom/zero-settle)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -6853,5 +7071,6 @@ def main(): Void = {
     testOverlayDismissStackPassiveInputThemeCursorAndAutoFocus();
     testMobileHostSignalsAndCustomImageLoader();
     testWave1LeakCachePacingAndPinnedBottom();
+    testWave2LocalScrollSliceCopyAndMeasureCache();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

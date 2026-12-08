@@ -27,7 +27,7 @@ use carafe.flex.{
     treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, textByteScreenPos,
     layoutTree, paintTreeLayered, paintTreeUnified, hasVisibleOverlay, hasInteractiveOverlay,
     markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty,
-    shiftScrollChildren, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection
+    nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection
 }
 use carafe.view.mountView
 use carafe.async.{
@@ -692,6 +692,32 @@ def emitCompScroll(rt: Runtime, c: CompSession, visualY: Float): Bool = {
     ok
 }
 
+def syncCompToTreeQuiet(rt: Runtime, c: CompSession, clampedY: Float): Void = {
+    let delta = clampedY - @c.wasmScrollY;
+    if (absFloat(delta) > 0.01) {
+        let t = rt.tree;
+        match treeGetGen(t, c.nodeId, c.nodeGen) {
+            Some(n) if (@n.alive && @n.scrollable) -> {
+                let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+                let nextY = clampFloat(0.0, maxY, clampedY);
+                n.scrollY <- nextY;
+                if (@n.stickToBottom) {
+                    n.pinnedBottom <- (maxY - nextY) <= 32.0
+                };
+                match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, nextY), None -> () };
+                if (hasActiveOverlaySelection(t)) {
+                    markSelectionPaintDirty(t)
+                }
+            },
+            _ -> (),
+        };
+        c.wasmScrollY <- clampedY;
+        c.notifiedScrollY <- clampedY;
+        c.notifiedNearBot <- (c.maxScrollY - clampedY) <= 32.0;
+        c.notifiedPinned <- (c.maxScrollY - clampedY) <= 32.0
+    }
+}
+
 def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
     let se = rt.scroll;
     cancelWheelSettleTimer(se);
@@ -700,20 +726,46 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
         Some(c) -> {
             se.comp <- None;
             let clamped = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
-            syncCompToTree(rt, c, clamped);
-            if (preserveVbo) {
+            let withinOverscan = absFloat(clamped - @c.vboScrollY) <= c.overscanY * 0.75;
+            let layerClean = if (c.inOverlay) !(@rt.tree.overlayPaintDirty) else !(@rt.tree.rootPaintDirty);
+            let keepVbo = preserveVbo || (withinOverscan && layerClean && !(@rt.tree.layoutDirty));
+            if (keepVbo) {
+                syncCompToTreeQuiet(rt, c, clamped);
                 se.carriedVbo <- Some(CarriedVbo {
                     nodeId: c.nodeId,
                     nodeGen: c.nodeGen,
                     inOverlay: c.inOverlay,
                     vboScrollY: @c.vboScrollY,
-                    curScrollY: @c.curScrollY,
+                    curScrollY: clamped,
                     clipX: c.clipX,
                     clipY: c.clipY,
                     clipW: c.clipW,
                     clipH: c.clipH,
-                })
+                });
+                if (!preserveVbo) {
+                    let hadDeferred = @se.deferredRedraw;
+                    se.deferredRedraw <- false;
+                    if (doRepaint) {
+                        if (@rt.tree.paintDirty || @rt.tree.layoutDirty || @rt.dirty) {
+                            rt.dirty <- true;
+                            (rt.host.asyncHost.requestRedraw)()
+                        } else if (absFloat(clamped - @c.renderedY) > 0.01) {
+                            if (!emitCompScroll(rt, c, clamped)) {
+                                se.carriedVbo <- None;
+                                markNodePaintDirty(rt.tree, c.nodeId);
+                                rt.dirty <- true;
+                                (rt.host.asyncHost.requestRedraw)()
+                            }
+                        };
+                        if (hadDeferred) {
+                            (rt.host.asyncHost.requestRedraw)()
+                        }
+                    } else if (hadDeferred) {
+                        (rt.host.asyncHost.requestRedraw)()
+                    }
+                }
             } else {
+                syncCompToTree(rt, c, clamped);
                 se.carriedVbo <- None;
                 let hadDeferred = @se.deferredRedraw;
                 se.deferredRedraw <- false;
@@ -764,8 +816,8 @@ def armCompForNode(
 ): Bool = {
     let t = rt.tree;
     let se = rt.scroll;
-    let r = @n.layoutRect;
-    let inner = @n.innerRect;
+    let r = nodeScreenLayoutRect(t, n);
+    let inner = nodeScreenInnerRect(t, n);
     let maxY = maxFloat(0.0, @n.contentH - inner.h);
     if (maxY <= 0.0 || !(@n.alive) || !(@n.visible) || !(@n.scrollable) || @n.scrollXEnabled || @n.isVirtualScroll || hasAncestorTransformOrFade(t, n.id)) {
         se.carriedVbo <- None;
@@ -1422,8 +1474,35 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             rt.offscreenAnimTicks <- 0;
             cachedPrimaryScrollId <- -1;
             cachedWheelScrollId <- -1;
+            let carriedSpec: Option CompScrollSpec = if (!(@compRefillActive) && !resized && !(@t.layoutDirty)) {
+                match @se.carriedVbo {
+                    Some(cv) if (!(if (cv.inOverlay) (@t.overlayPaintDirty || @rt.ovSlideActive) else @t.rootPaintDirty)) -> {
+                        match treeGetGen(t, cv.nodeId, cv.nodeGen) {
+                            Some(n) if (@n.alive && @n.visible && @n.scrollable) -> {
+                                let inner = nodeScreenInnerRect(t, n);
+                                let maxY = maxFloat(0.0, @n.contentH - inner.h);
+                                let curY = clampFloat(0.0, maxY, @n.scrollY);
+                                let deltaFromVbo = 0.0 - (curY - cv.vboScrollY);
+                                let thumbY = computeScrollThumbY(curY, maxY, inner.y, inner.h, @n.contentH);
+                                Some(CompScrollSpec {
+                                    scrollNodeId: cv.nodeId,
+                                    scrollInOverlay: cv.inOverlay,
+                                    scrollClip: rect(cv.clipX, cv.clipY, cv.clipW, cv.clipH),
+                                    scrollDeltaY: deltaFromVbo,
+                                    scrollThumbY: thumbY,
+                                })
+                            },
+                            _ -> None,
+                        }
+                    },
+                    _ -> None,
+                }
+            } else None;
             if (!(@compRefillActive)) {
-                se.carriedVbo <- None
+                match carriedSpec {
+                    Some(_) -> (),
+                    None -> se.carriedVbo <- None,
+                }
             };
             if (@t.layoutDirty || resized) {
                 layoutTree(t, w, h)
@@ -1437,7 +1516,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             } else {
                 None
             };
-            let didBase = paintTreeUnified(t, rt.painter, w, h, resized, None, ovSlideOpt);
+            let didBase = paintTreeUnified(t, rt.painter, w, h, resized, carriedSpec, ovSlideOpt);
             if (didBase) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 }
             else { rt.overlaySkipCount <- @rt.overlaySkipCount + 1 };
             let fb = painterFinish(rt.painter);
@@ -2030,7 +2109,6 @@ pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = {
                 if (@n.stickToBottom) {
                     n.pinnedBottom <- (maxY - nextY) <= 32.0
                 };
-                shiftScrollChildren(t, n, 0.0, 0.0 - dy);
                 match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, nextY), None -> () };
                 markNodePaintDirty(t, n.id)
             }
@@ -2151,18 +2229,18 @@ pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
             else if (field == 1) n.id
             else if (field == 4) if (@n.multiline) 1 else 0
             else if (field == 7) floatToInt(nodeLineHeight(n) * 10.0 + 0.5)
-            else if (field == 9) roundPx((@n.layoutRect).x)
-            else if (field == 10) roundPx((@n.layoutRect).y)
-            else if (field == 11) roundPx((@n.layoutRect).w)
-            else if (field == 12) roundPx((@n.layoutRect).h)
+            else if (field == 9) roundPx((nodeScreenLayoutRect(rt.tree, n)).x)
+            else if (field == 10) roundPx((nodeScreenLayoutRect(rt.tree, n)).y)
+            else if (field == 11) roundPx((nodeScreenLayoutRect(rt.tree, n)).w)
+            else if (field == 12) roundPx((nodeScreenLayoutRect(rt.tree, n)).h)
             else if (field == 13) roundPx(@n.inputScrollY)
-            else if (field == 14) roundPx((@n.innerRect).x)
+            else if (field == 14) roundPx((nodeScreenInnerRect(rt.tree, n)).x)
             else if (field == 15) {
-                let inner = @n.innerRect;
+                let inner = nodeScreenInnerRect(rt.tree, n);
                 let yPos = if (@n.multiline) inner.y else inner.y + (inner.h - nodeLineHeight(n)) * 0.5;
                 roundPx(yPos)
-            } else if (field == 16) roundPx((@n.innerRect).w)
-            else if (field == 17) roundPx((@n.innerRect).h)
+            } else if (field == 16) roundPx((nodeScreenInnerRect(rt.tree, n)).w)
+            else if (field == 17) roundPx((nodeScreenInnerRect(rt.tree, n)).h)
             else if (field == 18) roundPx((@n.font).size * 10.0)
             else if (field == 19) {
                 let f = @n.font;
@@ -2350,7 +2428,7 @@ def findActiveFilePickerNode(tree: UiTree): Int = {
         while (@i >= 0 && @found < 0) {
             match vecGet(tree.nodes, @i) {
                 Some(n) if (@n.alive && @n.visible && @n.filePickActive) -> {
-                    let r = @n.layoutRect;
+                    let r = nodeScreenLayoutRect(tree, n);
                     if (r.w >= 4.0 && r.h >= 4.0) {
                         let cx = r.x + r.w * 0.5;
                         let cy = r.y + r.h * 0.5;
@@ -2381,7 +2459,7 @@ pub def runtimeFilePickerInfo(rt: Runtime, field: Int): Float = {
     if (nid < 0) 0.0
     else match treeGet(rt.tree, nid) {
         Some(n) -> {
-            let r = @n.layoutRect;
+            let r = nodeScreenLayoutRect(rt.tree, n);
             if (field == 0) 1.0
             else if (field == 1) r.x
             else if (field == 2) r.y
@@ -2445,7 +2523,7 @@ def isEffectivelyVisible(tree: UiTree, nodeId: Int): Bool = {
 }
 
 def isNodeUnobscured(tree: UiTree, n: Node): Bool = {
-    let r = @n.layoutRect;
+    let r = nodeScreenLayoutRect(tree, n);
     if (r.w >= 4.0 && r.h >= 4.0 && isEffectivelyVisible(tree, n.id)) {
         let cx = r.x + r.w * 0.5;
         let cy = r.y + r.h * 0.5;
