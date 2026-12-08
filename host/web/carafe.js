@@ -980,6 +980,7 @@ export function openSseStream(url, handlers, fetchImpl) {
   let closed = false;
   const emitEvent = (evType, payload) => { if (!closed && handlers && typeof handlers.onEvent === "function") handlers.onEvent(evType || "message", payload); };
   const emitError = (msg) => { if (!closed && handlers && typeof handlers.onError === "function") handlers.onError(msg); };
+  const emitActivity = () => { if (!closed && handlers && typeof handlers.onActivity === "function") handlers.onActivity(); };
   (async () => {
     try {
       const res = await doFetch(url, { method: "GET", headers: { Accept: "text/event-stream" }, cache: "no-store", signal: ctrl.signal });
@@ -1005,6 +1006,7 @@ export function openSseStream(url, handlers, fetchImpl) {
       while (!closed) {
         const { done, value } = await reader.read();
         if (done) break;
+        emitActivity();
         buf += decoder.decode(value, { stream: true });
         let nl;
         while ((nl = buf.indexOf("\n")) !== -1) { processLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); if (closed) break; }
@@ -2117,6 +2119,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   if (typeof ResizeObserver === "function") { resizeObserver = new ResizeObserver(onViewportResize); resizeObserver.observe(canvas); }
   addEvt(window, "resize", onViewportResize);
   if (window.visualViewport) { addEvt(window.visualViewport, "resize", onViewportResize); addEvt(window.visualViewport, "scroll", onViewportResize); }
+  let hmrWake = null;
   if (typeof document !== "undefined") {
     addEvt(document, "visibilitychange", () => {
       isHidden = !!document.hidden;
@@ -2124,7 +2127,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       else {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
         metricsDirty = true; scheduleRedraw();
-        if (typeof reconcileHmr === "function") reconcileHmr();
+        if (hmrWake) hmrWake(false);
       }
     });
   }
@@ -2137,8 +2140,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   // Stateful Hot Module Replacement (Dev-Only Activation via `opts.hmr` or `<meta>`)
   // ============================================================================
   let hmrOverlayEl = null, hmrPillEl = null, hmrPillTimer = null;
-  let hmrStream = null, hmrReconnectTimer = null, hmrClosed = false, hmrDisconnected = false;
-  let hmrInFlight = false, hmrPendingReload = null, hmrCount = 0, hmrVer = null, hmrHostEtag = "", hmrWasmEtag = "";
+  let hmrStream = null, hmrReconnectTimer = null, hmrClosed = false, hmrDisconnected = false, hmrLastAct = 0, hmrWakeAt = 0;
+  let hmrInFlight = false, hmrPendingReload = null, hmrCount = 0, hmrVer = null, hmrHostEtag = "", hmrWasmEtag = "", hmrHtmlEtag = "";
 
   const hideHmrOverlay = () => { if (hmrOverlayEl && hmrOverlayEl.parentNode) hmrOverlayEl.parentNode.removeChild(hmrOverlayEl); hmrOverlayEl = null; };
   const showHmrOverlay = (title, message) => {
@@ -2174,32 +2177,24 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     hmrInFlight = true;
     const t0 = performance.now();
     try {
-      const targetGlue = nextGlueUrl || glueUrl;
-      const bust = `${Date.now()}-${++reloadSeq}`;
+      const targetGlue = nextGlueUrl || glueUrl, bust = `${Date.now()}-${++reloadSeq}`;
       const [wasmRes, freshGlue] = await Promise.all([
         fetch(withCacheBust(deriveWasmUrl(targetGlue), bust), { cache: "no-store" }),
         import(withCacheBust(resolveUrl(targetGlue), bust)),
       ]);
       if (!wasmRes.ok) throw new Error(`Failed to fetch updated Wasm module (${wasmRes.status})`);
       const compiledMod = await WebAssembly.compile(await wasmRes.arrayBuffer());
-      const snapshot = saveState(), prevApi = api;
-      const nextGen = ++instanceGen;
+      const snapshot = saveState(), prevApi = api, nextGen = ++instanceGen;
       clearAsyncResources();
       if (prevApi && typeof prevApi.carafe_hmr_dispose === "function") { try { prevApi.carafe_hmr_dispose(); } catch (_) {} }
       await freshGlue.instantiate(compiledMod, { env: makeEnv(nextGen) });
       api = freshGlue;
       if (snapshot && typeof api.carafe_hmr_restore === "function") { try { api.carafe_hmr_restore(snapshot); } catch (_) {} }
-      refreshMetrics();
-      api.carafe_init(curW, curH);
+      refreshMetrics(); api.carafe_init(curW, curH);
       if (typeof api.carafe_on_image_loaded === "function") {
-        for (const [imgUrl, entry] of renderer.imgCache.entries()) {
-          if (entry && entry.tex && entry.width > 0 && entry.height > 0) api.carafe_on_image_loaded(imgUrl, entry.width, entry.height);
-        }
+        for (const [u, e] of renderer.imgCache.entries()) if (e && e.tex && e.width > 0 && e.height > 0) api.carafe_on_image_loaded(u, e.width, e.height);
       }
-      redraw();
-      syncNativeFilePicker();
-      hideHmrOverlay();
-      hmrCount += 1;
+      redraw(); syncNativeFilePicker(); hideHmrOverlay(); hmrCount += 1;
       showHmrPill(`HMR #${hmrCount} · ${Math.max(1, Math.round(performance.now() - t0))}ms`, "ok");
       return true;
     } catch (err) {
@@ -2211,70 +2206,78 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (hmrPendingReload !== null) { const q = hmrPendingReload; hmrPendingReload = null; hotReload(q); }
     }
   };
-
-  let hmrEndpoint = null;
-  if (opts && opts.hmr === false) hmrEndpoint = null;
-  else if (opts && typeof opts.hmr === "string" && opts.hmr.length > 0) hmrEndpoint = opts.hmr;
-  else if (opts && opts.hmr === true) hmrEndpoint = "/__hmr";
-  else if (typeof document !== "undefined" && document.querySelector) {
-    const meta = document.querySelector('meta[name="carafe-hmr"]');
-    if (meta && meta.getAttribute("content")) hmrEndpoint = meta.getAttribute("content");
-  }
-
+  let hmrEndpoint = (opts && opts.hmr === false) ? null : (opts && typeof opts.hmr === "string" && opts.hmr) ? opts.hmr
+    : (opts && opts.hmr === true) ? "/__hmr"
+    : (typeof document !== "undefined" && document.querySelector && document.querySelector('meta[name="carafe-hmr"]')?.getAttribute("content")) || null;
   const headEtag = async (u) => { try { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return (r.ok && r.headers && r.headers.get("etag")) || ""; } catch (_) { return ""; } };
   const hmrHasFullReloadFile = (arr) => Array.isArray(arr) && arr.some((p) => /\.(js|html|css)$/i.test(String(p || "")));
-  const reconcileHmr = async (nextVer) => {
+  const hmrStr = (v) => (typeof v === "string" ? v : "");
+  const seedHmrTags = (info) => {
+    const h = hmrStr(info.hostEtag), m = hmrStr(info.htmlEtag), w = hmrStr(info.wasmEtag);
+    if (h) hmrHostEtag = h; else headEtag(resolveUrl("/host.js")).then((e) => { if (e && !hmrHostEtag) hmrHostEtag = e; });
+    if (m) hmrHtmlEtag = m; else headEtag(resolveUrl("/")).then((e) => { if (e && !hmrHtmlEtag) hmrHtmlEtag = e; });
+    if (w) hmrWasmEtag = w; else headEtag(deriveWasmUrl(glueUrl)).then((e) => { if (e && !hmrWasmEtag) hmrWasmEtag = e; });
+  };
+  const reconcileHmr = async (seedInfo) => {
     if (!hmrEndpoint || hmrClosed) return;
-    const hostEtag = await headEtag(resolveUrl("/host.js"));
-    if (hmrHostEtag && hostEtag && hostEtag !== hmrHostEtag) { window.location.reload(); return; }
-    if (hostEtag) hmrHostEtag = hostEtag;
-    const wasmEtag = await headEtag(deriveWasmUrl(glueUrl));
+    let info = seedInfo && typeof seedInfo === "object" ? seedInfo : null;
+    if (!info) { try { const r = await fetch(`${hmrEndpoint}/status`, { cache: "no-store" }); if (r.ok) info = await r.json(); } catch (_) {} }
+    info = info || {};
+    const hostEtag = hmrStr(info.hostEtag) || await headEtag(resolveUrl("/host.js"));
+    const htmlEtag = hmrStr(info.htmlEtag) || await headEtag(resolveUrl("/"));
+    const wasmEtag = hmrStr(info.wasmEtag) || await headEtag(deriveWasmUrl(glueUrl));
+    if ((hmrHostEtag && hostEtag && hostEtag !== hmrHostEtag) || (hmrHtmlEtag && htmlEtag && htmlEtag !== hmrHtmlEtag)) { window.location.reload(); return; }
+    if (hostEtag) hmrHostEtag = hostEtag; if (htmlEtag) hmrHtmlEtag = htmlEtag;
     const wasmChanged = !!(hmrWasmEtag && wasmEtag && wasmEtag !== hmrWasmEtag);
     if (wasmEtag) hmrWasmEtag = wasmEtag;
-    let ver = typeof nextVer === "number" ? nextVer : null;
-    if (ver === null) { try { const r = await fetch(`${hmrEndpoint}/status`, { cache: "no-store" }); if (r.ok) { const j = await r.json(); if (typeof j.version === "number") ver = j.version; } } catch (_) {} }
-    const verChanged = hmrVer !== null && ver !== null && ver !== hmrVer;
+    const ver = typeof info.version === "number" ? info.version : null, verChanged = hmrVer !== null && ver !== null && ver !== hmrVer;
     if (ver !== null) hmrVer = ver;
     if (wasmChanged || verChanged) hotReload(glueUrl);
+  };
+  const wakeHmr = (forceConn) => {
+    if (!hmrEndpoint || hmrClosed) return;
+    const now = Date.now(), stale = !!(forceConn || hmrDisconnected || !hmrStream || (hmrLastAct > 0 && now - hmrLastAct > 35000));
+    if (now - hmrWakeAt < 1000 && !(forceConn && hmrDisconnected)) return;
+    hmrWakeAt = now;
+    if (stale) { hmrDisconnected = true; if (hmrReconnectTimer) { clearTimeout(hmrReconnectTimer); hmrReconnectTimer = null; } connectHmr(); }
+    reconcileHmr();
   };
   const connectHmr = () => {
     if (!hmrEndpoint || hmrClosed) return;
     if (hmrStream) { try { hmrStream.close(); } catch (_) {} }
+    hmrLastAct = Date.now();
     hmrStream = openSseStream(hmrEndpoint, {
+      onActivity: () => { hmrLastAct = Date.now(); },
       onEvent: (evType, payload) => {
+        hmrLastAct = Date.now();
         let info = {}; try { if (payload) info = JSON.parse(payload); } catch (_) {}
         if (evType === "connected") {
           const wasDisc = hmrDisconnected; hmrDisconnected = false;
           if (info.status === "error" && info.error) showHmrOverlay("Sidra Compile Error", info.error); else hideHmrOverlay();
-          if (hmrVer === null) {
-            if (typeof info.version === "number") hmrVer = info.version;
-            headEtag(resolveUrl("/host.js")).then((e) => { if (e && !hmrHostEtag) hmrHostEtag = e; });
-            headEtag(deriveWasmUrl(glueUrl)).then((e) => { if (e && !hmrWasmEtag) hmrWasmEtag = e; });
-          } else if (wasDisc || (typeof info.version === "number" && info.version !== hmrVer)) reconcileHmr(info.version);
+          if (hmrVer === null && !hmrWasmEtag && !hmrHostEtag && !hmrHtmlEtag) { if (typeof info.version === "number") hmrVer = info.version; seedHmrTags(info); }
+          else if (wasDisc || (typeof info.version === "number" && info.version !== hmrVer) || (info.wasmEtag && info.wasmEtag !== hmrWasmEtag) || (info.hostEtag && info.hostEtag !== hmrHostEtag) || (info.htmlEtag && info.htmlEtag !== hmrHtmlEtag)) reconcileHmr(info);
         } else if (evType === "building") { showHmrPill("HMR · rebuilding…", "building"); }
         else if (evType === "reload") {
           if (typeof info.version === "number") hmrVer = info.version;
-          if (hmrHasFullReloadFile(info.changed)) window.location.reload();
-          else { headEtag(deriveWasmUrl(glueUrl)).then((e) => { if (e) hmrWasmEtag = e; }); hotReload(info.glueUrl || glueUrl); }
+          if ((info.hostEtag && hmrHostEtag && info.hostEtag !== hmrHostEtag) || (info.htmlEtag && hmrHtmlEtag && info.htmlEtag !== hmrHtmlEtag) || hmrHasFullReloadFile(info.changed)) window.location.reload();
+          else {
+            if (info.wasmEtag) hmrWasmEtag = info.wasmEtag; else headEtag(deriveWasmUrl(glueUrl)).then((e) => { if (e) hmrWasmEtag = e; });
+            if (info.hostEtag) hmrHostEtag = info.hostEtag; if (info.htmlEtag) hmrHtmlEtag = info.htmlEtag;
+            hotReload(info.glueUrl || glueUrl);
+          }
         } else if (evType === "full-reload") { window.location.reload(); }
-        else if (evType === "error") {
-          showHmrOverlay(info.durationMs ? `Sidra Compile Error (${info.durationMs}ms)` : "Sidra Compile Error", info.message || info.error || payload);
-          showHmrPill("HMR · build error", "error");
-        }
+        else if (evType === "error") { showHmrOverlay(info.durationMs ? `Sidra Compile Error (${info.durationMs}ms)` : "Sidra Compile Error", info.message || info.error || payload); showHmrPill("HMR · build error", "error"); }
       },
       onError: () => { if (hmrClosed) return; hmrDisconnected = true; if (hmrReconnectTimer) clearTimeout(hmrReconnectTimer); hmrReconnectTimer = setTimeout(connectHmr, 1200); },
     });
   };
-  if (hmrEndpoint) connectHmr();
-
+  if (hmrEndpoint) { hmrWake = wakeHmr; addEvt(window, "pageshow", (ev) => wakeHmr(!!(ev && ev.persisted))); addEvt(window, "online", () => wakeHmr(true)); connectHmr(); }
   const disconnectHmr = () => {
     hmrClosed = true;
     if (hmrReconnectTimer) { clearTimeout(hmrReconnectTimer); hmrReconnectTimer = null; }
     if (hmrStream) { try { hmrStream.close(); } catch (_) {} hmrStream = null; }
     if (hmrPillTimer) { clearTimeout(hmrPillTimer); hmrPillTimer = null; }
-    hideHmrOverlay();
-    if (hmrPillEl && hmrPillEl.parentNode) hmrPillEl.parentNode.removeChild(hmrPillEl);
-    hmrPillEl = null;
+    hideHmrOverlay(); if (hmrPillEl && hmrPillEl.parentNode) hmrPillEl.parentNode.removeChild(hmrPillEl); hmrPillEl = null;
   };
   const dispose = () => {
     if (disposed) return;
