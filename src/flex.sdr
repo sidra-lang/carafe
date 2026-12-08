@@ -38,7 +38,7 @@ use carafe.paint.{
     painterBeginLayeredBase, painterCommitBase, painterRewindToBase, painterHasBase,
     layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll, layerFlagInOverlay,
     painterBeginUnifiedFrame, painterHasLayerCached, painterCachedLayerBounds, painterNextBaseGen,
-    painterEmitLayerCached, painterBeginLayerInline, painterEndLayerInline,
+    painterEmitLayerCached, painterBeginLayerInline, painterEndLayerInline, painterDropLayer,
     painterMark, painterCaptureSegment, painterBlitSegment
 }
 
@@ -204,6 +204,7 @@ pub data Node {
     imageUrl: Cell String,
     imageFit: Cell Int,
     customPaint: Cell (Option ((Painter, Rect) -> Void)),
+    customPaintCacheable: Cell Bool,
 
     // Text, Selectable Text, Rich Spans & Single/Multi-Line Input properties
     hasText: Cell Bool,
@@ -342,6 +343,8 @@ pub data UiTree {
     nextLayerContentGen: Cell Int,
     rootPromotedLayers: Vec Int,
     overlayPromotedLayers: Vec Int,
+    disposedLayers: Vec Int,
+    compScrollActive: Cell Bool,
     activeLayerCollect: Cell (Option (Vec Int)),
     layerRootPaintId: Cell Int,
     globalPaintGen: Cell Int,
@@ -493,6 +496,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     imageUrl: cell "",
     imageFit: cell 0,
     customPaint: cell None,
+    customPaintCacheable: cell false,
 
     hasText: cell false,
     text: cell "",
@@ -635,6 +639,8 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         nextLayerContentGen: cell 1,
         rootPromotedLayers: vecNew(),
         overlayPromotedLayers: vecNew(),
+        disposedLayers: vecNew(),
+        compScrollActive: cell false,
         activeLayerCollect: cell None,
         layerRootPaintId: cell (-1),
         globalPaintGen: cell 1,
@@ -911,12 +917,64 @@ pub def markSelectionPaintDirty(tree: UiTree): Void = {
     notifyDirty()
 }
 
+/// Whether `n` (expanded for small transforms) intersects all clipping/scrollable ancestors and the viewport.
+def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
+    if (!(@n.alive) || !(@n.visible)) {
+        false
+    } else if (!(@n.layoutValid) || @tree.layoutDirty) {
+        true
+    } else {
+        let r = @n.layoutRect;
+        let ox = @n.offsetX;
+        let oy = @n.offsetY;
+        let pad = 64.0;
+        let rx0 = minFloat(r.x, r.x + ox) - pad;
+        let rx1 = maxFloat(r.x + r.w, r.x + r.w + ox) + pad;
+        let ry0 = minFloat(r.y, r.y + oy) - pad;
+        let ry1 = maxFloat(r.y + r.h, r.y + r.h + oy) + pad;
+        let inComp = @tree.compScrollActive;
+        let vis = cell true;
+        let cur = cell @n.parent;
+        while (@cur >= 0 && @vis) {
+            match treeGet(tree, @cur) {
+                Some(a) -> {
+                    if (!(@a.alive) || !(@a.visible)) {
+                        vis <- false
+                    } else if (@a.scrollable || @a.clip) {
+                        let ar = @a.layoutRect;
+                        let marginY = if (inComp && @a.scrollable && !(@a.isVirtualScroll)) minFloat(2400.0, ar.h * 3.0) else 0.0;
+                        if (rx1 <= ar.x || rx0 >= ar.x + ar.w || ry1 <= ar.y - marginY || ry0 >= ar.y + ar.h + marginY) {
+                            vis <- false
+                        }
+                    };
+                    cur <- @a.parent
+                },
+                None -> cur <- -1,
+            }
+        };
+        if (@vis) {
+            let vw = @tree.viewportW;
+            let vh = @tree.viewportH;
+            let marginY = if (inComp) minFloat(2400.0, vh * 3.0) else 0.0;
+            if (vw > 0.0 && vh > 0.0 && (rx1 <= 0.0 || rx0 >= vw || ry1 <= -marginY || ry0 >= vh + marginY)) {
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+}
+
 /// Mark ONLY a promoted compositor layer's transform/opacity dirty (0 layout, 0 Base repaint, 0 layer content repaint!).
 pub def markLayerTransformDirty(tree: UiTree, id: Int): Void = {
     match treeGet(tree, id) {
         Some(n) if (@n.alive && @n.isLayer && id != tree.rootId && id != tree.overlayRootId) -> {
-            tree.compositorDirty <- true;
-            notifyDirty()
+            if (nodeInVisibleViewport(tree, n)) {
+                tree.compositorDirty <- true;
+                notifyDirty()
+            }
         },
         _ -> markNodePaintDirty(tree, id),
     }
@@ -1219,6 +1277,11 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.fitCached <- false;
         n.subtreePaintDirty <- true;
         n.paintCache <- None;
+        if (@n.isLayer && id != tree.rootId && id != tree.overlayRootId) {
+            vecPush(tree.disposedLayers, id + 16);
+            n.isLayer <- false;
+            vecClear(n.layerChildLayers)
+        };
         if (@tree.hoveredId == id) { tree.hoveredId <- -1 };
         let hcLen = vecLen(tree.hoverChain);
         if (hcLen > 0) {
@@ -1276,6 +1339,7 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.placeholder <- "";
         n.imageUrl <- "";
         n.customPaint <- None;
+        n.customPaintCacheable <- false;
         n.richSpans <- Nil;
         n.blockRole <- RolePlain;
         if (vecLen(@n.visualLines) > 0) { vecClear(@n.visualLines) };
@@ -3183,10 +3247,13 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         let curXf0 = currentTransform(p);
         let curOp0 = currentOpacity(p);
         let cMargin0 = currentCullMarginY(p);
-        let hasCustom = match @n.customPaint { Some(_) -> true, None -> false };
+        let hasUncachedCustom = match @n.customPaint {
+            Some(_) -> !(@n.customPaintCacheable),
+            None -> false,
+        };
         let nodeEligible = !isRootOrOv
             && !isLayerRoot
-            && !hasCustom
+            && !hasUncachedCustom
             && !(@n.isTextInput)
             && !(@n.scrollable)
             && !(@n.scrollXEnabled)
@@ -5092,6 +5159,18 @@ pub def paintTreeUnified(
     compScroll: Option CompScrollSpec,
     ovSlide: Option OvSlideSpec
 ): Bool = {
+    let ndl = vecLen(tree.disposedLayers);
+    if (ndl > 0) {
+        let di = cell 0;
+        while (@di < ndl) {
+            match vecGet(tree.disposedLayers, @di) {
+                Some(dlid) -> painterDropLayer(p, dlid),
+                None -> (),
+            };
+            di <- @di + 1
+        };
+        vecClear(tree.disposedLayers)
+    };
     let vp = rect(0.0, 0.0, w, h);
     let baseCached = !forceBase
         && !(@tree.rootPaintDirty)

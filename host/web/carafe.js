@@ -257,13 +257,6 @@ export class CarafeWebGLRenderer {
     if (!gl) throw new Error("carafe: WebGL2 not available");
     this.gl = gl;
 
-    this.uberProg = compileProgram(gl, UBER_VS, UBER_FS);
-    const uLoc = (n) => gl.getUniformLocation(this.uberProg, n);
-    this.uViewport = uLoc("u_viewport"); this.uScrollClip = uLoc("u_scrollClip"); this.uScrollShift = uLoc("u_scrollShift");
-    this.uLayerXf = uLoc("u_layerXf"); this.uLayerClip = uLoc("u_layerClip");
-    this.uDpr = uLoc("u_dpr"); this.uTextGamma = uLoc("u_textGamma"); this.uBgLum = uLoc("u_bgLum");
-    this.uAtlas0 = uLoc("u_atlas0"); this.uAtlas1 = uLoc("u_atlas1"); this.uImage = uLoc("u_image");
-
     this.makeLayerVbo = (initFloats, usage) => {
       const vao = gl.createVertexArray(), vbo = gl.createBuffer(), stride = 22 * 4;
       gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -273,46 +266,63 @@ export class CarafeWebGLRenderer {
       gl.bindVertexArray(null);
       return { vao, vbo, capFloats: initFloats, attrOffset: 0 };
     };
-
-    this.baseRing = [this.makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW)];
-    this.baseRingIdx = 0; this.baseSlot = this.baseRing[0]; this.vao = this.baseSlot.vao; this.vbo = this.baseSlot.vbo;
-    this.vboCapFloats = this.baseSlot.capFloats; this.buf = new Float32Array(this.baseSlot.capFloats);
-    this.batches = []; this.lastCount = 0; this.cachedBaseGen = -1; this.cachedBaseAtlasGen = -1;
-
-    this.ovRing = [this.makeLayerVbo(22 * 256, gl.STREAM_DRAW), this.makeLayerVbo(22 * 256, gl.STREAM_DRAW), this.makeLayerVbo(22 * 256, gl.STREAM_DRAW)];
-    this.ovRingIdx = 0; this.ovBuf = new Float32Array(22 * 256); this.ovBatches = []; this.ovCount = 0; this.lastOvSlot = null;
-
+    this.buf = new Float32Array(22 * 2048); this.ovBuf = new Float32Array(22 * 256); this.quadBuf = new Float32Array(22);
+    this.batches = []; this.lastCount = 0; this.ovBatches = []; this.ovCount = 0; this.lastOvSlot = null;
     this.nextTexId = 1; this.lastBgColor = 0; this.lastW = 0; this.lastH = 0; this.lastDpr = 1; this.lastHadImages = false;
-    this.glViewportW = -1; this.glViewportH = -1; this.glUniformW = -1; this.glUniformH = -1; this.glUniformDpr = -1; this.glClearBg = -1; this.glUniformBgLum = -1;
     const isWin = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent || "");
-    this.textGamma = isWin ? 1.8 : 1.0; this.glScrollActive = true; this.glLayerXfActive = true;
-    this.boundAtlas0 = null; this.boundAtlas1 = null; this.boundImg = null;
+    this.textGamma = isWin ? 1.8 : 1.0;
     this.baseCacheHits = 0; this.baseUploads = 0; this.ovUploads = 0; this.layerCacheHits = 0; this.layerUploads = 0;
-    this.atlasRasterizations = 0; this.culledBatches = 0; this.frameSeq = 0;
+    this.atlasRasterizations = 0; this.culledBatches = 0; this.frameSeq = 0; this.atlasGen = 0; this.atlasEvictions = 0;
     this.fboBakes = 0; this.fboSlideBlits = 0; this.fboLayerBlits = 0;
     this.layers = new Map(); this.activeFrameLayers = []; this.fboPool = [];
-    this.quadSlot = this.makeLayerVbo(22, gl.STREAM_DRAW); this.quadBuf = new Float32Array(22);
+    this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1536; this.scratchCanvas.height = 128;
+    this.scratchCtx = this.scratchCanvas.getContext("2d", { willReadFrequently: true });
+    this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
+    this.monoStyleCache = new Map(); this.emojiStyleCache = new Map(); this.imgCache = new Map();
+    this.initGl();
+  }
 
+  initGl() {
+    const gl = this.gl;
+    this.uberProg = compileProgram(gl, UBER_VS, UBER_FS);
+    const uLoc = (n) => gl.getUniformLocation(this.uberProg, n);
+    this.uViewport = uLoc("u_viewport"); this.uScrollClip = uLoc("u_scrollClip"); this.uScrollShift = uLoc("u_scrollShift");
+    this.uLayerXf = uLoc("u_layerXf"); this.uLayerClip = uLoc("u_layerClip");
+    this.uDpr = uLoc("u_dpr"); this.uTextGamma = uLoc("u_textGamma"); this.uBgLum = uLoc("u_bgLum");
+    this.uAtlas0 = uLoc("u_atlas0"); this.uAtlas1 = uLoc("u_atlas1"); this.uImage = uLoc("u_image");
+    this.baseRing = [this.makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 2048, gl.DYNAMIC_DRAW)];
+    this.baseRingIdx = 0; this.baseSlot = this.baseRing[0]; this.vao = this.baseSlot.vao; this.vbo = this.baseSlot.vbo; this.vboCapFloats = this.baseSlot.capFloats;
+    this.ovRing = [this.makeLayerVbo(22 * 256, gl.STREAM_DRAW), this.makeLayerVbo(22 * 256, gl.STREAM_DRAW), this.makeLayerVbo(22 * 256, gl.STREAM_DRAW)];
+    this.ovRingIdx = 0; this.quadSlot = this.makeLayerVbo(22, gl.STREAM_DRAW);
+    this.cachedBaseGen = -1; this.cachedBaseAtlasGen = -1; this.fboPool.length = 0;
+    this.glViewportW = -1; this.glViewportH = -1; this.glUniformW = -1; this.glUniformH = -1; this.glUniformDpr = -1; this.glClearBg = -1; this.glUniformBgLum = -1;
+    this.glScrollActive = true; this.glLayerXfActive = false; this.boundAtlas0 = null; this.boundAtlas1 = null; this.boundImg = null;
     this.dummyTex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.dummyTex); this.boundImg = this.dummyTex;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
-
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
-    this.atlasSize = Math.min(4096, maxTex); this.pages = [this.makeAtlasPage(0), null];
-    this.activePage = 0; this.atlasGen = 1; this.atlasEvictions = 0;
-
-    this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1536; this.scratchCanvas.height = 128;
-    this.scratchCtx = this.scratchCanvas.getContext("2d", { willReadFrequently: true });
-    this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
-    this.monoStyleCache = new Map(); this.emojiStyleCache = new Map(); this.imgCache = new Map(); this.cachedDpr = 0;
-
+    this.atlasSize = Math.min(4096, maxTex); this.pages = [this.makeAtlasPage(0), null]; this.activePage = 0;
+    this.atlasGen += 1; this.cachedDpr = 0; this.monoStyleCache.clear(); this.emojiStyleCache.clear();
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); gl.useProgram(this.uberProg);
     gl.uniform1i(this.uAtlas0, 0); gl.uniform1i(this.uAtlas1, 1); gl.uniform1i(this.uImage, 2);
     gl.uniform1f(this.uTextGamma, this.textGamma); gl.uniform1f(this.uBgLum, 1.0);
     gl.uniform4f(this.uLayerXf, 0.0, 0.0, 1.0, 1.0); gl.uniform4f(this.uLayerClip, 0.0, 0.0, 0.0, 0.0);
-    this.glLayerXfActive = false;
+  }
+
+  restoreContext() {
+    this.initGl();
+    const gl = this.gl;
+    for (const [u, e] of this.imgCache.entries()) { if (e && e.img) this.bindImgTex(e.img, e); else this.imgCache.delete(u); }
+    for (const e of this.layers.values()) {
+      e.ring = e.id === 0 ? this.baseRing : e.id === 1 ? this.ovRing : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
+      e.ringIdx = 0; e.slot = e.ring[0]; e.fbo = null; e.atlasGen = -1; e.contentGen = -1;
+    }
+    if (this.activeFrameLayers.length > 0 && this.lastW > 0 && this.lastH > 0) {
+      for (let i = 0; i < this.activeFrameLayers.length; i++) if (this.activeFrameLayers[i].ent.raw) this.repackLayerRaw(this.activeFrameLayers[i].ent, this.lastDpr, this.lastH);
+      this.compositeUnifiedFrame(this.activeFrameLayers, this.lastBgColor, this.lastW, this.lastH, this.lastDpr);
+    }
   }
 
   ensureCapacity(needed, isOverlay = false) {
@@ -399,46 +409,35 @@ export class CarafeWebGLRenderer {
     return this.measureCtx.measureText(text).width;
   }
 
+  bindImgTex(img, entry) {
+    const gl = this.gl, tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tex); this.boundImg = tex;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    entry.tex = tex; entry.img = img; entry.texId = this.nextTexId++; entry.width = img.naturalWidth || img.width; entry.height = img.naturalHeight || img.height;
+    entry.loading = false; this.cachedBaseGen = -1;
+  }
+
   uploadImage(url, dataBase64) {
     if (!url) return;
     let entry = this.imgCache.get(url);
     if (!entry) { entry = { tex: null, width: 0, height: 0, loading: true }; this.imgCache.set(url, entry); }
     if (!dataBase64) { entry.tex = null; entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); return; }
-    const src = dataBase64.startsWith("data:") ? dataBase64 : `data:image/png;base64,${dataBase64}`;
     const img = new Image();
-    img.onload = () => {
-      const gl = this.gl, tex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tex); this.boundImg = tex;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-      entry.tex = tex; entry.texId = this.nextTexId++; entry.width = img.naturalWidth || img.width; entry.height = img.naturalHeight || img.height;
-      entry.loading = false; this.cachedBaseGen = -1;
-      if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height);
-    };
+    img.onload = () => { this.bindImgTex(img, entry); if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height); };
     img.onerror = () => { entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); };
-    img.src = src;
+    img.src = dataBase64.startsWith("data:") ? dataBase64 : `data:image/png;base64,${dataBase64}`;
   }
 
   getImageEntry(url) {
     if (!url) return null;
     let entry = this.imgCache.get(url);
     if (entry) return entry;
-    entry = { tex: null, width: 0, height: 0, loading: true };
-    this.imgCache.set(url, entry);
+    entry = { tex: null, width: 0, height: 0, loading: true }; this.imgCache.set(url, entry);
     const img = new Image(); img.crossOrigin = "anonymous";
-    img.onload = () => {
-      const gl = this.gl, tex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tex); this.boundImg = tex;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-      entry.tex = tex; entry.texId = this.nextTexId++; entry.width = img.naturalWidth || img.width; entry.height = img.naturalHeight || img.height;
-      entry.loading = false; this.cachedBaseGen = -1;
-      if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height);
-    };
+    img.onload = () => { this.bindImgTex(img, entry); if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height); };
     img.onerror = () => { entry.loading = false; };
     img.src = url;
     return entry;
@@ -728,9 +727,7 @@ export class CarafeWebGLRenderer {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pxW, pxH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, s.tex, 0);
-      const ok = typeof gl.checkFramebufferStatus !== "function" || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      if (!ok) return null;
       s.w = pxW; s.h = pxH; s.ver = -1;
     }
     return s;
@@ -1110,31 +1107,31 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     } catch (_) { return { top: 0, right: 0, bottom: 0, left: 0 }; }
   };
 
+  let cachedSafeArea = readSafeAreaInsets(), safeAreaDirty = false;
   const refreshMetrics = () => {
     const vv = window.visualViewport;
+    if (safeAreaDirty) { safeAreaDirty = false; cachedSafeArea = readSafeAreaInsets(); }
     if (canvas.parentElement === document.body) {
-      const sa = readSafeAreaInsets();
-      const fullH = Math.round(window.innerHeight || 0);
+      const sa = cachedSafeArea, fullH = Math.round(window.innerHeight || 0);
       const unzoomed = !vv || !vv.scale || Math.abs(vv.scale - 1) < 0.02;
       if (kbdDismissUntil > 0 && (isEditableEl(document.activeElement) || performance.now() >= kbdDismissUntil
-          || !vv || !unzoomed || (fullH > 0 && vv.height >= fullH - 50 && Math.abs(vv.offsetTop || 0) <= 1))) {
-        kbdDismissUntil = 0;
-      }
+          || !vv || !unzoomed || (fullH > 0 && vv.height >= fullH - 50 && Math.abs(vv.offsetTop || 0) <= 1))) kbdDismissUntil = 0;
       const dismissOpt = kbdDismissUntil > 0 && unzoomed && !isEditableEl(document.activeElement);
       const baseH = dismissOpt && fullH > 0 ? Math.max(Math.round(vv.height), fullH) : (vv ? Math.round(vv.height) : fullH);
       const baseW = vv ? Math.round(vv.width) : Math.round(window.innerWidth || 0);
       const vt = dismissOpt ? 0 : (vv ? Math.max(0, Math.round(vv.offsetTop)) : 0);
       const vl = dismissOpt ? 0 : (vv ? Math.max(0, Math.round(vv.offsetLeft || 0)) : 0);
+      const prevW = canvas.clientWidth, prevH = canvas.clientHeight;
       if (sa.top || sa.right || sa.bottom || sa.left) {
         const kbOpen = !dismissOpt && !!(vv && fullH > 0 && vv.height < fullH - 100);
         const targetW = Math.max(1, baseW - sa.left - sa.right), targetH = Math.max(1, baseH - sa.top - (kbOpen ? 0 : sa.bottom));
         const wantTop = `${vt + sa.top}px`, wantLeft = `${vl + sa.left}px`;
         if (canvas.style.top !== wantTop) canvas.style.top = wantTop;
         if (canvas.style.left !== wantLeft) canvas.style.left = wantLeft;
-        if (baseW > 0 && Math.abs(canvas.clientWidth - targetW) > 1) canvas.style.width = `${targetW}px`;
-        if (baseH > 0 && Math.abs(canvas.clientHeight - targetH) > 1) canvas.style.height = `${targetH}px`;
+        if (baseW > 0 && Math.abs(prevW - targetW) > 1) canvas.style.width = `${targetW}px`;
+        if (baseH > 0 && Math.abs(prevH - targetH) > 1) canvas.style.height = `${targetH}px`;
       } else if (vv) {
-        if (baseH > 0 && Math.abs(canvas.clientHeight - baseH) > 1) canvas.style.height = `${baseH}px`;
+        if (baseH > 0 && Math.abs(prevH - baseH) > 1) canvas.style.height = `${baseH}px`;
         const want = `${vt}px`;
         if (canvas.style.top !== want) canvas.style.top = want;
       }
@@ -1191,8 +1188,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (rafScheduled || (allowPace && paceTimer)) return;
     if (allowPace && typeof api.carafe_anim_step_ms === "function") {
       const stepMs = Number(api.carafe_anim_step_ms()) || 0;
-      if (stepMs > displayFrameMs * 1.5) {
-        const waitMs = Math.max(1, Math.round(stepMs - 1.5 * displayFrameMs));
+      if (stepMs > displayFrameMs * 1.2) {
+        const waitMs = Math.max(1, Math.round(stepMs - 0.55 * displayFrameMs));
         paceTimer = setTimeout(() => { paceTimer = 0; scheduleRedraw(false); }, waitMs);
         return;
       }
@@ -1745,7 +1742,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     if (ev.pointerType === "touch" || (typeof ev.button === "number" && ev.button !== 0) || (isCoarseTouch && performance.now() - lastTouchEventTs < 800)) return;
     if (ev.isPrimary !== false) recordPickPoint(ev.clientX, ev.clientY);
     releaseFileFocus(document.activeElement);
-    pendingDrag = null; refreshMetrics(); pointerDown = true;
+    pendingDrag = null; if (metricsDirty) { metricsDirty = false; refreshMetrics(); } pointerDown = true;
     const [x, y] = localXY(ev.clientX, ev.clientY);
     api.carafe_pointer_down(x, y); scheduleRedraw();
   };
@@ -2115,24 +2112,27 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   // Viewport, visibility, WebGL context & blur lifecycle
   const onViewportResize = () => { metricsDirty = true; scheduleRedraw(); };
+  const onWindowResize = () => { safeAreaDirty = true; metricsDirty = true; scheduleRedraw(); };
   let resizeObserver = null;
   if (typeof ResizeObserver === "function") { resizeObserver = new ResizeObserver(onViewportResize); resizeObserver.observe(canvas); }
-  addEvt(window, "resize", onViewportResize);
+  addEvt(window, "resize", onWindowResize); addEvt(window, "orientationchange", onWindowResize);
   if (window.visualViewport) { addEvt(window.visualViewport, "resize", onViewportResize); addEvt(window.visualViewport, "scroll", onViewportResize); }
   let hmrWake = null;
   if (typeof document !== "undefined") {
     addEvt(document, "visibilitychange", () => {
       isHidden = !!document.hidden;
-      if (isHidden) { touchActive = false; pointerDown = false; clearKbdDismiss(); cancelFrameWake(); }
-      else {
+      if (isHidden) {
+        touchActive = false; pointerDown = false; clearKbdDismiss(); cancelFrameWake();
+        if (api && typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel();
+      } else {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
-        metricsDirty = true; scheduleRedraw();
+        safeAreaDirty = true; metricsDirty = true; scheduleRedraw();
         if (hmrWake) hmrWake(false);
       }
     });
   }
   addEvt(canvas, "webglcontextlost", (ev) => { if (ev && typeof ev.preventDefault === "function") ev.preventDefault(); cancelFrameWake(); });
-  addEvt(canvas, "webglcontextrestored", () => { renderer.cachedBaseGen = -1; for (const e of renderer.layers.values()) { e.atlasGen = -1; e.fbo = null; } renderer.fboPool.length = 0; renderer.resetAllPages(curDpr); scheduleRedraw(); });
+  addEvt(canvas, "webglcontextrestored", () => { renderer.restoreContext(); scheduleRedraw(); });
   addEvt(window, "blur", () => { touchActive = false; pointerDown = false; clearKbdDismiss(); blurImeSilently(true); });
   addEvt(window, "focus", () => { touchActive = false; pointerDown = false; releaseFileFocus(triggerFileInput); releaseFileFocus(fileInput); metricsDirty = true; scheduleRedraw(); });
 

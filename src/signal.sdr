@@ -17,7 +17,16 @@ data EffectNode {
     id: Int,
     alive: Cell Bool,
     queued: Cell Bool,
-    run: () -> Void,
+    run: Cell (Option (() -> Void)),
+    deps: Vec SubList,
+}
+
+/// Monomorphic subscriber list shared by `Signal a` and referenced by `EffectNode.deps`
+/// so `disposeOwner` can sever closures and compact dead subscribers without per-sub closures.
+data SubList {
+    subs: Cell (Vec EffectNode),
+    subIds: Cell (Option (Map Int Bool)),
+    deadCount: Cell Int,
 }
 
 /// Disposal scope owning effects, child scopes, and teardown callbacks.
@@ -32,8 +41,7 @@ pub opaque data Owner {
 pub opaque data Signal a {
     id: Int,
     value: Cell a,
-    subs: Cell (Vec EffectNode),
-    subIds: Cell (Option (Map Int Bool)),
+    subList: SubList,
 }
 
 /// Read-only derived reactive signal automatically kept in sync with its dependencies.
@@ -106,6 +114,43 @@ pub def onCleanup(cb: () -> Void): Void = match @rtOwner {
     None -> (),
 }
 
+def compactSubList(sl: SubList): Void = {
+    let oldSubs = @sl.subs;
+    let n = vecLen(oldSubs);
+    if (@sl.deadCount >= n) {
+        sl.subs <- vecNew();
+        sl.subIds <- None;
+        sl.deadCount <- 0
+    } else {
+        let kept = vecNew();
+        let j = cell 0;
+        while (@j < n) {
+            match vecGet(oldSubs, @j) {
+                Some(e) if (@e.alive) -> vecPush(kept, e),
+                _ -> (),
+            };
+            j <- @j + 1
+        };
+        sl.subs <- kept;
+        sl.deadCount <- 0;
+        let kn = vecLen(kept);
+        if (kn >= 16) {
+            let m: Map Int Bool = mapWithCapacity(kn + 8);
+            let k = cell 0;
+            while (@k < kn) {
+                match vecGet(kept, @k) {
+                    Some(e) -> mapInsert(m, e.id, true),
+                    None -> (),
+                };
+                k <- @k + 1
+            };
+            sl.subIds <- Some(m)
+        } else {
+            sl.subIds <- None
+        }
+    }
+}
+
 /// Dispose an `Owner`, stopping all owned effects and recursively disposing children.
 pub def disposeOwner(owner: Owner): Void = {
     if (!(@owner.disposed)) {
@@ -123,7 +168,30 @@ pub def disposeOwner(owner: Owner): Void = {
         let ei = cell 0;
         while (@ei < nEff) {
             match vecGet(owner.effects, @ei) {
-                Some(e) -> e.alive <- false,
+                Some(e) -> {
+                    let wasAlive = @e.alive;
+                    e.alive <- false;
+                    e.run <- None;
+                    if (wasAlive) {
+                        let nd = vecLen(e.deps);
+                        let di = cell 0;
+                        while (@di < nd) {
+                            match vecGet(e.deps, @di) {
+                                Some(sl) -> {
+                                    let dc = @sl.deadCount + 1;
+                                    sl.deadCount <- dc;
+                                    let sn = vecLen(@sl.subs);
+                                    if (sn > 0 && (dc >= sn || dc * 2 >= sn)) {
+                                        compactSubList(sl)
+                                    }
+                                },
+                                None -> (),
+                            };
+                            di <- @di + 1
+                        }
+                    };
+                    vecClear(e.deps)
+                },
                 None -> (),
             };
             ei <- @ei + 1
@@ -145,10 +213,15 @@ pub def disposeOwner(owner: Owner): Void = {
 
 def runEffectNode(e: EffectNode): Void = {
     if (@e.alive) {
-        let prev = @rtObserver;
-        rtObserver <- Some(e);
-        (e.run)();
-        rtObserver <- prev
+        match @e.run {
+            Some(fn) -> {
+                let prev = @rtObserver;
+                rtObserver <- Some(e);
+                fn();
+                rtObserver <- prev
+            },
+            None -> (),
+        }
     }
 }
 
@@ -217,21 +290,29 @@ pub def untracked(body: () -> a): a = {
 pub def signal(initial: a): Signal a = Signal {
     id: freshId(),
     value: cell initial,
-    subs: cell vecNew(),
-    subIds: cell None,
+    subList: SubList {
+        subs: cell vecNew(),
+        subIds: cell None,
+        deadCount: cell 0,
+    },
 }
+
+/// Number of subscriber entries currently retained on `sig` (for leak regression tests).
+pub def signalSubCount(sig: Signal a): Int = vecLen(@sig.subList.subs)
 
 /// Read a `Signal`, tracking dependency if inside an active `effect` or `memo`.
 pub def get(sig: Signal a): a = {
     match @rtObserver {
         Some(obs) -> if (@obs.alive) {
-            let subs = @sig.subs;
+            let sl = sig.subList;
+            let subs = @sl.subs;
             let n = vecLen(subs);
-            match @sig.subIds {
+            match @sl.subIds {
                 Some(idMap) -> {
                     if (!mapContains(idMap, obs.id)) {
                         vecPush(subs, obs);
-                        mapInsert(idMap, obs.id, true)
+                        mapInsert(idMap, obs.id, true);
+                        vecPush(obs.deps, sl)
                     }
                 },
                 None -> {
@@ -250,22 +331,19 @@ pub def get(sig: Signal a): a = {
                         i <- @i + 1
                     };
                     if (@dead >= 8 && @dead * 2 >= n) {
-                        let kept = vecNew();
-                        let j = cell 0;
-                        while (@j < n) {
-                            match vecGet(subs, @j) {
-                                Some(e) if (@e.alive) -> vecPush(kept, e),
-                                _ -> (),
-                            };
-                            j <- @j + 1
-                        };
+                        compactSubList(sl);
                         if (!(@found)) {
-                            vecPush(kept, obs)
-                        };
-                        sig.subs <- kept;
-                        sig.subIds <- None
+                            let curSubs = @sl.subs;
+                            vecPush(curSubs, obs);
+                            match @sl.subIds {
+                                Some(m) -> mapInsert(m, obs.id, true),
+                                None -> (),
+                            };
+                            vecPush(obs.deps, sl)
+                        }
                     } else if (!(@found)) {
                         vecPush(subs, obs);
+                        vecPush(obs.deps, sl);
                         if (n + 1 >= 16) {
                             let m: Map Int Bool = mapWithCapacity(n + 16);
                             let k = cell 0;
@@ -277,7 +355,7 @@ pub def get(sig: Signal a): a = {
                                 };
                                 k <- @k + 1
                             };
-                            sig.subIds <- Some(m)
+                            sl.subIds <- Some(m)
                         }
                     }
                 },
@@ -294,7 +372,8 @@ pub def peek(sig: Signal a): a = @sig.value
 /// Write a new value to `sig` and notify live subscribers.
 pub def set(sig: Signal a, nextVal: a): Void = {
     sig.value <- nextVal;
-    let oldSubs = @sig.subs;
+    let sl = sig.subList;
+    let oldSubs = @sl.subs;
     let n = vecLen(oldSubs);
     if (n > 0) {
         let hasDead = cell false;
@@ -314,31 +393,7 @@ pub def set(sig: Signal a, nextVal: a): Void = {
             i <- @i + 1
         };
         if (@hasDead) {
-            let kept = vecNew();
-            let j = cell 0;
-            while (@j < n) {
-                match vecGet(oldSubs, @j) {
-                    Some(e) if (@e.alive) -> vecPush(kept, e),
-                    _ -> (),
-                };
-                j <- @j + 1
-            };
-            sig.subs <- kept;
-            if (vecLen(kept) >= 16) {
-                let m: Map Int Bool = mapWithCapacity(vecLen(kept) + 8);
-                let k = cell 0;
-                let kn = vecLen(kept);
-                while (@k < kn) {
-                    match vecGet(kept, @k) {
-                        Some(e) -> mapInsert(m, e.id, true),
-                        None -> (),
-                    };
-                    k <- @k + 1
-                };
-                sig.subIds <- Some(m)
-            } else {
-                sig.subIds <- None
-            }
+            compactSubList(sl)
         }
     };
     if (@rtBatchDepth == 0) {
@@ -371,7 +426,8 @@ pub def effect(run: () -> Void): Void = {
         id: freshId(),
         alive: cell true,
         queued: cell false,
-        run: run,
+        run: cell Some(run),
+        deps: vecNew(),
     };
     match @rtOwner {
         Some(o) -> if (!(@o.disposed)) { vecPush(o.effects, node) },

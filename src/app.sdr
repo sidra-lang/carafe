@@ -14,7 +14,7 @@ use carafe.signal.{Signal, signal, setEq, setDirtyHook, peek, effect, disposeOwn
 use carafe.anim.{
     evalSpring1, animInstallClock, animInstallBaseCheck, animDisposeClock,
     animHasActive, animHasLayerSafeActive, animHasPendingAnchors, animAnchorPending,
-    animTick, animTickEx, animMinStepMs, animResetClock, reducedMotion, setReducedMotion
+    animTick, animTickEx, animMinStepMs, animLastTickEmitted, animResetClock, reducedMotion, setReducedMotion
 }
 use carafe.hmr.{
     hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
@@ -106,6 +106,7 @@ pub data Runtime {
     lastEdgeSwipeVx: Cell Float,
     caretSettleTimerId: Cell Int,
     caretBlinkTimerId: Cell Int,
+    offscreenAnimTicks: Cell Int,
 }
 
 def activeOverlaySlideRt: Cell (Option Runtime) = cell None
@@ -214,7 +215,7 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
                                         let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
                                         n.scrollY <- clampFloat(0.0, maxY, sy);
                                         if (@n.stickToBottom) {
-                                            n.pinnedBottom <- (pinStr == "1") || ((maxY - @n.scrollY) <= 12.0)
+                                            n.pinnedBottom <- (pinStr == "1") || ((maxY - @n.scrollY) <= 32.0)
                                         }
                                     },
                                     Err(_) -> (),
@@ -356,6 +357,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         lastEdgeSwipeVx: cell 0.0,
         caretSettleTimerId: cell (-1),
         caretBlinkTimerId: cell (-1),
+        offscreenAnimTicks: cell 0,
     };
     activeOverlaySlideRt <- Some(rt);
     rt
@@ -646,7 +648,7 @@ def syncCompToTree(rt: Runtime, c: CompSession, clampedY: Float): Void = {
         c.wasmScrollY <- clampedY;
         c.notifiedScrollY <- clampedY;
         c.notifiedNearBot <- (c.maxScrollY - clampedY) <= 32.0;
-        c.notifiedPinned <- (c.maxScrollY - clampedY) <= 12.0
+        c.notifiedPinned <- (c.maxScrollY - clampedY) <= 32.0
     }
 }
 
@@ -656,7 +658,7 @@ def syncCompToTree(rt: Runtime, c: CompSession, clampedY: Float): Void = {
 /// real time while scrolling stays 120Hz zero-Base-upload!
 def notifyCompScrollProgress(rt: Runtime, c: CompSession, clampedY: Float): Void = {
     let nearBot = (c.maxScrollY - clampedY) <= 32.0;
-    let pinned = (c.maxScrollY - clampedY) <= 12.0;
+    let pinned = nearBot;
     let moved = absFloat(clampedY - @c.notifiedScrollY) >= 12.0;
     let hitEdge = (clampedY <= 0.5 && @c.notifiedScrollY > 0.5)
         || (clampedY >= c.maxScrollY - 0.5 && @c.notifiedScrollY < c.maxScrollY - 0.5);
@@ -806,7 +808,7 @@ def armCompForNode(
                 velY: cell 0.0,
                 notifiedScrollY: cell curSy,
                 notifiedNearBot: cell ((maxY - curSy) <= 32.0),
-                notifiedPinned: cell ((maxY - curSy) <= 12.0),
+                notifiedPinned: cell ((maxY - curSy) <= 32.0),
             });
             true
         }
@@ -840,7 +842,10 @@ pub def runtimeAnimStepMs(rt: Runtime): Float = {
     let handleAuto = ((dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove))
         || (dm == 2 && isEdgeAutoScrollHot(rt.tree));
     if (scrollEngineHasActiveLoop(rt.scroll) || handleAuto || @rt.ovSlideActive || @rt.ovSlideAnimActive || caretAnimNeedsStep(rt)) 0.0
-    else animMinStepMs()
+    else {
+        let ms = animMinStepMs();
+        if (ms > 0.0 && @rt.offscreenAnimTicks >= 2) maxFloat(ms, 400.0) else ms
+    }
 }
 
 /// Drive zero-upload 120Hz GPU horizontal translation of the overlay layer (`overlayRootId`).
@@ -1366,6 +1371,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
         };
 
         // 4. Tick active animations with Unified First-Frame Clock Anchoring & layer-safe concurrency
+        t.compScrollActive <- scrollEngineCompInFlight(se);
         let inCompFlight = (scrollEngineCompInFlight(se) && !(@compRefillActive)) || @rt.ovSlideActive;
         let needsUploadBeforeTick = resized
             || @t.layoutDirty
@@ -1401,6 +1407,10 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
         if (!visualDirty) {
             rt.dirty <- false;
             t.paintDirty <- false;
+            if (stillAnimating && animLastTickEmitted() && animMinStepMs() > 0.0 && !inCompFlight && !caretMore && !(@compKeepLoop) && !(@se.fallback.active) && !handleAutoActive) {
+                let ot = @rt.offscreenAnimTicks;
+                if (ot < 10) { rt.offscreenAnimTicks <- ot + 1 }
+            };
             if (animHasPendingAnchors()) {
                 animAnchorPending((rt.host.nowMs)())
             };
@@ -1409,6 +1419,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             };
             false
         } else {
+            rt.offscreenAnimTicks <- 0;
             cachedPrimaryScrollId <- -1;
             cachedWheelScrollId <- -1;
             if (!(@compRefillActive)) {
@@ -2017,7 +2028,7 @@ pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = {
             if (absFloat(dy) > 0.001) {
                 n.scrollY <- nextY;
                 if (@n.stickToBottom) {
-                    n.pinnedBottom <- (maxY - nextY) <= 12.0
+                    n.pinnedBottom <- (maxY - nextY) <= 32.0
                 };
                 shiftScrollChildren(t, n, 0.0, 0.0 - dy);
                 match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, nextY), None -> () };
