@@ -62,6 +62,7 @@ void carafe_host_set_cursor(const char *cursor) {
     if (strcmp(cursor, "pointer") == 0) [[NSCursor pointingHandCursor] set];
     else if (strcmp(cursor, "text") == 0) [[NSCursor IBeamCursor] set];
     else if (strcmp(cursor, "not-allowed") == 0) [[NSCursor operationNotAllowedCursor] set];
+    else if (strcmp(cursor, "col-resize") == 0) [[NSCursor resizeLeftRightCursor] set];
     else [[NSCursor arrowCursor] set];
 }
 

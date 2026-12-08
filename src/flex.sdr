@@ -148,6 +148,7 @@ pub data Node {
     gen: Cell Int,
     alive: Cell Bool,
     inOverlay: Cell Bool,
+    overlayTop: Cell Bool,
     parent: Cell Int,
     children: Cell (Vec Int),
     owner: Owner,
@@ -187,6 +188,10 @@ pub data Node {
     focusBorderColor: Cell Color,
     borders: Cell Edges,
     radius: Cell Float,
+    customBg: Cell Bool,
+    customBorderColor: Cell Bool,
+    customFocusBorderColor: Cell Bool,
+    customTextColor: Cell Bool,
 
     // Paint-only compositing properties (zero layout reflow on change)
     opacity: Cell Float,
@@ -357,6 +362,7 @@ pub data UiTree {
     caretPrevStepMs: Cell Float,
     scrollBarColor: Cell Color,
     onOverlayDismiss: Cell (Option (() -> Void)),
+    overlayDismissStack: Cell (Vec (Int, () -> Void)),
 
     // Active pointer drag / touch scroll / touch handle tracking
     // dragMode: 0=none, 1=nodeDrag, 2=textSelect, 3=scrollbarV, 4=touchScroll,
@@ -435,6 +441,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     gen: cell initGen,
     alive: cell true,
     inOverlay: cell false,
+    overlayTop: cell false,
     parent: cell parentId,
     children: cell vecNew(),
     owner: owner,
@@ -472,6 +479,10 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     focusBorderColor: cell transparent(),
     borders: cell edgesZero(),
     radius: cell 0.0,
+    customBg: cell false,
+    customBorderColor: cell false,
+    customFocusBorderColor: cell false,
+    customTextColor: cell false,
 
     opacity: cell 1.0,
     offsetX: cell 0.0,
@@ -644,6 +655,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         caretPrevStepMs: cell 0.0,
         scrollBarColor: cell colorFromRaw(0x94A3B888),
         onOverlayDismiss: cell None,
+        overlayDismissStack: cell vecNew(),
         dragMode: cell 0,
         dragNodeId: cell (-1),
         dragScrollXNodeId: cell (-1),
@@ -989,14 +1001,135 @@ pub def hasVisibleOverlay(tree: UiTree): Bool = match treeGet(tree, tree.overlay
     None -> false,
 }
 
-/// Whether `nodeId` is occluded by a visible overlay layer stacked above it:
-/// - Base-layer node (`!inOverlay`): occluded whenever `overlayRootId` has any alive, visible child.
-/// - Overlay-layer node (`inOverlay`): occluded whenever `overlayRootId` has an alive, visible child
+/// Whether `overlayRootId` currently has at least one alive, visible *interactive* (`pointerEvents == true`) overlay child.
+pub def hasInteractiveOverlay(tree: UiTree): Bool = match treeGet(tree, tree.overlayRootId) {
+    Some(ov) -> {
+        let chs = @ov.children;
+        let len = vecLen(chs);
+        let i = cell 0;
+        let found = cell false;
+        while (@i < len && !(@found)) {
+            match vecGet(chs, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (@cn.alive && @cn.visible && @cn.pointerEvents) -> found <- true,
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    },
+    None -> false,
+}
+
+/// Sync `tree.onOverlayDismiss` to the topmost callback in `tree.overlayDismissStack`.
+pub def syncTopOverlayDismiss(tree: UiTree): Void = {
+    let stk = @tree.overlayDismissStack;
+    let n = vecLen(stk);
+    if (n > 0) {
+        match vecGet(stk, n - 1) {
+            Some((_, cb)) -> tree.onOverlayDismiss <- Some(cb),
+            None -> tree.onOverlayDismiss <- None,
+        }
+    } else {
+        tree.onOverlayDismiss <- None
+    }
+}
+
+/// Register (or promote to top) an overlay dismiss callback keyed by its mounted overlay container `nodeId`.
+pub def pushOverlayDismiss(tree: UiTree, nodeId: Int, cb: () -> Void): Void = {
+    let old = @tree.overlayDismissStack;
+    let next: Vec (Int, () -> Void) = vecNew();
+    let n = vecLen(old);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(old, @i) {
+            Some((id, f)) if (id != nodeId) -> vecPush(next, (id, f)),
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    vecPush(next, (nodeId, cb));
+    tree.overlayDismissStack <- next;
+    syncTopOverlayDismiss(tree)
+}
+
+/// Remove the dismiss callback for `nodeId` and restore the previous topmost overlay's dismiss callback.
+pub def removeOverlayDismiss(tree: UiTree, nodeId: Int): Void = {
+    let old = @tree.overlayDismissStack;
+    let n = vecLen(old);
+    if (n > 0) {
+        let next: Vec (Int, () -> Void) = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(old, @i) {
+                Some((id, f)) if (id != nodeId) -> vecPush(next, (id, f)),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        tree.overlayDismissStack <- next;
+        syncTopOverlayDismiss(tree)
+    }
+}
+
+/// Allocate an overlay container under `overlayRootId`.
+/// Normal interactive overlays (`isTop == false`) are inserted before any `overlayTop` passive overlays
+/// (such as floating toasts) so passive notifications always stay visible above modals/drawers.
+pub def treeAddOverlayChild(tree: UiTree, owner: Owner, isTop: Bool): Int = {
+    let id = treeAddChild(tree, tree.overlayRootId, owner);
+    match treeGet(tree, id) {
+        Some(n) -> n.overlayTop <- isTop,
+        None -> (),
+    };
+    if (!isTop) {
+        match treeGet(tree, tree.overlayRootId) {
+            Some(ov) -> {
+                let chs = @ov.children;
+                let n = vecLen(chs);
+                let firstTop = cell (-1);
+                let i = cell 0;
+                while (@i < n - 1 && @firstTop < 0) {
+                    match vecGet(chs, @i) {
+                        Some(cid) -> match treeGet(tree, cid) {
+                            Some(cn) if (@cn.overlayTop) -> firstTop <- @i,
+                            _ -> (),
+                        },
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                if (@firstTop >= 0) {
+                    let reordered: Vec Int = vecNew();
+                    let j = cell 0;
+                    while (@j < n - 1) {
+                        if (@j == @firstTop) {
+                            vecPush(reordered, id)
+                        };
+                        match vecGet(chs, @j) {
+                            Some(cid) -> vecPush(reordered, cid),
+                            None -> (),
+                        };
+                        j <- @j + 1
+                    };
+                    ov.children <- reordered
+                }
+            },
+            None -> (),
+        }
+    };
+    id
+}
+
+/// Whether `nodeId` is occluded by a visible interactive overlay layer stacked above it:
+/// - Base-layer node (`!inOverlay`): occluded whenever `overlayRootId` has any alive, visible interactive child.
+/// - Overlay-layer node (`inOverlay`): occluded whenever `overlayRootId` has an alive, visible interactive child
 ///   painted *after* (above) `nodeId`'s own top-level overlay container.
 pub def isNodeOccludedByOverlay(tree: UiTree, nodeId: Int): Bool = match treeGet(tree, nodeId) {
     None -> false,
     Some(n) -> if (!(@n.inOverlay)) {
-        hasVisibleOverlay(tree)
+        hasInteractiveOverlay(tree)
     } else match treeGet(tree, tree.overlayRootId) {
         None -> false,
         Some(ov) -> {
@@ -1029,7 +1162,7 @@ pub def isNodeOccludedByOverlay(tree: UiTree, nodeId: Int): Bool = match treeGet
                                 passed <- true
                             } else if (@passed) {
                                 match treeGet(tree, cid) {
-                                    Some(cn) if (@cn.alive && @cn.visible) -> covered <- true,
+                                    Some(cn) if (@cn.alive && @cn.visible && @cn.pointerEvents) -> covered <- true,
                                     _ -> (),
                                 }
                             }

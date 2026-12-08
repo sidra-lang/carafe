@@ -1018,6 +1018,8 @@ function diffMirrorChange(prev, next, prevStart, prevEnd) {
 }
 
 export async function mountCarafe(canvas, glueUrl, opts) {
+  const cmdKeys = new Set(CMD_KEYS);
+  if (Array.isArray(opts && opts.cmdKeys)) for (const k of opts.cmdKeys) if (k) { cmdKeys.add(String(k).toLowerCase()); cmdKeys.add(String(k).toUpperCase()); }
   const cleanups = [];
   const addEvt = (target, type, fn, evOpts) => {
     if (!target || typeof target.addEventListener !== "function") return;
@@ -2068,7 +2070,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (ev.code === "Backspace" || ev.keyCode === 8) key = "Backspace";
       else if (ev.code === "Delete" || ev.keyCode === 46) key = "Delete";
     }
-    if (SPECIAL_KEYS.has(key) || (cmd && CMD_KEYS.has(ev.key))) {
+    if (SPECIAL_KEYS.has(key) || (cmd && !ev.altKey && cmdKeys.has(ev.key))) {
       if (cmd && !ev.altKey && (key === "v" || key === "V")) return;
       ev.preventDefault();
       const now = performance.now();
