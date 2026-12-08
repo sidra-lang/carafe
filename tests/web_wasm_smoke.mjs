@@ -167,7 +167,7 @@ assert(lastStrs.includes("tick 1s"));
 // 2. Fetch-Based Streaming SSE Parser
 // ============================================================================
 {
-  const sseEvents = [], sseErrors = [], enc = new TextEncoder();
+  const sseEvents = [], sseErrors = [], enc = new TextEncoder(); let sseAct = 0;
   const mockFetch = async (_url, init) => {
     assert.equal(init.headers.Accept, "text/event-stream");
     const chunks = [
@@ -184,10 +184,11 @@ assert(lastStrs.includes("tick 1s"));
   };
   await new Promise((resolve) => {
     openSseStream("/api/events", {
-      onEvent: (evType, payload) => sseEvents.push({ evType, payload }),
+      onActivity: () => { sseAct += 1; }, onEvent: (evType, payload) => sseEvents.push({ evType, payload }),
       onError: (err) => { sseErrors.push(err); resolve(); },
     }, mockFetch);
   });
+  assert(sseAct >= 2);
   assert.deepEqual(sseEvents, [
     { evType: "state", payload: "{\"version\":42}" },
     { evType: "message", payload: "line1\nline2" },
