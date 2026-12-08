@@ -14,7 +14,7 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.str.{intToStr, strContains, strStartsWith}
 use carafe.{
-    signal, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
+    signal, signalSubCount, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
     Color, rgb, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
@@ -35,7 +35,7 @@ use carafe.{
     present, presentOverlay, presentPassiveOverlay, presentAnchoredOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, padXY, padTRBL, gap, alignStart, alignMid, alignStretch, justifyStart, bindScroll, stickToBottom, onScroll, selectionActions, selectionActionsDyn, placeholder, selectionHandleColor,
     visible, opacity, offset, offsetX, offsetY, scale, pointerEvents, layer,
-    bg, hoverBg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, maxLines, onClick, onHover, cursor, CursorDefault, CursorPointer, CursorNotAllowed, CursorColResize, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
+    bg, hoverBg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, maxLines, onClick, onHover, onPaint, onPaintCacheable, cursor, CursorDefault, CursorPointer, CursorNotAllowed, CursorColResize, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
     theme, setDarkTheme,
     UiLabels, defaultUiLabels, uiLabelsZh, systemLocale, peekSystemLocale, setSystemLocale, uiLabels, peekUiLabels, setUiLabels,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
@@ -93,10 +93,10 @@ use carafe.scroll.{
     computeScrollThumbY, isDoubleTap, nextDesktopClickCount
 }
 use carafe.geom.{absFloat, rect, cursorName, edgesZero}
-use carafe.flex.{Node, treeGet, hasVisibleOverlay, hasInteractiveOverlay, isNodeOccludedByOverlay}
+use carafe.flex.{Node, treeGet, hasVisibleOverlay, hasInteractiveOverlay, isNodeOccludedByOverlay, markNodePaintDirty}
 use carafe.paint.{painterFinish, opQuad, opText, opLine, opImage, opLayerMeta, opLayerDef, layerFlagCached, layerFlagOverlaySlide, layerFlagInOverlay}
 use carafe.anim.{animTick, animHasActive, animInstallClock}
-use carafe.paint.{painterSegCacheHits, painterVisualHash, frameVisualHash}
+use carafe.paint.{Painter, drawLine, painterSegCacheHits, painterLayerStatsCount, painterVisualHash, frameVisualHash}
 use carafe.app.{runtimePointerDown, runtimePointerDrag, runtimePointerUp, runtimeBlur}
 use carafe.text.{headlessMeasurer, measureText, ellipsizeLine, layoutVisualLinesClamped}
 use carafe.headless.{handleTouchStart, handleTouchEnd, handleTouchDoubleTap, EffFocusIme, EffBlurIme, EffNone}
@@ -6666,6 +6666,143 @@ def testMobileHostSignalsAndCustomImageLoader(): Void = {
     printLn("[PASS] mobile safe-area, keyboard height, system dark, lifecycle & custom OP_IMAGE hook")
 }
 
+def testWave1LeakCachePacingAndPinnedBottom(): Void = {
+    // 1. P0-1: Repeatedly mount/unmount subtrees subscribing to a global Signal + promoted layers:
+    //    `signalSubCount` must not leak dead EffectNodes and `painterLayerStatsCount` must drop disposed layers.
+    let globalSig = signal(0);
+    let showPage = signal(false);
+    let liveFires = cell 0;
+    let t1 = testerNew(400.0, 900.0, () -> {
+        let _ = col(() -> {
+            let _ = text(() -> "hdr-" + intToStr(get(globalSig))) |> size(13.0);
+            let _ = when(() -> get(showPage), () -> {
+                let _ = col(() -> {
+                    let i = cell 0;
+                    while (@i < 24) {
+                        let idx = @i;
+                        let _ = row(() -> {
+                            let _ = text(() -> {
+                                let v = get(globalSig);
+                                liveFires <- @liveFires + 1;
+                                "row-" + intToStr(idx) + "-" + intToStr(v)
+                            }) |> size(13.0);
+                            ()
+                        }) |> layer |> pad(4.0);
+                        i <- @i + 1
+                    }
+                }) |> fillW;
+                ()
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    let baseSubs = signalSubCount(globalSig);
+    let baseLayers = painterLayerStatsCount(t1.rt.painter);
+    let cyc = cell 0;
+    while (@cyc < 6) {
+        showPage := true;
+        let _ = testerStep(t1);
+        assert(signalSubCount(globalSig) >= baseSubs + 24);
+        assert(painterLayerStatsCount(t1.rt.painter) >= baseLayers + 24);
+        showPage := false;
+        let _ = testerStep(t1);
+        assert(signalSubCount(globalSig) == baseSubs);
+        assert(painterLayerStatsCount(t1.rt.painter) <= baseLayers + 1);
+        cyc <- @cyc + 1
+    };
+    let firesBefore = @liveFires;
+    globalSig := 42;
+    let _ = testerStep(t1);
+    assert(@liveFires == firesBefore);
+    assert(signalSubCount(globalSig) == baseSubs);
+
+    // 2. P0-2: `onPaintCacheable` preserves enclosing PaintSegment caching (no recursive poisoning).
+    let siblingTick = signal(0);
+    let iconTone = signal(rgb(30, 64, 175));
+    let t2 = testerNew(400.0, 400.0, () -> {
+        let _ = col(() -> {
+            let _ = col(() -> {
+                let _ = emptyBox() |> width(16.0) |> height(16.0) |> onPaintCacheable((p: Painter, r: carafe.geom.Rect) -> {
+                    let c = peek(iconTone);
+                    drawLine(p, r.x + 2.0, r.y + 8.0, r.x + 14.0, r.y + 8.0, 2.0, c);
+                    drawLine(p, r.x + 8.0, r.y + 2.0, r.x + 8.0, r.y + 14.0, 2.0, c)
+                });
+                let _ = text("Line A") |> size(13.0);
+                let _ = text("Line B") |> size(13.0);
+                let _ = text("Line C") |> size(13.0);
+                let _ = text("Line D") |> size(13.0);
+                let _ = text("Line E") |> size(13.0);
+                ()
+            }) |> fillW |> pad(8.0) |> bg(rgb(245, 245, 245)) |> testId("cacheable-card");
+            let _ = text(() -> "tick-" + intToStr(get(siblingTick))) |> size(13.0);
+            ()
+        }) |> fill |> pad(8.0);
+        ()
+    });
+    let hits0 = painterSegCacheHits(t2.rt.painter);
+    siblingTick := 1;
+    let _ = testerStep(t2);
+    let hits1 = painterSegCacheHits(t2.rt.painter);
+    assert(hits1 > hits0);
+    // Changing state and marking node paint dirty invalidates cache cleanly
+    match testerFindTag(t2, "cacheable-card") {
+        Some(cn) -> {
+            iconTone := rgb(220, 38, 38);
+            markNodePaintDirty(t2.rt.tree, cn.id);
+            let _ = testerStep(t2);
+            ()
+        },
+        None -> assert(false),
+    };
+
+    // 3. P0-7 + pinnedBottom(32px): offscreen `animLoopFps` skips repaints & throttles pacing;
+    //    `pinnedBottom` stays pinned within 32px and unpins beyond 32px.
+    let sc = scrollController();
+    let t3 = testerNew(360.0, 300.0, () -> {
+        let _ = scrollBox(() -> {
+            let i = cell 0;
+            while (@i < 40) {
+                let _ = text("Message row " + intToStr(@i)) |> fillW |> height(40.0);
+                i <- @i + 1
+            };
+            let pulse = animLoopFps(() -> true, 900.0, LoopPingPong, EaseInOut, 20.0);
+            let _ = emptyBox() |> width(12.0) |> height(12.0) |> bg(rgb(16, 185, 129))
+                |> opacity(() -> 0.4 + 0.6 * getAnim(pulse))
+                |> testId("bottom-pulse");
+            ()
+        }) |> fill |> bindScroll(sc) |> stickToBottom |> testId("chat-scroll");
+        ()
+    });
+    let maxY = scrollMaxY(sc);
+    assert(maxY > 800.0);
+    // Unified 32px pinnedBottom threshold
+    scrollToY(sc, maxY - 24.0);
+    let _ = testerStep(t3);
+    assert(scrollIsPinnedBottom(sc));
+    scrollToY(sc, maxY - 40.0);
+    let _ = testerStep(t3);
+    assert(!scrollIsPinnedBottom(sc));
+    // Scroll to top so `bottom-pulse` is >1200px offscreen
+    scrollToTop(sc);
+    let _ = testerStep(t3);
+    let presBefore = testerPresentCount(t3);
+    let skipBefore = @(t3.rt.sameFrameSkipCount);
+    testerAdvanceMs(t3, 60);
+    testerAdvanceMs(t3, 60);
+    testerAdvanceMs(t3, 60);
+    assert(testerPresentCount(t3) == presBefore);
+    assert(@(t3.rt.sameFrameSkipCount) == skipBefore);
+    assert(runtimeAnimStepMs(t3.rt) >= 400.0);
+    // Scroll back to bottom: resumes normal 20fps animation immediately
+    scrollToBottom(sc);
+    let _ = testerStep(t3);
+    testerAdvanceMs(t3, 60);
+    assert(testerPresentCount(t3) > presBefore);
+    assert(runtimeAnimStepMs(t3.rt) <= 60.0);
+    printLn("[PASS] Wave 1: EffectNode leak compaction, painterDropLayer, onPaintCacheable, offscreen animLoopFps, pinnedBottom=32px")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -6715,5 +6852,6 @@ def main(): Void = {
     testAnchoredPopoverOverlayAndZeroBaseShift();
     testOverlayDismissStackPassiveInputThemeCursorAndAutoFocus();
     testMobileHostSignalsAndCustomImageLoader();
+    testWave1LeakCachePacingAndPinnedBottom();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

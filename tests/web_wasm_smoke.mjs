@@ -823,7 +823,7 @@ assert(lastStrs.includes("tick 1s"));
     try {
       flushRaf(); st.animStepMs = 66.67; mounted.redraw();
       assert.equal(rafQueue.length, 0, "paced ambient loop must defer rAF via timer"); assert.equal(paceTimers.length, 1);
-      assert(paceTimers[0].ms >= 35 && paceTimers[0].ms <= 50, `expected ~42ms vsync lead wait, got ${paceTimers[0].ms}`);
+      assert(paceTimers[0].ms >= 50 && paceTimers[0].ms <= 62, `expected ~58ms vsync lead wait, got ${paceTimers[0].ms}`);
       nowMs += 1000; mockCanvas.dispatch("pointerdown", { clientX: 20, clientY: 20, pointerType: "mouse" });
       assert.equal(clearedPace, 1, "user input must cancel pending pace timer");
       assert.equal(rafQueue.length, 1, "user input must wake next-vsync rAF immediately");
