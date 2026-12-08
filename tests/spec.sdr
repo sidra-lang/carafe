@@ -32,7 +32,7 @@ use carafe.{
     present, presentOverlay, presentOverlayWarm,
     fill, fillW, fillH, width, height, pad, gap, alignStart, alignMid, alignStretch, justifyStart, bindScroll, stickToBottom, onScroll, selectionActions, selectionHandleColor,
     visible, opacity, offset, offsetX, offsetY, scale, pointerEvents, layer,
-    bg, hoverBg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, onClick, onHover, cursor, CursorPointer, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
+    bg, hoverBg, border, radius, size, weight, bold, mono, lineHeight, ink, wrap, maxLines, onClick, onHover, cursor, CursorPointer, onEdgeSwipe, onFileDrop, onFilePick, onFilePaste, testId,
     theme, setDarkTheme,
     UiLabels, defaultUiLabels, uiLabelsZh, systemLocale, peekSystemLocale, setSystemLocale, uiLabels, peekUiLabels, setUiLabels,
     fontSans, defaultLineHeightRatio, lineHeightOf, lineHeightWith,
@@ -93,6 +93,7 @@ use carafe.paint.{painterFinish, opQuad, opText, opLine, opImage, opLayerMeta, o
 use carafe.anim.{animTick, animHasActive, animInstallClock}
 use carafe.paint.{painterSegCacheHits, painterVisualHash, frameVisualHash}
 use carafe.app.{runtimePointerDown, runtimePointerDrag, runtimePointerUp, runtimeBlur}
+use carafe.text.{headlessMeasurer, measureText, ellipsizeLine, layoutVisualLinesClamped}
 use carafe.headless.{handleTouchStart, handleTouchEnd, handleTouchDoubleTap, EffFocusIme, EffBlurIme, EffNone}
 
 data DemoTab : Eq, Choice {
@@ -5717,6 +5718,157 @@ def testTouchRetapFocusedTextAreaEmitsFocusIme(): Void = {
     printLn("[PASS] touch re-tap on focused textArea & post-blur recovery always emit EffFocusIme")
 }
 
+def testTextMaxLinesAndEllipsis(): Void = {
+    let m = headlessMeasurer();
+    let f = fontSans(14.0);
+
+    // 1. Unit tests for `ellipsizeLine`
+    let (s0, _) = ellipsizeLine(m, f, "Hello world", 200.0, false);
+    assert(s0 == "Hello world");
+
+    let (s1, _) = ellipsizeLine(m, f, "Hello world", 200.0, true);
+    assert(s1 == "Hello world…");
+
+    let longBilingual = "升级 Loom 多端实时同步（事件驱动零延迟 SSE + P2P 跨端架构重构 Phase 3）";
+    let (s2, _) = ellipsizeLine(m, f, longBilingual, 180.0, false);
+    assert(strContains(s2, "…"));
+    assert(measureText(m, f, s2) <= 180.0 + 0.01);
+    assert(strStartsWith(s2, "升级 Loom"));
+
+    // Tiny width narrower than ellipsis still produces "…" without crashing
+    let (sTiny, _) = ellipsizeLine(m, f, "abcdef", 4.0, false);
+    assert(sTiny == "…");
+
+    // 2. Unit tests for `layoutVisualLinesClamped`
+    // Single line clamp on overflowing text
+    let v1 = layoutVisualLinesClamped(m, f, longBilingual, 220.0, 1);
+    assert(vecLen(v1) == 1);
+    match vecGet(v1, 0) {
+        Some(vl) -> {
+            assert(strContains(vl.text, "…"));
+            assert(measureText(m, f, vl.text) <= 220.0 + 0.01)
+        },
+        None -> assert(false),
+    };
+
+    // Multi-paragraph newline text clamped to 1 line adds ellipsis even if first line is short
+    let vNl1 = layoutVisualLinesClamped(m, f, "Short line\nSecond line", 300.0, 1);
+    assert(vecLen(vNl1) == 1);
+    match vecGet(vNl1, 0) {
+        Some(vl) -> assert(vl.text == "Short line…"),
+        None -> assert(false),
+    };
+
+    // 2-line clamp: short text stays 1 line without ellipsis
+    let vShort2 = layoutVisualLinesClamped(m, f, "Short title", 300.0, 2);
+    assert(vecLen(vShort2) == 1);
+    match vecGet(vShort2, 0) {
+        Some(vl) -> assert(vl.text == "Short title"),
+        None -> assert(false),
+    };
+
+    // 2-line clamp: medium text fits in 2 lines with NO ellipsis
+    let medTitle = "执行 Loom 纯 Sidra Taste 无损精简 Phase 2";
+    let vMed2 = layoutVisualLinesClamped(m, f, medTitle, 260.0, 2);
+    assert(vecLen(vMed2) == 2);
+    match vecGet(vMed2, 1) {
+        Some(vl) -> {
+            assert(!strContains(vl.text, "…"));
+            assert(strContains(vl.text, "Phase 2"))
+        },
+        None -> assert(false),
+    };
+
+    // 2-line clamp: ultra-long text clamps strictly to 2 lines and ellipsizes line 2
+    let ultraLong = "执行 Loom 纯 Sidra Taste 无损精简 Phase 2（状态层、渲染管线、事件总线与端到端回归测试全面重构升级验证）";
+    let vLong2 = layoutVisualLinesClamped(m, f, ultraLong, 220.0, 2);
+    assert(vecLen(vLong2) == 2);
+    match vecGet(vLong2, 1) {
+        Some(vl) -> {
+            assert(strContains(vl.text, "…"));
+            assert(measureText(m, f, vl.text) <= 220.0 + 0.01)
+        },
+        None -> assert(false),
+    };
+
+    // 3. End-to-end Tester layout & paint verification + dynamic width reflow
+    let boxW = signal(220.0);
+    let t = testerNew(520.0, 400.0, () -> {
+        let _ = col(() -> {
+            let _ = row(() -> {
+                let _ = emptyBox() |> width(8.0) |> height(8.0);
+                let _ = text(medTitle) |> fillW |> maxLines(1) |> size(13.5) |> testId("ml-one");
+                ()
+            }) |> width(boxW) |> gap(8.0) |> alignMid;
+
+            let _ = row(() -> {
+                let _ = emptyBox() |> width(8.0) |> height(8.0);
+                let _ = text(ultraLong) |> fillW |> wrap |> maxLines(2) |> size(13.5) |> testId("ml-two");
+                ()
+            }) |> width(boxW) |> gap(8.0) |> alignStart;
+
+            let _ = row(() -> {
+                let _ = text("Short") |> fillW |> wrap |> maxLines(2) |> size(13.5) |> testId("ml-short");
+                ()
+            }) |> width(boxW);
+            ()
+        }) |> fill |> gap(8.0) |> pad(12.0);
+        ()
+    });
+    let _ = testerStep(t);
+
+    let rOne = testerBounds(t, "ml-one");
+    let rTwo = testerBounds(t, "ml-two");
+    let rShort = testerBounds(t, "ml-short");
+    // Single-line clamped node has 1-line height; 2-line clamped node has exactly 2-line height (2x single line)
+    assert(rOne.w > 190.0 && rOne.w <= 205.0);
+    assert(rTwo.h > rShort.h * 1.8 && rTwo.h < rShort.h * 2.2);
+    assert(absFloat(rOne.h - rShort.h) < 1.0);
+    // At 220px wide, `ml-one` truncates with ellipsis
+    match testerFindTag(t, "ml-one") {
+        Some(n) -> {
+            let vls = @n.visualLines;
+            assert(vecLen(vls) == 1);
+            match vecGet(vls, 0) {
+                Some(vl) -> assert(strContains(vl.text, "…")),
+                None -> assert(false),
+            }
+        },
+        None -> assert(false),
+    };
+    match testerFindTag(t, "ml-two") {
+        Some(n) -> {
+            let vls = @n.visualLines;
+            assert(vecLen(vls) == 2);
+            match vecGet(vls, 1) {
+                Some(vl) -> assert(strContains(vl.text, "…")),
+                None -> assert(false),
+            }
+        },
+        None -> assert(false),
+    };
+
+    // Expanding container width reflows `ml-one` to full untruncated text!
+    boxW := 480.0;
+    let _ = testerStep(t);
+    match testerFindTag(t, "ml-one") {
+        Some(n) -> {
+            let vls = @n.visualLines;
+            assert(vecLen(vls) == 1);
+            match vecGet(vls, 0) {
+                Some(vl) -> {
+                    assert(vl.text == medTitle);
+                    assert(!strContains(vl.text, "…"))
+                },
+                None -> assert(false),
+            }
+        },
+        None -> assert(false),
+    };
+
+    printLn("[PASS] text maxLines(n) layout clamping, real-width ellipsis & responsive reflow")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -5759,5 +5911,6 @@ def main(): Void = {
     testPlanAInlineChipAndCodeTypography();
     testHoverAncestorChainContainmentAndNoFlicker();
     testTouchRetapFocusedTextAreaEmitsFocusIme();
+    testTextMaxLinesAndEllipsis();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
