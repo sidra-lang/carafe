@@ -10,7 +10,7 @@ use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.math.{sqrt, exp}
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
-use carafe.signal.{setDirtyHook, peek, effect, disposeOwner}
+use carafe.signal.{Signal, signal, setEq, setDirtyHook, peek, effect, disposeOwner}
 use carafe.anim.{
     evalSpring1, animInstallClock, animInstallBaseCheck, animDisposeClock,
     animHasActive, animHasLayerSafeActive, animHasPendingAnchors, animAnchorPending,
@@ -34,7 +34,7 @@ use carafe.async.{
     AsyncHost, PickedFile, noopAsyncHost, installAsyncHost, disposeAsyncHost,
     scheduleRuntimeTimer, clearTimer,
     dispatchHttpResponse, dispatchSseEvent, dispatchSseError, dispatchTimer, dispatchClipboard,
-    dispatchFilePicked, dispatchFileDropState, dispatchFileDropped
+    dispatchFilePicked, dispatchFileDropState, dispatchFileDropped, dispatchImageRequest
 }
 use carafe.scroll.{
     TouchSample, CompPhase, CompIdle, CompDrag, CompInertia, CompWheel,
@@ -109,6 +109,32 @@ pub data Runtime {
 }
 
 def activeOverlaySlideRt: Cell (Option Runtime) = cell None
+
+/// Platform safe-area insets in logical points (e.g. iOS notch/Dynamic Island and home indicator).
+pub data SafeAreaInsets : Eq {
+    top: Float,
+    right: Float,
+    bottom: Float,
+    left: Float,
+}
+
+def safeAreaCell: Signal SafeAreaInsets = signal(SafeAreaInsets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 })
+def keyboardHeightCell: Signal Float = signal(0.0)
+def systemDarkCell: Signal Bool = signal(false)
+def lifecycleCallbacks: Cell (List (Bool -> Void)) = cell Nil
+
+/// Reactive signal of current platform safe-area insets.
+pub def safeAreaInsetsSignal(): Signal SafeAreaInsets = safeAreaCell
+
+/// Reactive signal of current soft keyboard overlap height in logical points (`0.0` when hidden).
+pub def keyboardHeightSignal(): Signal Float = keyboardHeightCell
+
+/// Reactive signal of platform dark appearance (`true` when OS dark mode is active).
+pub def systemDarkModeSignal(): Signal Bool = systemDarkCell
+
+/// Register a callback invoked on app foreground (`true`) / background (`false`) transitions.
+pub def onLifecycle(cb: Bool -> Void): Void =
+    lifecycleCallbacks <- Cons(cb, @lifecycleCallbacks)
 
 /// Zero-FFI deterministic host bridge for headless unit tests and CI.
 pub def headlessHost(): HostBridge = HostBridge {
@@ -257,6 +283,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     cachedPrimaryScrollId <- -1;
     cachedWheelScrollId <- -1;
     cachedFilePickerGen <- -1;
+    lifecycleCallbacks <- Nil;
     cachedFilePickerId <- -1;
     hmrClearEntries();
     installAsyncHost(host.asyncHost);
@@ -398,6 +425,7 @@ pub def runtimeDispose(rt: Runtime): Void = {
     cachedPrimaryScrollId <- -1;
     cachedWheelScrollId <- -1;
     cachedFilePickerGen <- -1;
+    lifecycleCallbacks <- Nil;
     cachedFilePickerId <- -1;
     setDirtyHook(None);
     activeOverlaySlideRt <- None;
@@ -2480,6 +2508,48 @@ pub def runtimeFilePasteInfo(rt: Runtime, field: Int): Int = {
             else 0,
         None -> if (field == 1) -1 else 0,
     }
+}
+
+/// Update platform safe-area insets from the host (e.g. UIKit `safeAreaInsets`).
+pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float, left: Float): Void = {
+    if (setEq(safeAreaCell, SafeAreaInsets { top: top, right: right, bottom: bottom, left: left })) {
+        rt.dirty <- true
+    }
+}
+
+/// Update soft keyboard overlap height in logical points from the host.
+pub def runtimeSetKeyboardHeight(rt: Runtime, h: Float): Void = {
+    let clamped = if (h < 0.0) 0.0 else h;
+    if (setEq(keyboardHeightCell, clamped)) {
+        rt.dirty <- true
+    }
+}
+
+/// Update platform dark appearance flag from the host.
+pub def runtimeSetSystemDark(rt: Runtime, dark: Bool): Void = {
+    if (setEq(systemDarkCell, dark)) {
+        rt.dirty <- true
+    }
+}
+
+/// Dispatch an app lifecycle transition (`foreground = true` on resume, `false` on background).
+pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = {
+    let cur = cell @lifecycleCallbacks;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(cb, rest) -> { cb(foreground); cur <- rest },
+            Nil -> (),
+        }
+    };
+    rt.dirty <- true
+}
+
+/// Dispatch an uncached `OP_IMAGE(url)` fetch request to the Sidra `onImageRequest` handler.
+/// Returns `true` if handled by Sidra, `false` to fall back to the platform default loader.
+pub def runtimeOnImageRequest(rt: Runtime, url: String): Bool = {
+    let handled = dispatchImageRequest(url);
+    if (handled) { rt.dirty <- true };
+    handled
 }
 
 /// Deliver a pasted file to `nodeId` (or the current active `onFilePaste` target if `nodeId < 0`).

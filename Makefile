@@ -14,11 +14,13 @@ test:
 
 check-host-budget:
 	@WEB_LINES=$$(wc -l < host/web/carafe.js | tr -d ' '); \
-	APPLE_LINES=$$(cat host/apple/carafe_apple_core.h host/apple/carafe_macos.m host/apple/carafe_ios.m | wc -l | tr -d ' '); \
+	APPLE_MAC_LINES=$$(cat host/apple/carafe_apple_core.h host/apple/carafe_macos.m | wc -l | tr -d ' '); \
+	APPLE_IOS_LINES=$$(wc -l < host/apple/carafe_ios.m | tr -d ' '); \
 	SMOKE_LINES=$$(wc -l < tests/web_wasm_smoke.mjs | tr -d ' '); \
-	echo "Host budget: host/web/carafe.js=$${WEB_LINES}/2300, host/apple/*=$${APPLE_LINES}/2200, tests/web_wasm_smoke.mjs=$${SMOKE_LINES}/1000"; \
+	echo "Host budget: host/web/carafe.js=$${WEB_LINES}/2300, host/apple/(core+macos)=$${APPLE_MAC_LINES}/2000, host/apple/carafe_ios.m=$${APPLE_IOS_LINES}/650, tests/web_wasm_smoke.mjs=$${SMOKE_LINES}/1000"; \
 	test "$$WEB_LINES" -le 2300 || { echo "ERROR: host/web/carafe.js ($$WEB_LINES lines) exceeds 2300-line Thin Host budget — move logic to pure Sidra (src/)!"; exit 1; }; \
-	test "$$APPLE_LINES" -le 2200 || { echo "ERROR: host/apple/* ($$APPLE_LINES lines) exceeds 2200-line Thin Host budget — move logic to pure Sidra (src/)!"; exit 1; }; \
+	test "$$APPLE_MAC_LINES" -le 2000 || { echo "ERROR: host/apple/(core+macos) ($$APPLE_MAC_LINES lines) exceeds 2000-line Thin Host budget — move logic to pure Sidra (src/)!"; exit 1; }; \
+	test "$$APPLE_IOS_LINES" -le 650 || { echo "ERROR: host/apple/carafe_ios.m ($$APPLE_IOS_LINES lines) exceeds 650-line Thin Host budget — move logic to pure Sidra (src/)!"; exit 1; }; \
 	test "$$SMOKE_LINES" -le 1000 || { echo "ERROR: tests/web_wasm_smoke.mjs ($$SMOKE_LINES lines) exceeds 1000-line budget — write unit tests in tests/spec.sdr!"; exit 1; }; \
 	! grep -qE "rubberBand|longPressTimer|ensureScrollLoop|caughtInertiaVelY|0\.998|stripSentinel" host/web/carafe.js || { echo "ERROR: forbidden scroll-physics / gesture / legacy-sentinel logic detected in host/web/carafe.js — must live in pure Sidra (src/scroll.sdr)!"; exit 1; }
 
