@@ -553,6 +553,161 @@ pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidt
     }
 }
 
+def isTrimSpaceByte(b: Int): Bool = b == 32 || b == 9 || b == 13
+
+def trimTrailingSpacesEnd(s: String, endByte: Int): Int = {
+    let e = cell endByte;
+    while (@e > 0 && isTrimSpaceByte(strByteAt(s, @e - 1))) {
+        e <- @e - 1
+    };
+    @e
+}
+
+/// Ellipsize a single line `lineText` so it fits within `maxWidth`, appending `…` when it overflows
+/// or when `forceEllipsis` is true (e.g. additional paragraphs follow).
+/// Returns `(displayText, consumedByteEnd)`.
+pub def ellipsizeLine(
+    m: TextMeasurer,
+    font: FontSpec,
+    lineText: String,
+    maxWidth: Float,
+    forceEllipsis: Bool
+): (String, Int) = {
+    let n = strLen(lineText);
+    let ell = "…";
+    if (maxWidth <= 0.0) {
+        if (forceEllipsis) {
+            let te = trimTrailingSpacesEnd(lineText, n);
+            (strSlice(lineText, 0, te) + ell, te)
+        } else {
+            (lineText, n)
+        }
+    } else if (!forceEllipsis && measureText(m, font, lineText) <= maxWidth) {
+        (lineText, n)
+    } else if (n == 0) {
+        (ell, 0)
+    } else {
+        let ellW = measureText(m, font, ell);
+        if (ellW >= maxWidth) {
+            (ell, 0)
+        } else {
+            let teFull = trimTrailingSpacesEnd(lineText, n);
+            let fullCand = if (forceEllipsis) strSlice(lineText, 0, teFull) + ell else "";
+            if (forceEllipsis && measureTextProbe(m, font, fullCand) <= maxWidth) {
+                (fullCand, teFull)
+            } else {
+                let bounds = m.scratchBounds;
+                vecClear(bounds);
+                vecPush(bounds, 0);
+                let est = clampInt(4, 128, floatToInt(maxWidth / maxFloat(4.0, font.size * 0.62)));
+                let step = cell est;
+                let cursor = cell 0;
+                let lo = cell 1;
+                let hi = cell 0;
+                let best = cell 0;
+                let exceeded = cell false;
+                let doneAll = cell false;
+                while (!(@exceeded) && !(@doneAll)) {
+                    let targetCps = (vecLen(bounds) - 1) + @step;
+                    while ((vecLen(bounds) - 1) < targetCps && @cursor < n) {
+                        cursor <- utf8Next(lineText, @cursor);
+                        vecPush(bounds, @cursor)
+                    };
+                    let curCps = vecLen(bounds) - 1;
+                    let eByte = vecGetOr(bounds, curCps, n);
+                    let cand = strSlice(lineText, 0, eByte) + ell;
+                    if (measureTextProbe(m, font, cand) <= maxWidth) {
+                        best <- curCps;
+                        lo <- curCps + 1;
+                        if (@cursor >= n) {
+                            doneAll <- true
+                        } else {
+                            step <- @step * 2
+                        }
+                    } else {
+                        hi <- curCps - 1;
+                        exceeded <- true
+                    }
+                };
+                if (@exceeded) {
+                    while (@lo <= @hi) {
+                        let mid = (@lo + @hi) / 2;
+                        let eByte = vecGetOr(bounds, mid, n);
+                        if (measureTextProbe(m, font, strSlice(lineText, 0, eByte) + ell) <= maxWidth) {
+                            best <- mid;
+                            lo <- mid + 1
+                        } else {
+                            hi <- mid - 1
+                        }
+                    }
+                };
+                let endByte0 = vecGetOr(bounds, @best, 0);
+                let endByte = trimTrailingSpacesEnd(lineText, endByte0);
+                (strSlice(lineText, 0, endByte) + ell, endByte)
+            }
+        }
+    }
+}
+
+/// Wrap `text` into at most `maxLines` visual lines (`maxLines > 0`), ellipsizing the final line
+/// with `…` at the exact measured `maxWidth` whenever the text overflows `maxLines` lines.
+pub def layoutVisualLinesClamped(
+    m: TextMeasurer,
+    font: FontSpec,
+    text: String,
+    maxWidth: Float,
+    maxLines: Int
+): Vec VisualLine = {
+    if (maxLines <= 0) {
+        layoutVisualLines(m, font, text, maxWidth)
+    } else {
+        let out: Vec VisualLine = vecNew();
+        let n = strLen(text);
+        if (n == 0) {
+            vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0 });
+            out
+        } else if (!strHasNewline(text)
+            && (maxWidth <= 0.0 || (intToFloat(n) * font.size * 0.22 <= maxWidth && measureText(m, font, text) <= maxWidth))) {
+            vecPush(out, VisualLine { text: text, startByte: 0, endByte: n });
+            out
+        } else {
+            let pos = cell 0;
+            let paraEnd = cell (-1);
+            let paraHasNl = cell false;
+            let lineIdx = cell 0;
+            while (@pos < n && @lineIdx < maxLines) {
+                if (@paraEnd < @pos) {
+                    let nl = cell @pos;
+                    while (@nl < n && strByteAt(text, @nl) != 10) {
+                        nl <- @nl + 1
+                    };
+                    paraEnd <- @nl;
+                    paraHasNl <- @nl < n
+                };
+                if (@lineIdx == maxLines - 1) {
+                    let hasMore = @paraHasNl && (@paraEnd + 1 < n);
+                    let rem = strSlice(text, @pos, @paraEnd);
+                    let (disp, endRel) = ellipsizeLine(m, font, rem, maxWidth, hasMore);
+                    vecPush(out, VisualLine { text: disp, startByte: @pos, endByte: @pos + endRel });
+                    pos <- n;
+                    lineIdx <- @lineIdx + 1
+                } else {
+                    let (vl, nextPos, hitNl) = layoutNextVisualLineInRange(
+                        m, font, text, @pos, @paraEnd, @paraHasNl, maxWidth
+                    );
+                    vecPush(out, vl);
+                    if (hitNl || nextPos > @paraEnd) {
+                        paraEnd <- -1
+                    };
+                    pos <- if (nextPos > @pos) nextPos else n;
+                    lineIdx <- @lineIdx + 1
+                }
+            };
+            out
+        }
+    }
+}
+
 /// Wrap `text` into plain line strings (compat helper over `layoutVisualLines`).
 pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec String = {
     let vls = layoutVisualLines(m, font, text, maxWidth);
