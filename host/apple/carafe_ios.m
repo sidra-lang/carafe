@@ -110,7 +110,7 @@ void carafe_host_clipboard_write(const char *text) { UIPasteboard.generalPastebo
 
 void carafe_host_clipboard_read(void) {
     NSString *s = UIPasteboard.generalPasteboard.string ?: @"";
-    carafe_on_clipboard(gs_dup_cstr(s.UTF8String), NULL);
+    carafe_on_clipboard(s.UTF8String ?: "", NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -261,12 +261,12 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         UTType *ut = [UTType typeWithFilenameExtension:u.pathExtension ?: @""];
         NSString *mime = ut.preferredMIMEType ?: @"application/octet-stream";
         if (!d) {
-            carafe_on_file_picked(_pickReqId, gs_dup_cstr(name.UTF8String), gs_dup_cstr(mime.UTF8String), 0, gs_dup_cstr(""), gs_dup_cstr("read failed"), NULL);
+            carafe_on_file_picked(_pickReqId, name.UTF8String ?: "", mime.UTF8String ?: "", 0, "", "read failed", NULL);
         } else if ((int64_t)d.length > (int64_t)_pickMaxBytes) {
-            carafe_on_file_picked(_pickReqId, gs_dup_cstr(name.UTF8String), gs_dup_cstr(mime.UTF8String), (int32_t)d.length, gs_dup_cstr(""), gs_dup_cstr("file exceeds size limit"), NULL);
+            carafe_on_file_picked(_pickReqId, name.UTF8String ?: "", mime.UTF8String ?: "", (int32_t)d.length, "", "file exceeds size limit", NULL);
         } else {
             NSString *b64 = [d base64EncodedStringWithOptions:0];
-            carafe_on_file_picked(_pickReqId, gs_dup_cstr(name.UTF8String), gs_dup_cstr(mime.UTF8String), (int32_t)d.length, gs_dup_cstr(b64.UTF8String), gs_dup_cstr(""), NULL);
+            carafe_on_file_picked(_pickReqId, name.UTF8String ?: "", mime.UTF8String ?: "", (int32_t)d.length, b64.UTF8String ?: "", "", NULL);
         }
     }
     carafe_platform_schedule_redraw();
@@ -305,24 +305,10 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
                            deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv {
-    CGSize sz = self.bounds.size;
-    if (sz.width <= 0 || sz.height <= 0 || !_renderer || ![_renderer canCompScroll:(inOv != 0)]) return 0;
     CGFloat dpr = self.window.screen.scale > 0 ? self.window.screen.scale : [UIScreen mainScreen].scale;
     if (dpr < 1.0) dpr = 2.0;
-    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
-    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(ml.contentsScale - dpr) > 0.01) ml.contentsScale = dpr;
-    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) ml.drawableSize = wantSize;
-    _lastDpr = dpr;
-    id<CAMetalDrawable> drawable = [ml nextDrawable];
-    if (!drawable) return 0;
-    if ([_renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
-                                         clipX:cx clipY:cy clipW:cw clipH:ch
-                                        deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
-        _presentedScrollThisStep = YES;
-        return 1;
-    }
-    return 0;
+    return carafe_metal_present_scroll(_renderer, (CAMetalLayer *)self.layer, self.bounds.size, dpr, &_lastDpr,
+                                       &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv);
 }
 
 - (void)redrawIfDirty:(BOOL)force {
@@ -344,13 +330,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!changed && !force && !dprChanged) return;
     if (!_renderer) return;
 
-    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
-    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(ml.contentsScale - dpr) > 0.01) ml.contentsScale = dpr;
-    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) ml.drawableSize = wantSize;
-    _lastDpr = dpr;
-
-    id<CAMetalDrawable> drawable = [ml nextDrawable];
+    id<CAMetalDrawable> drawable = carafe_metal_next_drawable((CAMetalLayer *)self.layer, sz, dpr, &_lastDpr);
     if (!drawable) return;
     [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
 }
@@ -395,12 +375,12 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (_markedText.length > 0) {
         [_markedText setString:@""];
         _markedSel = NSMakeRange(0, 0);
-        carafe_ime_preedit(gs_dup_cstr(""), NULL);
+        carafe_ime_preedit("", NULL);
     }
     if ([text isEqualToString:@"\n"]) {
-        carafe_key_down(gs_dup_cstr("Enter"), 0, 0, NULL);
+        carafe_key_down("Enter", 0, 0, NULL);
     } else if (text.length > 0) {
-        carafe_ime_commit(gs_dup_cstr(text.UTF8String), NULL);
+        carafe_ime_commit(text.UTF8String ?: "", NULL);
     }
     [self redrawIfDirty:NO];
 }
@@ -408,9 +388,9 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)deleteBackward {
     if (_markedText.length > 0) {
         [_markedText deleteCharactersInRange:NSMakeRange(_markedText.length - 1, 1)];
-        carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
+        carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
     } else {
-        carafe_key_down(gs_dup_cstr("Backspace"), 0, 0, NULL);
+        carafe_key_down("Backspace", 0, 0, NULL);
     }
     [self redrawIfDirty:NO];
 }
@@ -421,7 +401,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange {
     [_markedText setString:(markedText ?: @"")];
     _markedSel = selectedRange;
-    carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
+    carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
     carafe_platform_schedule_redraw();
 }
 - (void)unmarkText {
@@ -429,8 +409,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         NSString *committed = [_markedText copy];
         [_markedText setString:@""];
         _markedSel = NSMakeRange(0, 0);
-        carafe_ime_preedit(gs_dup_cstr(""), NULL);
-        carafe_ime_commit(gs_dup_cstr(committed.UTF8String), NULL);
+        carafe_ime_preedit("", NULL);
+        carafe_ime_commit(committed.UTF8String ?: "", NULL);
         carafe_platform_schedule_redraw();
     }
 }
@@ -533,17 +513,6 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application; (void)launchOptions;
-    if ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"]) return YES;
-    CGRect bounds = [UIScreen mainScreen].bounds;
-    self.window = [[UIWindow alloc] initWithFrame:bounds];
-    UIViewController *vc = [[UIViewController alloc] init];
-    CarafeIOSView *view = [[CarafeIOSView alloc] initWithFrame:bounds];
-    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    g_ios_view = view;
-    vc.view = view;
-    self.window.rootViewController = vc;
-    [self.window makeKeyAndVisible];
-    [view redrawIfDirty:YES];
     return YES;
 }
 

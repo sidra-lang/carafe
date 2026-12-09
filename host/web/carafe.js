@@ -70,8 +70,7 @@ void main() {
                  && (c.x + c.z <= scR + 0.5)
                  && (c.y + c.w <= scB + 0.5);
     if (inScroll) {
-      bool isThumb = (mode < -0.5)
-                  || ((mode < 0.5) && (b.z <= 5.0) && (b.x >= scR - 9.0) && (b.w >= 20.0));
+      bool isThumb = (mode < -0.5 && mode > -1.5);
       if (isThumb) {
         b.y = u_scrollShift.y;
       } else {
@@ -85,7 +84,7 @@ void main() {
       }
     }
   } else if (u_scrollClip.z < -0.5) {
-    if (mode < 0.5 && b.x < -0.5 && b.w >= u_viewport.y - 0.5) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
+    if (mode < -1.5) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
     else { b.x += u_scrollShift.x; c.x += u_scrollShift.x; }
   }
   if (u_layerXf.z != 1.0 || u_layerXf.x != 0.0 || u_layerXf.y != 0.0 || u_layerXf.w < 0.999 || u_layerClip.z > 0.0) {
@@ -546,9 +545,9 @@ export class CarafeWebGLRenderer {
 
     const pushBatchInst = (imgTex, imgTexId) => {
       const instIdx = len / 22;
-      const iy = b[len + 1], iw = b[len + 2], ih = b[len + 3], mode = b[len + 17];
+      const iy = b[len + 1], ih = b[len + 3], mode = b[len + 17];
       const cx = b[len + 18], cy = b[len + 19], cr = cx + b[len + 20], cb = cy + b[len + 21];
-      const isThumb = (mode < -0.5) || ((mode < 0.5) && (iw <= 5.0) && (ih >= 20.0));
+      const isThumb = (mode < -0.5 && mode > -1.5);
       if (!curBatch || (imgTex && curBatch.imgTex && curBatch.imgTex !== imgTex)) {
         curBatch = {
           start: instIdx, count: 1, imgTex: imgTex || null, imgTexId: imgTexId || 0,
@@ -576,7 +575,8 @@ export class CarafeWebGLRenderer {
       if (op === 1 && fi + 22 <= f32Count) {
         if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
         for (let k = 0; k < 22; k++) b[len + k] = f32s[fi + k];
-        b[len + 17] = f32s[fi + 17] < -0.5 ? -1.0 : 0.0;
+        const qf = f32s[fi + 17];
+        b[len + 17] = qf < -1.5 ? -2.0 : (qf < -0.5 ? -1.0 : 0.0);
         pushBatchInst(null, 0);
         len += 22; fi += 22;
       } else if (op === 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
@@ -659,37 +659,25 @@ export class CarafeWebGLRenderer {
         }
         pushBatchInst(null, 0);
         len += 22; fi += 13;
-      } else if (op === 4 && fi + 10 <= f32Count && ii + 2 <= i32Count) {
+      } else if (op === 4 && fi + 14 <= f32Count && ii + 1 <= i32Count) {
         if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
-        const ix = f32s[fi], iy = f32s[fi + 1], iw = f32s[fi + 2], ih = f32s[fi + 3];
-        const rad = f32s[fi + 4], alpha = f32s[fi + 5];
-        const cx = f32s[fi + 6], cy = f32s[fi + 7], cw = f32s[fi + 8], ch = f32s[fi + 9];
-        const uid = i32s[ii], fit = i32s[ii + 1];
-        fi += 10; ii += 2;
+        const rad = f32s[fi + 8], alpha = f32s[fi + 9], uid = i32s[ii];
         if (uid >= 0 && uid < strCount && alpha > 0.001) {
           const ie = this.getImageEntry(strs[uid]);
           if (ie && ie.tex && ie.width > 0 && ie.height > 0) {
             hasAnyImage = true;
-            let dx = ix, dy = iy, dw = iw, dh = ih, u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-            const srcAsp = ie.width / ie.height, dstAsp = ih > 0 ? iw / ih : 1;
-            if (fit === 0) {
-              if (srcAsp > dstAsp) { dh = iw / srcAsp; dy = iy + (ih - dh) * 0.5; }
-              else { dw = ih * srcAsp; dx = ix + (iw - dw) * 0.5; }
-            } else if (fit === 1) {
-              if (srcAsp > dstAsp) { const k = dstAsp / srcAsp; u0 = (1 - k) * 0.5; u1 = 1 - u0; }
-              else { const k = srcAsp / dstAsp; v0 = (1 - k) * 0.5; v1 = 1 - v0; }
-            }
-            b[len + 0] = dx; b[len + 1] = dy; b[len + 2] = dw; b[len + 3] = dh;
-            b[len + 4] = u0; b[len + 5] = v0; b[len + 6] = u1; b[len + 7] = v1;
+            b[len + 0] = f32s[fi]; b[len + 1] = f32s[fi + 1]; b[len + 2] = f32s[fi + 2]; b[len + 3] = f32s[fi + 3];
+            b[len + 4] = f32s[fi + 4]; b[len + 5] = f32s[fi + 5]; b[len + 6] = f32s[fi + 6]; b[len + 7] = f32s[fi + 7];
             b[len + 8] = 0; b[len + 9] = 0; b[len + 10] = 0; b[len + 11] = alpha;
             b[len + 12] = 0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
             b[len + 16] = rad; b[len + 17] = 3.0;
-            b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
+            b[len + 18] = f32s[fi + 10]; b[len + 19] = f32s[fi + 11]; b[len + 20] = f32s[fi + 12]; b[len + 21] = f32s[fi + 13];
             pushBatchInst(ie.tex, ie.texId || 0);
             len += 22;
           }
         }
-      } else if (op === 5 && ii + 4 <= i32Count) ii += 4;
+        fi += 14; ii += 1;
+      }
     }
     } finally { this.flushAtlas(); this.batchingAtlas = false; }
     return { len, batches, hasAnyImage, fi, ii };
@@ -761,7 +749,7 @@ export class CarafeWebGLRenderer {
       let sr = 0, sg = 0, sb = 0, sa = 0;
       for (let i = 0, n = Math.min(8, ent.count); i < n; i++) {
         const o = i * 22;
-        if (srcBuf[o + 17] < 0.5 && srcBuf[o] < -0.5 && srcBuf[o + 3] >= h - 0.5) { sr = srcBuf[o + 4]; sg = srcBuf[o + 5]; sb = srcBuf[o + 6]; sa = srcBuf[o + 7]; break; }
+        if (srcBuf[o + 17] < -1.5) { sr = srcBuf[o + 4]; sg = srcBuf[o + 5]; sb = srcBuf[o + 6]; sa = srcBuf[o + 7]; break; }
       }
       ent.scrim = [sr, sg, sb, sa];
     } else { this.layerUploads += 1; }
@@ -882,7 +870,7 @@ export class CarafeWebGLRenderer {
         } else if (isOvSlide) {
           const [sr, sg, sb, sa] = ent.scrim, snapDx = Math.round(fl.shX * dpr) * invDpr;
           this.setScrollUniform(true, 0, 0, -1, vpH, snapDx, fl.shY);
-          if (sa * fl.shY > 0.001) this.blitQuad(null, -2, 0, vpW + 4, vpH, sr, sg, sb, sa, 0, 0.0, 0, 0, vpW, vpH);
+          if (sa * fl.shY > 0.001) this.blitQuad(null, 0, 0, vpW, vpH, sr, sg, sb, sa, 0, -2.0, 0, 0, vpW, vpH);
           this.blitQuad(s.tex, 0, 0, vpW, vpH, 0, 1, 1, 0, 1.0, 3.0, 0, 0, vpW, vpH);
           this.fboSlideBlits += 1;
         } else {
@@ -951,35 +939,6 @@ export class CarafeWebGLRenderer {
           this.layers.delete(lid);
         }
       }
-    } else {
-      const hasMeta = opCount > 0 && ops[0] === 5 && i32Count >= 4;
-      const startOi = hasMeta ? 1 : 0, startIi = hasMeta ? 4 : 0, baseGen = hasMeta ? i32s[0] : -1;
-      const baseOpEnd = hasMeta ? Math.min(opCount, Math.max(1, i32s[1])) : opCount;
-      const baseF32End = hasMeta ? Math.min(f32Count, Math.max(0, i32s[2])) : f32Count;
-      const baseI32End = hasMeta ? Math.min(i32Count, Math.max(4, i32s[3])) : i32Count;
-      const bEnt = this.getOrCreateLayer(0), oEnt = this.getOrCreateLayer(1);
-      const baseHit = hasMeta && baseGen === this.cachedBaseGen && this.atlasGen === this.cachedBaseAtlasGen && sameVp;
-      let ovFi = baseF32End, ovIi = baseI32End;
-      if (baseHit) this.baseCacheHits += 1;
-      else {
-        const preEv = this.atlasEvictions;
-        let bRes = this.packOpRange(ops, startOi, baseOpEnd, f32s, f32Count, 0, i32s, i32Count, startIi, strs, strCount, dpr, false);
-        if (this.atlasEvictions !== preEv) bRes = this.packOpRange(ops, startOi, baseOpEnd, f32s, f32Count, 0, i32s, i32Count, startIi, strs, strCount, dpr, false);
-        this.uploadLayerEntry(bEnt, bRes, false, baseGen, h);
-        ovFi = bRes.fi; ovIi = bRes.ii;
-      }
-      frameLayers.push({ ent: bEnt, bx: 0, by: 0, bw: w, bh: h, tx: 0, ty: 0, sc: 1, op: 1, cx: 0, cy: 0, cw: w, ch: h, scX: 0, scY: 0, scW: 0, scH: 0, shX: 0, shY: 0, flags: 4 });
-      if (baseOpEnd < opCount) {
-        const preEv = this.atlasEvictions;
-        let oRes = this.packOpRange(ops, baseOpEnd, opCount, f32s, f32Count, ovFi, i32s, i32Count, ovIi, strs, strCount, dpr, true);
-        if (this.atlasEvictions !== preEv) {
-          const bRes = this.packOpRange(ops, startOi, baseOpEnd, f32s, f32Count, 0, i32s, i32Count, startIi, strs, strCount, dpr, false);
-          this.uploadLayerEntry(bEnt, bRes, false, baseGen, h);
-          oRes = this.packOpRange(ops, baseOpEnd, opCount, f32s, f32Count, ovFi, i32s, i32Count, ovIi, strs, strCount, dpr, true);
-        }
-        this.uploadLayerEntry(oEnt, oRes, true, this.frameSeq, h);
-        if (oEnt.count > 0) frameLayers.push({ ent: oEnt, bx: 0, by: 0, bw: w, bh: h, tx: 0, ty: 0, sc: 1, op: 1, cx: 0, cy: 0, cw: w, ch: h, scX: 0, scY: 0, scW: 0, scH: 0, shX: 0, shY: 0, flags: 0 });
-      } else { this.ovCount = 0; this.ovBatches = []; this.lastOvSlot = null; oEnt.count = 0; oEnt.batches = []; }
     }
     this.activeFrameLayers = frameLayers; this.lastBgColor = bgColor; this.lastW = w; this.lastH = h; this.lastDpr = dpr;
     this.compositeUnifiedFrame(frameLayers, bgColor, w, h, dpr);
@@ -1030,7 +989,7 @@ export class CarafeWebGLRenderer {
 export function openSseStream(url, handlers, fetchImpl) {
   const doFetch = fetchImpl || globalThis.fetch, ctrl = new AbortController();
   let closed = false;
-  const emitEvent = (evType, payload) => { if (!closed && handlers && typeof handlers.onEvent === "function") handlers.onEvent(evType || "message", payload); };
+  const emitChunk = (chunk) => { if (!closed && chunk && handlers && typeof handlers.onChunk === "function") handlers.onChunk(chunk); };
   const emitError = (msg) => { if (!closed && handlers && typeof handlers.onError === "function") handlers.onError(msg); };
   const emitActivity = () => { if (!closed && handlers && typeof handlers.onActivity === "function") handlers.onActivity(); };
   (async () => {
@@ -1040,30 +999,13 @@ export function openSseStream(url, handlers, fetchImpl) {
       if (!res.ok) { emitError(`HTTP ${res.status}`); return; }
       if (!res.body || typeof res.body.getReader !== "function") { emitError("sse stream unavailable"); return; }
       const reader = res.body.getReader(), decoder = new TextDecoder("utf-8");
-      let buf = "", curEvent = "message", curData = [];
-      const flush = () => {
-        if (curData.length > 0) { const ev = curEvent || "message", payload = curData.join("\n"); curEvent = "message"; curData = []; emitEvent(ev, payload); }
-        else curEvent = "message";
-      };
-      const processLine = (rawLine) => {
-        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-        if (line.length === 0) { flush(); return; }
-        if (line.startsWith(":")) return;
-        const colon = line.indexOf(":"), field = colon === -1 ? line : line.slice(0, colon);
-        let value = colon === -1 ? "" : line.slice(colon + 1);
-        if (value.startsWith(" ")) value = value.slice(1);
-        if (field === "event") curEvent = value.trim() || "message";
-        else if (field === "data") curData.push(value);
-      };
       while (!closed) {
         const { done, value } = await reader.read();
         if (done) break;
         emitActivity();
-        buf += decoder.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf("\n")) !== -1) { processLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); if (closed) break; }
+        emitChunk(decoder.decode(value, { stream: true }));
       }
-      if (!closed) { buf += decoder.decode(); if (buf.length > 0) processLine(buf); flush(); emitError("sse closed"); }
+      if (!closed) { emitChunk(decoder.decode()); emitError("sse closed"); }
     } catch (err) { if (!closed && (!err || err.name !== "AbortError")) emitError(String(err || "sse error")); }
   })();
   return { close() { if (closed) return; closed = true; try { ctrl.abort(); } catch (_) {} } };
@@ -1674,7 +1616,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       const prev = sseMap.get(subId);
       if (prev) prev.close();
       sseMap.set(subId, openSseStream(url, {
-        onEvent: (evType, payload) => { if (gen === instanceGen && api) api.carafe_on_sse_event(subId, evType, payload); },
+        onChunk: (chunk) => { if (gen === instanceGen && api && typeof api.carafe_on_sse_chunk === "function") api.carafe_on_sse_chunk(subId, chunk); },
         onError: (errMsg) => { if (gen === instanceGen && api) { sseMap.delete(subId); api.carafe_on_sse_error(subId, errMsg); } },
       }));
     },
@@ -1827,31 +1769,6 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const [x, y] = localXY(ev.clientX, ev.clientY); api.carafe_pointer_up(x, y); flushPendingKbdDismiss(true); scheduleRedraw();
   }, { passive: true });
 
-  // Thin Edge-Swipe capture hook: Sidra owns zone arbitration, deadzone, axis lock & velocity
-  let edgeSwipeLocked = false, edgeSwipeAttached = false;
-  const finishEdgeSwipe = (ev, cancelled) => {
-    const wasLocked = edgeSwipeLocked; edgeSwipeLocked = false; detachEdgeSwipe();
-    if (!api || typeof api.carafe_edge_swipe_end !== "function") return;
-    if (wasLocked && ev) { ev.preventDefault?.(); ev.stopPropagation?.(); }
-    api.carafe_edge_swipe_end(0, !!cancelled); if (wasLocked) scheduleRedraw();
-  };
-  const onEdgeMove = (ev) => {
-    if (!api || typeof api.carafe_edge_swipe_move !== "function" || !ev.touches || ev.touches.length !== 1) return;
-    const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY), state = api.carafe_edge_swipe_move(lx, ly) | 0;
-    if (state === 0) { edgeSwipeLocked = false; detachEdgeSwipe(); return; }
-    if (state === 2) { edgeSwipeLocked = true; ev.preventDefault(); ev.stopPropagation(); scheduleRedraw(); }
-  };
-  const EDGE_EVTS = [["touchmove", onEdgeMove], ["touchend", (ev) => finishEdgeSwipe(ev, false)], ["touchcancel", (ev) => finishEdgeSwipe(ev, true)]];
-  const attachEdgeSwipe = () => { if (edgeSwipeAttached) return; edgeSwipeAttached = true; for (const [t, fn] of EDGE_EVTS) window.addEventListener(t, fn, { capture: true, passive: false }); };
-  const detachEdgeSwipe = () => { if (!edgeSwipeAttached) return; edgeSwipeAttached = false; for (const [t, fn] of EDGE_EVTS) { try { window.removeEventListener(t, fn, { capture: true, passive: false }); } catch (_) {} } };
-  addEvt(window, "touchstart", (ev) => {
-    touchActive = true; touchSeq += 1;
-    if (!api || typeof api.carafe_edge_swipe_start !== "function") return;
-    if (!ev.touches || ev.touches.length !== 1) { if (edgeSwipeAttached) finishEdgeSwipe(null, true); return; }
-    if (ev.target !== canvas && ev.target !== imeInput) return;
-    const [lx, ly] = localXY(ev.touches[0].clientX, ev.touches[0].clientY), mode = api.carafe_edge_swipe_start(lx, ly) | 0;
-    if (mode === 1 || mode === 2) { edgeSwipeLocked = false; attachEdgeSwipe(); }
-  }, { capture: true, passive: true });
   const onWinTouchFinish = (ev) => { if (ev && ev.touches && ev.touches.length > 0) return; const seq = touchSeq; queueMicrotask(() => { if (!disposed && touchSeq === seq) { touchActive = false; flushPendingKbdDismiss(false); } }); };
   addEvt(window, "touchend", onWinTouchFinish, { capture: true, passive: true }); addEvt(window, "touchcancel", onWinTouchFinish, { capture: true, passive: true });
 
@@ -2267,7 +2184,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
   const dispose = () => {
     if (disposed) return;
-    disposed = true; instanceGen += 1; clearKbdDismiss(); cancelFrameWake(); detachEdgeSwipe(); disconnectHmr(); clearAsyncResources();
+    disposed = true; instanceGen += 1; clearKbdDismiss(); cancelFrameWake(); disconnectHmr(); clearAsyncResources();
     if (resizeObserver) { try { resizeObserver.disconnect(); } catch (_) {} resizeObserver = null; }
     for (let i = 0; i < cleanups.length; i++) cleanups[i]();
     cleanups.length = 0;

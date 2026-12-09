@@ -1,7 +1,7 @@
 // End-to-end WasmGC & Thin Web Host Smoke Test (`node tests/web_wasm_smoke.mjs`)
 // Verifies:
 //   1. `build/web/showcase.wasm` + `showcase.mjs` WasmGC instantiation, 0%-idle frames, tabs, timers & HMR.
-//   2. `openSseStream` fetch streaming SSE parser (named events, CRLF, multi-line data, EOF, clean abort).
+//   2. `openSseStream` fetch raw UTF-8 chunk stream (split chunks, EOF, clean abort).
 //   3. `CarafeWebGLRenderer`: multi-batch `OP_IMAGE`, `OP_LAYER_META` O(1) base VBO cache, triple-buffered
 //      ring rotation, white-glyph tinting, `presentCompScroll` base/overlay isolation & culling,
 //      dual-page 4K glyph atlas eviction + 1px transparent gutter, and ultra-long line chunking.
@@ -164,10 +164,10 @@ clickAt(155, 80);
 assert(lastStrs.includes("tick 1s"));
 
 // ============================================================================
-// 2. Fetch-Based Streaming SSE Parser
+// 2. Fetch-Based Raw SSE Chunk Stream (Parsing lives in pure Sidra `carafe.sse`)
 // ============================================================================
 {
-  const sseEvents = [], sseErrors = [], enc = new TextEncoder(); let sseAct = 0;
+  const sseChunks = [], sseErrors = [], enc = new TextEncoder(); let sseAct = 0;
   const mockFetch = async (_url, init) => {
     assert.equal(init.headers.Accept, "text/event-stream");
     const chunks = [
@@ -184,20 +184,17 @@ assert(lastStrs.includes("tick 1s"));
   };
   await new Promise((resolve) => {
     openSseStream("/api/events", {
-      onActivity: () => { sseAct += 1; }, onEvent: (evType, payload) => sseEvents.push({ evType, payload }),
+      onActivity: () => { sseAct += 1; }, onChunk: (chunk) => sseChunks.push(chunk),
       onError: (err) => { sseErrors.push(err); resolve(); },
     }, mockFetch);
   });
   assert(sseAct >= 2);
-  assert.deepEqual(sseEvents, [
-    { evType: "state", payload: "{\"version\":42}" },
-    { evType: "message", payload: "line1\nline2" },
-  ]);
+  assert.equal(sseChunks.join(""), ": ping\n\nevent: state\ndata: {\"version\":42}\r\n\r\ndata: line1\ndata: line2\n\n");
   assert.deepEqual(sseErrors, ["sse closed"]);
 
   let abortErrors = 0;
   const s = openSseStream("/api/events", {
-    onEvent: () => {},
+    onChunk: () => {},
     onError: () => { abortErrors += 1; },
   }, (_u, init) => new Promise((_r, rej) => {
     init.signal.addEventListener("abort", () => { const e = new Error("Aborted"); e.name = "AbortError"; rej(e); });
@@ -232,14 +229,16 @@ assert(lastStrs.includes("tick 1s"));
     r.imgCache.set("imgA", { tex: texA, texId: 101, width: 64, height: 64, loading: false });
     r.imgCache.set("imgB", { tex: texB, texId: 102, width: 64, height: 64, loading: false });
 
-    const ops = [1, 4, 1, 4], i32s = [0, 0, 1, 0], strs = ["imgA", "imgB"];
+    const mkHdr0 = (bx, by, bw, bh, tx, ty, sc, op, scW, shX) => [bx, by, bw, bh, tx, ty, sc, op, 0, 0, 0, 0, 400, 600, 0, 60, scW, scW > 0 ? 500 : 0, shX, 80];
+    const ops = [6, 1, 4, 1, 4], i32s = [0, 1, 4, 72, 2, 4, 0, 1], strs = ["imgA", "imgB"];
     const mkFrame = (scrollY, outerX) => [
+      ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
       outerX, 10, 100, 20, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 50,
-      10, 100 - scrollY, 48, 48, 4, 1, 0, 60, 400, 400,
+      10, 100 - scrollY, 48, 48, 0, 0, 1, 1, 4, 1, 0, 60, 400, 400,
       10, 160 - scrollY, 200, 30, 0.9, 0.9, 0.9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60, 400, 400,
-      10, 220 - scrollY, 48, 48, 4, 1, 0, 60, 400, 400,
+      10, 220 - scrollY, 48, 48, 0, 0, 1, 1, 4, 1, 0, 60, 400, 400,
     ];
-    r.present(ops, 4, mkFrame(0, 10), 64, i32s, 4, strs, 2, 0xFFFFFFFF, 400, 600, 2);
+    r.present(ops, 5, mkFrame(0, 10), 92, i32s, 8, strs, 2, 0xFFFFFFFF, 400, 600, 2);
     assert.equal(r.canCompScroll(), true);
     assert.equal(r.batches.length, 2);
     assert.equal(drawLog.length, 2);
@@ -254,25 +253,27 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(clearCalls, 2, "consecutive presentCompScroll must always clear+draw");
     assert.equal(drawLog[2].scrollShift[0], -17.5, "DPR=2 physical-pixel snapping");
 
-    // OP_LAYER_META O(1) base VBO cache + triple-buffered ring rotation + white-glyph GPU tinting
-    const layerOps = [5, 1, 2, 1];
-    const layerI32s = [42, 3, 34, 7, 0, 0, 500];
+    // Unified OP_LAYER_DEF O(1) base VBO cache + triple-buffered ring rotation + white-glyph GPU tinting
+    const layerOps = [6, 1, 2, 6, 1];
+    const layerI32s = [0, 42, 2, 34, 3, 4, 0, 0, 500, 1, 1, 1, 22, 0, 0];
     const mkLayerF32 = (ovX, tr, tg, tb) => new Float32Array([
+      ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
       0, 0, 400, 600, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 600,
       20, 20, 1, 14, tr, tg, tb, 1, 0, 0, 400, 600,
+      ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
       ovX, 0, 288, 600, 0.95, 0.95, 0.96, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400, 600,
     ]);
     const uploadsBefore = r.baseUploads, hitsBefore = r.baseCacheHits;
-    r.present(layerOps, 4, mkLayerF32(-288, 0.1, 0.1, 0.1), 56, layerI32s, 7, ["Router"], 1, 0xFFFFFFFF, 400, 600, 2);
+    r.present(layerOps, 5, mkLayerF32(-288, 0.1, 0.1, 0.1), 96, layerI32s, 15, ["Router"], 1, 0xFFFFFFFF, 400, 600, 2);
     const rastersAfterFirst = r.atlasRasterizations;
     for (let s = 1; s <= 5; s++) {
-      r.present(layerOps, 4, mkLayerF32(-288 + s * 50, 0.1, 0.1, 0.1), 56, layerI32s, 7, ["Router"], 1, 0xFFFFFFFF, 400, 600, 2);
+      r.present(layerOps, 5, mkLayerF32(-288 + s * 50, 0.1, 0.1, 0.1), 96, [0, 42, 2, 34, 3, 4, 0, 0, 500, 1, 1 + s, 1, 22, 0, 0], 15, ["Router"], 1, 0xFFFFFFFF, 400, 600, 2);
     }
     assert.equal(r.baseUploads, uploadsBefore + 1);
     assert.equal(r.baseCacheHits, hitsBefore + 5);
     assert.equal(r.baseRing.length, 3);
     const prevSlot = r.baseSlot;
-    r.present(layerOps, 4, mkLayerF32(0, 0.93, 0.93, 0.94), 56, [43, 3, 34, 7, 0, 0, 500], 7, ["Router"], 1, 0x18181BFF, 400, 600, 2);
+    r.present(layerOps, 5, mkLayerF32(0, 0.93, 0.93, 0.94), 96, [0, 43, 2, 34, 3, 4, 0, 0, 500, 1, 9, 1, 22, 0, 0], 15, ["Router"], 1, 0x18181BFF, 400, 600, 2);
     assert.notEqual(r.baseSlot, prevSlot);
     assert.equal(r.atlasRasterizations, rastersAfterFirst, "theme color change must cause 0 glyph rasterizations");
 
@@ -333,10 +334,11 @@ assert(lastStrs.includes("tick 1s"));
     const culledBefore = r.culledBatches;
     r.imgCache.set("on.png", { tex: { id: 901 }, texId: 901, width: 100, height: 100 });
     r.imgCache.set("off.png", { tex: { id: 902 }, texId: 902, width: 100, height: 100 });
-    r.present([4, 4], 2, new Float32Array([
-      20, 100, 100, 100, 4, 1, 0, 60, 400, 500,
-      20, 1800, 100, 100, 4, 1, 0, 60, 400, 500,
-    ]), 20, new Int32Array([0, 0, 1, 0]), 4, ["on.png", "off.png"], 2, 0xFFFFFFFF, 400, 600, 2);
+    r.present([6, 4, 4], 3, new Float32Array([
+      ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
+      20, 100, 100, 100, 0, 0, 1, 1, 4, 1, 0, 60, 400, 500,
+      20, 1800, 100, 100, 0, 0, 1, 1, 4, 1, 0, 60, 400, 500,
+    ]), 48, new Int32Array([0, 401, 2, 28, 2, 4, 0, 1]), 8, ["on.png", "off.png"], 2, 0xFFFFFFFF, 400, 600, 2);
     drawLog.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 500, -10, 70, false), true);
     assert.equal(drawLog.length, 1);
@@ -373,17 +375,16 @@ assert(lastStrs.includes("tick 1s"));
     r.getAtlasEntry("KeepMe", 0, 14, 400, 0.1, 0.1, 0.1, 3);
     r.rotatePage();
     r.pages[1].shelfY = r.atlasSize - 10;
-    r.present([2, 2], 2, new Float32Array([
-      10, 10, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
-      10, 32, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
-    ]), 24, [0, 0, 400, 1, 0, 400], 6, ["KeepMe", "OverflowTrigger"], 2, 0xFFFFFFFF, 400, 600, 3);
+    let pGen = 500;
+    const pBase = (ops, f32s, i32s, strs, bg, w, h, dpr) => r.present([6, ...ops], 1 + ops.length, new Float32Array([...mkHdr0(0, 0, w, h, 0, 0, 1, 1, 0, 0), ...f32s]), 20 + f32s.length, [0, ++pGen, ops.length, f32s.length, i32s.length, 4, ...i32s], 6 + i32s.length, strs, strs.length, bg, w, h, dpr);
+    pBase([2, 2], [10, 10, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 10, 32, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400, 1, 0, 400], ["KeepMe", "OverflowTrigger"], 0xFFFFFFFF, 400, 600, 3);
     assert.equal(r.activePage, 0);
     assert(r.buf[4] !== r.buf[26] || r.buf[5] !== r.buf[27]);
 
     const longLine = "Streaming token word reuse keeps the glyph atlas warm and avoids full-line churn across very long single-line code or JSON payloads that would otherwise exceed the 4K atlas texture width on 3x Retina mobile displays";
-    r.present(new Int32Array([2]), 1, new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12, new Int32Array([0, 0, 400]), 3, [longLine], 1, 0xffffffff, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400], [longLine], 0xffffffff, 400, 600, 2.0);
     const rAfterLong = r.atlasRasterizations;
-    r.present(new Int32Array([2]), 1, new Float32Array([10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 12, new Int32Array([0, 0, 400]), 3, [longLine + " forever"], 1, 0xffffffff, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400], [longLine + " forever"], 0xffffffff, 400, 600, 2.0);
     assert(r.atlasRasterizations - rAfterLong <= 2);
 
     // Fractional Windows DPI (1.25 / 1.5) 1:1 atlas texel sizing, physical-pixel quad snapping, Windows font stack & DirectWrite gamma
@@ -396,19 +397,13 @@ assert(lastStrs.includes("tick 1s"));
       assert(Math.abs(lastFill.y * fracDpr - Math.round(lastFill.y * fracDpr)) < 1e-4);
     }
     assert(lastCtxFont.includes('"Segoe UI"') && lastCtxFont.includes('"Microsoft YaHei UI"'));
-    r.present([2, 2], 2, new Float32Array([
-      12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
-      22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
-    ]), 24, [0, 0, 400, 1, 0, 400], 6, ["SnapTest", "😀"], 2, 0xFFFFFFFF, 401, 601, 1.25);
+    pBase([2, 2], [12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400, 1, 0, 400], ["SnapTest", "😀"], 0xFFFFFFFF, 401, 601, 1.25);
     assert(Math.abs(r.buf[0] * 1.25 - Math.round(r.buf[0] * 1.25)) < 1e-4);
     assert(Math.abs(r.buf[1] * 1.25 - Math.round(r.buf[1] * 1.25)) < 1e-4);
     assert.equal(r.buf[12], 1.0);
     assert.equal(r.buf[34], 0.0);
     assert(curBgLum > 0.99);
-    r.present([2, 2], 2, new Float32Array([
-      12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
-      22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
-    ]), 24, [0, 0, 400, 1, 0, 400], 6, ["SnapTest", "😀"], 2, 0x16161AFF, 401, 601, 1.25);
+    pBase([2, 2], [12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400, 1, 0, 400], ["SnapTest", "😀"], 0x16161AFF, 401, 601, 1.25);
     assert(curBgLum < 0.15);
     const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     try {
@@ -523,12 +518,13 @@ assert(lastStrs.includes("tick 1s"));
         const d = st.pendingCompDelta; st.pendingCompDelta = 0;
         return envRef.carafe_host_present_scroll(0, 50, 440, 700, d, 120, 0) !== 0;
       }
-      const ops = new Int32Array([1, 1]);
+      const ops = new Int32Array([6, 1, 1]);
       const f32s = new Float32Array([
+        0, 0, w, h, 0, 0, 1, 1, 0, 0, 0, 0, w, h, 0, 0, 0, 0, 0, 0,
         0, 0, 440, 50, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,440,50,
         16, 120, 408, 60, 0.1,0.1,0.1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,50,440,700,
       ]);
-      envRef.carafe_host_present(ops, 2, f32s, f32s.length, new Int32Array(0), 0, [], 0, 0xFFFFFFFF);
+      envRef.carafe_host_present(ops, 3, f32s, f32s.length, new Int32Array([0, 1, 2, 44, 0, 4]), 6, [], 0, 0xFFFFFFFF);
       if (st.animStepMs > 0) envRef.carafe_host_request_redraw();
       return true;
     }
@@ -555,9 +551,6 @@ assert(lastStrs.includes("tick 1s"));
     export function carafe_touch_cancel() { st.touchEvents.push(["cancel"]); }
     export function carafe_touch_is_scrolling() { return false; }
     export function carafe_scroll_wheel(x, y, dx, dy) { st.wheelEvents.push([x, y, dx, dy]); }
-    export function carafe_edge_swipe_start(x, y) { st.edgePhase = y < 650 ? 1 : 0; st.esx = x; return st.edgePhase; }
-    export function carafe_edge_swipe_move(x, _y) { if (st.edgePhase === 1 && x - st.esx >= 20) st.edgePhase = 2; return st.edgePhase; }
-    export function carafe_edge_swipe_end(_vx, cancelled) { const ok = st.edgePhase === 2; st.edgePhase = 0; if (ok && !cancelled) st.edgeCompleted += 1; return ok; }
     export function carafe_ime_info(f) {
       if (f === 8) return st.gen;
       if (!st.focused) return f === 1 ? -1 : 0;
@@ -635,13 +628,13 @@ assert(lastStrs.includes("tick 1s"));
     flushRaf();
     assert(scrollShifts.length === 1 && scrollShifts[0].dy === -40, "carafe_host_present_scroll drives u_scrollShift");
 
-    // Thin edge-swipe capture hook forwards to Sidra and prevents default when locked
-    mockWin.dispatch("touchstart", { target: mockCanvas, touches: [{ clientX: 100, clientY: 300 }] });
-    const swMove = mockWin.dispatch("touchmove", { target: mockCanvas, touches: [{ clientX: 150, clientY: 302 }] });
+    // Unified touch forwarder sends raw touchstart/move/end to Sidra (edge-swipe lives in Sidra)
+    const teBefore = st.touchEvents.length;
+    mockCanvas.dispatch("touchstart", { touches: [{ clientX: 100, clientY: 300 }] });
+    const swMove = mockCanvas.dispatch("touchmove", { touches: [{ clientX: 150, clientY: 302 }] });
     assert.equal(swMove.defaultPrevented, true);
-    const swEnd = mockWin.dispatch("touchend", { target: mockCanvas, changedTouches: [{ clientX: 210, clientY: 304 }] });
-    assert.equal(swEnd.defaultPrevented, true);
-    assert.equal(st.edgeCompleted, 1);
+    mockCanvas.dispatch("touchend", { changedTouches: [{ clientX: 210, clientY: 304 }] });
+    assert(st.touchEvents.length >= teBefore + 3);
 
     // Thin wheel forwarding converts deltaMode lines -> logical px
     mockCanvas.dispatch("wheel", { clientX: 100, clientY: 200, deltaX: 0, deltaY: 3, deltaMode: 1 });
