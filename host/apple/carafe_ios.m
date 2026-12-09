@@ -246,13 +246,50 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     return root;
 }
 
-- (void)deliverPickedData:(NSData *)d name:(NSString *)name mime:(NSString *)mime reqId:(int32_t)reqId maxBytes:(int32_t)maxBytes {
+- (void)deliverPickedFileURL:(NSURL *)url data:(NSData *)d name:(NSString *)name mime:(NSString *)mime reqId:(int32_t)reqId maxBytes:(int32_t)maxBytes {
     NSString *nm = name.length > 0 ? name : @"file";
     NSString *mt = mime.length > 0 ? mime : @"application/octet-stream";
-    int32_t sz = d ? (int32_t)d.length : 0;
-    NSString *err = !d ? @"read failed" : ((int64_t)d.length > (int64_t)maxBytes ? @"file exceeds size limit" : @"");
-    NSString *b64 = err.length == 0 ? [d base64EncodedStringWithOptions:0] : @"";
+    unsigned long long fsize = 0;
+    BOOL hasFile = NO;
+    if (url && url.isFileURL) {
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil];
+        if (attrs && attrs[NSFileSize]) {
+            fsize = [attrs[NSFileSize] unsignedLongLongValue];
+            hasFile = YES;
+        }
+    }
+    if (!hasFile && d) {
+        fsize = (unsigned long long)d.length;
+        hasFile = YES;
+    }
+    int32_t sz = (fsize > (unsigned long long)INT32_MAX) ? INT32_MAX : (int32_t)fsize;
+    NSString *err = !hasFile ? @"read failed" : (fsize > (unsigned long long)maxBytes ? @"file exceeds size limit" : @"");
+    NSString *tmpPath = nil;
+    int32_t hid = 0;
+    if (err.length == 0) {
+        NSString *tmpName = [NSString stringWithFormat:@"carafe_pick_%@.bin", [[NSUUID UUID] UUIDString]];
+        tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:tmpName];
+        BOOL copied = NO;
+        if (url && url.isFileURL) {
+            copied = [[NSFileManager defaultManager] copyItemAtURL:url toURL:[NSURL fileURLWithPath:tmpPath] error:nil];
+        }
+        if (!copied && d) {
+            copied = [d writeToFile:tmpPath atomically:YES];
+        }
+        if (copied) {
+            hid = carafe_register_file_handle_path(tmpPath);
+        } else {
+            tmpPath = nil;
+        }
+    }
     void (^send)(void) = ^{
+        if ((err.length > 0 || hid > 0) && carafe_on_file_handle("pick", reqId, hid, nm.UTF8String ?: "", mt.UTF8String ?: "", sz, err.UTF8String ?: "", NULL)) {
+            carafe_platform_schedule_redraw();
+            return;
+        }
+        NSData *raw = d ?: (tmpPath ? [NSData dataWithContentsOfFile:tmpPath] : (url ? [NSData dataWithContentsOfURL:url] : nil));
+        if (hid > 0) carafe_host_file_close(hid);
+        NSString *b64 = (err.length == 0 && raw) ? [raw base64EncodedStringWithOptions:0] : @"";
         carafe_on_file_picked(reqId, nm.UTF8String ?: "", mt.UTF8String ?: "", sz, b64.UTF8String ?: "", err.UTF8String ?: "", NULL);
         carafe_platform_schedule_redraw();
     };
@@ -346,7 +383,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
             : ([p hasItemConformingToTypeIdentifier:UTTypeImage.identifier] ? UTTypeImage.identifier
             : (p.registeredTypeIdentifiers.firstObject ?: UTTypeData.identifier)));
         [p loadFileRepresentationForTypeIdentifier:typeId completionHandler:^(NSURL *url, NSError *err) {
-            NSData *d = (!err && url) ? [NSData dataWithContentsOfURL:url] : nil;
+            NSURL *effUrl = (!err && url) ? url : nil;
             NSString *ext = url.pathExtension.length > 0 ? url.pathExtension : ([UTType typeWithIdentifier:typeId].preferredFilenameExtension ?: @"bin");
             NSString *name = p.suggestedName.length > 0 ? p.suggestedName : (url.lastPathComponent ?: @"media");
             if (ext.length > 0 && ![name.pathExtension.lowercaseString isEqualToString:ext.lowercaseString]) {
@@ -356,7 +393,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
                     name = [name stringByAppendingPathExtension:ext];
             }
             UTType *ut = [UTType typeWithFilenameExtension:name.pathExtension] ?: [UTType typeWithIdentifier:typeId];
-            [weakSelf deliverPickedData:d name:name mime:(ut.preferredMIMEType ?: @"application/octet-stream") reqId:reqId maxBytes:maxBytes];
+            [weakSelf deliverPickedFileURL:effUrl data:nil name:name mime:(ut.preferredMIMEType ?: @"application/octet-stream") reqId:reqId maxBytes:maxBytes];
         }];
     }
 }
@@ -364,11 +401,10 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     (void)controller;
     for (NSURL *u in urls) {
-        NSData *d = [NSData dataWithContentsOfURL:u];
         NSString *name = u.lastPathComponent ?: @"file";
         UTType *ut = [UTType typeWithFilenameExtension:u.pathExtension ?: @""];
         NSString *mime = ut.preferredMIMEType ?: @"application/octet-stream";
-        [self deliverPickedData:d name:name mime:mime reqId:_pickReqId maxBytes:_pickMaxBytes];
+        [self deliverPickedFileURL:u data:nil name:name mime:mime reqId:_pickReqId maxBytes:_pickMaxBytes];
     }
 }
 

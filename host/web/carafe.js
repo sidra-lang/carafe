@@ -1347,8 +1347,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let fileDropEnabled = false, fileDropMaxBytes = DEFAULT_MAX_FILE_BYTES, fileDragDepth = 0;
   let triggerFileNodeId = -1, triggerFileMaxBytes = DEFAULT_MAX_FILE_BYTES, triggerFileVisible = false;
   let lastTrig = ["", "", "", ""];
-  let nextFileBatchId = 1, instanceGen = 0, reloadSeq = 0;
-  const sseMap = new Map(), timerMap = new Map();
+  let nextFileBatchId = 1, nextFileHandleId = 1, instanceGen = 0, reloadSeq = 0;
+  const sseMap = new Map(), timerMap = new Map(), httpAbortMap = new Map(), fileHandleMap = new Map();
 
   const releaseFileFocus = (el) => {
     if ((el === triggerFileInput || el === fileInput) && document.activeElement === el && typeof el.blur === "function") {
@@ -1400,10 +1400,32 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     reader.onabort = () => reject(new Error("file read aborted"));
     reader.readAsDataURL(file);
   });
-  const deliverBrowserFiles = async (fileList, maxBytes, expectedGen, deliverFn) => {
+  const deliverBrowserFiles = async (fileList, maxBytes, expectedGen, deliverFn, sourceKind = "pick", sourceId = 0) => {
     const arr = Array.from(fileList || []);
     if (arr.length === 0 || disposed || expectedGen !== instanceGen || !api) return;
     const limit = maxBytes > 0 ? maxBytes : DEFAULT_MAX_FILE_BYTES;
+    if (typeof api.carafe_on_file_handle === "function") {
+      const hasBatch = typeof api.carafe_on_file_batch_start === "function";
+      const batchId = hasBatch ? (nextFileBatchId++) : 0;
+      if (hasBatch) { api.carafe_on_file_batch_start(batchId, arr.length); scheduleRedraw(); }
+      const kind = hasBatch ? "batch" : sourceKind;
+      const tid = hasBatch ? batchId : (sourceId | 0);
+      for (let i = 0; i < arr.length; i++) {
+        const file = arr[i];
+        if (disposed || expectedGen !== instanceGen || !api) return;
+        const fname = normalizeFileName(file, i, arr.length), fmime = (file && file.type) || "";
+        const fsize = (file && Number.isFinite(file.size)) ? (file.size | 0) : 0;
+        if (file && file.size > limit) {
+          api.carafe_on_file_handle(kind, tid, 0, fname, fmime, fsize, `${fname} is too large (${(file.size / 1048576).toFixed(1)} MB; max ${Math.max(1, Math.round(limit / 1048576))} MB)`);
+          scheduleRedraw(); continue;
+        }
+        const hid = nextFileHandleId++;
+        fileHandleMap.set(hid, file);
+        api.carafe_on_file_handle(kind, tid, hid, fname, fmime, fsize, "");
+        scheduleRedraw();
+      }
+      return;
+    }
     const hasBatch = typeof api.carafe_on_file_batch_start === "function" && typeof api.carafe_on_file_batch_item === "function";
     const batchId = hasBatch ? (nextFileBatchId++) : 0;
     if (hasBatch) { api.carafe_on_file_batch_start(batchId, arr.length); scheduleRedraw(); }
@@ -1431,8 +1453,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(fileInput, "change", () => {
     parkFileInput();
     const files = fileInput.files, reqId = activeFilePickReqId, maxBytes = activeFilePickMaxBytes, gen = instanceGen;
-    if (files && files.length > 0 && api && (typeof api.carafe_on_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function")) {
-      deliverBrowserFiles(files, maxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_picked(reqId, n, m, s, b, e));
+    if (files && files.length > 0 && api && (typeof api.carafe_on_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
+      deliverBrowserFiles(files, maxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_picked(reqId, n, m, s, b, e), "pick", reqId);
     }
   });
   addEvt(fileInput, "cancel", parkFileInput);
@@ -1478,8 +1500,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     touchActive = false; pointerDown = false; releaseFileFocus(triggerFileInput);
     const files = triggerFileInput.files ? Array.from(triggerFileInput.files) : [], nid = triggerFileNodeId, maxBytes = triggerFileMaxBytes, gen = instanceGen;
     triggerFileInput.value = "";
-    if (files.length > 0 && nid >= 0 && api && (typeof api.carafe_on_node_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function")) {
-      deliverBrowserFiles(files, maxBytes, gen, (n, m, s, b, e) => api.carafe_on_node_file_picked(nid, n, m, s, b, e));
+    if (files.length > 0 && nid >= 0 && api && (typeof api.carafe_on_node_file_picked === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
+      deliverBrowserFiles(files, maxBytes, gen, (n, m, s, b, e) => api.carafe_on_node_file_picked(nid, n, m, s, b, e), "node_pick", nid);
     }
   });
   const hasDragFiles = (ev) => !!(ev && ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files"));
@@ -1499,8 +1521,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const wasActive = fileDragDepth > 0; fileDragDepth = 0;
     if (wasActive && api && typeof api.carafe_on_file_drop_state === "function") { api.carafe_on_file_drop_state(false); scheduleRedraw(); }
     const files = ev && ev.dataTransfer && ev.dataTransfer.files, gen = instanceGen;
-    if (files && files.length > 0 && api && (typeof api.carafe_on_file_dropped === "function" || typeof api.carafe_on_file_batch_item === "function")) {
-      deliverBrowserFiles(files, fileDropMaxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_dropped(n, m, s, b, e));
+    if (files && files.length > 0 && api && (typeof api.carafe_on_file_dropped === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
+      deliverBrowserFiles(files, fileDropMaxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_dropped(n, m, s, b, e), "drop", 0);
     }
   });
 
@@ -1547,6 +1569,26 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     sseMap.clear();
     for (const t of timerMap.values()) { if (t.repeat) clearInterval(t.handle); else clearTimeout(t.handle); }
     timerMap.clear();
+    for (const ac of httpAbortMap.values()) { try { ac.abort(); } catch (_) {} }
+    httpAbortMap.clear();
+  };
+  const runFetch = (gen, reqId, method, url, headersJson, bodyPayload, ac) => {
+    let headers = {};
+    try { if (headersJson) headers = JSON.parse(headersJson); } catch (_) {}
+    const m = method || "GET";
+    const init = { method: m, headers, cache: "no-store" };
+    if (ac) init.signal = ac.signal;
+    if (bodyPayload != null && m !== "GET" && m !== "HEAD") init.body = bodyPayload;
+    fetch(url, init)
+      .then(async (res) => {
+        const text = await res.text();
+        httpAbortMap.delete(reqId);
+        if (gen === instanceGen && api && !(ac && ac.signal.aborted)) api.carafe_on_http_response(reqId, res.status | 0, text);
+      })
+      .catch((err) => {
+        httpAbortMap.delete(reqId);
+        if (gen === instanceGen && api && !(ac && ac.signal.aborted)) api.carafe_on_http_response(reqId, 0, String(err || "network error"));
+      });
   };
 
   const makeEnv = (gen) => ({
@@ -1600,19 +1642,45 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     },
     carafe_host_http_send: (reqId, method, url, headersJson, body) => {
       if (gen !== instanceGen) return;
-      let headers = {};
-      try { if (headersJson) headers = JSON.parse(headersJson); } catch (_) {}
-      const init = { method: method || "GET", headers, cache: "no-store" };
-      if (body && method !== "GET" && method !== "HEAD") init.body = body;
-      fetch(url, init)
-        .then(async (res) => {
-          const text = await res.text();
-          if (gen === instanceGen && api) api.carafe_on_http_response(reqId, res.status | 0, text);
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      if (ac) httpAbortMap.set(reqId, ac);
+      runFetch(gen, reqId, method, url, headersJson, body || null, ac);
+    },
+    carafe_host_http_send_bytes: (reqId, method, url, headersJson, body, bodyLen) => {
+      if (gen !== instanceGen) return;
+      const n = Math.max(0, bodyLen | 0);
+      const slice = (body instanceof Uint8Array) ? body.subarray(0, Math.min(body.length, n)) : new Uint8Array(0);
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      if (ac) httpAbortMap.set(reqId, ac);
+      runFetch(gen, reqId, method, url, headersJson, slice, ac);
+    },
+    carafe_host_http_send_file_slice: (reqId, method, url, headersJson, handleId, offset, len) => {
+      if (gen !== instanceGen) return;
+      const file = fileHandleMap.get(handleId | 0);
+      if (!file) {
+        if (api) api.carafe_on_http_response(reqId, 0, "invalid file handle");
+        return;
+      }
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      if (ac) httpAbortMap.set(reqId, ac);
+      const start = Math.max(0, offset | 0);
+      const end = Math.min(file.size, start + Math.max(0, len | 0));
+      file.slice(start, end).arrayBuffer()
+        .then((buf) => {
+          if (gen !== instanceGen || (ac && ac.signal.aborted)) { httpAbortMap.delete(reqId); return; }
+          runFetch(gen, reqId, method, url, headersJson, new Uint8Array(buf), ac);
         })
         .catch((err) => {
-          if (gen === instanceGen && api) api.carafe_on_http_response(reqId, 0, String(err || "network error"));
+          httpAbortMap.delete(reqId);
+          if (gen === instanceGen && api && !(ac && ac.signal.aborted)) api.carafe_on_http_response(reqId, 0, String(err || "slice read error"));
         });
     },
+    carafe_host_http_abort: (reqId) => {
+      const ac = httpAbortMap.get(reqId);
+      if (ac) { httpAbortMap.delete(reqId); try { ac.abort(); } catch (_) {} }
+    },
+    carafe_host_file_close: (handleId) => { fileHandleMap.delete(handleId | 0); },
+    carafe_host_file_path: (_handleId) => "",
     carafe_host_sse_open: (subId, url) => {
       if (gen !== instanceGen) return;
       const prev = sseMap.get(subId);
@@ -1648,7 +1716,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         if (gen === instanceGen && api) { api.carafe_on_clipboard(txt || ""); scheduleRedraw(); }
       }).catch(() => {});
       const target = getFilePasteTarget();
-      if (target && typeof navigator.clipboard.read === "function" && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function")) {
+      if (target && typeof navigator.clipboard.read === "function" && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
         navigator.clipboard.read().then(async (items) => {
           if (gen !== instanceGen || !api) return;
           const files = []; let textBlob = null;
@@ -1660,7 +1728,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
           }
           if (files.length > 0) {
             api.carafe_on_clipboard("");
-            deliverBrowserFiles(files, target.maxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_pasted(target.nid, n, m, s, b, e));
+            deliverBrowserFiles(files, target.maxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_pasted(target.nid, n, m, s, b, e), "paste", target.nid);
           } else if (textBlob) {
             const txt = await textBlob.text();
             if (gen === instanceGen && api) { api.carafe_on_clipboard(txt || ""); scheduleRedraw(); }
@@ -1963,9 +2031,9 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(window, "paste", (ev) => {
     const cd = ev && ev.clipboardData, files = extractClipboardFiles(cd);
     const target = files.length > 0 ? getFilePasteTarget() : null;
-    if (target && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function")) {
+    if (target && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
       ev.preventDefault();
-      deliverBrowserFiles(files, target.maxBytes, instanceGen, (n, m, s, b, e) => api.carafe_on_file_pasted(target.nid, n, m, s, b, e));
+      deliverBrowserFiles(files, target.maxBytes, instanceGen, (n, m, s, b, e) => api.carafe_on_file_pasted(target.nid, n, m, s, b, e), "paste", target.nid);
       if (!composing && document.activeElement === imeInput) syncImeMirror(true);
       scheduleRedraw();
       return;
@@ -2186,7 +2254,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   };
   const dispose = () => {
     if (disposed) return;
-    disposed = true; instanceGen += 1; clearKbdDismiss(); cancelFrameWake(); disconnectHmr(); clearAsyncResources();
+    disposed = true; instanceGen += 1; clearKbdDismiss(); cancelFrameWake(); disconnectHmr(); clearAsyncResources(); fileHandleMap.clear();
     if (resizeObserver) { try { resizeObserver.disconnect(); } catch (_) {} resizeObserver = null; }
     for (let i = 0; i < cleanups.length; i++) cleanups[i]();
     cleanups.length = 0;

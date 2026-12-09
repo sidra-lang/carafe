@@ -56,7 +56,8 @@ use carafe.{
     button, primaryButton, textInput, textArea, plainTextInput, plainTextArea, submitOnEnter, enterKeyHint, onSubmit,
     EnterKeyHint, EnterKeyDefault, EnterKeyEnter, EnterKeySearch, EnterKeySend, EnterKeyDone,
     SwipeEdge, EdgeLeft, EdgeRight, EdgeSwipeEvent, SwipeMove, SwipeEnd,
-    PickedFile, pickFiles, onImageRequest, uploadImage,
+    PickedFile, PickedFileHandle, pickFiles, onImageRequest, uploadImage, onFileHandle, closeFileHandle,
+    httpRequestBytes, httpRequestFileSlice, httpAbort,
     SafeAreaInsets, safeAreaInsetsSignal, keyboardHeightSignal, systemDarkModeSignal, onLifecycle,
     runtimeSetSafeArea, runtimeSetKeyboardHeight, runtimeSetSystemDark, runtimeOnLifecycle, runtimeOnImageRequest,
     selectableText, richParagraph, codeBlock, disclosure, splitPane, modal, popover,
@@ -84,6 +85,7 @@ use carafe.{
     testerScrollFaults, testerHasDrawnText, testerImageCount,
     testerImeHint, testerImeText, testerImeSelection, testerImeSetSelection, testerEdgeSwipeStart, testerEdgeSwipe,
     testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile,
+    testerAbortedHttpIds, testerClosedFileHandles, testerDeliverFileHandle,
     testerFilePasteActive, testerPasteFile,
     testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll,
     testerBaseRepaintCount, testerLayerSkipCount, testerSetPresentLatencyMs, testerOverlaySlideReplayCount
@@ -7419,6 +7421,63 @@ def testScrollPromotedLayersAndCarriedVboStability(): Void = {
     printLn("[PASS] Scroll promoted layer sync (zero ghosting) & carriedVbo local dirty/tap/blur stability (zero bounce)")
 }
 
+def testBinaryHttpFileHandleSliceAndAbort(): Void = {
+    let seenHandles: Vec PickedFileHandle = vecNew();
+    let seenResps: Vec (Int, String) = vecNew();
+    let t = testerNew(640.0, 480.0, () -> {
+        onFileHandle((_kind, _tid, fh) -> vecPush(seenHandles, fh));
+        let _ = col(() -> { () });
+        ()
+    });
+    // Raw binary bytes containing 0x00 (NUL) and high bytes >= 0x80
+    let rawMut = arrayNew(6, 'A');
+    arraySet(rawMut, 1, intToChar(0));
+    arraySet(rawMut, 2, intToChar(255));
+    arraySet(rawMut, 3, 'Z');
+    arraySet(rawMut, 4, '1');
+    arraySet(rawMut, 5, '2');
+    let raw = arrayFreeze(rawMut);
+    assert(testerDeliverFileHandle(t, "pick", 1, 7, "bin.dat", "application/octet-stream", raw, ""));
+    assert(vecLen(seenHandles) == 1);
+    match vecGet(seenHandles, 0) {
+        Some(fh) -> {
+            assert(fh.handleId == 7);
+            assert(fh.handleName == "bin.dat");
+            assert(fh.handleSize == 6)
+        },
+        None -> assert(false),
+    };
+    let req1 = httpRequestFileSlice("PUT", "/api/chunks/0", "{\"Content-Type\":\"application/octet-stream\"}", 7, 1, 4, (st, b) ->
+        vecPush(seenResps, (st, b))
+    );
+    let q = testerHttpQueue(t);
+    assert(vecLen(q) == 1);
+    match vecGet(q, 0) {
+        Some(r) -> {
+            assert(strLen(r.body) == 4);
+            assert((strByteAt(r.body, 0) & 255) == 0);
+            assert((strByteAt(r.body, 1) & 255) == 255);
+            assert((strByteAt(r.body, 2) & 255) == 90);
+            assert((strByteAt(r.body, 3) & 255) == 49)
+        },
+        None -> assert(false),
+    };
+    httpAbort(req1);
+    testerResolveHttp(t, req1, 200, "ignored-after-abort");
+    assert(vecLen(seenResps) == 0);
+    assert(vecLen(testerAbortedHttpIds(t)) == 1);
+
+    let req2 = httpRequestBytes("PUT", "/api/chunks/1", "{}", raw, 6, (st, b) ->
+        vecPush(seenResps, (st, b))
+    );
+    assert(vecLen(testerHttpQueue(t)) == 2);
+    testerResolveHttp(t, req2, 200, "ok");
+    assert(vecLen(seenResps) == 1);
+    closeFileHandle(7);
+    assert(vecLen(testerClosedFileHandles(t)) == 1);
+    printLn("[PASS] Binary HTTP bytes, file-handle slice upload (with NUL/0xFF), abort & close")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -7473,5 +7532,6 @@ def main(): Void = {
     testUnifiedTouchEdgeSwipeArbitration();
     testPureSidraSseImagePlacementAndOverlayScrim();
     testScrollPromotedLayersAndCarriedVboStability();
+    testBinaryHttpFileHandleSliceAndAbort();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

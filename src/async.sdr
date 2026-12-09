@@ -19,9 +19,23 @@ pub data PickedFile : Eq {
     error: String,
 }
 
+/// Lightweight handle to a platform-held picked/dropped/pasted file for zero-copy slice upload.
+pub data PickedFileHandle : Eq {
+    handleId: Int,
+    handleName: String,
+    handleMime: String,
+    handleSize: Int,
+    handleError: String,
+}
+
 /// Pluggable async & system bridge provided by `carafe.app.HostBridge`.
 pub data AsyncHost {
     httpSend: (Int, String, String, String, String) -> Void,
+    httpSendBytes: (Int, String, String, String, ImmArray Char, Int) -> Void,
+    httpSendFileSlice: (Int, String, String, String, Int, Int, Int) -> Void,
+    httpAbort: Int -> Void,
+    fileClose: Int -> Void,
+    filePath: Int -> String,
     sseOpen: (Int, String) -> Void,
     sseClose: Int -> Void,
     timerStart: (Int, Int, Bool) -> Void,
@@ -63,6 +77,7 @@ def pasteCallbacks: Cell (List (String -> Void)) = cell Nil
 def filePickCallbacks: Map Int (PickedFile -> Void) = mapNew()
 def fileDropCallbacks: Map Int FileDropEntry = mapNew()
 def imageRequestCallback: Cell (Option (String -> Void)) = cell None
+def fileHandleCallback: Cell (Option ((String, Int, PickedFileHandle) -> Void)) = cell None
 
 def nextAsyncId(): Int = {
     let id = @asyncNextId;
@@ -73,6 +88,11 @@ def nextAsyncId(): Int = {
 /// No-op async host used as safe default before runtime initialization.
 pub def noopAsyncHost(): AsyncHost = AsyncHost {
     httpSend: (_, _, _, _, _) -> (),
+    httpSendBytes: (_, _, _, _, _, _) -> (),
+    httpSendFileSlice: (_, _, _, _, _, _, _) -> (),
+    httpAbort: _ -> (),
+    fileClose: _ -> (),
+    filePath: _ -> "",
     sseOpen: (_, _) -> (),
     sseClose: _ -> (),
     timerStart: (_, _, _) -> (),
@@ -96,7 +116,8 @@ pub def installAsyncHost(h: AsyncHost): Void = {
     mapClear(filePickCallbacks);
     mapClear(fileDropCallbacks);
     pasteCallbacks <- Nil;
-    imageRequestCallback <- None
+    imageRequestCallback <- None;
+    fileHandleCallback <- None
 }
 
 /// Cancel all active SSE streams and timers on the active host and reset registries (called by `runtimeDispose`).
@@ -227,6 +248,51 @@ pub def httpRequest(
     (@asyncHostCell).httpSend(id, method, url, headersJson, body);
     id
 }
+
+/// Issue an asynchronous HTTP request with raw binary `ImmArray Char` payload (`bodyLen` bytes).
+pub def httpRequestBytes(
+    method: String,
+    url: String,
+    headersJson: String,
+    body: ImmArray Char,
+    bodyLen: Int,
+    onDone: (Int, String) -> Void
+): Int = {
+    let id = nextAsyncId();
+    mapInsert(httpCallbacks, id, onDone);
+    (@asyncHostCell).httpSendBytes(id, method, url, headersJson, body, bodyLen);
+    id
+}
+
+/// Issue an asynchronous HTTP request streaming a `[offset, offset + len)` slice from a host file handle.
+pub def httpRequestFileSlice(
+    method: String,
+    url: String,
+    headersJson: String,
+    fileHandleId: Int,
+    offset: Int,
+    len: Int,
+    onDone: (Int, String) -> Void
+): Int = {
+    let id = nextAsyncId();
+    mapInsert(httpCallbacks, id, onDone);
+    (@asyncHostCell).httpSendFileSlice(id, method, url, headersJson, fileHandleId, offset, len);
+    id
+}
+
+/// Abort an in-flight asynchronous HTTP request by `reqId` and discard its completion callback.
+pub def httpAbort(reqId: Int): Void = {
+    let _ = mapRemove(httpCallbacks, reqId);
+    (@asyncHostCell).httpAbort(reqId)
+}
+
+/// Release a host-held file handle (and any associated native temporary file copy).
+pub def closeFileHandle(handleId: Int): Void =
+    (@asyncHostCell).fileClose(handleId)
+
+/// Return the local disk path for a host-held file handle on native platforms (empty string on Web).
+pub def fileHandlePath(handleId: Int): String =
+    (@asyncHostCell).filePath(handleId)
 
 /// Convenience asynchronous HTTP GET request.
 pub def httpGet(url: String, onDone: (Int, String) -> Void): Int =
@@ -400,5 +466,15 @@ pub def uploadImage(url: String, dataBase64: String): Void =
 /// Dispatch an uncached `OP_IMAGE(url)` request from the platform host; returns `true` if handled by Sidra.
 pub def dispatchImageRequest(url: String): Bool = match @imageRequestCallback {
     Some(cb) -> { cb(url); true },
+    None -> false,
+}
+
+/// Register a handler for lightweight `PickedFileHandle` deliveries (`(kind, targetId, fileHandle)`).
+pub def onFileHandle(cb: (String, Int, PickedFileHandle) -> Void): Void =
+    fileHandleCallback <- Some(cb)
+
+/// Dispatch a host-held `PickedFileHandle` delivery; returns `true` if handled by Sidra.
+pub def dispatchFileHandle(kind: String, targetId: Int, f: PickedFileHandle): Bool = match @fileHandleCallback {
+    Some(cb) -> { cb(kind, targetId, f); true },
     None -> false,
 }
