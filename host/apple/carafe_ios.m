@@ -679,7 +679,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         [self.inputDelegate selectionDidChange:self];
         [self.inputDelegate textDidChange:self];
     }
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (void)deleteBackward {
@@ -695,7 +695,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         [self syncImeFromSidraNotify:NO];
     }
     _inUIKitMutation = NO;
-    [self redrawIfDirty:NO];
+    carafe_platform_schedule_redraw();
 }
 
 - (UITextRange *)markedTextRange {
@@ -753,7 +753,17 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     }
     NSString *t = text ?: @"";
     if (t.length == 0) {
-        if (_docSel.length > 0 || _markedText.length > 0) [self deleteBackward];
+        if (_markedText.length > 0 && _markedSel.length > 0 && NSMaxRange(_markedSel) <= _markedText.length) {
+            _inUIKitMutation = YES;
+            [_markedText deleteCharactersInRange:_markedSel];
+            _markedSel = NSMakeRange(_markedSel.location, 0);
+            carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+            if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
+            _inUIKitMutation = NO;
+            carafe_platform_schedule_redraw();
+        } else if (_docSel.length > 0 || (!_imeBridgeActive && _markedText.length > 0)) {
+            [self deleteBackward];
+        }
     } else {
         [self insertText:t];
     }
@@ -803,7 +813,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
             _lastImeGen = carafe_ime_info(8, NULL);
         }
         _inUIKitMutation = NO;
-        [self redrawIfDirty:NO];
+        carafe_platform_schedule_redraw();
         return;
     }
 
@@ -813,7 +823,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         carafe_ime_set_selection((int32_t)lo, (int32_t)hi, NULL);
         _lastImeGen = carafe_ime_info(8, NULL);
         _inUIKitMutation = NO;
-        [self redrawIfDirty:NO];
+        carafe_platform_schedule_redraw();
     }
 }
 
