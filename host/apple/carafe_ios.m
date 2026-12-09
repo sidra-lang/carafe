@@ -501,14 +501,58 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 @end
 
+@interface CarafeSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@end
+
+@implementation CarafeSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
+    (void)session; (void)opts;
+    if (![scene isKindOfClass:[UIWindowScene class]]) return;
+    UIWindowScene *ws = (UIWindowScene *)scene;
+    CGRect bounds = ws.coordinateSpace.bounds;
+    self.window = [[UIWindow alloc] initWithWindowScene:ws];
+    UIViewController *vc = [[UIViewController alloc] init];
+    CarafeIOSView *view = [[CarafeIOSView alloc] initWithFrame:bounds];
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    g_ios_view = view;
+    vc.view = view;
+    self.window.rootViewController = vc;
+    [self.window makeKeyAndVisible];
+    [view syncSafeAreaAndTheme];
+    [view redrawIfDirty:YES];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    (void)scene;
+    carafe_on_lifecycle(1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    (void)scene;
+    carafe_on_lifecycle(0, NULL);
+}
+
+@end
+
 @interface CarafeIOSAppDelegate : UIResponder <UIApplicationDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @end
 
 @implementation CarafeIOSAppDelegate
 
+- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
+    (void)application; (void)opts;
+    UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:session.role];
+    cfg.delegateClass = [CarafeSceneDelegate class];
+    return cfg;
+}
+
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application; (void)launchOptions;
+    if ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"]) return YES;
     CGRect bounds = [UIScreen mainScreen].bounds;
     self.window = [[UIWindow alloc] initWithFrame:bounds];
     UIViewController *vc = [[UIViewController alloc] init];
