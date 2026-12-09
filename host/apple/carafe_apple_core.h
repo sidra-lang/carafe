@@ -50,9 +50,6 @@ __attribute__((weak)) void   carafe_set_keyboard_height(double h, void *fv) { (v
 __attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (void)dark; (void)fv; }
 __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_image_request(const void *url, void *fv) { (void)url; (void)fv; return 0; }
-__attribute__((weak)) int32_t carafe_edge_swipe_start(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return 0; }
-__attribute__((weak)) int32_t carafe_edge_swipe_move(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return 0; }
-__attribute__((weak)) uint8_t carafe_edge_swipe_end(double vx, uint8_t cancelled, void *fv) { (void)vx; (void)cancelled; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const void *name, const void *mime, int32_t sz, const void *b64, const void *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
 extern void    carafe_key_down(const void *key, uint8_t shift, uint8_t cmd, void *fv);
@@ -89,7 +86,7 @@ static inline void carafe_update_display_link_rate(CADisplayLink *link, float *l
         *lastPacedHz = wantHz;
         link.preferredFrameRateRange = (wantHz > 0.0f)
             ? CAFrameRateRangeMake(wantHz, wantHz, wantHz)
-            : CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+            : CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
     }
 }
 
@@ -623,11 +620,7 @@ static inline void carafe_push_uber(
 @implementation CarafeImgEntry
 @end
 
-#if CARAFE_IOS
-#define ATLAS_SIZE 2048
-#else
 #define ATLAS_SIZE 4096
-#endif
 #define CARAFE_MAX_IN_FLIGHT 3
 
 typedef struct {

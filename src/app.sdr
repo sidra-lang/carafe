@@ -104,6 +104,7 @@ pub data Runtime {
     ovSlideReplayCount: Cell Int,
     inEdgeSwipeEnd: Cell Bool,
     lastEdgeSwipeVx: Cell Float,
+    touchOwnsEdgeSwipe: Cell Bool,
     caretSettleTimerId: Cell Int,
     caretBlinkTimerId: Cell Int,
     offscreenAnimTicks: Cell Int,
@@ -355,6 +356,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         ovSlideReplayCount: cell 0,
         inEdgeSwipeEnd: cell false,
         lastEdgeSwipeVx: cell 0.0,
+        touchOwnsEdgeSwipe: cell false,
         caretSettleTimerId: cell (-1),
         caretBlinkTimerId: cell (-1),
         offscreenAnimTicks: cell 0,
@@ -1651,6 +1653,17 @@ pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
     let now = (rt.host.nowMs)();
+    if (@rt.tree.edgeSwipePhase == 0) {
+        let em = handleEdgeSwipeBegin(rt.tree, x, y);
+        if (em == 1 || em == 2) {
+            edgeSwipeResetSamples(se, x, y, now);
+            rt.touchOwnsEdgeSwipe <- true
+        } else {
+            rt.touchOwnsEdgeSwipe <- false
+        }
+    } else {
+        rt.touchOwnsEdgeSwipe <- false
+    };
     let wasCoasting = match @se.comp {
         Some(c) if (@c.phase == CompInertia && absFloat(@c.velY) > 0.15) -> {
             se.caughtInertiaVelY <- @c.velY;
@@ -1722,6 +1735,31 @@ pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
 pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
     let se = rt.scroll;
     let now = (rt.host.nowMs)();
+    let edgeLocked = if (@rt.touchOwnsEdgeSwipe && @rt.tree.edgeSwipePhase > 0) {
+        edgeSwipePushSample(se, x, y, now);
+        let prevPhase = @rt.tree.edgeSwipePhase;
+        let st = handleEdgeSwipeMove(rt.tree, x, y);
+        if (st == 0) {
+            rt.touchOwnsEdgeSwipe <- false;
+            false
+        } else if (st == 2) {
+            if (prevPhase != 2) {
+                cancelLongPressTimer(se);
+                stopScrollMomentum(rt, false);
+                se.comp <- None;
+                se.prevStepTs <- 0.0;
+                se.touchPanned <- false;
+                se.longPressFired <- false
+            };
+            (rt.host.asyncHost.requestRedraw)();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if (!edgeLocked) {
     if (!(@se.touchPanned) && (absFloat(x - @se.touchStartX) > 4.0 || absFloat(y - @se.touchStartY) > 4.0)) {
         se.touchPanned <- true;
         cancelLongPressTimer(se);
@@ -1758,11 +1796,25 @@ pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
             (rt.host.asyncHost.requestRedraw)()
         },
     }
+    }
 }
 
 pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
     let se = rt.scroll;
     let now = (rt.host.nowMs)();
+    let edgeConsumed = if (@rt.touchOwnsEdgeSwipe) {
+        rt.touchOwnsEdgeSwipe <- false;
+        runtimeEdgeSwipeEnd(rt, 0.0, false)
+    } else {
+        false
+    };
+    if (edgeConsumed) {
+        cancelLongPressTimer(se);
+        se.touchActive <- false;
+        se.edgeAutoScrollPrevTs <- 0.0;
+        se.comp <- None;
+        se.prevStepTs <- 0.0
+    } else {
     cancelLongPressTimer(se);
     se.touchActive <- false;
     se.edgeAutoScrollPrevTs <- 0.0;
@@ -1851,10 +1903,16 @@ pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
             },
         }
     }
+    }
 }
 
 /// Cancel an in-progress touch gesture (e.g. OS interruption / system gesture).
 pub def runtimeTouchCancel(rt: Runtime): Void = {
+    if (@rt.touchOwnsEdgeSwipe) {
+        rt.touchOwnsEdgeSwipe <- false;
+        let _ = runtimeEdgeSwipeEnd(rt, 0.0, true);
+        ()
+    };
     let se = rt.scroll;
     cancelLongPressTimer(se);
     se.touchActive <- false;
@@ -2324,6 +2382,7 @@ pub def runtimeOnImageLoaded(rt: Runtime, _url: String, _w: Float, _h: Float): V
 
 // Edge-swipe arbitration entry points (0=yielded/none, 1=armed/undecided, 2=locked/close)
 pub def runtimeEdgeSwipeStart(rt: Runtime, x: Float, y: Float): Int = {
+    rt.touchOwnsEdgeSwipe <- false;
     let mode = handleEdgeSwipeBegin(rt.tree, x, y);
     if (mode == 1 || mode == 2) {
         edgeSwipeResetSamples(rt.scroll, x, y, (rt.host.nowMs)())
