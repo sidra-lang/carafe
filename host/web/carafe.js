@@ -953,9 +953,11 @@ export class CarafeWebGLRenderer {
     const isSlide = inOverlay && clipW < -0.5, scR = clipX + clipW, scB = clipY + clipH;
     const next = this.activeFrameLayers.map((fl) => {
       const id = fl.ent.id;
+      const layerInOv = (id === 1) || (id >= 16 && (fl.flags & 64) !== 0);
+      if (layerInOv !== inOverlay) return fl;
       if (isSlide && id === 1) return { ...fl, flags: (fl.flags & ~2) | 8 | 16, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
-      if (isSlide && id >= 16 && (fl.flags & 64) !== 0) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
-      if (!isSlide && ((inOverlay && id === 1) || (!inOverlay && id === 0))) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
+      if (isSlide && id >= 16) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
+      if (!isSlide && (id === 0 || id === 1)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
       if (!isSlide && id >= 16 && (fl.flags & 32) !== 0 && fl.cx >= clipX - 0.5 && fl.cy >= clipY - 0.5 && fl.cx + fl.cw <= scR + 0.5 && fl.cy + fl.ch <= scB + 0.5) {
         return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
       }
