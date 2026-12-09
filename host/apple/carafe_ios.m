@@ -1,12 +1,13 @@
 // Carafe Native iOS UIKit Shell (`host/apple/carafe_ios.m`)
 //
 // Thin UIKit host (`UIApplicationDelegate`, `CAMetalLayer`, `<UITextInput>` CJK IME,
-// Safe Area insets, keyboard overlap height, `UIDocumentPickerViewController`, dark mode,
-// lifecycle events, edge-swipe forwarding, `UIPasteboard`, `UIApplication.openURL`) sharing
+// Safe Area insets, keyboard overlap height, `PHPickerViewController` + `UIDocumentPickerViewController`,
+// dark mode, lifecycle events, edge-swipe forwarding, `UIPasteboard`, `UIApplication.openURL`) sharing
 // 100% of the Metal 4-primitive shader, CoreText Glyph Atlas, `OP_IMAGE`, and `NSURLSession`
 // core in `carafe_apple_core.h`.
 
 #import "carafe_apple_core.h"
+#import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @interface CarafeTextPos : UITextPosition
@@ -28,7 +29,7 @@
 - (BOOL)isEmpty { return _range.length == 0; }
 @end
 
-@interface CarafeIOSView : UIView <UITextInput, UIDocumentPickerDelegate> {
+@interface CarafeIOSView : UIView <UITextInput, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
@@ -239,18 +240,125 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (UIReturnKeyType)returnKeyType { return _returnKeyType; }
 
-- (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes {
-    _pickReqId = reqId;
-    _pickMaxBytes = maxBytes > 0 ? maxBytes : (16 * 1024 * 1024);
+- (UIViewController *)topPresentingVC {
+    UIViewController *root = self.window.rootViewController;
+    while (root.presentedViewController) root = root.presentedViewController;
+    return root;
+}
+
+- (void)deliverPickedData:(NSData *)d name:(NSString *)name mime:(NSString *)mime reqId:(int32_t)reqId maxBytes:(int32_t)maxBytes {
+    NSString *nm = name.length > 0 ? name : @"file";
+    NSString *mt = mime.length > 0 ? mime : @"application/octet-stream";
+    int32_t sz = d ? (int32_t)d.length : 0;
+    NSString *err = !d ? @"read failed" : ((int64_t)d.length > (int64_t)maxBytes ? @"file exceeds size limit" : @"");
+    NSString *b64 = err.length == 0 ? [d base64EncodedStringWithOptions:0] : @"";
+    void (^send)(void) = ^{
+        carafe_on_file_picked(reqId, nm.UTF8String ?: "", mt.UTF8String ?: "", sz, b64.UTF8String ?: "", err.UTF8String ?: "", NULL);
+        carafe_platform_schedule_redraw();
+    };
+    if ([NSThread isMainThread]) send();
+    else dispatch_async(dispatch_get_main_queue(), send);
+}
+
+- (void)presentPhotoPickerFilter:(PHPickerFilter *)filter multiple:(BOOL)multiple {
+    PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
+    cfg.selectionLimit = multiple ? 0 : 1;
+    cfg.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCompatible;
+    if (filter) cfg.filter = filter;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+    picker.delegate = self;
+    [[self topPresentingVC] presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)presentDocumentPickerAccept:(NSString *)accept multiple:(BOOL)multiple {
     NSMutableArray<UTType *> *types = [NSMutableArray array];
-    if ([accept containsString:@"image"]) [types addObject:UTTypeImage];
-    if (types.count == 0) [types addObject:UTTypeItem];
+    BOOL any = (accept.length == 0);
+    for (NSString *raw in [accept componentsSeparatedByString:@","]) {
+        NSString *t = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if (t.length == 0) continue;
+        if ([t isEqualToString:@"*/*"]) { any = YES; break; }
+        UTType *u = [t hasPrefix:@"."] ? [UTType typeWithFilenameExtension:[t substringFromIndex:1]]
+            : ([t isEqualToString:@"image/*"] ? UTTypeImage
+            : ([t isEqualToString:@"video/*"] ? UTTypeMovie
+            : ([t isEqualToString:@"audio/*"] ? UTTypeAudio : [UTType typeWithMIMEType:t])));
+        if (u) [types addObject:u]; else { any = YES; break; }
+    }
+    if (any || types.count == 0) { [types removeAllObjects]; [types addObject:UTTypeItem]; }
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
     picker.delegate = self;
     picker.allowsMultipleSelection = multiple;
-    UIViewController *root = self.window.rootViewController;
-    while (root.presentedViewController) root = root.presentedViewController;
-    [root presentViewController:picker animated:YES completion:nil];
+    [[self topPresentingVC] presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes {
+    _pickReqId = reqId;
+    _pickMaxBytes = maxBytes > 0 ? maxBytes : (16 * 1024 * 1024);
+    NSString *trimmed = [accept stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    BOOL wantsImg = NO, wantsVid = NO, wantsOther = NO;
+    if (trimmed.length == 0 || [trimmed isEqualToString:@"*/*"]) {
+        wantsImg = wantsVid = wantsOther = YES;
+    } else {
+        for (NSString *raw in [trimmed componentsSeparatedByString:@","]) {
+            NSString *tok = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+            if (tok.length == 0) continue;
+            if ([tok isEqualToString:@"*/*"]) wantsImg = wantsVid = wantsOther = YES;
+            else if ([tok hasPrefix:@"image/"]) wantsImg = YES;
+            else if ([tok hasPrefix:@"video/"]) wantsVid = YES;
+            else wantsOther = YES;
+        }
+    }
+    if ((wantsImg || wantsVid) && !wantsOther) {
+        PHPickerFilter *f = (wantsImg && wantsVid)
+            ? [PHPickerFilter anyFilterMatchingSubfilters:@[[PHPickerFilter imagesFilter], [PHPickerFilter videosFilter]]]
+            : (wantsImg ? [PHPickerFilter imagesFilter] : [PHPickerFilter videosFilter]);
+        [self presentPhotoPickerFilter:f multiple:multiple];
+        return;
+    }
+    if (!wantsImg && !wantsVid) { [self presentDocumentPickerAccept:trimmed multiple:multiple]; return; }
+    BOOL isZh = [[NSLocale preferredLanguages].firstObject hasPrefix:@"zh"];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:(isZh ? @"照片与视频" : @"Photos & Videos") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a; [weakSelf presentPhotoPickerFilter:nil multiple:multiple];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:(isZh ? @"选取文件" : @"Choose Files") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a; [weakSelf presentDocumentPickerAccept:trimmed multiple:multiple];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:(isZh ? @"取消" : @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = self;
+        pop.sourceRect = CGRectMake(CGRectGetMidX(self.bounds), CGRectGetMaxY(self.bounds) - 64.0, 1.0, 1.0);
+        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
+    }
+    [[self topPresentingVC] presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (results.count == 0) { carafe_platform_schedule_redraw(); return; }
+    int32_t reqId = _pickReqId, maxBytes = _pickMaxBytes;
+    __weak typeof(self) weakSelf = self;
+    for (PHPickerResult *res in results) {
+        NSItemProvider *p = res.itemProvider;
+        NSString *typeId = [p hasItemConformingToTypeIdentifier:UTTypeMovie.identifier] ? UTTypeMovie.identifier
+            : ([p hasItemConformingToTypeIdentifier:UTTypeGIF.identifier] ? UTTypeGIF.identifier
+            : ([p hasItemConformingToTypeIdentifier:UTTypeImage.identifier] ? UTTypeImage.identifier
+            : (p.registeredTypeIdentifiers.firstObject ?: UTTypeData.identifier)));
+        [p loadFileRepresentationForTypeIdentifier:typeId completionHandler:^(NSURL *url, NSError *err) {
+            NSData *d = (!err && url) ? [NSData dataWithContentsOfURL:url] : nil;
+            NSString *ext = url.pathExtension.length > 0 ? url.pathExtension : ([UTType typeWithIdentifier:typeId].preferredFilenameExtension ?: @"bin");
+            NSString *name = p.suggestedName.length > 0 ? p.suggestedName : (url.lastPathComponent ?: @"media");
+            if (ext.length > 0 && ![name.pathExtension.lowercaseString isEqualToString:ext.lowercaseString]) {
+                if (name.pathExtension.length > 0 && [UTType typeWithFilenameExtension:name.pathExtension])
+                    name = [name.stringByDeletingPathExtension stringByAppendingPathExtension:ext];
+                else
+                    name = [name stringByAppendingPathExtension:ext];
+            }
+            UTType *ut = [UTType typeWithFilenameExtension:name.pathExtension] ?: [UTType typeWithIdentifier:typeId];
+            [weakSelf deliverPickedData:d name:name mime:(ut.preferredMIMEType ?: @"application/octet-stream") reqId:reqId maxBytes:maxBytes];
+        }];
+    }
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
@@ -260,15 +368,12 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         NSString *name = u.lastPathComponent ?: @"file";
         UTType *ut = [UTType typeWithFilenameExtension:u.pathExtension ?: @""];
         NSString *mime = ut.preferredMIMEType ?: @"application/octet-stream";
-        if (!d) {
-            carafe_on_file_picked(_pickReqId, name.UTF8String ?: "", mime.UTF8String ?: "", 0, "", "read failed", NULL);
-        } else if ((int64_t)d.length > (int64_t)_pickMaxBytes) {
-            carafe_on_file_picked(_pickReqId, name.UTF8String ?: "", mime.UTF8String ?: "", (int32_t)d.length, "", "file exceeds size limit", NULL);
-        } else {
-            NSString *b64 = [d base64EncodedStringWithOptions:0];
-            carafe_on_file_picked(_pickReqId, name.UTF8String ?: "", mime.UTF8String ?: "", (int32_t)d.length, b64.UTF8String ?: "", "", NULL);
-        }
+        [self deliverPickedData:d name:name mime:mime reqId:_pickReqId maxBytes:_pickMaxBytes];
     }
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
     carafe_platform_schedule_redraw();
 }
 
