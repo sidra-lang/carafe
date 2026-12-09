@@ -40,7 +40,6 @@
     NSRange _markedSel;
     CGRect _imeCaretRect;
     UIReturnKeyType _returnKeyType;
-    int32_t _edgeSwipeMode;
     int32_t _pickReqId;
     int32_t _pickMaxBytes;
 }
@@ -180,7 +179,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     [super didMoveToWindow];
     if (self.window && !_displayLink) {
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
         _lastPacedHz = 0.0f;
         _displayLink.paused = !_needsFrame;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -361,25 +360,16 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
-    _edgeSwipeMode = carafe_edge_swipe_start((double)p.x, (double)p.y, NULL);
     carafe_touch_start((double)p.x, (double)p.y, NULL);
     carafe_platform_schedule_redraw();
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
     UITouch *t = [touches anyObject];
     if (!t) return;
-    NSArray<UITouch *> *coalesced = [event coalescedTouchesForTouch:t];
-    if (coalesced.count == 0) coalesced = @[t];
-    for (UITouch *ct in coalesced) {
-        CGPoint p = [ct locationInView:self];
-        if (_edgeSwipeMode > 0) {
-            int32_t prev = _edgeSwipeMode;
-            _edgeSwipeMode = carafe_edge_swipe_move((double)p.x, (double)p.y, NULL);
-            if (_edgeSwipeMode == 2 && prev != 2) carafe_touch_cancel(NULL);
-        }
-        if (_edgeSwipeMode != 2) carafe_touch_move((double)p.x, (double)p.y, NULL);
-    }
+    CGPoint p = [t locationInView:self];
+    carafe_touch_move((double)p.x, (double)p.y, NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -388,21 +378,12 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
-    BOOL wasLocked = (_edgeSwipeMode == 2);
-    if (_edgeSwipeMode > 0) {
-        _edgeSwipeMode = 0;
-        carafe_edge_swipe_end(0.0, 0, NULL);
-    }
-    if (!wasLocked) carafe_touch_end((double)p.x, (double)p.y, NULL);
+    carafe_touch_end((double)p.x, (double)p.y, NULL);
     carafe_platform_schedule_redraw();
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    if (_edgeSwipeMode > 0) {
-        _edgeSwipeMode = 0;
-        carafe_edge_swipe_end(0.0, 1, NULL);
-    }
     carafe_touch_cancel(NULL);
     carafe_platform_schedule_redraw();
 }
