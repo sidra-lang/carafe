@@ -49,20 +49,21 @@ __attribute__((weak)) void   carafe_set_safe_area(double t, double r, double b, 
 __attribute__((weak)) void   carafe_set_keyboard_height(double h, void *fv) { (void)h; (void)fv; }
 __attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (void)dark; (void)fv; }
 __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
-__attribute__((weak)) uint8_t carafe_on_image_request(const void *url, void *fv) { (void)url; (void)fv; return 0; }
-__attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const void *name, const void *mime, int32_t sz, const void *b64, const void *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
+__attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) { (void)url; (void)fv; return 0; }
+__attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
+__attribute__((weak)) void   carafe_on_sse_chunk(int32_t subId, const char *chunk, void *fv) { (void)subId; (void)chunk; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
-extern void    carafe_key_down(const void *key, uint8_t shift, uint8_t cmd, void *fv);
-extern void    carafe_text_input(const void *txt, void *fv);
-extern void    carafe_ime_preedit(const void *pre, void *fv);
-extern void    carafe_ime_commit(const void *txt, void *fv);
+extern void    carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv);
+extern void    carafe_text_input(const char *txt, void *fv);
+extern void    carafe_ime_preedit(const char *pre, void *fv);
+extern void    carafe_ime_commit(const char *txt, void *fv);
 extern void    carafe_blur(void *fv);
-extern void    carafe_on_http_response(int32_t reqId, int32_t status, const void *body, void *fv);
-extern void    carafe_on_sse_event(int32_t subId, const void *evType, const void *payload, void *fv);
-extern void    carafe_on_sse_error(int32_t subId, const void *err, void *fv);
+extern void    carafe_on_http_response(int32_t reqId, int32_t status, const char *body, void *fv);
+extern void    carafe_on_sse_event(int32_t subId, const char *evType, const char *payload, void *fv);
+extern void    carafe_on_sse_error(int32_t subId, const char *err, void *fv);
 extern void    carafe_on_timer(int32_t timerId, void *fv);
-extern void    carafe_on_clipboard(const void *txt, void *fv);
-extern void    carafe_on_image_loaded(const void *url, double w, double h, void *fv);
+extern void    carafe_on_clipboard(const char *txt, void *fv);
+extern void    carafe_on_image_loaded(const char *url, double w, double h, void *fv);
 
 // Platform-specific hooks implemented by carafe_macos.m / carafe_ios.m
 static void carafe_platform_schedule_redraw(void);
@@ -88,12 +89,6 @@ static inline void carafe_update_display_link_rate(CADisplayLink *link, float *l
             ? CAFrameRateRangeMake(wantHz, wantHz, wantHz)
             : CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
     }
-}
-
-// Sidra C-ABI export thunks (`exports = [...]`) accept plain NUL-terminated `const char *`
-// and allocate/copy the GC String internally. Pass C strings directly without double-wrapping.
-static inline const void *gs_dup_cstr(const char *src) {
-    return (const void *)(src ? src : "");
 }
 
 static CGColorSpaceRef carafe_srgb_colorspace(void) {
@@ -198,9 +193,6 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
     int32_t _subId;
     NSURLSession *_session;
     NSURLSessionDataTask *_task;
-    NSMutableString *_buf;
-    NSString *_curEvent;
-    NSMutableString *_curData;
     BOOL _closed;
 }
 - (instancetype)initWithSubId:(int32_t)subId url:(NSString *)urlStr;
@@ -212,9 +204,6 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
     self = [super init];
     if (!self) return nil;
     _subId = subId;
-    _buf = [[NSMutableString alloc] init];
-    _curEvent = @"message";
-    _curData = [[NSMutableString alloc] init];
     NSURL *u = [NSURL URLWithString:urlStr];
     if (!u) return self;
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
@@ -237,33 +226,11 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     (void)session; (void)task;
+    if (_closed || data.length == 0) return;
     NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!chunk) return;
-    [_buf appendString:chunk];
-    while (YES) {
-        NSRange nl = [_buf rangeOfString:@"\n"];
-        if (nl.location == NSNotFound) break;
-        NSString *line = [_buf substringToIndex:nl.location];
-        [_buf deleteCharactersInRange:NSMakeRange(0, nl.location + 1)];
-        if ([line hasSuffix:@"\r"]) line = [line substringToIndex:line.length - 1];
-        if (line.length == 0) {
-            if (_curData.length > 0) {
-                NSString *ev = _curEvent ?: @"message";
-                NSString *pl = [_curData copy];
-                [_curData setString:@""];
-                _curEvent = @"message";
-                carafe_on_sse_event(_subId, gs_dup_cstr(ev.UTF8String), gs_dup_cstr(pl.UTF8String), NULL);
-                carafe_platform_schedule_redraw();
-            }
-        } else if ([line hasPrefix:@"event:"]) {
-            _curEvent = [[line substringFromIndex:6] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        } else if ([line hasPrefix:@"data:"]) {
-            NSString *val = [line substringFromIndex:5];
-            if ([val hasPrefix:@" "]) val = [val substringFromIndex:1];
-            if (_curData.length > 0) [_curData appendString:@"\n"];
-            [_curData appendString:val];
-        }
-    }
+    if (!chunk || chunk.length == 0) return;
+    carafe_on_sse_chunk(_subId, chunk.UTF8String ?: "", NULL);
+    carafe_platform_schedule_redraw();
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
@@ -271,7 +238,7 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
     if (_closed) return;
     if (error && error.code == NSURLErrorCancelled) return;
     NSString *msg = error ? error.localizedDescription : @"sse closed";
-    carafe_on_sse_error(_subId, gs_dup_cstr(msg.UTF8String), NULL);
+    carafe_on_sse_error(_subId, msg.UTF8String ?: "sse closed", NULL);
     carafe_platform_schedule_redraw();
 }
 @end
@@ -285,7 +252,7 @@ void carafe_host_http_send(int32_t reqId, const char *method, const char *url, c
         NSURL *nsUrl = [NSURL URLWithString:uStr];
         if (!nsUrl) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                carafe_on_http_response(reqId, 0, gs_dup_cstr("invalid url"), NULL);
+                carafe_on_http_response(reqId, 0, "invalid url", NULL);
                 carafe_platform_schedule_redraw();
             });
             return;
@@ -317,7 +284,7 @@ void carafe_host_http_send(int32_t reqId, const char *method, const char *url, c
                 if (err) resStr = err.localizedDescription ?: @"network error";
                 else if (data) resStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    carafe_on_http_response(reqId, status, gs_dup_cstr(resStr.UTF8String), NULL);
+                    carafe_on_http_response(reqId, status, resStr.UTF8String ?: "", NULL);
                     carafe_platform_schedule_redraw();
                 });
             }];
@@ -415,7 +382,7 @@ static NSString * const kCarafeMetalShaders = @""
 "        bool inScroll = (c.x >= u.scrollClip.x - 0.5) && (c.y >= u.scrollClip.y - 0.5)\n"
 "                     && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5);\n"
 "        if (inScroll) {\n"
-"            bool isThumb = (mode < -0.5) || ((mode < 0.5) && (b.z <= 5.0) && (b.x >= scR - 9.0) && (b.w >= 20.0));\n"
+"            bool isThumb = (mode < -0.5 && mode > -1.5);\n"
 "            if (isThumb) { b.y = u.scrollShift.y; }\n"
 "            else {\n"
 "                b.y += u.scrollShift.x;\n"
@@ -426,7 +393,7 @@ static NSString * const kCarafeMetalShaders = @""
 "            }\n"
 "        }\n"
 "    } else if (u.scrollClip.z < -0.5) {\n"
-"        if (mode < 0.5 && b.x < -0.5 && b.w >= u.viewport.y - 0.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
+"        if (mode < -1.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
 "        else { b.x += u.scrollShift.x; c.x += u.scrollShift.x; }\n"
 "    }\n"
 "    if (u.layerXf.z != 1.0 || u.layerXf.x != 0.0 || u.layerXf.y != 0.0 || u.layerXf.w < 0.999 || u.layerClip.z > 0.0) {\n"
@@ -570,9 +537,9 @@ static inline void carafe_push_uber(
         *instCap = (*instCap > 0) ? (*instCap * 2) : 512;
         *instBuf = (UberInstCPU *)realloc(*instBuf, (size_t)(*instCap) * sizeof(UberInstCPU));
     }
-    float iy = inst->bounds[1], iw = inst->bounds[2], ih = inst->bounds[3], mode = inst->extra[1];
+    float iy = inst->bounds[1], ih = inst->bounds[3], mode = inst->extra[1];
     float cx = inst->clip[0], cy = inst->clip[1], cr = cx + inst->clip[2], cb = cy + inst->clip[3];
-    BOOL isThumb = (mode < -0.5f) || ((mode < 0.5f) && (iw <= 5.0f) && (ih >= 20.0f));
+    BOOL isThumb = (mode < -0.5f && mode > -1.5f);
     if (*batchCount == 0 || (imgIdx >= 0 && *curBatchImgIdx >= 0 && imgIdx != *curBatchImgIdx)) {
         if (*batchCount >= *batchCap) {
             *batchCap = (*batchCap > 0) ? (*batchCap * 2) : 32;
@@ -851,7 +818,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     if (!e) { e = [[CarafeImgEntry alloc] init]; _imgCache[urlStr] = e; }
     if (!b64 || b64.length == 0) {
         e.tex = nil; e.width = 0; e.height = 0; e.loading = NO;
-        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), -1.0, -1.0, NULL);
+        carafe_on_image_loaded(urlStr.UTF8String ?: "", -1.0, -1.0, NULL);
         carafe_platform_schedule_redraw();
         return;
     }
@@ -861,9 +828,9 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     e.tex = tex; e.width = w; e.height = h; e.loading = NO;
     if (tex) {
         [self invalidateAllLayers];
-        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), w, h, NULL);
+        carafe_on_image_loaded(urlStr.UTF8String ?: "", w, h, NULL);
     } else {
-        carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), -1.0, -1.0, NULL);
+        carafe_on_image_loaded(urlStr.UTF8String ?: "", -1.0, -1.0, NULL);
     }
     carafe_platform_schedule_redraw();
 }
@@ -877,7 +844,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     e.loading = YES;
     _imgCache[urlStr] = e;
 
-    if (![urlStr hasPrefix:@"data:"] && carafe_on_image_request(gs_dup_cstr(urlStr.UTF8String), NULL) != 0) {
+    if (![urlStr hasPrefix:@"data:"] && carafe_on_image_request(urlStr.UTF8String ?: "", NULL) != 0) {
         return e;
     }
 
@@ -918,7 +885,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
                 e.loading = NO;
                 if (tex) {
                     [strongSelf invalidateAllLayers];
-                    carafe_on_image_loaded(gs_dup_cstr(urlStr.UTF8String), w, h, NULL);
+                    carafe_on_image_loaded(urlStr.UTF8String ?: "", w, h, NULL);
                     carafe_platform_schedule_redraw();
                 }
             });
@@ -1050,7 +1017,8 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
             UberInstCPU q; memset(&q, 0, sizeof(q));
             memcpy(q.bounds, &f32s[fi], 16); memcpy(q.fill, &f32s[fi + 4], 16);
             memcpy(q.borderColor, &f32s[fi + 8], 16); memcpy(q.borders, &f32s[fi + 12], 16);
-            q.extra[0] = f32s[fi + 16]; q.extra[1] = f32s[fi + 17] < -0.5f ? -1.0f : 0.0f;
+            float qf = f32s[fi + 17];
+            q.extra[0] = f32s[fi + 16]; q.extra[1] = (qf < -1.5f) ? -2.0f : ((qf < -0.5f) ? -1.0f : 0.0f);
             memcpy(q.clip, &f32s[fi + 18], 16);
             carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
             fi += 22;
@@ -1092,31 +1060,24 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
             }
             carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
             fi += 13;
-        } else if (op == 5 && ii + 4 <= i32Count) {
-            ii += 4;
-        } else if (op == 4 && fi + 10 <= f32Count && ii + 2 <= i32Count) {
-            float ix = f32s[fi], iy = f32s[fi + 1], iw = f32s[fi + 2], ih = f32s[fi + 3], rad = f32s[fi + 4], alpha = f32s[fi + 5];
-            float cx = f32s[fi + 6], cy = f32s[fi + 7], cw = f32s[fi + 8], ch = f32s[fi + 9];
-            int32_t uid = i32s[ii], fit = i32s[ii + 1];
-            fi += 10; ii += 2;
+        } else if (op == 4 && fi + 14 <= f32Count && ii + 1 <= i32Count) {
+            float rad = f32s[fi + 8], alpha = f32s[fi + 9];
+            int32_t uid = i32s[ii];
             if (uid >= 0 && uid < strCount && alpha > 0.001f) {
                 CarafeImgEntry *ie = [self imageEntryForUrl:strs[(NSUInteger)uid]];
                 if (ie && ie.tex && ie.width > 0.0f && ie.height > 0.0f) {
-                    float dx = ix, dy = iy, dw = iw, dh = ih, u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-                    float srcAsp = ie.width / ie.height, dstAsp = (ih > 0.0f) ? (iw / ih) : 1.0f;
-                    if (fit == 0) { if (srcAsp > dstAsp) { dh = iw / srcAsp; dy = iy + (ih - dh) * 0.5f; } else { dw = ih * srcAsp; dx = ix + (iw - dw) * 0.5f; } }
-                    else if (fit == 1) { if (srcAsp > dstAsp) { float k = dstAsp / srcAsp; u0 = (1.0f - k) * 0.5f; u1 = 1.0f - u0; } else { float k = srcAsp / dstAsp; v0 = (1.0f - k) * 0.5f; v1 = 1.0f - v0; } }
                     int32_t imgIdx = -1;
                     for (NSUInteger ti = 0; ti < ent->imgTexs.count; ti++) if (ent->imgTexs[ti] == ie.tex) { imgIdx = (int32_t)ti; break; }
                     if (imgIdx < 0) { imgIdx = (int32_t)ent->imgTexs.count; [ent->imgTexs addObject:ie.tex]; }
                     UberInstCPU imgInst; memset(&imgInst, 0, sizeof(imgInst));
-                    imgInst.bounds[0] = dx; imgInst.bounds[1] = dy; imgInst.bounds[2] = dw; imgInst.bounds[3] = dh;
-                    imgInst.fill[0] = u0; imgInst.fill[1] = v0; imgInst.fill[2] = u1; imgInst.fill[3] = v1;
+                    memcpy(imgInst.bounds, &f32s[fi], 16);
+                    memcpy(imgInst.fill, &f32s[fi + 4], 16);
                     imgInst.borderColor[3] = alpha; imgInst.extra[0] = rad; imgInst.extra[1] = 3.0f;
-                    imgInst.clip[0] = cx; imgInst.clip[1] = cy; imgInst.clip[2] = cw; imgInst.clip[3] = ch;
+                    memcpy(imgInst.clip, &f32s[fi + 10], 16);
                     carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &imgInst, imgIdx);
                 }
             }
+            fi += 14; ii += 1;
         }
     }
     *ioFi = fi; *ioIi = ii; ent->batchCount = batchCount; ent->count = instCount;
@@ -1316,36 +1277,6 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
             }
             if (stale) [_layers removeObjectsForKeys:stale];
         }
-    } else {
-        BOOL hasMeta = (g_op_count > 0 && g_ops[0] == 5 && g_i32_count >= 4);
-        int32_t startOi = hasMeta ? 1 : 0, startIi = hasMeta ? 4 : 0, baseGen = hasMeta ? g_i32s[0] : -1;
-        int32_t baseOpEnd = hasMeta ? (g_i32s[1] < g_op_count ? (g_i32s[1] > 1 ? g_i32s[1] : 1) : g_op_count) : g_op_count;
-        int32_t ovFi = hasMeta ? (g_i32s[2] < g_f32_count ? (g_i32s[2] > 0 ? g_i32s[2] : 0) : g_f32_count) : g_f32_count;
-        int32_t ovIi = hasMeta ? (g_i32s[3] < g_i32_count ? (g_i32s[3] > 4 ? g_i32s[3] : 4) : g_i32_count) : g_i32_count;
-        CarafeMetalLayer *bEnt = [self layerForId:0], *oEnt = [self layerForId:1];
-        if (!(hasMeta && baseGen == bEnt->contentGen && _atlasGen == bEnt->atlasGen && sameVp)) {
-            int32_t preGen = _atlasGen, fi = 0, ii = startIi;
-            [self packOps:g_ops startOi:startOi endOi:baseOpEnd f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:bEnt];
-            if (_atlasGen != preGen) { fi = 0; ii = startIi; [self packOps:g_ops startOi:startOi endOi:baseOpEnd f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:bEnt]; }
-            [self uploadLayer:bEnt contentGen:baseGen];
-            ovFi = fi; ovIi = ii;
-        }
-        MetalFrameLayer bfl = { 0, 4, 0, 0, 1, 1, 0, 0, w, h, 0, 0, 0, 0, 0, 0 };
-        [self pushFrameLayer:bfl];
-        if (baseOpEnd < g_op_count) {
-            int32_t preGen = _atlasGen, fi = ovFi, ii = ovIi;
-            [self packOps:g_ops startOi:baseOpEnd endOi:g_op_count f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:oEnt];
-            if (_atlasGen != preGen) {
-                int32_t bfi = 0, bii = startIi;
-                [self packOps:g_ops startOi:startOi endOi:baseOpEnd f32s:g_f32s f32Count:g_f32_count startFi:&bfi i32s:g_i32s i32Count:g_i32_count startIi:&bii strs:g_strs dpr:dpr layer:bEnt];
-                [self uploadLayer:bEnt contentGen:baseGen];
-                fi = ovFi; ii = ovIi;
-                [self packOps:g_ops startOi:baseOpEnd endOi:g_op_count f32s:g_f32s f32Count:g_f32_count startFi:&fi i32s:g_i32s i32Count:g_i32_count startIi:&ii strs:g_strs dpr:dpr layer:oEnt];
-            }
-            [self uploadLayer:oEnt contentGen:(int32_t)_frameCounter];
-            MetalFrameLayer ofl = { 1, 0, 0, 0, 1, 1, 0, 0, w, h, 0, 0, 0, 0, 0, 0 };
-            [self pushFrameLayer:ofl];
-        } else { oEnt->count = 0; oEnt->batchCount = 0; oEnt->lastBuf = nil; }
     }
     _lastBgColor = g_bg_color; _lastW = w; _lastH = h; _lastDpr = dpr;
     _uploadedFrameSeq = g_frame_seq;
@@ -1384,3 +1315,27 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     }
 }
 @end
+
+static inline id<CAMetalDrawable> carafe_metal_next_drawable(CAMetalLayer *ml, CGSize sz, CGFloat dpr, CGFloat *lastDpr) {
+    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
+    if (fabs(ml.contentsScale - dpr) > 0.01) ml.contentsScale = dpr;
+    if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) ml.drawableSize = wantSize;
+    *lastDpr = dpr;
+    return [ml nextDrawable];
+}
+
+static inline int32_t carafe_metal_present_scroll(
+    CarafeMetalRenderer *renderer, CAMetalLayer *ml, CGSize sz, CGFloat dpr, CGFloat *lastDpr,
+    BOOL *presentedFlag, float cx, float cy, float cw, float ch, float dy, float ty, int32_t inOv
+) {
+    if (sz.width <= 0 || sz.height <= 0 || !renderer || ![renderer canCompScroll:(inOv != 0)]) return 0;
+    id<CAMetalDrawable> drawable = carafe_metal_next_drawable(ml, sz, dpr, lastDpr);
+    if (!drawable) return 0;
+    if ([renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
+                                        clipX:cx clipY:cy clipW:cw clipH:ch
+                                       deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
+        *presentedFlag = YES;
+        return 1;
+    }
+    return 0;
+}

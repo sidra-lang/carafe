@@ -17,9 +17,9 @@
 //                       i32s: [strIdx, fontFamilyId, weight]
 //   3 = OP_LINE       : 13 Float32s in `f32s`
 //                       [x1, y1, x2, y2, thickness,  r, g, b, a,  clipX, clipY, clipW, clipH]
-//   4 = OP_IMAGE      : 10 Float32s in `f32s`, 2 Int32s in `i32s`
-//                       f32s: [x, y, w, h, radius, alpha,  clipX, clipY, clipW, clipH]
-//                       i32s: [urlStrIdx, fitMode]  (0 = Contain, 1 = Cover, 2 = Fill)
+//   4 = OP_IMAGE      : 14 Float32s in `f32s`, 1 Int32 in `i32s`
+//                       f32s: [dx, dy, dw, dh, u0, v0, u1, v1, radius, alpha,  clipX, clipY, clipW, clipH]
+//                       i32s: [urlStrIdx]
 //   5 = OP_LAYER_META : 0 Float32s, 4 Int32s in `i32s`
 //                       i32s: [baseGen, baseOpEnd, baseF32End, baseI32End]
 //   6 = OP_LAYER_DEF  : 20 Float32s in `f32s`, 6 Int32s in `i32s`
@@ -33,7 +33,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
-use std.map.{Map, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapLen}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapLen}
 use carafe.geom.{
     Rect, Edges, rect, rectIntersect, rectIsEmpty, edgesZero, edgesTRBL,
     minFloat, maxFloat, clampFloat
@@ -47,6 +47,11 @@ pub def opLine(): Int32 = 3i32
 pub def opImage(): Int32 = 4i32
 pub def opLayerMeta(): Int32 = 5i32
 pub def opLayerDef(): Int32 = 6i32
+
+/// Explicit `OP_QUAD` sub-mode flags (zero shader geometry heuristics across GLSL & MSL).
+pub def quadFlagNormal(): Float = 0.0
+pub def quadFlagThumb(): Float = -1.0
+pub def quadFlagScrim(): Float = -2.0
 
 pub def layerFlagCached(): Int = 1
 pub def layerFlagHasScroll(): Int = 2
@@ -623,8 +628,8 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
                 let sid = i32ToInt(arrayGet(ib, @ii));
                 if (sid >= 0 && sid < @p.strCount) { vecPush(lStrs, arrayGet(strs, sid)) };
                 ii <- @ii + 3
-            } else if (op == opImage() && @ii + 2 <= iEnd) {
-                ii <- @ii + 2
+            } else if (op == opImage() && @ii + 1 <= iEnd) {
+                ii <- @ii + 1
             };
             oi <- @oi + 1
         };
@@ -1213,7 +1218,60 @@ pub def drawLine(
     }
 }
 
-/// Emit an async-loaded GPU image quad (`OP_IMAGE`) with rounded SDF corner clip and fit mode.
+def imageNaturalDims: Map String (Float, Float) = mapNew()
+
+/// Record decoded natural `(width, height)` for an image URL (called on `runtimeOnImageLoaded`).
+pub def recordImageNaturalSize(url: String, w: Float, h: Float): Void = {
+    if (strLen(url) > 0 && w > 0.0 && h > 0.0) {
+        mapInsert(imageNaturalDims, url, (w, h))
+    }
+}
+
+/// Clear cached natural image dimensions (called on `runtimeCreate`).
+pub def clearImageNaturalSizes(): Void = mapClear(imageNaturalDims)
+
+/// Compute destination rectangle & normalized UV crop `(destRect, u0, v0, u1, v1)` for
+/// `FitContain` (`0`), `FitCover` (`1`), or `FitFill` (`2`) in pure Sidra so hosts never
+/// duplicate aspect-ratio math.
+pub def computeImagePlacement(
+    bounds: Rect,
+    fitMode: Int,
+    imgW: Float,
+    imgH: Float
+): (Rect, Float, Float, Float, Float) = {
+    if (imgW <= 0.0 || imgH <= 0.0 || bounds.w <= 0.0 || bounds.h <= 0.0) {
+        (bounds, 0.0, 0.0, 1.0, 1.0)
+    } else {
+        let srcAsp = imgW / imgH;
+        let dstAsp = bounds.w / bounds.h;
+        if (fitMode == 0) {
+            if (srcAsp > dstAsp) {
+                let dh = bounds.w / srcAsp;
+                let dy = bounds.y + (bounds.h - dh) * 0.5;
+                (rect(bounds.x, dy, bounds.w, dh), 0.0, 0.0, 1.0, 1.0)
+            } else {
+                let dw = bounds.h * srcAsp;
+                let dx = bounds.x + (bounds.w - dw) * 0.5;
+                (rect(dx, bounds.y, dw, bounds.h), 0.0, 0.0, 1.0, 1.0)
+            }
+        } else if (fitMode == 1) {
+            if (srcAsp > dstAsp) {
+                let k = dstAsp / srcAsp;
+                let u0 = (1.0 - k) * 0.5;
+                (bounds, u0, 0.0, 1.0 - u0, 1.0)
+            } else {
+                let k = srcAsp / dstAsp;
+                let v0 = (1.0 - k) * 0.5;
+                (bounds, 0.0, v0, 1.0, 1.0 - v0)
+            }
+        } else {
+            (bounds, 0.0, 0.0, 1.0, 1.0)
+        }
+    }
+}
+
+/// Emit an async-loaded GPU image quad (`OP_IMAGE`) with precomputed destination rect,
+/// UV crop `(u0, v0, u1, v1)`, rounded SDF corner clip, and opacity (14 f32s + 1 i32).
 pub def drawImage(
     p: Painter,
     bounds: Rect,
@@ -1229,30 +1287,38 @@ pub def drawImage(
             let sb = transformRect(p, bounds);
             let margin = @p.cullMarginY;
             if (rectOverlapsCull(sb, clip, margin)) {
+                let (imgW, imgH) = match mapGet(imageNaturalDims, url) {
+                    Some((w, h)) -> (w, h),
+                    None -> (0.0, 0.0),
+                };
+                let (db, u0, v0, u1, v1) = computeImagePlacement(sb, fitMode, imgW, imgH);
                 let sid = internStr(p, url);
                 pushOp(p, opImage());
-                ensureF32(p, 10);
+                ensureF32(p, 14);
                 let f = @p.f32Buf;
                 let o = @p.f32Count;
-                arraySet(f, o + 0, floatToF32(sb.x));
-                arraySet(f, o + 1, floatToF32(sb.y));
-                arraySet(f, o + 2, floatToF32(sb.w));
-                arraySet(f, o + 3, floatToF32(sb.h));
-                arraySet(f, o + 4, floatToF32(radius * xf.scale));
-                arraySet(f, o + 5, floatToF32(op));
-                arraySet(f, o + 6, floatToF32(clip.x));
-                arraySet(f, o + 7, floatToF32(clip.y));
-                arraySet(f, o + 8, floatToF32(clip.w));
-                arraySet(f, o + 9, floatToF32(clip.h));
-                p.f32Count <- o + 10;
-                ensureI32(p, 2);
+                arraySet(f, o + 0, floatToF32(db.x));
+                arraySet(f, o + 1, floatToF32(db.y));
+                arraySet(f, o + 2, floatToF32(db.w));
+                arraySet(f, o + 3, floatToF32(db.h));
+                arraySet(f, o + 4, floatToF32(u0));
+                arraySet(f, o + 5, floatToF32(v0));
+                arraySet(f, o + 6, floatToF32(u1));
+                arraySet(f, o + 7, floatToF32(v1));
+                arraySet(f, o + 8, floatToF32(radius * xf.scale));
+                arraySet(f, o + 9, floatToF32(op));
+                arraySet(f, o + 10, floatToF32(clip.x));
+                arraySet(f, o + 11, floatToF32(clip.y));
+                arraySet(f, o + 12, floatToF32(clip.w));
+                arraySet(f, o + 13, floatToF32(clip.h));
+                p.f32Count <- o + 14;
+                ensureI32(p, 1);
                 let ib = @p.i32Buf;
                 let io = @p.i32Count;
                 arraySet(ib, io + 0, intToI32(sid));
-                arraySet(ib, io + 1, intToI32(fitMode));
-                p.i32Count <- io + 2;
+                p.i32Count <- io + 1;
                 p.imageCount <- @p.imageCount + 1;
-                trackLayerBounds(p, sb.x, sb.y, sb.x + sb.w, sb.y + sb.h)
+                trackLayerBounds(p, db.x, db.y, db.x + db.w, db.y + db.h)
             }
         }
     }
@@ -1387,7 +1453,7 @@ pub def painterCaptureSegment(
             };
             arraySet(segI32, @ii, intToI32(lSid));
             ii <- @ii + 3
-        } else if (op == opImage() && @ii + 2 <= iN) {
+        } else if (op == opImage() && @ii + 1 <= iN) {
             let gSid = i32ToInt(arrayGet(segI32, @ii));
             let lSid = match mapGet(localMap, gSid) {
                 Some(lid) -> lid,
@@ -1408,7 +1474,7 @@ pub def painterCaptureSegment(
                 },
             };
             arraySet(segI32, @ii, intToI32(lSid));
-            ii <- @ii + 2
+            ii <- @ii + 1
         } else if (op == opLayerMeta() && @ii + 4 <= iN) {
             ii <- @ii + 4
         };
@@ -1448,9 +1514,9 @@ pub def painterCaptureSegment(
         } else if (op == opLine() && @tfi + 13 <= fN) {
             if (arrayGet(segF32, @tfi + 10) != cy0 || arrayGet(segF32, @tfi + 12) != ch0) { canTranslateY <- false };
             tfi <- @tfi + 13
-        } else if (op == opImage() && @tfi + 10 <= fN) {
-            if (arrayGet(segF32, @tfi + 7) != cy0 || arrayGet(segF32, @tfi + 9) != ch0) { canTranslateY <- false };
-            tfi <- @tfi + 10
+        } else if (op == opImage() && @tfi + 14 <= fN) {
+            if (arrayGet(segF32, @tfi + 11) != cy0 || arrayGet(segF32, @tfi + 13) != ch0) { canTranslateY <- false };
+            tfi <- @tfi + 14
         } else {
             canTranslateY <- false
         };
@@ -1541,12 +1607,12 @@ pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
             arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
             arraySet(dstF32, f0 + @fi + 3, arrayGet(seg.segF32s, @fi + 3) + dy32);
             fi <- @fi + 13
-        } else if (op == opImage() && @fi + 10 <= fN && @ii + 2 <= iN) {
+        } else if (op == opImage() && @fi + 14 <= fN && @ii + 1 <= iN) {
             arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
             let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
             arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
-            fi <- @fi + 10;
-            ii <- @ii + 2
+            fi <- @fi + 14;
+            ii <- @ii + 1
         };
         oi <- @oi + 1
     };
@@ -1611,10 +1677,10 @@ pub def painterBlitSegment(p: Painter, seg: PaintSegment): Void = {
             let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
             arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
             ii <- @ii + 3
-        } else if (op == opImage() && @ii + 2 <= iN) {
+        } else if (op == opImage() && @ii + 1 <= iN) {
             let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
             arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
-            ii <- @ii + 2
+            ii <- @ii + 1
         } else if (op == opLayerMeta() && @ii + 4 <= iN) {
             ii <- @ii + 4
         };
@@ -1699,13 +1765,12 @@ def hashOpsRolling(
             } else if (op == opLine() && @fi + 13 <= fEnd) {
                 oh <- hashF32Slice(@oh, f32s, @fi, 13);
                 fi <- @fi + 13
-            } else if (op == opImage() && @fi + 10 <= fEnd && @ii + 2 <= iEnd) {
-                oh <- hashF32Slice(@oh, f32s, @fi, 10);
+            } else if (op == opImage() && @fi + 14 <= fEnd && @ii + 1 <= iEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 14);
                 let sid = i32ToInt(arrayGet(i32s, @ii));
                 oh <- hashStr(@oh, arrayGet(strs, sid));
-                oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)));
-                fi <- @fi + 10;
-                ii <- @ii + 2
+                fi <- @fi + 14;
+                ii <- @ii + 1
             } else if (op == opLayerDef() && @fi + 20 <= fEnd && @ii + 6 <= iEnd) {
                 oh <- hashF32Slice(@oh, f32s, @fi, 20);
                 let lFlags = i32ToInt(arrayGet(i32s, @ii + 5));

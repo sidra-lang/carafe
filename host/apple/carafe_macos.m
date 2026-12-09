@@ -89,7 +89,7 @@ void carafe_host_clipboard_read(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSString *s = [pb stringForType:NSPasteboardTypeString] ?: @"";
-        carafe_on_clipboard(gs_dup_cstr(s.UTF8String), NULL);
+        carafe_on_clipboard(s.UTF8String ?: "", NULL);
         carafe_platform_schedule_redraw();
     }
 }
@@ -246,23 +246,10 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
                            deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv {
-    NSSize sz = self.bounds.size;
-    if (sz.width <= 0 || sz.height <= 0 || !_renderer || ![_renderer canCompScroll:(inOv != 0)]) return 0;
     CGFloat dpr = self.window ? self.window.backingScaleFactor : 2.0;
     if (dpr < 1.0) dpr = 1.0;
-    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(_metalLayer.contentsScale - dpr) > 0.01) _metalLayer.contentsScale = dpr;
-    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantSize)) _metalLayer.drawableSize = wantSize;
-    _lastDpr = dpr;
-    id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
-    if (!drawable) return 0;
-    if ([_renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
-                                         clipX:cx clipY:cy clipW:cw clipH:ch
-                                        deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
-        _presentedScrollThisStep = YES;
-        return 1;
-    }
-    return 0;
+    return carafe_metal_present_scroll(_renderer, _metalLayer, self.bounds.size, dpr, &_lastDpr,
+                                       &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv);
 }
 
 - (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx {
@@ -277,12 +264,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     if (_presentedScrollThisStep) return;
     if (!changed && !force && !dprChanged) return;
 
-    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(_metalLayer.contentsScale - dpr) > 0.01) _metalLayer.contentsScale = dpr;
-    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantSize)) _metalLayer.drawableSize = wantSize;
-    _lastDpr = dpr;
-
-    id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+    id<CAMetalDrawable> drawable = carafe_metal_next_drawable(_metalLayer, sz, dpr, &_lastDpr);
     if (!drawable) return;
     [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr syncTransaction:syncTx];
 }
@@ -365,14 +347,14 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     else if (ev.charactersIgnoringModifiers.length > 0) {
         name = ev.charactersIgnoringModifiers.UTF8String;
     }
-    if (name) carafe_key_down(gs_dup_cstr(name), shift, cmd, NULL);
+    if (name) carafe_key_down(name, shift, cmd, NULL);
 }
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
     _markedText = @"";
-    if (s.length > 0) carafe_ime_commit(gs_dup_cstr(s.UTF8String), NULL);
+    if (s.length > 0) carafe_ime_commit(s.UTF8String ?: "", NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -380,13 +362,13 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     (void)selectedRange; (void)replacementRange;
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
     _markedText = s ?: @"";
-    carafe_ime_preedit(gs_dup_cstr(_markedText.UTF8String), NULL);
+    carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
     carafe_platform_schedule_redraw();
 }
 
 - (void)unmarkText {
     _markedText = @"";
-    carafe_ime_preedit(gs_dup_cstr(""), NULL);
+    carafe_ime_preedit("", NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -410,24 +392,24 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     NSEvent *ev = NSApp.currentEvent;
     uint8_t shift = (ev && (ev.modifierFlags & NSEventModifierFlagShift)) ? 1 : 0;
     uint8_t cmd   = (ev && ((ev.modifierFlags & NSEventModifierFlagCommand) || (ev.modifierFlags & NSEventModifierFlagControl))) ? 1 : 0;
-    if (sel == @selector(deleteBackward:)) carafe_key_down(gs_dup_cstr("Backspace"), shift, cmd, NULL);
-    else if (sel == @selector(deleteForward:)) carafe_key_down(gs_dup_cstr("Delete"), shift, cmd, NULL);
-    else if (sel == @selector(insertNewline:)) carafe_key_down(gs_dup_cstr("Enter"), shift, cmd, NULL);
-    else if (sel == @selector(insertTab:)) carafe_key_down(gs_dup_cstr("Tab"), 0, 0, NULL);
-    else if (sel == @selector(insertBacktab:)) carafe_key_down(gs_dup_cstr("Tab"), 1, 0, NULL);
-    else if (sel == @selector(cancelOperation:)) carafe_key_down(gs_dup_cstr("Escape"), 0, 0, NULL);
+    if (sel == @selector(deleteBackward:)) carafe_key_down("Backspace", shift, cmd, NULL);
+    else if (sel == @selector(deleteForward:)) carafe_key_down("Delete", shift, cmd, NULL);
+    else if (sel == @selector(insertNewline:)) carafe_key_down("Enter", shift, cmd, NULL);
+    else if (sel == @selector(insertTab:)) carafe_key_down("Tab", 0, 0, NULL);
+    else if (sel == @selector(insertBacktab:)) carafe_key_down("Tab", 1, 0, NULL);
+    else if (sel == @selector(cancelOperation:)) carafe_key_down("Escape", 0, 0, NULL);
     else if (sel == @selector(moveLeft:) || sel == @selector(moveLeftAndModifySelection:))
-        carafe_key_down(gs_dup_cstr("ArrowLeft"), sel == @selector(moveLeftAndModifySelection:) ? 1 : 0, 0, NULL);
+        carafe_key_down("ArrowLeft", sel == @selector(moveLeftAndModifySelection:) ? 1 : 0, 0, NULL);
     else if (sel == @selector(moveRight:) || sel == @selector(moveRightAndModifySelection:))
-        carafe_key_down(gs_dup_cstr("ArrowRight"), sel == @selector(moveRightAndModifySelection:) ? 1 : 0, 0, NULL);
+        carafe_key_down("ArrowRight", sel == @selector(moveRightAndModifySelection:) ? 1 : 0, 0, NULL);
     else if (sel == @selector(moveUp:) || sel == @selector(moveUpAndModifySelection:))
-        carafe_key_down(gs_dup_cstr("ArrowUp"), sel == @selector(moveUpAndModifySelection:) ? 1 : 0, 0, NULL);
+        carafe_key_down("ArrowUp", sel == @selector(moveUpAndModifySelection:) ? 1 : 0, 0, NULL);
     else if (sel == @selector(moveDown:) || sel == @selector(moveDownAndModifySelection:))
-        carafe_key_down(gs_dup_cstr("ArrowDown"), sel == @selector(moveDownAndModifySelection:) ? 1 : 0, 0, NULL);
+        carafe_key_down("ArrowDown", sel == @selector(moveDownAndModifySelection:) ? 1 : 0, 0, NULL);
     else if (sel == @selector(moveToBeginningOfLine:) || sel == @selector(moveToBeginningOfDocument:))
-        carafe_key_down(gs_dup_cstr("Home"), 0, 0, NULL);
+        carafe_key_down("Home", 0, 0, NULL);
     else if (sel == @selector(moveToEndOfLine:) || sel == @selector(moveToEndOfDocument:))
-        carafe_key_down(gs_dup_cstr("End"), 0, 0, NULL);
+        carafe_key_down("End", 0, 0, NULL);
 }
 
 @end

@@ -1,0 +1,99 @@
+// Carafe Layer 3 (`carafe.sse`):
+// Pure-Sidra incremental Server-Sent Events (SSE) parser shared identically across
+// Web (`wasm-gc`), Apple (`macOS`/`iOS`), headless `Tester`, and custom transports (e.g. QUIC).
+// Eliminates duplicated JS / Obj-C / app-side SSE framing parsers.
+
+use std.str.{strStartsWith, strTrim}
+
+/// Stateful incremental SSE stream parser (handles split chunks, `\r\n` / `\n`,
+/// `:comments`, `event:` headers, multi-line `data:` concatenation, and blank-line dispatch).
+pub data SseParser {
+    buf: Cell String,
+    evType: Cell String,
+    dataLines: Cell String,
+    hasData: Cell Bool,
+}
+
+/// Create a fresh incremental SSE parser.
+pub def sseParserNew(): SseParser = SseParser {
+    buf: cell "",
+    evType: cell "message",
+    dataLines: cell "",
+    hasData: cell false,
+}
+
+/// Reset parser buffers and pending event state.
+pub def sseParserReset(p: SseParser): Void = {
+    p.buf <- "";
+    p.evType <- "message";
+    p.dataLines <- "";
+    p.hasData <- false
+}
+
+def stripTrailingCr(s: String): String = {
+    let n = strLen(s);
+    if (n > 0 && strByteAt(s, n - 1) == 13) strSlice(s, 0, n - 1) else s
+}
+
+def emitPending(p: SseParser, onEvent: (String, String) -> Void): Void = {
+    if (@p.hasData) {
+        let ev = @p.evType;
+        let payload = @p.dataLines;
+        p.evType <- "message";
+        p.dataLines <- "";
+        p.hasData <- false;
+        onEvent(if (strLen(ev) > 0) ev else "message", payload)
+    }
+}
+
+def processSseLine(p: SseParser, rawLine: String, onEvent: (String, String) -> Void): Void = {
+    let line = stripTrailingCr(rawLine);
+    if (strLen(line) == 0) {
+        emitPending(p, onEvent)
+    } else if (strStartsWith(line, ":")) {
+        ()
+    } else if (strStartsWith(line, "event:")) {
+        let ev = strTrim(strSlice(line, 6, strLen(line)));
+        p.evType <- if (strLen(ev) > 0) ev else "message"
+    } else if (strStartsWith(line, "data:")) {
+        let rawVal = strSlice(line, 5, strLen(line));
+        let val = if (strLen(rawVal) > 0 && strByteAt(rawVal, 0) == 32) {
+            strSlice(rawVal, 1, strLen(rawVal))
+        } else {
+            rawVal
+        };
+        if (@p.hasData) {
+            p.dataLines <- @p.dataLines + "\n" + val
+        } else {
+            p.dataLines <- val;
+            p.hasData <- true
+        }
+    } else {
+        ()
+    }
+}
+
+/// Feed a decoded UTF-8 text chunk into `p`, invoking `onEvent(eventType, payload)` for each complete SSE frame.
+pub def sseParserFeed(p: SseParser, chunk: String, onEvent: (String, String) -> Void): Void = {
+    if (strLen(chunk) > 0) {
+        let cur = cell (@p.buf + chunk);
+        let more = cell true;
+        while (@more) {
+            let s = @cur;
+            let n = strLen(s);
+            let nl = cell (-1);
+            let i = cell 0;
+            while (@i < n && @nl < 0) {
+                if (strByteAt(s, @i) == 10) { nl <- @i } else { i <- @i + 1 }
+            };
+            if (@nl >= 0) {
+                let line = strSlice(s, 0, @nl);
+                cur <- strSlice(s, @nl + 1, n);
+                processSseLine(p, line, onEvent)
+            } else {
+                more <- false
+            }
+        };
+        p.buf <- @cur
+    }
+}
