@@ -5,12 +5,14 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use carafe.geom.{Rect, rectZero, minInt}
 use carafe.paint.{FrameBuffers, painterHasDrawnText}
 use carafe.text.fallbackMeasure
 use carafe.flex.{Node, auditScrollFaults, nodeScreenLayoutRect}
 use carafe.anim.{animHasActive, animActiveCount}
-use carafe.async.{AsyncHost, PickedFile}
+use carafe.async.{AsyncHost, PickedFile, PickedFileHandle}
 use carafe.app.{
     HostBridge, Runtime, runtimeCreate, runtimeStepFrame, runtimeForceFrame,
     runtimeSetReducedMotion, runtimeSetSystemLocale, runtimeIsAnimating,
@@ -23,7 +25,7 @@ use carafe.app.{
     runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseError, runtimeOnTimer,
     runtimeOnClipboard,
     runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd,
-    runtimeOnFilePicked, runtimeOnFileDropState, runtimeOnFileDropped,
+    runtimeOnFilePicked, runtimeOnFileDropState, runtimeOnFileDropped, runtimeOnFileHandle,
     runtimeFilePasteInfo, runtimeOnFilePasted
 }
 
@@ -44,6 +46,18 @@ pub data MockHttpReq : Eq {
     body: String,
 }
 
+def immCharsToByteString(bs: ImmArray Char, len: Int): String = {
+    let total = immArrayLen(bs);
+    let n = if (len < 0) 0 else if (len < total) len else total;
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        bytesPushByte(out, charToInt(immArrayGet(bs, @i)) & 255);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
 data MockTimer {
     id: Int,
     intervalMs: Int,
@@ -62,6 +76,9 @@ pub data Tester {
     clipboardHtml: Cell String,
     openedUrls: Vec String,
     httpQueue: Vec MockHttpReq,
+    abortedHttpIds: Vec Int,
+    fileHandleData: Map Int (ImmArray Char),
+    closedFileHandles: Vec Int,
     sseSubs: Vec (Int, String),
     timers: Vec MockTimer,
     redrawRequests: Cell Int,
@@ -84,6 +101,9 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
     let clipboardHtml = cell "";
     let openedUrls: Vec String = vecNew();
     let httpQueue: Vec MockHttpReq = vecNew();
+    let abortedHttpIds: Vec Int = vecNew();
+    let fileHandleData: Map Int (ImmArray Char) = mapNew();
+    let closedFileHandles: Vec Int = vecNew();
     let sseSubs: Vec (Int, String) = vecNew();
     let timers: Vec MockTimer = vecNew();
     let redrawRequests = cell 0;
@@ -103,6 +123,36 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
         httpSend: (id, method, url, hdrs, body) -> vecPush(httpQueue, MockHttpReq {
             id: id, method: method, url: url, headersJson: hdrs, body: body,
         }),
+        httpSendBytes: (id, method, url, hdrs, body, bodyLen) -> vecPush(httpQueue, MockHttpReq {
+            id: id, method: method, url: url, headersJson: hdrs, body: immCharsToByteString(body, bodyLen),
+        }),
+        httpSendFileSlice: (id, method, url, hdrs, fid, off, len) -> {
+            let sliceBody = match mapGet(fileHandleData, fid) {
+                Some(raw) -> {
+                    let total = immArrayLen(raw);
+                    let start = if (off < 0) 0 else if (off > total) total else off;
+                    let end0 = start + (if (len < 0) 0 else len);
+                    let end = if (end0 > total) total else end0;
+                    let out = bytesNew();
+                    let i = cell start;
+                    while (@i < end) {
+                        bytesPushByte(out, charToInt(immArrayGet(raw, @i)) & 255);
+                        i <- @i + 1
+                    };
+                    bytesToString(out)
+                },
+                None -> "",
+            };
+            vecPush(httpQueue, MockHttpReq {
+                id: id, method: method, url: url, headersJson: hdrs, body: sliceBody,
+            })
+        },
+        httpAbort: id -> vecPush(abortedHttpIds, id),
+        fileClose: fid -> {
+            let _ = mapRemove(fileHandleData, fid);
+            vecPush(closedFileHandles, fid)
+        },
+        filePath: _ -> "",
         sseOpen: (id, url) -> vecPush(sseSubs, (id, url)),
         sseClose: _ -> (),
         timerStart: (id, ms, rep) -> vecPush(timers, MockTimer {
@@ -174,6 +224,9 @@ pub def testerNew(w: Float, h: Float, build: () -> Void): Tester = {
         clipboardHtml: clipboardHtml,
         openedUrls: openedUrls,
         httpQueue: httpQueue,
+        abortedHttpIds: abortedHttpIds,
+        fileHandleData: fileHandleData,
+        closedFileHandles: closedFileHandles,
         sseSubs: sseSubs,
         timers: timers,
         redrawRequests: redrawRequests,
@@ -533,6 +586,31 @@ pub def testerOpenedUrls(t: Tester): Vec String = t.openedUrls
 
 /// Inspect captured outgoing HTTP requests.
 pub def testerHttpQueue(t: Tester): Vec MockHttpReq = t.httpQueue
+
+/// Inspect aborted HTTP request IDs recorded via `httpAbort`.
+pub def testerAbortedHttpIds(t: Tester): Vec Int = t.abortedHttpIds
+
+/// Inspect closed file handle IDs recorded via `closeFileHandle`.
+pub def testerClosedFileHandles(t: Tester): Vec Int = t.closedFileHandles
+
+/// Register raw binary bytes for a mocked `handleId` and deliver a `PickedFileHandle` event.
+pub def testerDeliverFileHandle(
+    t: Tester,
+    kind: String,
+    targetId: Int,
+    handleId: Int,
+    name: String,
+    mimeType: String,
+    rawBytes: ImmArray Char,
+    err: String
+): Bool = {
+    if (handleId > 0) {
+        mapInsert(t.fileHandleData, handleId, rawBytes)
+    };
+    let handled = runtimeOnFileHandle(t.rt, kind, targetId, handleId, name, mimeType, immArrayLen(rawBytes), err);
+    let _ = runtimeStepFrame(t.rt, t.w, t.h);
+    handled
+}
 
 /// Inspect registered SSE subscriptions `(subId, url)`.
 pub def testerSseSubs(t: Tester): Vec (Int, String) = t.sseSubs

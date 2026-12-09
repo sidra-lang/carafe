@@ -51,6 +51,7 @@ __attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (v
 __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) { (void)url; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
+__attribute__((weak)) uint8_t carafe_on_file_handle(const char *kind, int32_t targetId, int32_t handleId, const char *name, const char *mime, int32_t sz, const char *err, void *fv) { (void)kind; (void)targetId; (void)handleId; (void)name; (void)mime; (void)sz; (void)err; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_sse_chunk(int32_t subId, const char *chunk, void *fv) { (void)subId; (void)chunk; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
 extern void    carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv);
@@ -245,51 +246,190 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
 
 static NSMutableDictionary<NSNumber *, CarafeSseStream *> *g_sse_map = nil;
 static NSMutableDictionary<NSNumber *, NSTimer *> *g_timer_map = nil;
+static NSMutableDictionary<NSNumber *, NSURLSessionDataTask *> *g_http_tasks = nil;
+static NSMutableSet<NSNumber *> *g_aborted_http_reqs = nil;
+static NSMutableDictionary<NSNumber *, NSString *> *g_file_handle_paths = nil;
+static int32_t g_next_file_handle_id = 1;
+
+static void carafe_ensure_http_maps(void) {
+    if (!g_http_tasks) g_http_tasks = [[NSMutableDictionary alloc] init];
+    if (!g_aborted_http_reqs) g_aborted_http_reqs = [[NSMutableSet alloc] init];
+}
+
+static int32_t carafe_register_file_handle_path(NSString *path) {
+    if (!path || path.length == 0) return 0;
+    if (!g_file_handle_paths) g_file_handle_paths = [[NSMutableDictionary alloc] init];
+    @synchronized(g_file_handle_paths) {
+        int32_t hid = g_next_file_handle_id++;
+        if (g_next_file_handle_id <= 0) g_next_file_handle_id = 1;
+        g_file_handle_paths[@(hid)] = path;
+        return hid;
+    }
+}
+
+static void carafe_http_send_data(int32_t reqId, const char *method, const char *url, const char *headersJson, NSData *bodyData) {
+    NSString *uStr = url ? [NSString stringWithUTF8String:url] : @"";
+    NSURL *nsUrl = [NSURL URLWithString:uStr];
+    if (!nsUrl) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            carafe_on_http_response(reqId, 0, "invalid url", NULL);
+            carafe_platform_schedule_redraw();
+        });
+        return;
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
+    req.HTTPMethod = method ? [NSString stringWithUTF8String:method] : @"GET";
+    if (headersJson && headersJson[0] != '\0') {
+        NSData *hd = [NSData dataWithBytes:headersJson length:strlen(headersJson)];
+        id obj = [NSJSONSerialization JSONObjectWithData:hd options:0 error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+                (void)stop;
+                if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
+                    [req setValue:v forHTTPHeaderField:k];
+                }
+            }];
+        }
+    }
+    if (bodyData && bodyData.length > 0 && ![req.HTTPMethod isEqualToString:@"GET"] && ![req.HTTPMethod isEqualToString:@"HEAD"]) {
+        req.HTTPBody = bodyData;
+    }
+    carafe_ensure_http_maps();
+    @synchronized(g_http_tasks) {
+        if ([g_aborted_http_reqs containsObject:@(reqId)]) {
+            [g_aborted_http_reqs removeObject:@(reqId)];
+            return;
+        }
+    }
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            BOOL wasAborted = NO;
+            @synchronized(g_http_tasks) {
+                [g_http_tasks removeObjectForKey:@(reqId)];
+                if ([g_aborted_http_reqs containsObject:@(reqId)]) {
+                    [g_aborted_http_reqs removeObject:@(reqId)];
+                    wasAborted = YES;
+                }
+            }
+            if (wasAborted || (err && err.code == NSURLErrorCancelled)) return;
+            int32_t status = 0;
+            if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                status = (int32_t)[(NSHTTPURLResponse *)resp statusCode];
+            }
+            NSString *resStr = @"";
+            if (err) resStr = err.localizedDescription ?: @"network error";
+            else if (data) resStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                carafe_on_http_response(reqId, status, resStr.UTF8String ?: "", NULL);
+                carafe_platform_schedule_redraw();
+            });
+        }];
+    @synchronized(g_http_tasks) {
+        if ([g_aborted_http_reqs containsObject:@(reqId)]) {
+            [g_aborted_http_reqs removeObject:@(reqId)];
+            return;
+        }
+        g_http_tasks[@(reqId)] = task;
+    }
+    [task resume];
+}
 
 void carafe_host_http_send(int32_t reqId, const char *method, const char *url, const char *headersJson, const char *body) {
     @autoreleasepool {
-        NSString *uStr = url ? [NSString stringWithUTF8String:url] : @"";
-        NSURL *nsUrl = [NSURL URLWithString:uStr];
-        if (!nsUrl) {
+        NSData *d = (body && body[0] != '\0') ? [NSData dataWithBytes:body length:strlen(body)] : nil;
+        carafe_http_send_data(reqId, method, url, headersJson, d);
+    }
+}
+
+void carafe_host_http_send_bytes(int32_t reqId, const char *method, const char *url, const char *headersJson, const void *bodyArr, int32_t bodyLen) {
+    @autoreleasepool {
+        const uint8_t *raw = bodyArr ? (const uint8_t *)((const char *)bodyArr + 8) : NULL;
+        NSData *d = (raw && bodyLen > 0) ? [NSData dataWithBytes:raw length:(NSUInteger)bodyLen] : [NSData data];
+        carafe_http_send_data(reqId, method, url, headersJson, d);
+    }
+}
+
+void carafe_host_http_send_file_slice(int32_t reqId, const char *method, const char *url, const char *headersJson, int32_t handleId, int32_t offset, int32_t len) {
+    @autoreleasepool {
+        NSString *path = nil;
+        if (g_file_handle_paths) {
+            @synchronized(g_file_handle_paths) {
+                path = g_file_handle_paths[@(handleId)];
+            }
+        }
+        if (!path || path.length == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                carafe_on_http_response(reqId, 0, "invalid url", NULL);
+                carafe_on_http_response(reqId, 0, "invalid file handle", NULL);
                 carafe_platform_schedule_redraw();
             });
             return;
         }
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
-        req.HTTPMethod = method ? [NSString stringWithUTF8String:method] : @"GET";
-        if (headersJson && headersJson[0] != '\0') {
-            NSData *hd = [NSData dataWithBytes:headersJson length:strlen(headersJson)];
-            id obj = [NSJSONSerialization JSONObjectWithData:hd options:0 error:nil];
-            if ([obj isKindOfClass:[NSDictionary class]]) {
-                [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
-                    (void)stop;
-                    if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
-                        [req setValue:v forHTTPHeaderField:k];
-                    }
-                }];
+        NSString *mStr = method ? [NSString stringWithUTF8String:method] : @"PUT";
+        NSString *uStr = url ? [NSString stringWithUTF8String:url] : @"";
+        NSString *hStr = headersJson ? [NSString stringWithUTF8String:headersJson] : @"{}";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+                if (!fh) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        carafe_on_http_response(reqId, 0, "failed to open file handle", NULL);
+                        carafe_platform_schedule_redraw();
+                    });
+                    return;
+                }
+                unsigned long long offU = offset > 0 ? (unsigned long long)offset : 0ULL;
+                NSUInteger lenU = len > 0 ? (NSUInteger)len : 0U;
+                [fh seekToFileOffset:offU];
+                NSData *slice = [fh readDataOfLength:lenU];
+                [fh closeFile];
+                carafe_http_send_data(reqId, mStr.UTF8String ?: "PUT", uStr.UTF8String ?: "", hStr.UTF8String ?: "{}", slice ?: [NSData data]);
+            }
+        });
+    }
+}
+
+void carafe_host_http_abort(int32_t reqId) {
+    @autoreleasepool {
+        carafe_ensure_http_maps();
+        NSURLSessionDataTask *task = nil;
+        @synchronized(g_http_tasks) {
+            [g_aborted_http_reqs addObject:@(reqId)];
+            task = g_http_tasks[@(reqId)];
+            [g_http_tasks removeObjectForKey:@(reqId)];
+        }
+        if (task) [task cancel];
+    }
+}
+
+void carafe_host_file_close(int32_t handleId) {
+    @autoreleasepool {
+        if (!g_file_handle_paths) return;
+        NSString *path = nil;
+        @synchronized(g_file_handle_paths) {
+            path = g_file_handle_paths[@(handleId)];
+            [g_file_handle_paths removeObjectForKey:@(handleId)];
+        }
+        if (path && path.length > 0) {
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        }
+    }
+}
+
+const char *carafe_host_file_path(int32_t handleId) {
+    static char pathBuf[2048];
+    pathBuf[0] = '\0';
+    @autoreleasepool {
+        if (g_file_handle_paths) {
+            NSString *path = nil;
+            @synchronized(g_file_handle_paths) {
+                path = g_file_handle_paths[@(handleId)];
+            }
+            if (path && path.length > 0) {
+                strlcpy(pathBuf, path.UTF8String ?: "", sizeof(pathBuf));
             }
         }
-        if (body && body[0] != '\0') {
-            req.HTTPBody = [NSData dataWithBytes:body length:strlen(body)];
-        }
-        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-            completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-                int32_t status = 0;
-                if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-                    status = (int32_t)[(NSHTTPURLResponse *)resp statusCode];
-                }
-                NSString *resStr = @"";
-                if (err) resStr = err.localizedDescription ?: @"network error";
-                else if (data) resStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    carafe_on_http_response(reqId, status, resStr.UTF8String ?: "", NULL);
-                    carafe_platform_schedule_redraw();
-                });
-            }];
-        [task resume];
     }
+    return pathBuf;
 }
 
 void carafe_host_sse_open(int32_t subId, const char *url) {
