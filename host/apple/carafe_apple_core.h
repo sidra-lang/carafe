@@ -58,6 +58,12 @@ extern void    carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void
 extern void    carafe_text_input(const char *txt, void *fv);
 extern void    carafe_ime_preedit(const char *pre, void *fv);
 extern void    carafe_ime_commit(const char *txt, void *fv);
+__attribute__((weak)) int32_t     carafe_ime_info(int32_t field, void *fv) { (void)field; (void)fv; return -999999; }
+__attribute__((weak)) const char *carafe_ime_text(void *fv) { (void)fv; return ""; }
+__attribute__((weak)) void        carafe_ime_set_selection(int32_t anchorU16, int32_t cursorU16, void *fv) { (void)anchorU16; (void)cursorU16; (void)fv; }
+__attribute__((weak)) double      carafe_ime_caret_rect(int32_t u16Pos, int32_t field, void *fv) { (void)u16Pos; (void)field; (void)fv; return -1.0; }
+__attribute__((weak)) int32_t     carafe_ime_pos_at_point(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return -1; }
+__attribute__((weak)) int32_t     carafe_ime_move_vertical(int32_t u16Pos, int32_t lines, void *fv) { (void)u16Pos; (void)lines; (void)fv; return -1; }
 extern void    carafe_blur(void *fv);
 extern void    carafe_on_http_response(int32_t reqId, int32_t status, const char *body, void *fv);
 extern void    carafe_on_sse_event(int32_t subId, const char *evType, const char *payload, void *fv);
