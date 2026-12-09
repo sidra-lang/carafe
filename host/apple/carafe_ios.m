@@ -40,7 +40,7 @@
     NSRange _markedSel;
     CGRect _imeCaretRect;
     UIReturnKeyType _returnKeyType;
-    BOOL _edgeSwiping;
+    int32_t _edgeSwipeMode;
     int32_t _pickReqId;
     int32_t _pickMaxBytes;
 }
@@ -361,8 +361,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
-    _edgeSwiping = (carafe_edge_swipe_start((double)p.x, (double)p.y, NULL) != 0);
-    if (!_edgeSwiping) carafe_touch_start((double)p.x, (double)p.y, NULL);
+    _edgeSwipeMode = carafe_edge_swipe_start((double)p.x, (double)p.y, NULL);
+    carafe_touch_start((double)p.x, (double)p.y, NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -373,11 +373,12 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (coalesced.count == 0) coalesced = @[t];
     for (UITouch *ct in coalesced) {
         CGPoint p = [ct locationInView:self];
-        if (_edgeSwiping) {
-            if (carafe_edge_swipe_move((double)p.x, (double)p.y, NULL) == 0) _edgeSwiping = NO;
-        } else {
-            carafe_touch_move((double)p.x, (double)p.y, NULL);
+        if (_edgeSwipeMode > 0) {
+            int32_t prev = _edgeSwipeMode;
+            _edgeSwipeMode = carafe_edge_swipe_move((double)p.x, (double)p.y, NULL);
+            if (_edgeSwipeMode == 2 && prev != 2) carafe_touch_cancel(NULL);
         }
+        if (_edgeSwipeMode != 2) carafe_touch_move((double)p.x, (double)p.y, NULL);
     }
     carafe_platform_schedule_redraw();
 }
@@ -387,23 +388,22 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
-    if (_edgeSwiping) {
-        _edgeSwiping = NO;
+    BOOL wasLocked = (_edgeSwipeMode == 2);
+    if (_edgeSwipeMode > 0) {
+        _edgeSwipeMode = 0;
         carafe_edge_swipe_end(0.0, 0, NULL);
-    } else {
-        carafe_touch_end((double)p.x, (double)p.y, NULL);
     }
+    if (!wasLocked) carafe_touch_end((double)p.x, (double)p.y, NULL);
     carafe_platform_schedule_redraw();
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    if (_edgeSwiping) {
-        _edgeSwiping = NO;
+    if (_edgeSwipeMode > 0) {
+        _edgeSwipeMode = 0;
         carafe_edge_swipe_end(0.0, 1, NULL);
-    } else {
-        carafe_touch_cancel(NULL);
     }
+    carafe_touch_cancel(NULL);
     carafe_platform_schedule_redraw();
 }
 
@@ -501,14 +501,58 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 @end
 
+@interface CarafeSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@end
+
+@implementation CarafeSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
+    (void)session; (void)opts;
+    if (![scene isKindOfClass:[UIWindowScene class]]) return;
+    UIWindowScene *ws = (UIWindowScene *)scene;
+    CGRect bounds = ws.coordinateSpace.bounds;
+    self.window = [[UIWindow alloc] initWithWindowScene:ws];
+    UIViewController *vc = [[UIViewController alloc] init];
+    CarafeIOSView *view = [[CarafeIOSView alloc] initWithFrame:bounds];
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    g_ios_view = view;
+    vc.view = view;
+    self.window.rootViewController = vc;
+    [self.window makeKeyAndVisible];
+    [view syncSafeAreaAndTheme];
+    [view redrawIfDirty:YES];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    (void)scene;
+    carafe_on_lifecycle(1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    (void)scene;
+    carafe_on_lifecycle(0, NULL);
+}
+
+@end
+
 @interface CarafeIOSAppDelegate : UIResponder <UIApplicationDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @end
 
 @implementation CarafeIOSAppDelegate
 
+- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
+    (void)application; (void)opts;
+    UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:session.role];
+    cfg.delegateClass = [CarafeSceneDelegate class];
+    return cfg;
+}
+
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application; (void)launchOptions;
+    if ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"]) return YES;
     CGRect bounds = [UIScreen mainScreen].bounds;
     self.window = [[UIWindow alloc] initWithFrame:bounds];
     UIViewController *vc = [[UIViewController alloc] init];

@@ -93,13 +93,10 @@ static inline void carafe_update_display_link_rate(CADisplayLink *link, float *l
     }
 }
 
-// Allocate a Sidra GC String (`{ int64_t byte_len; char utf8[len + 1]; }`) from a C string.
-static const void *gs_dup_cstr(const char *src) {
-    if (!src) src = "";
-    size_t len = strlen(src); int64_t slen = (int64_t)len;
-    char *dst = (char *)gc_alloc_atomic((int64_t)(8 + len + 1));
-    memcpy(dst, &slen, 8); memcpy(dst + 8, src, len + 1);
-    return (const void *)dst;
+// Sidra C-ABI export thunks (`exports = [...]`) accept plain NUL-terminated `const char *`
+// and allocate/copy the GC String internally. Pass C strings directly without double-wrapping.
+static inline const void *gs_dup_cstr(const char *src) {
+    return (const void *)(src ? src : "");
 }
 
 static CGColorSpaceRef carafe_srgb_colorspace(void) {
