@@ -16,6 +16,12 @@
 @end
 @implementation CarafeTextPos
 + (instancetype)pos:(NSInteger)idx { CarafeTextPos *p = [CarafeTextPos new]; p.index = idx; return p; }
+- (BOOL)isEqual:(id)other {
+    if (self == other) return YES;
+    if (![other isKindOfClass:[CarafeTextPos class]]) return NO;
+    return _index == ((CarafeTextPos *)other).index;
+}
+- (NSUInteger)hash { return (NSUInteger)_index; }
 @end
 
 @interface CarafeTextRng : UITextRange
@@ -27,6 +33,25 @@
 - (UITextPosition *)start { return [CarafeTextPos pos:(NSInteger)_range.location]; }
 - (UITextPosition *)end { return [CarafeTextPos pos:(NSInteger)(_range.location + _range.length)]; }
 - (BOOL)isEmpty { return _range.length == 0; }
+- (BOOL)isEqual:(id)other {
+    if (self == other) return YES;
+    if (![other isKindOfClass:[CarafeTextRng class]]) return NO;
+    return NSEqualRanges(_range, ((CarafeTextRng *)other).range);
+}
+- (NSUInteger)hash { return _range.location ^ (_range.length << 16); }
+@end
+
+@interface CarafeTextSelectionRect : UITextSelectionRect
+@property (nonatomic) CGRect rectValue;
+@property (nonatomic) BOOL isStart;
+@property (nonatomic) BOOL isEnd;
+@end
+@implementation CarafeTextSelectionRect
+- (CGRect)rect { return _rectValue; }
+- (NSWritingDirection)writingDirection { return NSWritingDirectionLeftToRight; }
+- (BOOL)containsStart { return _isStart; }
+- (BOOL)containsEnd { return _isEnd; }
+- (BOOL)isVertical { return NO; }
 @end
 
 @interface CarafeIOSView : UIView <UITextInput, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
@@ -37,22 +62,36 @@
     BOOL _inited;
     CGFloat _lastDpr;
     float _lastPacedHz;
+    NSMutableString *_docText;
+    NSRange _docSel;
+    BOOL _imeBridgeActive;
+    BOOL _imeFocused;
+    int32_t _focusedInputId;
+    int32_t _lastImeGen;
+    BOOL _inUIKitMutation;
     NSMutableString *_markedText;
+    NSUInteger _markedOrigin;
     NSRange _markedSel;
     CGRect _imeCaretRect;
     UIReturnKeyType _returnKeyType;
+    BOOL _floatingCursorActive;
+    CGPoint _floatingStartPt;
+    CGPoint _floatingCaretOrigin;
     int32_t _pickReqId;
     int32_t _pickMaxBytes;
 }
 @property (nonatomic, weak) id<UITextInputDelegate> inputDelegate;
 @property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
 @property (nonatomic, copy) NSDictionary<NSAttributedStringKey, id> *markedTextStyle;
+@property (nonatomic) UITextStorageDirection selectionAffinity;
 - (void)redrawIfDirty:(BOOL)force;
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
 - (void)syncSafeAreaAndTheme;
-- (void)setImeRect:(CGRect)r enterKeyHint:(NSString *)hint;
+- (void)focusImeInputId:(int32_t)inputId rect:(CGRect)r enterKeyHint:(NSString *)hint;
+- (void)blurIme;
+- (void)syncImeFromSidraNotify:(BOOL)notifyDelegate;
 - (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes;
 @end
 
@@ -89,16 +128,14 @@ int32_t carafe_host_reduced_motion(void) {
 void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
-    (void)inputId; (void)text;
+    (void)text;
     if (!g_ios_view) return;
     NSString *hint = enterKeyHint ? [NSString stringWithUTF8String:enterKeyHint] : @"";
-    [g_ios_view setImeRect:CGRectMake(x, y, w, h) enterKeyHint:hint];
-    if (![g_ios_view isFirstResponder]) [g_ios_view becomeFirstResponder];
-    else [g_ios_view reloadInputViews];
+    [g_ios_view focusImeInputId:inputId rect:CGRectMake(x, y, w, h) enterKeyHint:hint];
 }
 
 void carafe_host_blur_ime(void) {
-    if (g_ios_view) [g_ios_view resignFirstResponder];
+    if (g_ios_view) [g_ios_view blurIme];
 }
 
 void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
@@ -148,10 +185,20 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (dev) _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _inited = NO;
     _lastPacedHz = -1.0f;
+    _docText = [[NSMutableString alloc] init];
+    _docSel = NSMakeRange(0, 0);
+    _imeBridgeActive = NO;
+    _imeFocused = NO;
+    _focusedInputId = -1;
+    _lastImeGen = -1;
+    _inUIKitMutation = NO;
     _markedText = [[NSMutableString alloc] init];
+    _markedOrigin = 0;
     _markedSel = NSMakeRange(0, 0);
     _imeCaretRect = CGRectMake(0, 0, 2, 20);
     _returnKeyType = UIReturnKeyDefault;
+    _floatingCursorActive = NO;
+    _selectionAffinity = UITextStorageDirectionForward;
     _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -228,17 +275,109 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     carafe_platform_schedule_redraw();
 }
 
-- (void)setImeRect:(CGRect)r enterKeyHint:(NSString *)hint {
+- (void)focusImeInputId:(int32_t)inputId rect:(CGRect)r enterKeyHint:(NSString *)hint {
+    UIReturnKeyType nextKey = UIReturnKeyDefault;
+    if ([hint isEqualToString:@"send"]) nextKey = UIReturnKeySend;
+    else if ([hint isEqualToString:@"search"]) nextKey = UIReturnKeySearch;
+    else if ([hint isEqualToString:@"done"]) nextKey = UIReturnKeyDone;
+    else if ([hint isEqualToString:@"go"]) nextKey = UIReturnKeyGo;
+    else if ([hint isEqualToString:@"next"]) nextKey = UIReturnKeyNext;
+
+    BOOL keyChanged = (nextKey != _returnKeyType);
+    BOOL idChanged = (inputId != _focusedInputId);
     _imeCaretRect = r;
-    if ([hint isEqualToString:@"send"]) _returnKeyType = UIReturnKeySend;
-    else if ([hint isEqualToString:@"search"]) _returnKeyType = UIReturnKeySearch;
-    else if ([hint isEqualToString:@"done"]) _returnKeyType = UIReturnKeyDone;
-    else if ([hint isEqualToString:@"go"]) _returnKeyType = UIReturnKeyGo;
-    else if ([hint isEqualToString:@"next"]) _returnKeyType = UIReturnKeyNext;
-    else _returnKeyType = UIReturnKeyDefault;
+    _returnKeyType = nextKey;
+
+    if (![self isFirstResponder]) {
+        [self syncImeFromSidraNotify:NO];
+        _focusedInputId = inputId;
+        [self becomeFirstResponder];
+    } else {
+        if (!_inUIKitMutation) [self syncImeFromSidraNotify:YES];
+        _focusedInputId = inputId;
+        if (keyChanged || idChanged) [self reloadInputViews];
+    }
+}
+
+- (void)blurIme {
+    _floatingCursorActive = NO;
+    [_markedText setString:@""];
+    _markedOrigin = 0;
+    _markedSel = NSMakeRange(0, 0);
+    _imeFocused = NO;
+    _focusedInputId = -1;
+    if ([self isFirstResponder]) [self resignFirstResponder];
+}
+
+- (void)syncImeFromSidraNotify:(BOOL)notifyDelegate {
+    int32_t focused = carafe_ime_info(0, NULL);
+    if (focused == -999999) {
+        _imeBridgeActive = NO;
+        return;
+    }
+    _imeBridgeActive = YES;
+    BOOL nowFocused = (focused == 1);
+    int32_t gen = carafe_ime_info(8, NULL);
+    if (notifyDelegate && gen == _lastImeGen && nowFocused == _imeFocused) return;
+
+    int32_t inputId = nowFocused ? carafe_ime_info(1, NULL) : -1;
+    NSString *newText = @"";
+    NSRange newSel = NSMakeRange(0, 0);
+    if (nowFocused) {
+        const char *utf8 = carafe_ime_text(NULL);
+        if (utf8 && utf8[0]) newText = [NSString stringWithUTF8String:utf8] ?: @"";
+        int32_t s = carafe_ime_info(2, NULL);
+        int32_t e = carafe_ime_info(3, NULL);
+        NSUInteger len = newText.length;
+        NSUInteger lo = (NSUInteger)MAX(0, MIN((NSInteger)len, (NSInteger)s));
+        NSUInteger hi = (NSUInteger)MAX((NSInteger)lo, MIN((NSInteger)len, (NSInteger)e));
+        newSel = NSMakeRange(lo, hi - lo);
+    }
+
+    BOOL textChanged = ![newText isEqualToString:_docText] || (inputId != _focusedInputId);
+    BOOL selChanged = !NSEqualRanges(newSel, _docSel) || (nowFocused != _imeFocused);
+    BOOL dropMarked = (_markedText.length > 0 && notifyDelegate && (textChanged || selChanged || !nowFocused));
+
+    if (notifyDelegate && !_inUIKitMutation && self.inputDelegate && (textChanged || selChanged || dropMarked)) {
+        if (textChanged || dropMarked) [self.inputDelegate textWillChange:self];
+        if (selChanged || textChanged || dropMarked) [self.inputDelegate selectionWillChange:self];
+        [_docText setString:newText];
+        _docSel = newSel;
+        _imeFocused = nowFocused;
+        _focusedInputId = inputId;
+        _lastImeGen = gen;
+        if (dropMarked) {
+            [_markedText setString:@""];
+            _markedSel = NSMakeRange(0, 0);
+            _markedOrigin = newSel.location;
+        }
+        if (selChanged || textChanged || dropMarked) [self.inputDelegate selectionDidChange:self];
+        if (textChanged || dropMarked) [self.inputDelegate textDidChange:self];
+    } else {
+        [_docText setString:newText];
+        _docSel = newSel;
+        _imeFocused = nowFocused;
+        _focusedInputId = inputId;
+        _lastImeGen = gen;
+        if (dropMarked) {
+            [_markedText setString:@""];
+            _markedSel = NSMakeRange(0, 0);
+            _markedOrigin = newSel.location;
+        }
+    }
+}
+
+- (NSString *)effectiveDocText {
+    if (_markedText.length == 0) return _docText;
+    NSUInteger origin = MIN(_markedOrigin, _docText.length);
+    return [NSString stringWithFormat:@"%@%@%@",
+            [_docText substringToIndex:origin],
+            _markedText,
+            [_docText substringFromIndex:origin]];
 }
 
 - (UIReturnKeyType)returnKeyType { return _returnKeyType; }
+- (UIView *)textInputView { return self; }
 
 - (UIViewController *)topPresentingVC {
     UIViewController *root = self.window.rootViewController;
@@ -467,6 +606,9 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
     _presentedScrollThisStep = NO;
     uint8_t changed = carafe_step_frame((double)sz.width, (double)sz.height, NULL);
+    if ([self isFirstResponder] && !_inUIKitMutation) {
+        [self syncImeFromSidraNotify:YES];
+    }
     if (_presentedScrollThisStep) return;
     if (!changed && !force && !dprChanged) return;
     if (!_renderer) return;
@@ -509,97 +651,342 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     carafe_platform_schedule_redraw();
 }
 
-// UITextInput + UIKeyInput for iOS CJK marked-text IME & system keyboards
-- (BOOL)hasText { return YES; }
+// UITextInput + UIKeyInput for iOS CJK marked-text IME, Juxu & system keyboard spacebar trackpad
+- (BOOL)hasText {
+    if (!_imeBridgeActive) return YES;
+    return (_docText.length > 0 || _markedText.length > 0);
+}
 
 - (void)insertText:(NSString *)text {
+    _inUIKitMutation = YES;
     if (_markedText.length > 0) {
         [_markedText setString:@""];
         _markedSel = NSMakeRange(0, 0);
         carafe_ime_preedit("", NULL);
     }
-    if ([text isEqualToString:@"\n"]) {
+    BOOL isNewline = [text isEqualToString:@"\n"];
+    NSUInteger prevDocLen = _docText.length;
+    if (isNewline) {
         carafe_key_down("Enter", 0, 0, NULL);
     } else if (text.length > 0) {
         carafe_ime_commit(text.UTF8String ?: "", NULL);
+    }
+    [self syncImeFromSidraNotify:NO];
+    _inUIKitMutation = NO;
+    if (isNewline && self.inputDelegate && _docText.length < prevDocLen) {
+        [self.inputDelegate textWillChange:self];
+        [self.inputDelegate selectionWillChange:self];
+        [self.inputDelegate selectionDidChange:self];
+        [self.inputDelegate textDidChange:self];
     }
     [self redrawIfDirty:NO];
 }
 
 - (void)deleteBackward {
+    _inUIKitMutation = YES;
     if (_markedText.length > 0) {
-        [_markedText deleteCharactersInRange:NSMakeRange(_markedText.length - 1, 1)];
+        NSRange lastChar = [_markedText rangeOfComposedCharacterSequenceAtIndex:_markedText.length - 1];
+        [_markedText deleteCharactersInRange:lastChar];
+        _markedSel = NSMakeRange(_markedText.length, 0);
         carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+        if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
     } else {
         carafe_key_down("Backspace", 0, 0, NULL);
+        [self syncImeFromSidraNotify:NO];
     }
+    _inUIKitMutation = NO;
     [self redrawIfDirty:NO];
 }
 
 - (UITextRange *)markedTextRange {
-    return _markedText.length > 0 ? [CarafeTextRng rng:NSMakeRange(0, _markedText.length)] : nil;
+    if (_markedText.length == 0) return nil;
+    NSUInteger origin = MIN(_markedOrigin, _docText.length);
+    return [CarafeTextRng rng:NSMakeRange(origin, _markedText.length)];
 }
+
 - (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange {
-    [_markedText setString:(markedText ?: @"")];
-    _markedSel = selectedRange;
+    _inUIKitMutation = YES;
+    NSString *mt = markedText ?: @"";
+    if (_markedText.length == 0) {
+        if (mt.length > 0 && _docSel.length > 0 && _imeBridgeActive && _imeFocused) {
+            carafe_key_down("Backspace", 0, 0, NULL);
+            [self syncImeFromSidraNotify:NO];
+        }
+        _markedOrigin = MIN(_docSel.location, _docText.length);
+    }
+    [_markedText setString:mt];
+    NSUInteger loc = MIN(selectedRange.location, _markedText.length);
+    NSUInteger len = MIN(selectedRange.length, _markedText.length - loc);
+    _markedSel = NSMakeRange(loc, len);
     carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+    if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
+    _inUIKitMutation = NO;
     carafe_platform_schedule_redraw();
 }
+
 - (void)unmarkText {
     if (_markedText.length > 0) {
+        _inUIKitMutation = YES;
         NSString *committed = [_markedText copy];
         [_markedText setString:@""];
         _markedSel = NSMakeRange(0, 0);
         carafe_ime_preedit("", NULL);
         carafe_ime_commit(committed.UTF8String ?: "", NULL);
+        [self syncImeFromSidraNotify:NO];
+        _inUIKitMutation = NO;
         carafe_platform_schedule_redraw();
     }
 }
+
 - (NSString *)textInRange:(UITextRange *)range {
+    if (!range) return @"";
+    NSString *doc = [self effectiveDocText];
     NSRange r = ((CarafeTextRng *)range).range;
-    if (r.location + r.length <= _markedText.length) return [_markedText substringWithRange:r];
-    return @"";
+    if (r.location > doc.length) return @"";
+    NSUInteger len = MIN(r.length, doc.length - r.location);
+    return [doc substringWithRange:NSMakeRange(r.location, len)];
 }
-- (void)replaceRange:(UITextRange *)range withText:(NSString *)text { (void)range; [self insertText:text]; }
-- (UITextRange *)selectedTextRange { return [CarafeTextRng rng:_markedSel]; }
-- (void)setSelectedTextRange:(UITextRange *)selectedTextRange { _markedSel = ((CarafeTextRng *)selectedTextRange).range; }
+
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text {
+    if (range && _imeBridgeActive && _imeFocused) {
+        [self setSelectedTextRange:range];
+    }
+    NSString *t = text ?: @"";
+    if (t.length == 0) {
+        if (_docSel.length > 0 || _markedText.length > 0) [self deleteBackward];
+    } else {
+        [self insertText:t];
+    }
+}
+
+- (UITextRange *)selectedTextRange {
+    if (_markedText.length > 0) {
+        NSUInteger origin = MIN(_markedOrigin, _docText.length);
+        NSUInteger loc = MIN(_markedSel.location, _markedText.length);
+        NSUInteger len = MIN(_markedSel.length, _markedText.length - loc);
+        return [CarafeTextRng rng:NSMakeRange(origin + loc, len)];
+    }
+    NSUInteger docLen = _docText.length;
+    NSUInteger lo = MIN(_docSel.location, docLen);
+    NSUInteger len = MIN(_docSel.length, docLen - lo);
+    return [CarafeTextRng rng:NSMakeRange(lo, len)];
+}
+
+- (void)setSelectedTextRange:(UITextRange *)selectedTextRange {
+    if (!selectedTextRange) return;
+    NSRange r = ((CarafeTextRng *)selectedTextRange).range;
+    NSString *doc = [self effectiveDocText];
+    NSUInteger docLen = doc.length;
+    NSUInteger lo = MIN(r.location, docLen);
+    NSUInteger hi = MIN(r.location + r.length, docLen);
+    if (lo > 0 && lo < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:lo])) lo -= 1;
+    if (hi > 0 && hi < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:hi])) hi += 1;
+    if (hi < lo) hi = lo;
+    r = NSMakeRange(lo, hi - lo);
+
+    if (_markedText.length > 0) {
+        NSUInteger mStart = MIN(_markedOrigin, _docText.length);
+        NSUInteger mEnd = mStart + _markedText.length;
+        if (lo >= mStart && hi <= mEnd) {
+            _markedSel = NSMakeRange(lo - mStart, hi - lo);
+            return;
+        }
+        NSUInteger mappedLo = (lo > mEnd) ? (lo - _markedText.length) : MIN(lo, _docText.length);
+        NSUInteger mappedHi = (hi > mEnd) ? (hi - _markedText.length) : MIN(hi, _docText.length);
+        _inUIKitMutation = YES;
+        [_markedText setString:@""];
+        _markedSel = NSMakeRange(0, 0);
+        carafe_ime_preedit("", NULL);
+        _docSel = NSMakeRange(mappedLo, mappedHi - mappedLo);
+        if (_imeBridgeActive && _imeFocused) {
+            carafe_ime_set_selection((int32_t)mappedLo, (int32_t)mappedHi, NULL);
+            _lastImeGen = carafe_ime_info(8, NULL);
+        }
+        _inUIKitMutation = NO;
+        [self redrawIfDirty:NO];
+        return;
+    }
+
+    _docSel = r;
+    if (_imeBridgeActive && _imeFocused) {
+        _inUIKitMutation = YES;
+        carafe_ime_set_selection((int32_t)lo, (int32_t)hi, NULL);
+        _lastImeGen = carafe_ime_info(8, NULL);
+        _inUIKitMutation = NO;
+        [self redrawIfDirty:NO];
+    }
+}
+
 - (UITextPosition *)beginningOfDocument { return [CarafeTextPos pos:0]; }
-- (UITextPosition *)endOfDocument { return [CarafeTextPos pos:(NSInteger)_markedText.length]; }
+- (UITextPosition *)endOfDocument { return [CarafeTextPos pos:(NSInteger)[self effectiveDocText].length]; }
+
 - (UITextRange *)textRangeFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to {
-    NSInteger a = ((CarafeTextPos *)from).index, b = ((CarafeTextPos *)to).index;
+    if (!from || !to) return nil;
+    NSInteger len = (NSInteger)[self effectiveDocText].length;
+    NSInteger a = MAX(0, MIN(len, ((CarafeTextPos *)from).index));
+    NSInteger b = MAX(0, MIN(len, ((CarafeTextPos *)to).index));
     return [CarafeTextRng rng:NSMakeRange((NSUInteger)MIN(a, b), (NSUInteger)labs(b - a))];
 }
+
 - (UITextPosition *)positionFromPosition:(UITextPosition *)pos offset:(NSInteger)offset {
-    NSInteger v = ((CarafeTextPos *)pos).index + offset;
-    if (v < 0 || v > (NSInteger)_markedText.length) return nil;
+    if (!pos) return nil;
+    NSString *doc = [self effectiveDocText];
+    NSInteger len = (NSInteger)doc.length;
+    NSInteger cur = MAX(0, MIN(len, ((CarafeTextPos *)pos).index));
+    if (offset == 0) return [CarafeTextPos pos:cur];
+    NSInteger v = cur + offset;
+    if (v < 0 || v > len) return nil;
+    if (v > 0 && v < len && CFStringIsSurrogateLowCharacter([doc characterAtIndex:(NSUInteger)v])) {
+        v += (offset > 0) ? 1 : -1;
+        if (v < 0 || v > len) return nil;
+    }
     return [CarafeTextPos pos:v];
 }
+
 - (UITextPosition *)positionFromPosition:(UITextPosition *)pos inDirection:(UITextLayoutDirection)dir offset:(NSInteger)off {
-    return [self positionFromPosition:pos offset:(dir == UITextLayoutDirectionLeft ? -off : off)];
+    if (!pos) return nil;
+    if (off == 0) return pos;
+    if (dir == UITextLayoutDirectionLeft) return [self positionFromPosition:pos offset:-off];
+    if (dir == UITextLayoutDirectionRight) return [self positionFromPosition:pos offset:off];
+    if (dir == UITextLayoutDirectionUp || dir == UITextLayoutDirectionDown) {
+        if (!_imeBridgeActive || !_imeFocused) return nil;
+        NSInteger cur = ((CarafeTextPos *)pos).index;
+        int32_t lines = (dir == UITextLayoutDirectionDown) ? (int32_t)off : (int32_t)(-off);
+        int32_t next = carafe_ime_move_vertical((int32_t)cur, lines, NULL);
+        if (next < 0) return nil;
+        NSInteger len = (NSInteger)[self effectiveDocText].length;
+        return [CarafeTextPos pos:MAX(0, MIN(len, (NSInteger)next))];
+    }
+    return nil;
 }
+
 - (NSComparisonResult)comparePosition:(UITextPosition *)p1 toPosition:(UITextPosition *)p2 {
-    NSInteger a = ((CarafeTextPos *)p1).index, b = ((CarafeTextPos *)p2).index;
+    NSInteger a = p1 ? ((CarafeTextPos *)p1).index : 0;
+    NSInteger b = p2 ? ((CarafeTextPos *)p2).index : 0;
     return a < b ? NSOrderedAscending : (a > b ? NSOrderedDescending : NSOrderedSame);
 }
+
 - (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to {
+    if (!from || !to) return 0;
     return ((CarafeTextPos *)to).index - ((CarafeTextPos *)from).index;
 }
+
 - (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(UITextLayoutDirection)dir {
-    return (dir == UITextLayoutDirectionLeft) ? range.start : range.end;
+    if (!range) return nil;
+    return (dir == UITextLayoutDirectionLeft || dir == UITextLayoutDirectionUp) ? range.start : range.end;
 }
+
 - (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)pos inDirection:(UITextLayoutDirection)dir {
-    (void)dir; return [CarafeTextRng rng:NSMakeRange((NSUInteger)((CarafeTextPos *)pos).index, 0)];
+    if (!pos) return nil;
+    NSInteger len = (NSInteger)[self effectiveDocText].length;
+    NSInteger idx = MAX(0, MIN(len, ((CarafeTextPos *)pos).index));
+    if (dir == UITextLayoutDirectionLeft || dir == UITextLayoutDirectionUp) {
+        return [CarafeTextRng rng:NSMakeRange(0, (NSUInteger)idx)];
+    }
+    return [CarafeTextRng rng:NSMakeRange((NSUInteger)idx, (NSUInteger)(len - idx))];
 }
+
 - (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition *)pos inDirection:(UITextStorageDirection)dir {
     (void)pos; (void)dir; return NSWritingDirectionLeftToRight;
 }
+
 - (void)setBaseWritingDirection:(NSWritingDirection)writingDirection forRange:(UITextRange *)range { (void)writingDirection; (void)range; }
-- (CGRect)firstRectForRange:(UITextRange *)range { (void)range; return _imeCaretRect; }
-- (CGRect)caretRectForPosition:(UITextPosition *)position { (void)position; return _imeCaretRect; }
-- (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)range { (void)range; return @[]; }
-- (UITextPosition *)closestPositionToPoint:(CGPoint)point { (void)point; return self.endOfDocument; }
-- (UITextPosition *)closestPositionToPoint:(CGPoint)point withinRange:(UITextRange *)range { (void)point; return range.end; }
-- (UITextRange *)characterRangeAtPoint:(CGPoint)point { (void)point; return nil; }
+
+- (CGRect)caretRectForPosition:(UITextPosition *)position {
+    if (_imeBridgeActive && _imeFocused && position) {
+        NSInteger idx = ((CarafeTextPos *)position).index;
+        double x = carafe_ime_caret_rect((int32_t)idx, 0, NULL);
+        double y = carafe_ime_caret_rect((int32_t)idx, 1, NULL);
+        double h = carafe_ime_caret_rect((int32_t)idx, 2, NULL);
+        if (h > 0.0) return CGRectMake((CGFloat)x, (CGFloat)y, 2.0, (CGFloat)h);
+    }
+    return _imeCaretRect;
+}
+
+- (CGRect)firstRectForRange:(UITextRange *)range {
+    if (!range) return _imeCaretRect;
+    CGRect a = [self caretRectForPosition:range.start];
+    if (range.isEmpty) return a;
+    CGRect b = [self caretRectForPosition:range.end];
+    if (fabs(a.origin.y - b.origin.y) < 1.0) {
+        CGFloat minX = MIN(a.origin.x, b.origin.x);
+        CGFloat maxX = MAX(a.origin.x, b.origin.x);
+        return CGRectMake(minX, a.origin.y, MAX(2.0, maxX - minX), a.size.height);
+    }
+    CGFloat rightEdge = CGRectGetMaxX(_imeCaretRect);
+    return CGRectMake(a.origin.x, a.origin.y, MAX(2.0, rightEdge - a.origin.x), a.size.height);
+}
+
+- (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)range {
+    if (!range || range.isEmpty) return @[];
+    CarafeTextSelectionRect *sr = [CarafeTextSelectionRect new];
+    sr.rectValue = [self firstRectForRange:range];
+    sr.isStart = YES;
+    sr.isEnd = YES;
+    return @[sr];
+}
+
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point {
+    if (_imeBridgeActive && _imeFocused) {
+        int32_t u16 = carafe_ime_pos_at_point((double)point.x, (double)point.y, NULL);
+        if (u16 >= 0) {
+            NSInteger len = (NSInteger)[self effectiveDocText].length;
+            return [CarafeTextPos pos:MAX(0, MIN(len, (NSInteger)u16))];
+        }
+    }
+    return self.endOfDocument;
+}
+
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point withinRange:(UITextRange *)range {
+    UITextPosition *p = [self closestPositionToPoint:point];
+    if (!range) return p;
+    NSRange r = ((CarafeTextRng *)range).range;
+    NSInteger idx = ((CarafeTextPos *)p).index;
+    NSInteger clamped = MAX((NSInteger)r.location, MIN((NSInteger)(r.location + r.length), idx));
+    return [CarafeTextPos pos:clamped];
+}
+
+- (UITextRange *)characterRangeAtPoint:(CGPoint)point {
+    NSString *doc = [self effectiveDocText];
+    if (doc.length == 0) return nil;
+    UITextPosition *p = [self closestPositionToPoint:point];
+    NSInteger idx = ((CarafeTextPos *)p).index;
+    if (idx >= (NSInteger)doc.length) idx = (NSInteger)doc.length - 1;
+    if (idx < 0) return nil;
+    NSRange cr = [doc rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)idx];
+    return [CarafeTextRng rng:cr];
+}
+
+- (void)beginFloatingCursorAtPoint:(CGPoint)point {
+    _floatingCursorActive = YES;
+    _floatingStartPt = point;
+    UITextPosition *curPos = self.selectedTextRange ? self.selectedTextRange.start : self.endOfDocument;
+    CGRect cr = [self caretRectForPosition:curPos];
+    _floatingCaretOrigin = CGPointMake(CGRectGetMidX(cr), CGRectGetMidY(cr));
+}
+
+- (void)updateFloatingCursorAtPoint:(CGPoint)point {
+    if (!_floatingCursorActive || !_imeBridgeActive || !_imeFocused || _markedText.length > 0) return;
+    CGPoint target = CGPointMake(
+        _floatingCaretOrigin.x + (point.x - _floatingStartPt.x),
+        _floatingCaretOrigin.y + (point.y - _floatingStartPt.y)
+    );
+    UITextPosition *pos = [self closestPositionToPoint:target];
+    if (!pos) return;
+    NSRange nextSel = NSMakeRange((NSUInteger)((CarafeTextPos *)pos).index, 0);
+    if (!NSEqualRanges(nextSel, _docSel)) {
+        int32_t scrollBefore = carafe_ime_info(13, NULL);
+        [self setSelectedTextRange:[CarafeTextRng rng:nextSel]];
+        int32_t scrollAfter = carafe_ime_info(13, NULL);
+        if (scrollAfter != scrollBefore) {
+            _floatingCaretOrigin.y -= (CGFloat)(scrollAfter - scrollBefore);
+        }
+    }
+}
+
+- (void)endFloatingCursor {
+    _floatingCursorActive = NO;
+}
 
 @end
 

@@ -73,6 +73,7 @@ use carafe.{
     runtimeFilePickerInfo, runtimeFilePickerAccept, runtimeOnNodeFilePicked,
     runtimeFilePasteInfo, runtimeOnFilePasted,
     runtimeImeInfo, runtimeImeText, runtimeImeSetSelection,
+    runtimeImeCaretRect, runtimeImePosAtPoint, runtimeImeMoveVertical,
     testerNew, testerStep, testerFrame, testerFindTag, testerBounds,
     testerSaveHmr, testerHotReload,
     testerClickAt, testerDoubleClickAt, testerTripleClickAt, testerDoubleClickDrag, testerTripleClickDrag,
@@ -7478,6 +7479,116 @@ def testBinaryHttpFileHandleSliceAndAbort(): Void = {
     printLn("[PASS] Binary HTTP bytes, file-handle slice upload (with NUL/0xFF), abort & close")
 }
 
+def testIosNativeTextInputTrackpadAndGeometry(): Void = {
+    // End-to-end deterministic test of the native iOS <UITextInput> bridge primitives:
+    // - UTF-16 <-> UTF-8 boundaries across ASCII, CJK, mixed text, emoji surrogate pairs, and newlines
+    // - `runtimeImeCaretRect` + `runtimeImePosAtPoint` exact geometry round-trips (system keyboard floating cursor)
+    // - `runtimeImeMoveVertical` across hard newlines and soft-wrapped visual lines
+    // - `runtimeImeSetSelection` step-by-step trackpad movement + IME preedit/commit stability
+    let singleVal = signal("Hi你好😀!");
+    let multiVal = signal("第一行Hello\n第二行😀世界\n第三行end");
+    let t = testerNew(390.0, 844.0, () -> {
+        let _ = col(() -> {
+            let _ = textInput(singleVal, "") |> width(320.0) |> height(40.0) |> testId("ios-tp-single");
+            let _ = textArea(multiVal, "") |> width(320.0) |> height(140.0) |> testId("ios-tp-multi");
+            ()
+        }) |> pad(16.0) |> gap(12.0);
+        ()
+    });
+    let _ = testerStep(t);
+
+    // Unfocused: geometry / hit-test / vertical move all report sentinel -1
+    assert(runtimeImeCaretRect(t.rt, 0, 2) < 0.0);
+    assert(runtimeImePosAtPoint(t.rt, 40.0, 40.0) == -1);
+    assert(runtimeImeMoveVertical(t.rt, 0, 1) == -1);
+
+    // 1. Single-line mixed ASCII + CJK + Emoji ("Hi你好😀!" -> UTF-16 indices: 0,1,2,3,4,6,7)
+    assert(testerClickTag(t, "ios-tp-single"));
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "Hi你好😀!");
+    // Single-line vertical move always returns -1 (UIKit gets nil)
+    assert(runtimeImeMoveVertical(t.rt, 2, 1) == -1);
+    assert(runtimeImeMoveVertical(t.rt, 2, -1) == -1);
+
+    let x0 = runtimeImeCaretRect(t.rt, 0, 0);
+    let y0 = runtimeImeCaretRect(t.rt, 0, 1);
+    let h0 = runtimeImeCaretRect(t.rt, 0, 2);
+    let x2 = runtimeImeCaretRect(t.rt, 2, 0);
+    let x4 = runtimeImeCaretRect(t.rt, 4, 0);
+    let x6 = runtimeImeCaretRect(t.rt, 6, 0);
+    let x7 = runtimeImeCaretRect(t.rt, 7, 0);
+    assert(h0 > 10.0);
+    assert(x2 > x0 && x4 > x2 && x6 > x4 && x7 > x6);
+
+    // Hit-test round-trip at every valid UTF-16 boundary (including across emoji surrogate pair 4 -> 6)
+    let midY = y0 + h0 * 0.5;
+    assert(runtimeImePosAtPoint(t.rt, x0, midY) == 0);
+    assert(runtimeImePosAtPoint(t.rt, x2, midY) == 2);
+    assert(runtimeImePosAtPoint(t.rt, x4, midY) == 4);
+    assert(runtimeImePosAtPoint(t.rt, x6, midY) == 6);
+    assert(runtimeImePosAtPoint(t.rt, x7, midY) == 7);
+
+    // Simulated Juxu adjustTextPositionByCharacterOffset stepping through ASCII, CJK, and emoji
+    // (CarafeIOSView snaps mid-surrogate 5 -> 6 moving right, 5 -> 4 moving left)
+    runtimeImeSetSelection(t.rt, 7, 7);
+    assert(runtimeImeInfo(t.rt, 2) == 7 && runtimeImeInfo(t.rt, 3) == 7);
+    runtimeImeSetSelection(t.rt, 6, 6);
+    assert(runtimeImeInfo(t.rt, 2) == 6);
+    runtimeImeSetSelection(t.rt, 4, 4);
+    assert(runtimeImeInfo(t.rt, 2) == 4);
+    runtimeImeSetSelection(t.rt, 3, 3);
+    assert(runtimeImeInfo(t.rt, 2) == 3);
+    // Insert CJK in middle after trackpad move ("Hi你|好😀!" -> "Hi你中好😀!")
+    testerImePreedit(t, "zh");
+    assert(runtimeImeCaretRect(t.rt, 5, 0) > runtimeImeCaretRect(t.rt, 3, 0));
+    testerImeCommit(t, "中");
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "Hi你中好😀!");
+    assert(runtimeImeInfo(t.rt, 2) == 4 && runtimeImeInfo(t.rt, 3) == 4);
+
+    // 2. Multiline CJK + ASCII + Emoji ("第一行Hello\n第二行😀世界\n第三行end")
+    // Line 0: "第一行Hello" -> UTF-16 [0..8], '\n' at 8
+    // Line 1: "第二行😀世界" -> UTF-16 [9..16] (第=9,二=10,行=11,😀=12..13,世=14,界=15), '\n' at 16
+    // Line 2: "第三行end" -> UTF-16 [17..23]
+    assert(testerClickTag(t, "ios-tp-multi"));
+    let _ = testerStep(t);
+    let my0 = runtimeImeCaretRect(t.rt, 2, 1);
+    let mh = runtimeImeCaretRect(t.rt, 2, 2);
+    let my1 = runtimeImeCaretRect(t.rt, 11, 1);
+    let my2 = runtimeImeCaretRect(t.rt, 19, 1);
+    assert(mh > 10.0);
+    assert(my1 > my0 + mh * 0.5);
+    assert(my2 > my1 + mh * 0.5);
+
+    // Hit-test line 0, line 1 (after emoji at u16=14), and line 2
+    let mx14 = runtimeImeCaretRect(t.rt, 14, 0);
+    assert(runtimeImePosAtPoint(t.rt, mx14, my1 + mh * 0.5) == 14);
+    let mx19 = runtimeImeCaretRect(t.rt, 19, 0);
+    assert(runtimeImePosAtPoint(t.rt, mx19, my2 + mh * 0.5) == 19);
+
+    // Vertical navigation via `runtimeImeMoveVertical` (used by UITextLayoutDirectionUp / Down)
+    assert(runtimeImeMoveVertical(t.rt, 2, -1) == -1); // top line -> out of bounds
+    let down1 = runtimeImeMoveVertical(t.rt, 2, 1);
+    assert(down1 >= 9 && down1 <= 16); // lands on line 1
+    let down2 = runtimeImeMoveVertical(t.rt, down1, 1);
+    assert(down2 >= 17 && down2 <= 23); // lands on line 2
+    assert(runtimeImeMoveVertical(t.rt, down2, 1) == -1); // bottom line -> out of bounds
+    let up1 = runtimeImeMoveVertical(t.rt, down2, -1);
+    assert(up1 >= 9 && up1 <= 16); // back to line 1
+    let up0 = runtimeImeMoveVertical(t.rt, up1, -1);
+    assert(up0 >= 0 && up0 <= 8); // back to line 0
+
+    // Selection round-trip on multiline after moving to line 1 and inserting via IME
+    runtimeImeSetSelection(t.rt, 14, 14);
+    assert(runtimeImeInfo(t.rt, 2) == 14 && runtimeImeInfo(t.rt, 3) == 14);
+    assert(@(t.rt.tree.caretTrackpadActive));
+    testerImeCommit(t, "！");
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "第一行Hello\n第二行😀！世界\n第三行end");
+    assert(runtimeImeInfo(t.rt, 2) == 15);
+    printLn("[PASS] iOS native UITextInput trackpad geometry, hit-test, vertical nav & CJK/emoji round-trip")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -7533,5 +7644,6 @@ def main(): Void = {
     testPureSidraSseImagePlacementAndOverlayScrim();
     testScrollPromotedLayersAndCarriedVboStability();
     testBinaryHttpFileHandleSliceAndAbort();
+    testIosNativeTextInputTrackpadAndGeometry();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
