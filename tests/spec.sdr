@@ -7222,6 +7222,203 @@ def testPureSidraSseImagePlacementAndOverlayScrim(): Void = {
     printLn("[PASS] Pure-Sidra SSE parser, OP_IMAGE contain/cover placement, & explicit overlayScrim flag")
 }
 
+def lastFrameOrEmpty(t: carafe.Tester): carafe.paint.FrameBuffers = match @(t.rt.lastFrame) {
+    Some(fb) -> fb,
+    None -> testerFrame(t),
+}
+
+def inspectLayerDefById(fb: carafe.paint.FrameBuffers, wantId: Int): (Bool, Int, Float, Float) = {
+    let found = cell false;
+    let outFlags = cell 0;
+    let outBy = cell 0.0;
+    let outShX = cell 0.0;
+    let oi = cell 0;
+    let fi = cell 0;
+    let ii = cell 0;
+    while (@oi < fb.opCount) {
+        let op = arrayGet(fb.ops, @oi);
+        if (op == opLayerDef() && @fi + 20 <= fb.f32Count && @ii + 6 <= fb.i32Count) {
+            let lid = i32ToInt(arrayGet(fb.i32s, @ii));
+            let flags = i32ToInt(arrayGet(fb.i32s, @ii + 5));
+            let by = f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+            let shX = f32ToFloat(arrayGet(fb.f32s, @fi + 18));
+            if (lid == wantId || (wantId < 0 && lid >= 16)) {
+                found <- true;
+                outFlags <- flags;
+                outBy <- by;
+                outShX <- shX
+            };
+            fi <- @fi + 20;
+            ii <- @ii + 6
+        } else if (op == opQuad()) {
+            fi <- @fi + 22
+        } else if (op == opText()) {
+            fi <- @fi + 12;
+            ii <- @ii + 3
+        } else if (op == opLine()) {
+            fi <- @fi + 13
+        } else if (op == opImage()) {
+            fi <- @fi + 14;
+            ii <- @ii + 1
+        };
+        oi <- @oi + 1
+    };
+    (@found, @outFlags, @outBy, @outShX)
+}
+
+def testScrollPromotedLayersAndCarriedVboStability(): Void = {
+    let sc = scrollController();
+    let clockSig = signal("39s");
+    let dotBgSig = signal(rgb(59, 130, 246));
+    let ovOpen = signal(false);
+    let pillVis = signal(false);
+    let headerClicks = cell 0;
+    let t = testerNew(390.0, 600.0, () -> {
+        let _ = col(() -> {
+            let _ = emptyBox()
+                |> fillW
+                |> height(44.0)
+                |> onClick(() -> headerClicks <- @headerClicks + 1)
+                |> testId("hdr-btn");
+            let _ = stack(() -> {
+                let _ = scrollBox(() -> {
+                    let _ = col(() -> {
+                        let _ = emptyBox() |> fillW |> height(120.0);
+                        let _ = stack(() -> {
+                            let _ = row(() -> {
+                                let _ = text(clockSig)
+                                    |> size(13.0)
+                                    |> ink(rgb(40, 40, 40));
+                                ()
+                            })
+                                |> fill
+                                |> bg(dotBgSig)
+                                |> layer
+                                |> testId("scroll-promoted-clock");
+                            ()
+                        })
+                            |> width(120.0)
+                            |> height(28.0);
+                        let _ = emptyBox() |> fillW |> height(1800.0);
+                        ()
+                    }) |> fillW;
+                    ()
+                })
+                    |> fill
+                    |> bindScroll(sc)
+                    |> testId("main-scroll");
+                let _ = emptyBox()
+                    |> width(80.0)
+                    |> height(28.0)
+                    |> bg(rgb(20, 20, 20))
+                    |> visible(pillVis)
+                    |> layer
+                    |> testId("floating-pill");
+                ()
+            }) |> fillW |> carafe.grow(1.0);
+            let _ = presentOverlay(ovOpen, () -> ovOpen := false, Instant, Instant, _p -> {
+                let _ = emptyBox()
+                    |> width(220.0)
+                    |> height(140.0)
+                    |> bg(rgb(255, 255, 255))
+                    |> testId("ov-card");
+                ()
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(t);
+    testerSetCompScrollEnabled(t, true);
+
+    let sb = testerBounds(t, "main-scroll");
+    let clockNodeId = match testerFindTag(t, "scroll-promoted-clock") {
+        Some(n) -> n.id,
+        None -> -1,
+    };
+    assert(clockNodeId >= 0);
+    let clockLid = clockNodeId + 16;
+
+    // Initial promoted layer position at scrollY = 0
+    let (f0, fl0, by0, sh0) = inspectLayerDefById(lastFrameOrEmpty(t), clockLid);
+    assert(f0);
+    assert((fl0 & 32) != 0);
+    assert(absFloat(sh0) < 0.01);
+
+    // 1. Mid-scroll promoted layer content update: baked Y stays in vboScrollY space & scShiftX matches scroll delta (zero ghosting!)
+    runtimeScrollWheel(t.rt, sb.x + 120.0, sb.y + 200.0, 0.0, 200.0);
+    clockSig := "40s";
+    let _ = testerStep(t);
+    let (fb1, flBase1, _byB1, shBase1) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    let (fc1, flClk1, byClk1, shClk1) = inspectLayerDefById(lastFrameOrEmpty(t), clockLid);
+    assert(fb1 && fc1);
+    assert((flBase1 & 2) != 0 && absFloat(shBase1 - (-200.0)) < 0.5);
+    assert((flClk1 & 2) != 0 && (flClk1 & 32) != 0);
+    assert(absFloat(byClk1 - by0) < 0.5);
+    assert(absFloat(shClk1 - (-200.0)) < 0.5);
+    assert(absFloat((byClk1 + shClk1) - (by0 - 200.0)) < 0.5);
+
+    // 2. Wheel settle within overscan preserves carriedVbo at scrollY=200 with vboScrollY=0
+    testerAdvanceMs(t, 120);
+    let _ = testerStep(t);
+    assert(absFloat(scrollOffsetY(sc) - 200.0) < 0.5);
+
+    // 2a. Promoted layer ticks while carriedVbo is active: still translates cleanly with zero bounce
+    let baseRepBeforeTick = @(t.rt.baseRepaintCount);
+    clockSig := "41s";
+    let _ = testerStep(t);
+    assert(@(t.rt.baseRepaintCount) == baseRepBeforeTick);
+    let (fb2, flBase2, _byB2, shBase2) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    let (fc2, flClk2, byClk2, shClk2) = inspectLayerDefById(lastFrameOrEmpty(t), clockLid);
+    assert(fb2 && fc2);
+    assert((flBase2 & 1) != 0 && (flBase2 & 2) != 0 && absFloat(shBase2 - (-200.0)) < 0.5);
+    assert((flClk2 & 2) != 0 && absFloat((byClk2 + shClk2) - (by0 - 200.0)) < 0.5);
+
+    // 2b. Opening an overlay (layoutDirty=true, rootPaintDirty=false) keeps Base cached WITH scShiftX=-200 (0 Base repaint, 0 bounce!)
+    ovOpen := true;
+    let _ = testerStep(t);
+    assert(@(t.rt.baseRepaintCount) == baseRepBeforeTick);
+    let (fb3, flBase3, _byB3, shBase3) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(fb3 && (flBase3 & 1) != 0 && (flBase3 & 2) != 0 && absFloat(shBase3 - (-200.0)) < 0.5);
+    ovOpen := false;
+    let _ = testerStep(t);
+    let (fb4, flBase4, _byB4, shBase4) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(fb4 && ((flBase4 & 1) == 0 || ((flBase4 & 2) != 0 && absFloat(shBase4 - (-200.0)) < 0.5)));
+
+    // 2c. Toggling a floating promoted pill (layoutDirty=true) never snaps cached Base back to delta=0
+    pillVis := true;
+    let _ = testerStep(t);
+    let (fb5, flBase5, _byB5, shBase5) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(fb5 && ((flBase5 & 1) == 0 || ((flBase5 & 2) != 0 && absFloat(shBase5 - (-200.0)) < 0.5)));
+
+    // 2d. Simple tap inside scrolled container (armCompForNode + release without pan) never drops carriedVbo without repaint
+    runtimeTouchStart(t.rt, sb.x + 120.0, sb.y + 200.0);
+    runtimeTouchEnd(t.rt, sb.x + 120.0, sb.y + 200.0);
+    let _ = testerStep(t);
+    let (fb6, flBase6, _byB6, shBase6) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(fb6 && ((flBase6 & 1) == 0 || ((flBase6 & 2) != 0 && absFloat(shBase6 - (-200.0)) < 0.5)));
+
+    // 2e. Tapping header button outside scroll container never snaps cached Base back to delta=0
+    let hb = testerBounds(t, "hdr-btn");
+    runtimeTouchStart(t.rt, hb.x + 40.0, hb.y + 20.0);
+    runtimeTouchEnd(t.rt, hb.x + 40.0, hb.y + 20.0);
+    let _ = testerStep(t);
+    assert(@headerClicks == 1);
+    let (fb7, flBase7, _byB7, shBase7) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(fb7 && ((flBase7 & 1) == 0 || ((flBase7 & 2) != 0 && absFloat(shBase7 - (-200.0)) < 0.5)));
+
+    // 2f. runtimeBlur invalidates carriedVbo cleanly by marking Base dirty (never cached with shX=0!)
+    let baseRepBeforeBlur = @(t.rt.baseRepaintCount);
+    carafe.app.runtimeBlur(t.rt);
+    let _ = testerStep(t);
+    assert(@(t.rt.baseRepaintCount) > baseRepBeforeBlur);
+    let (fb8, flBase8, _byB8, shBase8) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(fb8 && (flBase8 & 1) == 0 && absFloat(shBase8) < 0.01);
+    assert(absFloat(scrollOffsetY(sc) - 200.0) < 0.5);
+
+    printLn("[PASS] Scroll promoted layer sync (zero ghosting) & carriedVbo local dirty/tap/blur stability (zero bounce)")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -7275,5 +7472,6 @@ def main(): Void = {
     testWave2LocalScrollSliceCopyAndMeasureCache();
     testUnifiedTouchEdgeSwipeArbitration();
     testPureSidraSseImagePlacementAndOverlayScrim();
+    testScrollPromotedLayersAndCarriedVboStability();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

@@ -644,14 +644,83 @@ def hasActiveOverlaySelection(t: UiTree): Bool =
         _ -> false,
     }
 
+def markScrollOwnerLayerDirty(rt: Runtime, inOverlay: Bool): Void = {
+    if (inOverlay) {
+        rt.tree.overlayPaintDirty <- true
+    } else {
+        rt.tree.rootPaintDirty <- true
+    };
+    rt.tree.paintDirty <- true;
+    rt.dirty <- true
+}
+
+def dropCarriedVbo(rt: Runtime): Void = match @rt.scroll.carriedVbo {
+    Some(cv) -> {
+        rt.scroll.carriedVbo <- None;
+        let stale = match treeGetGen(rt.tree, cv.nodeId, cv.nodeGen) {
+            Some(n) if (@n.alive) -> absFloat(@n.scrollY - cv.vboScrollY) > 0.01 || absFloat(@n.contentH - cv.contentH) > 0.5,
+            _ -> true,
+        };
+        if (stale) {
+            markScrollOwnerLayerDirty(rt, cv.inOverlay)
+        }
+    },
+    None -> (),
+}
+
 def syncCompToTree(rt: Runtime, c: CompSession, clampedY: Float): Void = {
     let delta = clampedY - @c.wasmScrollY;
+    let vboStale = absFloat(clampedY - @c.vboScrollY) > 0.01;
     if (absFloat(delta) > 0.01) {
         runtimeScrollSetY(rt, c.nodeId, clampedY);
         c.wasmScrollY <- clampedY;
         c.notifiedScrollY <- clampedY;
         c.notifiedNearBot <- (c.maxScrollY - clampedY) <= 32.0;
         c.notifiedPinned <- (c.maxScrollY - clampedY) <= 32.0
+    };
+    if (vboStale) {
+        markScrollOwnerLayerDirty(rt, c.inOverlay)
+    }
+}
+
+def releaseCompSession(rt: Runtime): Void = {
+    let se = rt.scroll;
+    cancelWheelSettleTimer(se);
+    se.prevStepTs <- 0.0;
+    match @se.comp {
+        Some(c) -> {
+            se.comp <- None;
+            let clamped = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+            let treeY = match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
+                Some(n) if (@n.alive) -> @n.scrollY,
+                _ -> clamped,
+            };
+            let vboMoved = absFloat(clamped - @c.vboScrollY) > 0.01 || absFloat(treeY - @c.vboScrollY) > 0.01;
+            if (vboMoved) {
+                let withinOverscan = absFloat(clamped - @c.vboScrollY) <= c.overscanY * 0.75;
+                let layerClean = if (c.inOverlay) !(@rt.tree.overlayPaintDirty) else !(@rt.tree.rootPaintDirty);
+                if (withinOverscan && layerClean && !(@rt.tree.layoutDirty)) {
+                    syncCompToTreeQuiet(rt, c, clamped);
+                    dropCarriedVbo(rt);
+                    se.carriedVbo <- Some(CarriedVbo {
+                        nodeId: c.nodeId,
+                        nodeGen: c.nodeGen,
+                        inOverlay: c.inOverlay,
+                        vboScrollY: @c.vboScrollY,
+                        curScrollY: clamped,
+                        contentH: c.contentH,
+                        clipX: c.clipX,
+                        clipY: c.clipY,
+                        clipW: c.clipW,
+                        clipH: c.clipH,
+                    })
+                } else {
+                    syncCompToTree(rt, c, clamped);
+                    dropCarriedVbo(rt)
+                }
+            }
+        },
+        None -> (),
     }
 }
 
@@ -734,12 +803,14 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
             let keepVbo = preserveVbo || (withinOverscan && layerClean && !(@rt.tree.layoutDirty));
             if (keepVbo) {
                 syncCompToTreeQuiet(rt, c, clamped);
+                dropCarriedVbo(rt);
                 se.carriedVbo <- Some(CarriedVbo {
                     nodeId: c.nodeId,
                     nodeGen: c.nodeGen,
                     inOverlay: c.inOverlay,
                     vboScrollY: @c.vboScrollY,
                     curScrollY: clamped,
+                    contentH: c.contentH,
                     clipX: c.clipX,
                     clipY: c.clipY,
                     clipW: c.clipW,
@@ -754,7 +825,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
                             (rt.host.asyncHost.requestRedraw)()
                         } else if (absFloat(clamped - @c.renderedY) > 0.01) {
                             if (!emitCompScroll(rt, c, clamped)) {
-                                se.carriedVbo <- None;
+                                dropCarriedVbo(rt);
                                 markNodePaintDirty(rt.tree, c.nodeId);
                                 rt.dirty <- true;
                                 (rt.host.asyncHost.requestRedraw)()
@@ -769,7 +840,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
                 }
             } else {
                 syncCompToTree(rt, c, clamped);
-                se.carriedVbo <- None;
+                dropCarriedVbo(rt);
                 let hadDeferred = @se.deferredRedraw;
                 se.deferredRedraw <- false;
                 if (doRepaint) {
@@ -823,18 +894,21 @@ def armCompForNode(
     let inner = nodeScreenInnerRect(t, n);
     let maxY = maxFloat(0.0, @n.contentH - inner.h);
     if (maxY <= 0.0 || !(@n.alive) || !(@n.visible) || !(@n.scrollable) || @n.scrollXEnabled || @n.isVirtualScroll || hasAncestorTransformOrFade(t, n.id)) {
-        se.carriedVbo <- None;
+        dropCarriedVbo(rt);
         false
     } else {
         let sy = @n.scrollY;
-        let matched = matchesCarriedVbo(@se.carriedVbo, n.id, @n.gen, @n.inOverlay, r.x, r.y, r.w, r.h);
+        let matched = matchesCarriedVbo(@se.carriedVbo, n.id, @n.gen, @n.inOverlay, @n.contentH, r.x, r.y, r.w, r.h);
         let vboSy = match matched { Some(cv) -> cv.vboScrollY, None -> sy };
-        let curSy = match matched { Some(cv) -> cv.curScrollY, None -> sy };
+        let curSy = sy;
         let targetSy = clampFloat(0.0, maxY, curSy + initDeltaY);
         if (phase == CompWheel && absFloat(targetSy - curSy) < 0.01) {
             false
         } else {
-            se.carriedVbo <- None;
+            match matched {
+                Some(_) -> se.carriedVbo <- None,
+                None -> dropCarriedVbo(rt),
+            };
             se.prevStepTs <- 0.0;
             se.comp <- Some(CompSession {
                 nodeId: n.id,
@@ -1141,6 +1215,7 @@ def applyCompScrollY(
                         scrollInOverlay: c.inOverlay,
                         scrollClip: rect(c.clipX, c.clipY, c.clipW, c.clipH),
                         scrollDeltaY: deltaFromVbo,
+                        scrollVboY: @c.vboScrollY,
                         scrollThumbY: thumbY,
                     };
                     let didBase = paintTreeUnified(t, rt.painter, w, h, false, Some(spec), None);
@@ -1477,23 +1552,40 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             rt.offscreenAnimTicks <- 0;
             cachedPrimaryScrollId <- -1;
             cachedWheelScrollId <- -1;
-            let carriedSpec: Option CompScrollSpec = if (!(@compRefillActive) && !resized && !(@t.layoutDirty)) {
+            if (@t.layoutDirty || resized) {
+                layoutTree(t, w, h)
+            };
+            if (@t.pendingFocusIme) {
+                t.pendingFocusIme <- false;
+                applyHostEffect(rt, imeEffectForFocus(t))
+            };
+            let carriedSpec: Option CompScrollSpec = if (!(@compRefillActive) && !resized) {
                 match @se.carriedVbo {
                     Some(cv) if (!(if (cv.inOverlay) (@t.overlayPaintDirty || @rt.ovSlideActive) else @t.rootPaintDirty)) -> {
                         match treeGetGen(t, cv.nodeId, cv.nodeGen) {
-                            Some(n) if (@n.alive && @n.visible && @n.scrollable) -> {
+                            Some(n) if (@n.alive && @n.visible && @n.scrollable && @n.inOverlay == cv.inOverlay) -> {
+                                let r = nodeScreenLayoutRect(t, n);
                                 let inner = nodeScreenInnerRect(t, n);
+                                let sameGeom = absFloat(@n.contentH - cv.contentH) < 0.5
+                                    && absFloat(r.x - cv.clipX) < 0.5
+                                    && absFloat(r.y - cv.clipY) < 0.5
+                                    && absFloat(r.w - cv.clipW) < 0.5
+                                    && absFloat(r.h - cv.clipH) < 0.5;
                                 let maxY = maxFloat(0.0, @n.contentH - inner.h);
                                 let curY = clampFloat(0.0, maxY, @n.scrollY);
-                                let deltaFromVbo = 0.0 - (curY - cv.vboScrollY);
-                                let thumbY = computeScrollThumbY(curY, maxY, inner.y, inner.h, @n.contentH);
-                                Some(CompScrollSpec {
-                                    scrollNodeId: cv.nodeId,
-                                    scrollInOverlay: cv.inOverlay,
-                                    scrollClip: rect(cv.clipX, cv.clipY, cv.clipW, cv.clipH),
-                                    scrollDeltaY: deltaFromVbo,
-                                    scrollThumbY: thumbY,
-                                })
+                                let overscanY = minFloat(2400.0, r.h * 3.0);
+                                if (sameGeom && absFloat(curY - cv.vboScrollY) <= overscanY * 0.80) {
+                                    let deltaFromVbo = 0.0 - (curY - cv.vboScrollY);
+                                    let thumbY = computeScrollThumbY(curY, maxY, inner.y, inner.h, @n.contentH);
+                                    Some(CompScrollSpec {
+                                        scrollNodeId: cv.nodeId,
+                                        scrollInOverlay: cv.inOverlay,
+                                        scrollClip: rect(cv.clipX, cv.clipY, cv.clipW, cv.clipH),
+                                        scrollDeltaY: deltaFromVbo,
+                                        scrollVboY: cv.vboScrollY,
+                                        scrollThumbY: thumbY,
+                                    })
+                                } else None
                             },
                             _ -> None,
                         }
@@ -1504,15 +1596,8 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             if (!(@compRefillActive)) {
                 match carriedSpec {
                     Some(_) -> (),
-                    None -> se.carriedVbo <- None,
+                    None -> dropCarriedVbo(rt),
                 }
-            };
-            if (@t.layoutDirty || resized) {
-                layoutTree(t, w, h)
-            };
-            if (@t.pendingFocusIme) {
-                t.pendingFocusIme <- false;
-                applyHostEffect(rt, imeEffectForFocus(t))
             };
             let ovSlideOpt = if (@rt.ovSlideActive) {
                 Some(OvSlideSpec { dx: @rt.ovSlideDx, scrimAlpha: @rt.ovSlideScrim })
@@ -1706,12 +1791,11 @@ pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
         match treeGet(rt.tree, @rt.tree.dragNodeId) {
             Some(n) -> armCompForNode(rt, n, x, y, CompDrag, false, 0.0),
             None -> {
-                se.carriedVbo <- None;
+                dropCarriedVbo(rt);
                 false
             },
         }
     } else {
-        se.carriedVbo <- None;
         false
     };
     if (!armedComp && (hitSelOverlay || dm != 4)) {
@@ -1721,8 +1805,7 @@ pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
         let lpTid = scheduleRuntimeTimer(380, () -> {
             se.longPressTimerId <- -1;
             if (@se.touchActive && !(@se.touchPanned) && !(@se.touchCaughtInertia)) {
-                se.comp <- None;
-                se.prevStepTs <- 0.0;
+                releaseCompSession(rt);
                 se.longPressFired <- true;
                 let lpEff = handleTouchLongPress(rt.tree, @se.touchStartX, @se.touchStartY);
                 applyHostEffect(rt, lpEff);
@@ -1747,8 +1830,7 @@ pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
             if (prevPhase != 2) {
                 cancelLongPressTimer(se);
                 stopScrollMomentum(rt, false);
-                se.comp <- None;
-                se.prevStepTs <- 0.0;
+                releaseCompSession(rt);
                 se.touchPanned <- false;
                 se.longPressFired <- false
             };
@@ -1770,8 +1852,7 @@ pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
             Some(c) -> {
                 if (absFloat(dx0) > absFloat(dy0) * 1.15) {
                     // Horizontal swipe intent: release vertical GPU fast-path so nested scrollBoxX pans
-                    se.comp <- None;
-                    se.prevStepTs <- 0.0
+                    releaseCompSession(rt)
                 } else if (!(@c.moved)) {
                     c.moved <- true;
                     c.startY <- @se.touchStartY + clampFloat(-4.0, 4.0, dy0)
@@ -1813,8 +1894,7 @@ pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
         cancelLongPressTimer(se);
         se.touchActive <- false;
         se.edgeAutoScrollPrevTs <- 0.0;
-        se.comp <- None;
-        se.prevStepTs <- 0.0
+        releaseCompSession(rt)
     } else {
     cancelLongPressTimer(se);
     se.touchActive <- false;
@@ -1825,24 +1905,21 @@ pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
     let wasScroll = hasComp || dm == 4;
 
     if (@se.longPressFired) {
-        se.comp <- None;
-        se.prevStepTs <- 0.0;
+        releaseCompSession(rt);
         se.longPressFired <- false;
         let eff = handleTouchEnd(rt.tree, x, y);
         applyHostEffect(rt, eff);
         (rt.host.asyncHost.requestRedraw)()
     } else if (!wasSelOverlay && !(@se.touchPanned) && !(@se.touchCaughtInertia)
         && isDoubleTap(x, y, now, @se.lastTapX, @se.lastTapY, @se.lastTapTs)) {
-        se.comp <- None;
-        se.prevStepTs <- 0.0;
+        releaseCompSession(rt);
         se.lastTapTs <- -10000.0;
         let _ = handleTouchEnd(rt.tree, x, y);
         let dtEff = handleTouchDoubleTap(rt.tree, x, y);
         applyHostEffect(rt, dtEff);
         (rt.host.asyncHost.requestRedraw)()
     } else if (!(@se.touchPanned) && !(@se.touchCaughtInertia)) {
-        se.comp <- None;
-        se.prevStepTs <- 0.0;
+        releaseCompSession(rt);
         if (!wasSelOverlay) {
             se.lastTapTs <- now;
             se.lastTapX <- x;
@@ -1933,8 +2010,7 @@ pub def runtimeTouchCancel(rt: Runtime): Void = {
 
 pub def runtimeTouchLongPress(rt: Runtime, x: Float, y: Float): Void = {
     cancelLongPressTimer(rt.scroll);
-    rt.scroll.comp <- None;
-    rt.scroll.prevStepTs <- 0.0;
+    releaseCompSession(rt);
     rt.scroll.longPressFired <- true;
     let eff = handleTouchLongPress(rt.tree, x, y);
     applyHostEffect(rt, eff)
@@ -2349,6 +2425,7 @@ pub def runtimeBlur(rt: Runtime): Void = {
     cancelCaretSettleTimer(rt);
     cancelCaretBlinkTimer(rt);
     stopScrollMomentum(rt, false);
+    dropCarriedVbo(rt);
     scrollEngineReset(rt.scroll);
     handleBlur(rt.tree)
 }

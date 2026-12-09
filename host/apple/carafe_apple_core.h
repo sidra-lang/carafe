@@ -1179,12 +1179,15 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
         BOOL isOvSlide = (fl.layerId == 1 && (fl.flags & 8) != 0), isPromSlide = (fl.layerId >= 16 && (fl.flags & 8) != 0), hasSc = ((fl.flags & 2) != 0) || isOvSlide;
         if (compScroll) {
-            isOvSlide = NO; isPromSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
-            if (isCompSlide && fl.layerId == 1) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
-            else if (isCompSlide && fl.layerId >= 16 && (fl.flags & 64) != 0) { isPromSlide = YES; shX = dy; }
-            else if (!isCompSlide && ((inOv && fl.layerId == 1) || (!inOv && fl.layerId == 0))) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
-            else if (!isCompSlide && fl.layerId >= 16 && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
-                hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+            BOOL layerInOv = (fl.layerId == 1) || (fl.layerId >= 16 && (fl.flags & 64) != 0);
+            if (layerInOv == inOv) {
+                isOvSlide = NO; isPromSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
+                if (isCompSlide && fl.layerId == 1) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
+                else if (isCompSlide && fl.layerId >= 16) { isPromSlide = YES; shX = dy; }
+                else if (!isCompSlide && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
+                else if (!isCompSlide && fl.layerId >= 16 && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
+                    hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+                }
             }
         }
         float slideDx = isPromSlide ? (roundf(shX * dpr) * invDpr) : 0.0f;
