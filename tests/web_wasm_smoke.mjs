@@ -78,7 +78,7 @@ function makeMockCanvas2d(ctxOps = [], onFont = null) {
     fillStyle: "", textBaseline: "", measureText: (s) => ({ width: (s ? s.length : 0) * 8.13 }),
     setTransform: () => {}, clearRect: (x, y, w, h) => ctxOps.push({ op: "clearRect", x, y, w, h }),
     save: () => {}, beginPath: () => {}, rect: (x, y, w, h) => ctxOps.push({ op: "rect", x, y, w, h }),
-    clip: () => {}, translate: () => {}, scale: () => {}, fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }), restore: () => {},
+    clip: () => {}, translate: () => {}, scale: () => {}, drawImage: (img, x, y, w, h) => ctxOps.push({ op: "drawImage", img, x, y, w, h }), fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }), restore: () => {},
   };
   return { width: 0, height: 0, getContext: () => ctx };
 }
@@ -356,6 +356,26 @@ assert(lastStrs.includes("tick 1s"));
     lastImg.onload();
     assert.equal(mockGl._state().boundByUnit.get(mockGl.TEXTURE0), r.pages[0].tex);
     assert.equal(mockGl._state().boundByUnit.get(mockGl.TEXTURE2), imgEntry.tex);
+
+    // SVG data: URL & uploadImage MIME sniffing + onerror -> onImageLoaded(-1, -1)
+    const imgEvents = [];
+    const prevOnImg = r.onImageLoaded;
+    r.onImageLoaded = (u, w, h) => imgEvents.push({ u, w, h });
+    const svgDataUrl = "data:image/svg+xml;charset=utf-8,%3Csvg%20width=%22256%22%20height=%22256%22%3E%3C/svg%3E";
+    const svgEntry = r.getImageEntry(svgDataUrl);
+    assert.equal(lastImg.crossOrigin, undefined, "data: URL must not set crossOrigin");
+    lastImg.naturalWidth = 256; lastImg.naturalHeight = 256;
+    lastImg.onload();
+    assert(svgEntry.tex && svgEntry.isSvg === true && svgEntry.width === 256 && svgEntry.height === 256);
+    assert(ctxOps.some((c) => c.op === "drawImage" && c.w >= 512 && c.h >= 512), "SVG must rasterize through Retina 2D canvas before WebGL upload");
+    assert.deepEqual(imgEvents[imgEvents.length - 1], { u: svgDataUrl, w: 256, h: 256 });
+    r.uploadImage("/api/artifacts/icon.svg", Buffer.from("<svg width=\"256\" height=\"256\"/>").toString("base64"));
+    assert(lastImg._src.startsWith("data:image/svg+xml;base64,"), "uploadImage must sniff SVG base64 MIME");
+    const brokenEntry = r.getImageEntry("/broken.svg");
+    lastImg.onerror();
+    assert.equal(brokenEntry.tex, null);
+    assert.deepEqual(imgEvents[imgEvents.length - 1], { u: "/broken.svg", w: -1, h: -1 });
+    r.onImageLoaded = prevOnImg;
 
     // 1-texel transparent gutter + page rotation zero-clear + mid-frame eviction repack + ultra-long chunking
     texClears.length = 0; texSubUploads.length = 0; ctxOps.length = 0;

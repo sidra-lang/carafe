@@ -322,7 +322,7 @@ export class CarafeWebGLRenderer {
   restoreContext() {
     this.initGl();
     const gl = this.gl;
-    for (const [u, e] of this.imgCache.entries()) { if (e && e.img) this.bindImgTex(e.img, e); else this.imgCache.delete(u); }
+    for (const [u, e] of this.imgCache.entries()) { if (e && e.img) this.bindImgTex(e.img, e, e.isSvg); else this.imgCache.delete(u); }
     for (const e of this.layers.values()) {
       e.ring = e.id === 0 ? this.baseRing : e.id === 1 ? this.ovRing : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
       e.ringIdx = 0; e.slot = e.ring[0]; e.fbo = null; e.atlasGen = -1; e.contentGen = -1;
@@ -431,15 +431,34 @@ export class CarafeWebGLRenderer {
     return adv;
   }
 
-  bindImgTex(img, entry) {
+  bindImgTex(img, entry, isSvg) {
+    const w = img.naturalWidth || img.width || 0, h = img.naturalHeight || img.height || 0;
+    if (w <= 0 || h <= 0) { entry.tex = null; entry.loading = false; return false; }
+    let src = img;
+    if (isSvg && typeof document !== "undefined" && typeof document.createElement === "function") {
+      const dpr = Math.min(3, Math.max(2, Math.round((typeof window !== "undefined" && window.devicePixelRatio) || 2)));
+      const maxD = Math.min(2048, this.atlasSize || 2048);
+      let pw = Math.ceil(w * dpr), ph = Math.ceil(h * dpr);
+      if (pw > maxD || ph > maxD) { const k = maxD / Math.max(pw, ph); pw = Math.max(1, Math.floor(pw * k)); ph = Math.max(1, Math.floor(ph * k)); }
+      const c = document.createElement("canvas");
+      c.width = pw; c.height = ph;
+      const ctx = c.getContext && c.getContext("2d");
+      if (ctx && typeof ctx.drawImage === "function") { ctx.clearRect(0, 0, pw, ph); ctx.drawImage(img, 0, 0, pw, ph); src = c; }
+    }
     const gl = this.gl, tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tex); this.boundImg = tex;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-    entry.tex = tex; entry.img = img; entry.texId = this.nextTexId++; entry.width = img.naturalWidth || img.width; entry.height = img.naturalHeight || img.height;
-    entry.loading = false; this.cachedBaseGen = -1;
+    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); }
+    catch (_) {
+      if (typeof gl.deleteTexture === "function") gl.deleteTexture(tex);
+      this.boundImg = this.dummyTex; gl.bindTexture(gl.TEXTURE_2D, this.dummyTex);
+      entry.tex = null; entry.loading = false; return false;
+    }
+    entry.tex = tex; entry.img = img; entry.isSvg = !!isSvg; entry.texId = this.nextTexId++;
+    entry.width = w; entry.height = h; entry.loading = false; this.cachedBaseGen = -1;
+    return true;
   }
 
   uploadImage(url, dataBase64) {
@@ -447,10 +466,19 @@ export class CarafeWebGLRenderer {
     let entry = this.imgCache.get(url);
     if (!entry) { entry = { tex: null, width: 0, height: 0, loading: true }; this.imgCache.set(url, entry); }
     if (!dataBase64) { entry.tex = null; entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); return; }
+    let srcUrl = dataBase64;
+    if (!dataBase64.startsWith("data:")) {
+      const mime = (dataBase64.startsWith("PHN2") || dataBase64.startsWith("PD94") || dataBase64.startsWith("77u/PHN2") || dataBase64.startsWith("PCEt")) ? "image/svg+xml"
+        : dataBase64.startsWith("/9j/") ? "image/jpeg"
+        : dataBase64.startsWith("R0lG") ? "image/gif"
+        : dataBase64.startsWith("UklG") ? "image/webp" : "image/png";
+      srcUrl = `data:${mime};base64,${dataBase64}`;
+    }
+    const isSvg = srcUrl.startsWith("data:image/svg+xml") || /\.svg(?:[?#]|$)/i.test(url);
     const img = new Image();
-    img.onload = () => { this.bindImgTex(img, entry); if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height); };
-    img.onerror = () => { entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); };
-    img.src = dataBase64.startsWith("data:") ? dataBase64 : `data:image/png;base64,${dataBase64}`;
+    img.onload = () => { const ok = this.bindImgTex(img, entry, isSvg); if (this.onImageLoaded) this.onImageLoaded(url, ok ? entry.width : -1, ok ? entry.height : -1); };
+    img.onerror = () => { entry.tex = null; entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); };
+    img.src = srcUrl;
   }
 
   getImageEntry(url) {
@@ -458,9 +486,11 @@ export class CarafeWebGLRenderer {
     let entry = this.imgCache.get(url);
     if (entry) return entry;
     entry = { tex: null, width: 0, height: 0, loading: true }; this.imgCache.set(url, entry);
-    const img = new Image(); img.crossOrigin = "anonymous";
-    img.onload = () => { this.bindImgTex(img, entry); if (this.onImageLoaded) this.onImageLoaded(url, entry.width, entry.height); };
-    img.onerror = () => { entry.loading = false; };
+    const isSvg = url.startsWith("data:image/svg+xml") || /\.svg(?:[?#]|$)/i.test(url);
+    const img = new Image();
+    if (!url.startsWith("data:")) img.crossOrigin = "anonymous";
+    img.onload = () => { const ok = this.bindImgTex(img, entry, isSvg); if (this.onImageLoaded) this.onImageLoaded(url, ok ? entry.width : -1, ok ? entry.height : -1); };
+    img.onerror = () => { entry.tex = null; entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); };
     img.src = url;
     return entry;
   }
