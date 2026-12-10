@@ -1828,15 +1828,46 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     pendingDrag = null; if (metricsDirty) { metricsDirty = false; refreshMetrics(); } pointerDown = true;
     const [x, y] = localXY(ev.clientX, ev.clientY); api.carafe_pointer_down(x, y); scheduleRedraw();
   };
+  let touchPinchActive = false;
+  let gestureActive = false;
+  let gesturePrevScale = 1.0;
   const onSurfaceTouchStart = (ev) => {
     touchActive = true; touchSeq += 1; releaseFileFocus(document.activeElement);
-    if (ev.touches.length !== 1) return;
+    if (ev.touches.length >= 2) {
+      lastTouchEventTs = performance.now();
+      if (ev.cancelable) ev.preventDefault();
+      const [x1, y1] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
+      const [x2, y2] = localXY(ev.touches[1].clientX, ev.touches[1].clientY);
+      const ph = touchPinchActive ? 1 : 0; touchPinchActive = true;
+      if (typeof api.carafe_pinch_touch === "function") { api.carafe_pinch_touch(ph, x1, y1, x2, y2); scheduleRedraw(); }
+      return;
+    }
+    if (ev.touches.length !== 1 || touchPinchActive) return;
     lastTouchEventTs = performance.now();
     const t = ev.touches[0]; recordPickPoint(t.clientX, t.clientY);
     const [x, y] = localXY(t.clientX, t.clientY); api.carafe_touch_start(x, y);
   };
-  const onSurfaceTouchMove = (ev) => { if (ev.touches.length !== 1) return; ev.preventDefault(); const [x, y] = localXY(ev.touches[0].clientX, ev.touches[0].clientY); api.carafe_touch_move(x, y); };
+  const onSurfaceTouchMove = (ev) => {
+    ev.preventDefault();
+    if (ev.touches.length >= 2) {
+      const [x1, y1] = localXY(ev.touches[0].clientX, ev.touches[0].clientY);
+      const [x2, y2] = localXY(ev.touches[1].clientX, ev.touches[1].clientY);
+      const ph = touchPinchActive ? 1 : 0; touchPinchActive = true;
+      if (typeof api.carafe_pinch_touch === "function") { api.carafe_pinch_touch(ph, x1, y1, x2, y2); scheduleRedraw(); }
+      return;
+    }
+    if (touchPinchActive || ev.touches.length !== 1) return;
+    const [x, y] = localXY(ev.touches[0].clientX, ev.touches[0].clientY); api.carafe_touch_move(x, y);
+  };
   const onSurfaceTouchEnd = (ev) => {
+    if (touchPinchActive) {
+      if (!ev.touches || ev.touches.length < 2) {
+        touchPinchActive = false;
+        if (typeof api.carafe_pinch_touch === "function") api.carafe_pinch_touch(2, 0, 0, 0, 0);
+      }
+      touchActive = !!(ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true); scheduleRedraw();
+      return;
+    }
     const t = ev.changedTouches[0];
     if (t) { recordPickPoint(t.clientX, t.clientY); const [x, y] = localXY(t.clientX, t.clientY); inTouchEndGesture = true; try { api.carafe_touch_end(x, y); } finally { inTouchEndGesture = false; } }
     touchActive = !!(ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true);
@@ -1845,6 +1876,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     else redraw();
   };
   const onSurfaceTouchCancel = (ev) => {
+    if (touchPinchActive) {
+      touchPinchActive = false;
+      if (typeof api.carafe_pinch_touch === "function") api.carafe_pinch_touch(3, 0, 0, 0, 0);
+    }
     if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel(); else api.carafe_blur();
     touchActive = !!(ev && ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true); scheduleRedraw();
   };
@@ -1852,15 +1887,43 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     ev.preventDefault(); const [x, y] = localXY(ev.clientX, ev.clientY);
     const dy = ev.deltaMode === 1 ? ev.deltaY * 16.0 : (ev.deltaMode === 2 ? ev.deltaY * curH : ev.deltaY);
     const dx = ev.deltaMode === 1 ? ev.deltaX * 16.0 : (ev.deltaMode === 2 ? ev.deltaX * curW : ev.deltaX);
+    if (ev.ctrlKey && typeof api.carafe_pinch_zoom === "function") {
+      api.carafe_pinch_zoom(1, x, y, Math.exp(-dy * 0.01)); scheduleRedraw(); return;
+    }
     api.carafe_scroll_wheel(x, y, dx, dy); scheduleRedraw();
   };
-  addEvt(canvas, "touchstart", onSurfaceTouchStart, { passive: true });
+  const onSurfaceGestureStart = (ev) => {
+    ev.preventDefault();
+    if (touchActive || touchPinchActive || typeof api.carafe_pinch_zoom !== "function") return;
+    gestureActive = true; gesturePrevScale = ev.scale || 1.0;
+    const [x, y] = localXY(ev.clientX || 0, ev.clientY || 0);
+    api.carafe_pinch_zoom(0, x, y, 1.0); scheduleRedraw();
+  };
+  const onSurfaceGestureChange = (ev) => {
+    ev.preventDefault();
+    if (!gestureActive || touchActive || touchPinchActive || typeof api.carafe_pinch_zoom !== "function") return;
+    const sc = ev.scale || 1.0; const factor = gesturePrevScale > 0.01 ? (sc / gesturePrevScale) : 1.0;
+    gesturePrevScale = sc;
+    const [x, y] = localXY(ev.clientX || 0, ev.clientY || 0);
+    api.carafe_pinch_zoom(1, x, y, factor); scheduleRedraw();
+  };
+  const onSurfaceGestureEnd = (ev) => {
+    ev.preventDefault();
+    if (!gestureActive || typeof api.carafe_pinch_zoom !== "function") return;
+    gestureActive = false; gesturePrevScale = 1.0;
+    const [x, y] = localXY(ev.clientX || 0, ev.clientY || 0);
+    api.carafe_pinch_zoom(2, x, y, 1.0); scheduleRedraw();
+  };
+  addEvt(canvas, "touchstart", onSurfaceTouchStart, { passive: false });
   addEvt(imeInput, "touchstart", (ev) => { if (!(isCoarseTouch && isSoftKbdClosed())) ev.preventDefault(); onSurfaceTouchStart(ev); }, { passive: false });
   addEvt(imeInput, "mousedown", (ev) => ev.preventDefault()); addEvt(imeInput, "contextmenu", (ev) => ev.preventDefault());
   for (const surf of [canvas, imeInput]) {
     addEvt(surf, "pointermove", onSurfacePointerMove, { passive: true }); addEvt(surf, "pointerdown", onSurfacePointerDown);
     addEvt(surf, "touchmove", onSurfaceTouchMove, { passive: false }); addEvt(surf, "touchend", onSurfaceTouchEnd);
     addEvt(surf, "touchcancel", onSurfaceTouchCancel); addEvt(surf, "wheel", onSurfaceWheel, { passive: false });
+    addEvt(surf, "gesturestart", onSurfaceGestureStart, { passive: false });
+    addEvt(surf, "gesturechange", onSurfaceGestureChange, { passive: false });
+    addEvt(surf, "gestureend", onSurfaceGestureEnd, { passive: false });
   }
   addEvt(window, "pointermove", (ev) => { if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas || ev.target === imeInput) return; const [x, y] = localXY(ev.clientX, ev.clientY); pendingDrag = { x, y }; scheduleRedraw(); }, { passive: true });
   addEvt(window, "pointerup", (ev) => {

@@ -27,7 +27,7 @@ use carafe.flex.{
     treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, textByteScreenPos,
     layoutTree, paintTreeLayered, paintTreeUnified, hasVisibleOverlay, hasInteractiveOverlay,
     markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty,
-    nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, findScrollAncestor, findScrollAncestorY, treeHasSelection
+    nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, findScrollAncestor, findScrollAncestorY, findWheelAncestor, treeHasSelection
 }
 use carafe.view.mountView
 use carafe.async.{
@@ -50,6 +50,7 @@ use carafe.headless.{
     handlePointerMove, handlePointerDrag, handlePointerDown, handlePointerDownWithCount, handlePointerUp,
     handleTouchStart, handleTouchMove, handleTouchEnd,
     handleTouchLongPress, handleTouchDoubleTap, handleEdgeAutoScroll, isEdgeAutoScrollHot, handleSetTouchScrolling, handleScrollWheel,
+    handlePinchTouch, handlePinchZoom,
     handleKeyDown, handleTextInput, handleImePreedit, handleImeCommit, handleImeSetSelection,
     handleImeCaretRect, handleImePosAtPoint, handleImeMoveVertical, handleBlur,
     handleEdgeSwipeBegin, handleEdgeSwipeMove, handleEdgeSwipeEnd
@@ -1737,6 +1738,9 @@ pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = {
 }
 
 pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
+    if (@rt.tree.pinchActive) ()
+    else {
+    rt.tree.pinchSuppressTap <- false;
     cancelCaretSettleTimer(rt);
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
@@ -1816,9 +1820,12 @@ pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
         });
         se.longPressTimerId <- lpTid
     }
+    }
 }
 
 pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
+    if (@rt.tree.pinchActive || @rt.tree.pinchSuppressTap) ()
+    else {
     let se = rt.scroll;
     let now = (rt.host.nowMs)();
     let edgeLocked = if (@rt.touchOwnsEdgeSwipe && @rt.tree.edgeSwipePhase > 0) {
@@ -1881,9 +1888,22 @@ pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
         },
     }
     }
+    }
 }
 
 pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
+    if (@rt.tree.pinchActive || @rt.tree.pinchSuppressTap) {
+        let se = rt.scroll;
+        cancelLongPressTimer(se);
+        se.touchActive <- false;
+        se.touchPanned <- false;
+        se.touchCaughtInertia <- false;
+        se.longPressFired <- false;
+        se.lastTapTs <- -10000.0;
+        if (!(@rt.tree.pinchActive)) {
+            rt.tree.pinchSuppressTap <- false
+        }
+    } else {
     let se = rt.scroll;
     let now = (rt.host.nowMs)();
     let edgeConsumed = if (@rt.touchOwnsEdgeSwipe) {
@@ -1984,10 +2004,15 @@ pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
         }
     }
     }
+    }
 }
 
 /// Cancel an in-progress touch gesture (e.g. OS interruption / system gesture).
 pub def runtimeTouchCancel(rt: Runtime): Void = {
+    if (@rt.tree.pinchActive) {
+        handlePinchTouch(rt.tree, 3, 0.0, 0.0, 0.0, 0.0)
+    };
+    rt.tree.pinchSuppressTap <- false;
     if (@rt.touchOwnsEdgeSwipe) {
         rt.touchOwnsEdgeSwipe <- false;
         let _ = runtimeEdgeSwipeEnd(rt, 0.0, true);
@@ -2022,6 +2047,38 @@ pub def runtimeTouchDoubleTap(rt: Runtime, x: Float, y: Float): Void = {
     stopScrollMomentum(rt, false);
     let eff = handleTouchDoubleTap(rt.tree, x, y);
     applyHostEffect(rt, eff)
+}
+
+/// Forward a two-finger touch pinch sample (`phase`: 0=start, 1=move, 2=end, 3=cancel) with raw finger coords.
+pub def runtimePinchTouch(rt: Runtime, phase: Int, x1: Float, y1: Float, x2: Float, y2: Float): Void = {
+    let se = rt.scroll;
+    scrollEngineResetDesktopClick(se);
+    if (phase == 0 || (phase == 1 && !(@rt.tree.pinchActive))) {
+        if (@rt.touchOwnsEdgeSwipe) {
+            rt.touchOwnsEdgeSwipe <- false;
+            let _ = runtimeEdgeSwipeEnd(rt, 0.0, true);
+            ()
+        };
+        cancelLongPressTimer(se);
+        stopScrollMomentum(rt, false);
+        se.touchActive <- false;
+        se.touchPanned <- false;
+        se.touchCaughtInertia <- false;
+        se.longPressFired <- false;
+        se.lastTapTs <- -10000.0;
+        se.edgeAutoScrollPrevTs <- 0.0
+    };
+    handlePinchTouch(rt.tree, phase, x1, y1, x2, y2);
+    (rt.host.asyncHost.requestRedraw)()
+}
+
+/// Forward a desktop trackpad magnify / Ctrl+Wheel pinch zoom event (`phase`: 0=start, 1=move, 2=end, 3=cancel).
+pub def runtimePinchZoom(rt: Runtime, phase: Int, x: Float, y: Float, scaleDelta: Float): Void = {
+    let se = rt.scroll;
+    scrollEngineResetDesktopClick(se);
+    stopScrollMomentum(rt, false);
+    handlePinchZoom(rt.tree, phase, x, y, scaleDelta);
+    (rt.host.asyncHost.requestRedraw)()
 }
 
 /// Whether touch scroll or inertia is actively in flight (rather than a tap or handle drag).
@@ -2075,13 +2132,14 @@ pub def runtimeWheelTarget(rt: Runtime, x: Float, y: Float): Bool = {
         let rawHit = hitTest(t, x, y);
         if (rawHit < 0) false
         else {
-            // Yield to internally scrollable multiline textArea under cursor
+            // Yield to internally scrollable multiline textArea or custom `onWheel` handler under cursor
             let blocksTextArea = match treeGet(t, rawHit) {
                 Some(hn) if (@hn.isTextInput && @hn.multiline) ->
                     (@hn.contentH - (@hn.innerRect).h) > 0.5,
                 _ -> false,
             };
-            if (blocksTextArea) false
+            let blocksCustomWheel = findWheelAncestor(t, rawHit) >= 0;
+            if (blocksTextArea || blocksCustomWheel) false
             else {
                 let scId = findScrollAncestorY(t, rawHit);
                 match treeGet(t, scId) {
