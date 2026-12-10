@@ -18,6 +18,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#import "carafe_apple_svg.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -928,6 +929,24 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
 
 - (id<MTLTexture>)decodeImageData:(NSData *)data outW:(float *)outW outH:(float *)outH {
     if (!data || data.length == 0) return nil;
+    if (carafe_is_svg_data(data)) {
+        size_t pixW = 0, pixH = 0;
+        float logW = 0.0f, logH = 0.0f;
+        float dpr = (_cachedDpr >= 1.0f) ? _cachedDpr : 2.0f;
+        uint8_t *buf = carafe_svg_rasterize_bgra(data, carafe_srgb_colorspace(), dpr, 2048u, &pixW, &pixH, &logW, &logH);
+        if (!buf || pixW == 0 || pixH == 0) { free(buf); return nil; }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:pixW
+                                                                                     height:pixH
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [_device newTextureWithDescriptor:td];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, pixW, pixH) mipmapLevel:0 withBytes:buf bytesPerRow:pixW * 4u];
+        free(buf);
+        if (outW) *outW = logW;
+        if (outH) *outH = logH;
+        return tex;
+    }
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) return nil;
     CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
@@ -996,21 +1015,27 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
 
     // Synchronously load local files & data: URIs so offscreen `--shot` works deterministically!
     if ([urlStr hasPrefix:@"data:"]) {
-        NSRange comma = [urlStr rangeOfString:@","];
-        if (comma.location != NSNotFound) {
-            NSString *b64 = [urlStr substringFromIndex:comma.location + 1];
-            NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
-            float w = 0, h = 0;
-            e.tex = [self decodeImageData:d outW:&w outH:&h];
-            e.width = w; e.height = h; e.loading = NO;
-            return e;
-        }
+        NSData *d = carafe_decode_data_url(urlStr);
+        float w = 0, h = 0;
+        e.tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
+        e.width = w; e.height = h; e.loading = NO;
+        BOOL ok = (e.tex != nil && w > 0.0f && h > 0.0f);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            carafe_on_image_loaded(urlStr.UTF8String ?: "", ok ? w : -1.0, ok ? h : -1.0, NULL);
+            carafe_platform_schedule_redraw();
+        });
+        return e;
     } else if ([urlStr hasPrefix:@"/"] || [urlStr hasPrefix:@"file://"]) {
         NSString *path = [urlStr hasPrefix:@"file://"] ? [[NSURL URLWithString:urlStr] path] : urlStr;
         NSData *d = [NSData dataWithContentsOfFile:path];
         float w = 0, h = 0;
-        e.tex = [self decodeImageData:d outW:&w outH:&h];
+        e.tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
         e.width = w; e.height = h; e.loading = NO;
+        BOOL ok = (e.tex != nil && w > 0.0f && h > 0.0f);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            carafe_on_image_loaded(urlStr.UTF8String ?: "", ok ? w : -1.0, ok ? h : -1.0, NULL);
+            carafe_platform_schedule_redraw();
+        });
         return e;
     }
 
@@ -1032,8 +1057,10 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
                 if (tex) {
                     [strongSelf invalidateAllLayers];
                     carafe_on_image_loaded(urlStr.UTF8String ?: "", w, h, NULL);
-                    carafe_platform_schedule_redraw();
+                } else {
+                    carafe_on_image_loaded(urlStr.UTF8String ?: "", -1.0, -1.0, NULL);
                 }
+                carafe_platform_schedule_redraw();
             });
         }] resume];
     }
