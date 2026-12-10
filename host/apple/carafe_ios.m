@@ -149,6 +149,9 @@ void carafe_host_clipboard_write(const char *text) { UIPasteboard.generalPastebo
 void carafe_host_clipboard_read(void) {
     NSString *s = UIPasteboard.generalPasteboard.string ?: @"";
     carafe_on_clipboard(s.UTF8String ?: "", NULL);
+    if (g_ios_view && [g_ios_view isFirstResponder]) {
+        [g_ios_view syncImeFromSidraNotify:YES];
+    }
     carafe_platform_schedule_redraw();
 }
 
@@ -318,9 +321,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     _imeBridgeActive = YES;
     BOOL nowFocused = (focused == 1);
     int32_t gen = carafe_ime_info(8, NULL);
-    if (notifyDelegate && gen == _lastImeGen && nowFocused == _imeFocused) return;
-
     int32_t inputId = nowFocused ? carafe_ime_info(1, NULL) : -1;
+    if (notifyDelegate && gen == _lastImeGen && nowFocused == _imeFocused && inputId == _focusedInputId) return;
     NSString *newText = @"";
     NSRange newSel = NSMakeRange(0, 0);
     if (nowFocused) {
@@ -642,12 +644,18 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!t) return;
     CGPoint p = [t locationInView:self];
     carafe_touch_end((double)p.x, (double)p.y, NULL);
+    if ([self isFirstResponder] && !_inUIKitMutation) {
+        [self syncImeFromSidraNotify:YES];
+    }
     carafe_platform_schedule_redraw();
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
     carafe_touch_cancel(NULL);
+    if ([self isFirstResponder] && !_inUIKitMutation) {
+        [self syncImeFromSidraNotify:YES];
+    }
     carafe_platform_schedule_redraw();
 }
 
