@@ -79,6 +79,7 @@
     CGPoint _floatingCaretOrigin;
     int32_t _pickReqId;
     int32_t _pickMaxBytes;
+    BOOL _pinchActive;
 }
 @property (nonatomic, weak) id<UITextInputDelegate> inputDelegate;
 @property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
@@ -187,6 +188,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     ml.framebufferOnly = YES;
     if (dev) _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _inited = NO;
+    _pinchActive = NO;
+    self.multipleTouchEnabled = YES;
     _lastPacedHz = -1.0f;
     _docText = [[NSMutableString alloc] init];
     _docSel = NSMakeRange(0, 0);
@@ -620,8 +623,28 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
 }
 
+- (NSUInteger)collectActiveTouchesFromEvent:(UIEvent *)event excluding:(NSSet<UITouch *> *)excluded pts:(CGPoint[2])outPts {
+    NSUInteger count = 0;
+    for (UITouch *t in [event touchesForView:self]) {
+        if (excluded && [excluded containsObject:t]) continue;
+        if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) continue;
+        if (count < 2) outPts[count] = [t locationInView:self];
+        count++;
+    }
+    return count;
+}
+
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
+    CGPoint pts[2];
+    NSUInteger active = [self collectActiveTouchesFromEvent:event excluding:nil pts:pts];
+    if (active >= 2) {
+        int32_t phase = _pinchActive ? 1 : 0;
+        _pinchActive = YES;
+        carafe_pinch_touch(phase, (double)pts[0].x, (double)pts[0].y, (double)pts[1].x, (double)pts[1].y, NULL);
+        carafe_platform_schedule_redraw();
+        return;
+    }
+    if (_pinchActive) return;
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
@@ -630,7 +653,16 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
+    CGPoint pts[2];
+    NSUInteger active = [self collectActiveTouchesFromEvent:event excluding:nil pts:pts];
+    if (active >= 2) {
+        int32_t phase = _pinchActive ? 1 : 0;
+        _pinchActive = YES;
+        carafe_pinch_touch(phase, (double)pts[0].x, (double)pts[0].y, (double)pts[1].x, (double)pts[1].y, NULL);
+        carafe_platform_schedule_redraw();
+        return;
+    }
+    if (_pinchActive) return;
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
@@ -639,7 +671,16 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
+    if (_pinchActive) {
+        CGPoint pts[2];
+        NSUInteger remaining = [self collectActiveTouchesFromEvent:event excluding:touches pts:pts];
+        if (remaining < 2) {
+            _pinchActive = NO;
+            carafe_pinch_touch(2, 0.0, 0.0, 0.0, 0.0, NULL);
+        }
+        carafe_platform_schedule_redraw();
+        return;
+    }
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
@@ -652,6 +693,10 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
+    if (_pinchActive) {
+        _pinchActive = NO;
+        carafe_pinch_touch(3, 0.0, 0.0, 0.0, 0.0, NULL);
+    }
     carafe_touch_cancel(NULL);
     if ([self isFirstResponder] && !_inUIKitMutation) {
         [self syncImeFromSidraNotify:YES];

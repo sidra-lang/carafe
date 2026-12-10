@@ -4,10 +4,12 @@
 // keyboard shortcuts (Cmd+C/X/V/Z/Shift+Z/A), multi-line TextArea + selectable text + CJK IME + RichText links.
 
 use std.option.{Option, Some, None}
+use std.math.sqrt
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use carafe.geom.{
     Rect, CursorKind, CursorDefault, CursorPointer, CursorText,
     EnterKeyHint, SwipeEdge, EdgeLeft, EdgeRight, EdgeSwipeEvent, SwipeMove, SwipeEnd,
+    PinchPhase, PinchStart, PinchMove, PinchEnd, PinchCancel, PinchEvent,
     rectZero, rectContains, minInt, maxInt, clampInt, minFloat, maxFloat, clampFloat, absFloat
 }
 use carafe.color.colorA
@@ -26,7 +28,9 @@ use carafe.flex.{
     UiTree, Node, SelGranularity, SelChar, SelWord, SelParagraph,
     SelMenuActionKind, SelActCopy, SelActAll, SelActCut, SelActPaste, SelActCustom,
     SelActionFormat, SelFmtPlain, SelFmtMarkdown, SelFmtHtml,
-    treeGet, treeGetGen, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorX, findScrollAncestorY,
+    treeGet, treeGetGen, hitTest, isNodeOccludedByOverlay,
+    findScrollAncestor, findScrollAncestorX, findScrollAncestorY,
+    findDragAncestor, findPinchAncestor, findDoubleTapAncestor, findWheelAncestor,
     ancestorScrollOffset, nodeScreenLayoutRect, nodeScreenInnerRect, nodeScreenScrollbarTrackRect,
     richHitTestPoint, nodeLineHeight, textByteScreenPos, resolveSelectionActions, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markOverlayPaintDirty,
     activeSelectionEndpoints, collectSelectedText, collectSelectedHtml, collectSelectedMarkdown, treeHasSelection
@@ -1269,6 +1273,12 @@ pub def handlePointerDrag(tree: UiTree, x: Float, y: Float): Void = {
     let mode = @tree.dragMode;
     let did = @tree.dragNodeId;
     if (mode == 1) {
+        let dx = x - @tree.dragStartX;
+        let dy = y - @tree.dragStartY;
+        if (dx * dx + dy * dy > 16.0) {
+            tree.lastClickCount <- 0;
+            tree.lastClickTargetId <- -1
+        };
         match treeGet(tree, did) {
             Some(n) -> match @n.onDrag {
                 Some(cb) -> cb(@tree.dragStartX, @tree.dragStartY, x, y),
@@ -1449,19 +1459,56 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool, click
             _ -> (),
         };
 
-        // 3. Check custom drag handle (e.g. SplitPane)
-        match treeGet(tree, target) {
-            Some(n) -> match @n.onDrag {
-                Some(_) -> {
-                    tree.dragMode <- 1;
-                    tree.dragNodeId <- target;
-                    tree.lastClickTargetId <- -1;
-                    tree.lastClickCount <- 0;
-                    match @n.onDragStart { Some(cb) -> cb(x, y), None -> () }
+        // 2b. Desktop double-click on non-text `onDoubleTap` target (e.g. Lightbox zoom toggle)
+        let firedDesktopDblTap = if (!fromTouch && effClickCount == 2) {
+            let isTextTarget = match treeGet(tree, target) {
+                Some(tn) -> @tn.isTextInput || @tn.selectable,
+                None -> false,
+            };
+            if (!isTextTarget) {
+                let dtId = if (rawHit >= 0) findDoubleTapAncestor(tree, rawHit) else -1;
+                match treeGet(tree, dtId) {
+                    Some(dtn) if (@dtn.alive && @dtn.visible) -> match @dtn.onDoubleTap {
+                        Some(cb) -> {
+                            let sr = nodeScreenLayoutRect(tree, dtn);
+                            tree.dragMode <- 0;
+                            tree.dragNodeId <- -1;
+                            tree.pressedId <- -1;
+                            tree.lastClickTargetId <- -1;
+                            tree.lastClickCount <- 0;
+                            cb(x - sr.x, y - sr.y);
+                            markPaintDirty(tree);
+                            true
+                        },
+                        None -> false,
+                    },
+                    _ -> false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if (firedDesktopDblTap) {
+            EffNone
+        } else {
+
+        // 3. Check custom drag handle (e.g. SplitPane or Lightbox pan surface); touch drags route via handleTouchStart/Move
+        if (!fromTouch) {
+            match treeGet(tree, target) {
+                Some(n) -> match @n.onDrag {
+                    Some(_) -> {
+                        tree.dragMode <- 1;
+                        tree.dragNodeId <- target;
+                        tree.lastClickTargetId <- target;
+                        tree.lastClickCount <- 1;
+                        match @n.onDragStart { Some(cb) -> cb(x, y), None -> () }
+                    },
+                    None -> (),
                 },
                 None -> (),
-            },
-            None -> (),
+            }
         };
 
         tree.pressedId <- target;
@@ -1556,6 +1603,7 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool, click
 
         markPaintDirty(tree);
         if (nextFocus != prevFocus || nextFocus >= 0) imeEffectForFocus(tree) else EffNone
+        }
     }
     }
 }
@@ -1718,28 +1766,35 @@ pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
         EffNone
     } else {
         let rawHit = hitTest(tree, x, y);
-        let scX = if (rawHit >= 0) findScrollAncestorX(tree, rawHit) else -1;
-        let scY = if (rawHit >= 0) findScrollAncestorY(tree, rawHit) else -1;
-        tree.dragScrollXNodeId <- scX;
-        tree.dragScrollYNodeId <- scY;
-        tree.dragAxisLock <- if (scX >= 0 && scY >= 0) 0 else if (scX >= 0) 1 else if (scY >= 0) 2 else 0;
-        let primaryId = if (scY >= 0) scY else scX;
-        if (primaryId >= 0) {
-            tree.dragMode <- 4;
-            tree.dragNodeId <- primaryId;
-            match treeGet(tree, scX) {
-                Some(nx) -> tree.dragInitScrollX <- @nx.scrollX,
-                None -> tree.dragInitScrollX <- 0.0,
-            };
-            match treeGet(tree, scY) {
-                Some(ny) -> tree.dragInitScrollY <- @ny.scrollY,
-                None -> tree.dragInitScrollY <- 0.0,
-            }
+        let dragId = if (rawHit >= 0) findDragAncestor(tree, rawHit) else -1;
+        if (dragId >= 0) {
+            tree.dragMode <- 1;
+            tree.dragNodeId <- dragId;
+            EffNone
         } else {
-            tree.dragMode <- 0;
-            tree.dragNodeId <- -1
-        };
-        EffNone
+            let scX = if (rawHit >= 0) findScrollAncestorX(tree, rawHit) else -1;
+            let scY = if (rawHit >= 0) findScrollAncestorY(tree, rawHit) else -1;
+            tree.dragScrollXNodeId <- scX;
+            tree.dragScrollYNodeId <- scY;
+            tree.dragAxisLock <- if (scX >= 0 && scY >= 0) 0 else if (scX >= 0) 1 else if (scY >= 0) 2 else 0;
+            let primaryId = if (scY >= 0) scY else scX;
+            if (primaryId >= 0) {
+                tree.dragMode <- 4;
+                tree.dragNodeId <- primaryId;
+                match treeGet(tree, scX) {
+                    Some(nx) -> tree.dragInitScrollX <- @nx.scrollX,
+                    None -> tree.dragInitScrollX <- 0.0,
+                };
+                match treeGet(tree, scY) {
+                    Some(ny) -> tree.dragInitScrollY <- @ny.scrollY,
+                    None -> tree.dragInitScrollY <- 0.0,
+                }
+            } else {
+                tree.dragMode <- 0;
+                tree.dragNodeId <- -1
+            };
+            EffNone
+        }
     }
 }
 
@@ -1802,6 +1857,30 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
             tree.selectionBarPressedIdx <- -1;
             tree.touchMoved <- true;
             markOverlayPaintDirty(tree)
+        }
+    } else if (mode == 1) {
+        let dx = x - @tree.dragStartX;
+        let dy = y - @tree.dragStartY;
+        if (!(@tree.touchMoved) && (absFloat(dx) > 4.0 || absFloat(dy) > 4.0)) {
+            tree.touchMoved <- true;
+            tree.dragStartX <- @tree.dragStartX + clampFloat(-4.0, 4.0, dx);
+            tree.dragStartY <- @tree.dragStartY + clampFloat(-4.0, 4.0, dy);
+            match treeGet(tree, @tree.dragNodeId) {
+                Some(n) -> match @n.onDragStart {
+                    Some(cb) -> cb(@tree.dragStartX, @tree.dragStartY),
+                    None -> (),
+                },
+                None -> (),
+            }
+        };
+        if (@tree.touchMoved) {
+            match treeGet(tree, @tree.dragNodeId) {
+                Some(n) -> match @n.onDrag {
+                    Some(cb) -> cb(@tree.dragStartX, @tree.dragStartY, x, y),
+                    None -> (),
+                },
+                None -> (),
+            }
         }
     } else {
         let dx = x - @tree.dragStartX;
@@ -2004,7 +2083,21 @@ pub def handleTouchDoubleTap(tree: UiTree, x: Float, y: Float): HostEffect = {
             markPaintDirty(tree);
             if (@n.isTextInput) imeEffectForFocus(tree) else EffNone
         },
-        _ -> EffNone,
+        _ -> {
+            let dtId = if (rawHit >= 0) findDoubleTapAncestor(tree, rawHit) else -1;
+            match treeGet(tree, dtId) {
+                Some(dtn) if (@dtn.alive && @dtn.visible) -> match @dtn.onDoubleTap {
+                    Some(cb) -> {
+                        let sr = nodeScreenLayoutRect(tree, dtn);
+                        cb(x - sr.x, y - sr.y);
+                        markPaintDirty(tree);
+                        EffNone
+                    },
+                    None -> EffNone,
+                },
+                _ -> EffNone,
+            }
+        },
     }
 }
 
@@ -2129,7 +2222,7 @@ def scrollChainAxes(tree: UiTree, startId: Int, dx: Float, dy: Float): Bool = {
     @moved
 }
 
-/// Handle scroll wheel delta `(dx, dy)` at `(x, y)` (supports vertical, horizontal, nested axis chaining, and multi-line TextArea scroll).
+/// Handle scroll wheel delta `(dx, dy)` at `(x, y)` (supports custom `onWheel`, vertical, horizontal, nested axis chaining, and multi-line TextArea scroll).
 pub def handleScrollWheel(tree: UiTree, x: Float, y: Float, dx: Float, dy: Float): Bool = {
     let rawHit = hitTest(tree, x, y);
     // Scroll focused/hovered multi-line TextArea directly first
@@ -2145,7 +2238,161 @@ pub def handleScrollWheel(tree: UiTree, x: Float, y: Float, dx: Float, dy: Float
                 scrollChainAxes(tree, @n.parent, dx, dy)
             }
         },
-        _ -> if (rawHit >= 0) scrollChainAxes(tree, rawHit, dx, dy) else false,
+        _ -> if (rawHit >= 0) {
+            let wId = findWheelAncestor(tree, rawHit);
+            let consumedByNode = match treeGet(tree, wId) {
+                Some(wn) if (@wn.alive && @wn.visible) -> match @wn.onWheel {
+                    Some(cb) -> {
+                        let sr = nodeScreenLayoutRect(tree, wn);
+                        let handled = cb(x - sr.x, y - sr.y, dx, dy);
+                        if (handled) { markPaintDirty(tree) };
+                        handled
+                    },
+                    None -> false,
+                },
+                _ -> false,
+            };
+            if (consumedByNode) true else scrollChainAxes(tree, rawHit, dx, dy)
+        } else false,
+    }
+}
+
+/// Dispatch a two-finger touch pinch sample `(phase: 0=start, 1=move, 2=end, 3=cancel)` with raw finger coordinates.
+/// Pure Sidra computes midpoint, span, incremental `scaleDelta`, and simultaneous 2-finger focal-point pan `(panDx, panDy)`.
+pub def handlePinchTouch(tree: UiTree, phase: Int, x1: Float, y1: Float, x2: Float, y2: Float): Void = {
+    if (phase == 0 || (phase == 1 && !(@tree.pinchActive))) {
+        tree.dragMode <- 0;
+        tree.dragNodeId <- -1;
+        tree.dragScrollXNodeId <- -1;
+        tree.dragScrollYNodeId <- -1;
+        tree.dragAxisLock <- 0;
+        tree.pressedId <- -1;
+        tree.touchMoved <- false;
+        tree.touchScrolling <- false;
+        tree.longPressPendingMove <- false;
+        tree.pinchSuppressTap <- true;
+        let cx = (x1 + x2) * 0.5;
+        let cy = (y1 + y2) * 0.5;
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let span = maxFloat(12.0, sqrt(dx * dx + dy * dy));
+        let rawHit = hitTest(tree, cx, cy);
+        let pid = if (rawHit >= 0) findPinchAncestor(tree, rawHit) else -1;
+        tree.pinchActive <- true;
+        tree.pinchNodeId <- pid;
+        tree.pinchPrevCx <- cx;
+        tree.pinchPrevCy <- cy;
+        tree.pinchPrevSpan <- span;
+        match treeGet(tree, pid) {
+            Some(pn) if (@pn.alive && @pn.visible) -> match @pn.onPinch {
+                Some(cb) -> {
+                    let sr = nodeScreenLayoutRect(tree, pn);
+                    cb(PinchEvent {
+                        phase: PinchStart,
+                        localX: cx - sr.x,
+                        localY: cy - sr.y,
+                        scaleDelta: 1.0,
+                        panDx: 0.0,
+                        panDy: 0.0,
+                    });
+                    markPaintDirty(tree)
+                },
+                None -> (),
+            },
+            _ -> (),
+        }
+    } else if (phase == 1) {
+        let cx = (x1 + x2) * 0.5;
+        let cy = (y1 + y2) * 0.5;
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let span = maxFloat(12.0, sqrt(dx * dx + dy * dy));
+        let prevSpan = maxFloat(12.0, @tree.pinchPrevSpan);
+        let sd = clampFloat(0.25, 4.0, span / prevSpan);
+        let pdx = cx - @tree.pinchPrevCx;
+        let pdy = cy - @tree.pinchPrevCy;
+        tree.pinchPrevCx <- cx;
+        tree.pinchPrevCy <- cy;
+        tree.pinchPrevSpan <- span;
+        match treeGet(tree, @tree.pinchNodeId) {
+            Some(pn) if (@pn.alive && @pn.visible) -> match @pn.onPinch {
+                Some(cb) -> {
+                    let sr = nodeScreenLayoutRect(tree, pn);
+                    cb(PinchEvent {
+                        phase: PinchMove,
+                        localX: cx - sr.x,
+                        localY: cy - sr.y,
+                        scaleDelta: sd,
+                        panDx: pdx,
+                        panDy: pdy,
+                    });
+                    markPaintDirty(tree)
+                },
+                None -> (),
+            },
+            _ -> (),
+        }
+    } else {
+        if (@tree.pinchActive) {
+            let pid = @tree.pinchNodeId;
+            let cx = @tree.pinchPrevCx;
+            let cy = @tree.pinchPrevCy;
+            tree.pinchActive <- false;
+            tree.pinchNodeId <- -1;
+            let endPhase = if (phase == 3) PinchCancel else PinchEnd;
+            match treeGet(tree, pid) {
+                Some(pn) if (@pn.alive && @pn.visible) -> match @pn.onPinch {
+                    Some(cb) -> {
+                        let sr = nodeScreenLayoutRect(tree, pn);
+                        cb(PinchEvent {
+                            phase: endPhase,
+                            localX: cx - sr.x,
+                            localY: cy - sr.y,
+                            scaleDelta: 1.0,
+                            panDx: 0.0,
+                            panDy: 0.0,
+                        });
+                        markPaintDirty(tree)
+                    },
+                    None -> (),
+                },
+                _ -> (),
+            }
+        }
+    }
+}
+
+/// Dispatch a desktop trackpad magnify / Ctrl+Wheel pinch zoom event `(phase: 0=start, 1=move, 2=end, 3=cancel)` at `(x, y)`.
+pub def handlePinchZoom(tree: UiTree, phase: Int, x: Float, y: Float, scaleDelta: Float): Void = {
+    let pPhase = if (phase == 0) PinchStart else if (phase == 2) PinchEnd else if (phase == 3) PinchCancel else PinchMove;
+    let pid = if (phase == 0 || @tree.pinchNodeId < 0) {
+        let rh = hitTest(tree, x, y);
+        if (rh >= 0) findPinchAncestor(tree, rh) else -1
+    } else {
+        @tree.pinchNodeId
+    };
+    if (phase == 0) {
+        tree.pinchNodeId <- pid
+    } else if (phase == 2 || phase == 3) {
+        tree.pinchNodeId <- -1
+    };
+    match treeGet(tree, pid) {
+        Some(pn) if (@pn.alive && @pn.visible) -> match @pn.onPinch {
+            Some(cb) -> {
+                let sr = nodeScreenLayoutRect(tree, pn);
+                cb(PinchEvent {
+                    phase: pPhase,
+                    localX: x - sr.x,
+                    localY: y - sr.y,
+                    scaleDelta: clampFloat(0.25, 4.0, scaleDelta),
+                    panDx: 0.0,
+                    panDy: 0.0,
+                });
+                markPaintDirty(tree)
+            },
+            None -> (),
+        },
+        _ -> (),
     }
 }
 

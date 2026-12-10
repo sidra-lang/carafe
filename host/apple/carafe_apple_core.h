@@ -45,6 +45,8 @@ extern void    carafe_touch_start(double x, double y, void *fv);
 extern void    carafe_touch_move(double x, double y, void *fv);
 extern void    carafe_touch_end(double x, double y, void *fv);
 __attribute__((weak)) void   carafe_touch_cancel(void *fv) { (void)fv; }
+__attribute__((weak)) void   carafe_pinch_touch(int32_t phase, double x1, double y1, double x2, double y2, void *fv) { (void)phase; (void)x1; (void)y1; (void)x2; (void)y2; (void)fv; }
+__attribute__((weak)) void   carafe_pinch_zoom(int32_t phase, double x, double y, double scaleDelta, void *fv) { (void)phase; (void)x; (void)y; (void)scaleDelta; (void)fv; }
 __attribute__((weak)) double carafe_anim_step_ms(void *fv) { (void)fv; return 0.0; }
 __attribute__((weak)) void   carafe_set_safe_area(double t, double r, double b, double l, void *fv) { (void)t; (void)r; (void)b; (void)l; (void)fv; }
 __attribute__((weak)) void   carafe_set_keyboard_height(double h, void *fv) { (void)h; (void)fv; }

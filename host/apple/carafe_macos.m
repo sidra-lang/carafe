@@ -314,6 +314,18 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     carafe_platform_schedule_redraw();
 }
 
+- (void)magnifyWithEvent:(NSEvent *)ev {
+    NSPoint p = [self localPt:ev];
+    int32_t phase = 1;
+    if (ev.phase == NSEventPhaseBegan) phase = 0;
+    else if (ev.phase == NSEventPhaseEnded) phase = 2;
+    else if (ev.phase == NSEventPhaseCancelled) phase = 3;
+    double factor = 1.0 + (double)ev.magnification;
+    if (factor < 0.25) factor = 0.25;
+    carafe_pinch_zoom(phase, p.x, p.y, factor, NULL);
+    carafe_platform_schedule_redraw();
+}
+
 - (void)keyDown:(NSEvent *)ev {
     NSEventModifierFlags flags = ev.modifierFlags;
     uint8_t shift = (flags & NSEventModifierFlagShift) ? 1 : 0;
