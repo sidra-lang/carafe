@@ -7589,6 +7589,155 @@ def testIosNativeTextInputTrackpadAndGeometry(): Void = {
     printLn("[PASS] iOS native UITextInput trackpad geometry, hit-test, vertical nav & CJK/emoji round-trip")
 }
 
+def testIosSelectionImeSyncAndBackspace(): Void = {
+    // Regression test for multi-character selection sync (`imeStateGen` + `runtimeImeInfo(2/3)`)
+    // and selection backspace/replacement across Select-All, handle drags (forward & reverse),
+    // long-press caret scrub, Copy clear, CJK, ASCII, emoji surrogate pairs, and multiline newlines.
+    let singleVal = signal("Hi你好😀🎉世界");
+    let multiVal = signal("第一行abc\n第二行😀世界\n第三行xyz");
+    let t = testerNew(390.0, 844.0, () -> {
+        let _ = col(() -> {
+            let _ = textInput(singleVal, "") |> width(340.0) |> height(40.0) |> testId("sel-bs-single");
+            let _ = textArea(multiVal, "") |> width(340.0) |> height(150.0) |> testId("sel-bs-multi");
+            ()
+        }) |> pad(16.0) |> gap(12.0);
+        ()
+    });
+    let _ = testerStep(t);
+
+    // 1. Touch long-press on textInput must bump imeStateGen & expose floating "All" action
+    let sb = testerBounds(t, "sel-bs-single");
+    testerTouchLongPress(t, sb.x + 28.0, sb.y + sb.h * 0.5);
+    let _ = testerStep(t);
+    let genAfterLp = runtimeImeInfo(t.rt, 8);
+    assert(runtimeImeInfo(t.rt, 0) == 1);
+    let allR = @(t.rt.tree.selectionAllRect);
+    assert(allR.w > 16.0);
+
+    // 2. Tap "All" (`SelActAll`): MUST bump imeStateGen and expose full UTF-16 selection [0, 10]
+    //    ("Hi"(2) + "你好"(2) + "😀"(2) + "🎉"(2) + "世界"(2) = 10 UTF-16 code units)
+    testerTouchDrag(t, allR.x + allR.w * 0.5, allR.y + allR.h * 0.5, allR.x + allR.w * 0.5, allR.y + allR.h * 0.5);
+    let _ = testerStep(t);
+    let genAfterAll = runtimeImeInfo(t.rt, 8);
+    assert(genAfterAll > genAfterLp);
+    assert(runtimeImeInfo(t.rt, 2) == 0 && runtimeImeInfo(t.rt, 3) == 10);
+
+    // Simulate UIKit replaceRange:selectedTextRange withText:@"" (setSelectedTextRange + Backspace)
+    let u16Lo = runtimeImeInfo(t.rt, 2);
+    let u16Hi = runtimeImeInfo(t.rt, 3);
+    testerImeSetSelection(t, u16Lo, u16Hi);
+    testerKey(t, "Backspace", false, false);
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "");
+    assert(runtimeImeInfo(t.rt, 2) == 0 && runtimeImeInfo(t.rt, 3) == 0);
+
+    // 3. Restore mixed text, double-tap a segment, then drag end handle right & start handle left
+    //    (forward and reverse selection `anchor > cursor`): EVERY drag step must bump imeStateGen
+    singleVal := "Hi你好😀🎉世界";
+    let _ = testerStep(t);
+    testerTouchDoubleTap(t, sb.x + 36.0, sb.y + sb.h * 0.5);
+    let _ = testerStep(t);
+    let genAfterDbl = runtimeImeInfo(t.rt, 8);
+    let (dLo, dHi) = testerImeSelection(t);
+    assert(dHi > dLo);
+
+    // Drag right handle to expand forward selection toward end
+    let eh = @(t.rt.tree.selEndHandleRect);
+    assert(eh.w > 8.0);
+    testerTouchDrag(t, eh.x + eh.w * 0.5, eh.y + eh.h * 0.5, sb.x + 280.0, eh.y + eh.h * 0.5);
+    let _ = testerStep(t);
+    let genAfterRightDrag = runtimeImeInfo(t.rt, 8);
+    assert(genAfterRightDrag > genAfterDbl);
+    let (rLo, rHi) = testerImeSelection(t);
+    assert(rHi > dHi);
+
+    // Drag start handle leftward -> creates reverse selection (anchor > cursor) in Sidra,
+    // while `runtimeImeInfo(2/3)` reports ordered UTF-16 `(lo, hi)` and bumps `imeStateGen`
+    let sh = @(t.rt.tree.selStartHandleRect);
+    assert(sh.w > 8.0);
+    testerTouchDrag(t, sh.x + sh.w * 0.5, sh.y + sh.h * 0.5, sb.x + 4.0, sh.y + sh.h * 0.5);
+    let _ = testerStep(t);
+    let genAfterLeftDrag = runtimeImeInfo(t.rt, 8);
+    assert(genAfterLeftDrag > genAfterRightDrag);
+    let (lLo, lHi) = testerImeSelection(t);
+    assert(lLo < rLo && lHi == rHi);
+    // Reverse selection check: anchor > cursor
+    assert(runtimeImeInfo(t.rt, 5) > runtimeImeInfo(t.rt, 6));
+    // Direct Backspace deletes the entire reverse selection cleanly
+    testerKey(t, "Backspace", false, false);
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "");
+    assert(testerImeSelection(t) == (0, 0));
+
+    // 4. Emoji surrogate pair selection [4, 8] ("😀🎉") deleted cleanly by Backspace
+    singleVal := "Hi你好😀🎉世界";
+    let _ = testerStep(t);
+    testerImeSetSelection(t, 4, 8);
+    assert(runtimeImeInfo(t.rt, 2) == 4 && runtimeImeInfo(t.rt, 3) == 8);
+    testerKey(t, "Backspace", false, false);
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "Hi你好世界");
+    assert(testerImeSelection(t) == (4, 4));
+
+    // 5. Replacing multi-char selection via direct commit & CJK IME preedit/commit
+    testerImeSetSelection(t, 2, 6); // select "你好世界"
+    testerImeCommit(t, "OK");
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "HiOK");
+    assert(testerImeSelection(t) == (4, 4));
+
+    // Copy action clears selection and must bump imeStateGen so UIKit drops stale selection
+    testerImeSetSelection(t, 0, 4);
+    let _ = testerStep(t);
+    let genBeforeCopy = runtimeImeInfo(t.rt, 8);
+    let copyR = @(t.rt.tree.selectionCopyRect);
+    assert(copyR.w > 16.0);
+    testerTouchDrag(t, copyR.x + copyR.w * 0.5, copyR.y + copyR.h * 0.5, copyR.x + copyR.w * 0.5, copyR.y + copyR.h * 0.5);
+    let _ = testerStep(t);
+    assert(runtimeImeInfo(t.rt, 8) > genBeforeCopy);
+    let (cLo, cHi) = testerImeSelection(t);
+    assert(cLo == cHi);
+
+    // 6. Multiline cross-line selection (reverse anchor > cursor across `\n` + emoji) -> Backspace deletes entire span
+    assert(testerClickTag(t, "sel-bs-multi"));
+    let _ = testerStep(t);
+    // "第一行abc\n第二行😀世界\n第三行xyz":
+    // Line 0: "第一行abc" (0..6), '\n' at 6
+    // Line 1: "第二行😀世界" (7..14), '\n' at 14
+    // Line 2: "第三行xyz" (15..21)
+    // Reverse select from 18 (after "第三行") back to 3 (after "第一行")
+    testerImeSetSelection(t, 18, 3);
+    assert(runtimeImeInfo(t.rt, 2) == 3 && runtimeImeInfo(t.rt, 3) == 18);
+    assert(runtimeImeInfo(t.rt, 5) == 18 && runtimeImeInfo(t.rt, 6) == 3);
+    testerKey(t, "Backspace", false, false);
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "第一行xyz");
+    assert(testerImeSelection(t) == (3, 3));
+
+    // Multiline selection replaced by CJK preedit flow (delete selection -> preedit -> commit)
+    testerImeSetSelection(t, 0, 3); // select "第一行"
+    testerKey(t, "Backspace", false, false);
+    testerImePreedit(t, "xin");
+    testerImeCommit(t, "新");
+    let _ = testerStep(t);
+    assert(runtimeImeText(t.rt) == "新xyz");
+    assert(testerImeSelection(t) == (1, 1));
+
+    // Long-press caret scrub (mode 7) updates caret & bumps imeStateGen
+    let mb = testerBounds(t, "sel-bs-multi");
+    testerTouchLongPress(t, mb.x + 8.0, mb.y + 12.0);
+    let _ = testerStep(t);
+    let genBeforeScrub = runtimeImeInfo(t.rt, 8);
+    let ch = @(t.rt.tree.caretHandleRect);
+    if (ch.w > 4.0) {
+        testerTouchDrag(t, ch.x + ch.w * 0.5, ch.y + ch.h * 0.5, mb.x + 120.0, ch.y + ch.h * 0.5);
+        let _ = testerStep(t);
+        assert(runtimeImeInfo(t.rt, 8) > genBeforeScrub)
+    };
+
+    printLn("[PASS] iOS selection imeStateGen sync (All/handle drag/reverse/Copy/scrub) & multi-char backspace")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -7645,5 +7794,6 @@ def main(): Void = {
     testScrollPromotedLayersAndCarriedVboStability();
     testBinaryHttpFileHandleSliceAndAbort();
     testIosNativeTextInputTrackpadAndGeometry();
+    testIosSelectionImeSyncAndBackspace();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
