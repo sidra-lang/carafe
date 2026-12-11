@@ -452,6 +452,32 @@ assert(lastStrs.includes("tick 1s"));
       if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
       else delete globalThis.navigator;
     }
+
+    // Alphabetic baseline, non-Windows gamma (1.45), tabular-nums digit alignment + zero-churn ticking, & OP_ICON tinting
+    assert.equal(r.textGamma, 1.45, "non-Windows WebGL2 renderer must enable 1.45 light-theme gamma correction");
+    const m1 = r.measureText("11:11.11", 4, 14, 400);
+    const m8 = r.measureText("88:88.88", 4, 14, 400);
+    assert(Math.abs(m1 - m8) < 1e-6, "tabular-nums (fid=4) must give identical advance for 11:11.11 and 88:88.88");
+    // Tick a tabular clock across all digits so both subpixel phases warm, then further ticks must cause 0 rasterizations
+    for (let s = 0; s < 10; s++) {
+      const ds = `${s}${s}:${s}${s}:${s}${s}`;
+      pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 4, 400], [ds], 0xFFFFFFFF, 400, 600, 2.0);
+    }
+    const rAfterTabWarm = r.atlasRasterizations;
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 4, 400], ["12:34:56"], 0xFFFFFFFF, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 4, 400], ["09:58:47"], 0xFFFFFFFF, 400, 600, 2.0);
+    assert.equal(r.atlasRasterizations, rAfterTabWarm, "tabular ticking timer must reuse cached digit glyphs with 0 rasterizations");
+
+    // OP_ICON (op=7): synchronous white-mask atlas rasterization, pure geometric AA (v_borders.y=0), 0 re-raster on tint change
+    const iconPathD = "M11 4A7 7 0 1 0 11 18A7 7 0 1 0 11 4Z M16.2 16.2L20 20";
+    const rBeforeIcon = r.atlasRasterizations;
+    pBase([7], [20, 30, 16, 1.5, 0.11, 0.31, 0.85, 1.0, 24, 0, 0, 400, 600], [0, 0], [iconPathD], 0xFFFFFFFF, 400, 600, 2.0);
+    assert.equal(r.atlasRasterizations, rBeforeIcon + 1, "OP_ICON must rasterize once into GPU atlas");
+    assert.equal(r.buf[12], 1.0, "OP_ICON must set tinted=1.0");
+    assert.equal(r.buf[13], 0.0, "OP_ICON must set isText=0.0 (pure geometric AA without font gamma)");
+    pBase([7], [20, 30, 16, 1.5, 0.96, 0.96, 0.97, 1.0, 24, 0, 0, 400, 600], [0, 0], [iconPathD], 0x111214FF, 400, 600, 2.0);
+    assert.equal(r.atlasRasterizations, rBeforeIcon + 1, "OP_ICON tint/theme change must cause 0 re-rasterizations");
+
     r.dispose();
   } finally {
     globalThis.document = prevDoc;

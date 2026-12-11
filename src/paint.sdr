@@ -30,6 +30,9 @@
 //                              scrollClipX, scrollClipY, scrollClipW, scrollClipH,
 //                              scrollShiftX, scrollShiftY]
 //                       i32s: [layerId, contentGen, payloadOpCount, payloadF32Count, payloadI32Count, flags]
+//   7 = OP_ICON       : 13 Float32s in `f32s`, 2 Int32s in `i32s`
+//                       f32s: [x, y, sizePx, strokePx,  r, g, b, a,  viewBoxSize,  clipX, clipY, clipW, clipH]
+//                       i32s: [pathStrIdx, flags]   // flags: 0 = stroke, 1 = fill, 2 = fill + stroke
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
@@ -47,6 +50,12 @@ pub def opLine(): Int32 = 3i32
 pub def opImage(): Int32 = 4i32
 pub def opLayerMeta(): Int32 = 5i32
 pub def opLayerDef(): Int32 = 6i32
+pub def opIcon(): Int32 = 7i32
+
+/// `OP_ICON` paint mode flags (`0 = stroke`, `1 = fill`, `2 = fill + stroke`).
+pub def iconFlagStroke(): Int = 0
+pub def iconFlagFill(): Int = 1
+pub def iconFlagFillStroke(): Int = 2
 
 /// Explicit `OP_QUAD` sub-mode flags (zero shader geometry heuristics across GLSL & MSL).
 pub def quadFlagNormal(): Float = 0.0
@@ -631,6 +640,8 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
                 ii <- @ii + 3
             } else if (op == opImage() && @ii + 1 <= iEnd) {
                 ii <- @ii + 1
+            } else if (op == opIcon() && @ii + 2 <= iEnd) {
+                ii <- @ii + 2
             };
             oi <- @oi + 1
         };
@@ -1325,6 +1336,67 @@ pub def drawImage(
     }
 }
 
+/// Emit a crisp high-DPR vector path icon (`OP_ICON`, 13 f32s + 2 i32s).
+/// `path` uses standard SVG path commands (`M/L/H/V/C/S/Q/T/A/Z`) in a `viewBox x viewBox` grid
+/// (typically `24.0`). `strokeWidth` is in logical output pixels (typically `1.5`, kept optically
+/// uniform regardless of `sizePx`), rasterized into the white-mask GPU atlas with round caps &
+/// round joins and tinted on the GPU by `color` with zero texture switches or re-rasterization.
+/// `flags`: `iconFlagStroke()` (`0`), `iconFlagFill()` (`1`), or `iconFlagFillStroke()` (`2`).
+pub def drawIcon(
+    p: Painter,
+    x: Float,
+    y: Float,
+    sizePx: Float,
+    strokeWidth: Float,
+    viewBox: Float,
+    flags: Int,
+    color: Color,
+    path: String
+): Void = {
+    let op = currentOpacity(p);
+    if (op > 0.001 && sizePx > 0.0) {
+        let effColor = scaleAlpha(color, op);
+        let clip = currentClip(p);
+        if (!rectIsEmpty(clip) && strLen(path) > 0 && colorA(effColor) > 0) {
+            let xf = currentTransform(p);
+            let sb = transformRect(p, rect(x, y, sizePx, sizePx));
+            let margin = @p.cullMarginY;
+            let pad = maxFloat(1.0, strokeWidth * xf.scale);
+            let cullBox = rect(sb.x - pad, sb.y - pad, sb.w + pad * 2.0, sb.h + pad * 2.0);
+            if (rectOverlapsCull(cullBox, clip, margin)) {
+                let effStroke = if (strokeWidth > 0.0) strokeWidth * xf.scale else 0.0;
+                let effVb = if (viewBox > 0.0) viewBox else 24.0;
+                let sid = internStr(p, path);
+                pushOp(p, opIcon());
+                ensureF32(p, 13);
+                let f = @p.f32Buf;
+                let o = @p.f32Count;
+                arraySet(f, o + 0, floatToF32(sb.x));
+                arraySet(f, o + 1, floatToF32(sb.y));
+                arraySet(f, o + 2, floatToF32(sb.w));
+                arraySet(f, o + 3, floatToF32(effStroke));
+                arraySet(f, o + 4, colorR32(effColor));
+                arraySet(f, o + 5, colorG32(effColor));
+                arraySet(f, o + 6, colorB32(effColor));
+                arraySet(f, o + 7, colorA32(effColor));
+                arraySet(f, o + 8, floatToF32(effVb));
+                arraySet(f, o + 9, floatToF32(clip.x));
+                arraySet(f, o + 10, floatToF32(clip.y));
+                arraySet(f, o + 11, floatToF32(clip.w));
+                arraySet(f, o + 12, floatToF32(clip.h));
+                p.f32Count <- o + 13;
+                ensureI32(p, 2);
+                let ib = @p.i32Buf;
+                let io = @p.i32Count;
+                arraySet(ib, io + 0, intToI32(sid));
+                arraySet(ib, io + 1, intToI32(flags));
+                p.i32Count <- io + 2;
+                trackLayerBounds(p, cullBox.x, cullBox.y, cullBox.x + cullBox.w, cullBox.y + cullBox.h)
+            }
+        }
+    }
+}
+
 def trimI32(buf: MutArray Int32, count: Int, empty: MutArray Int32): MutArray Int32 =
     if (count <= 0) empty
     else if (arrayLen(buf) <= count) buf
@@ -1476,6 +1548,28 @@ pub def painterCaptureSegment(
             };
             arraySet(segI32, @ii, intToI32(lSid));
             ii <- @ii + 1
+        } else if (op == opIcon() && @ii + 2 <= iN) {
+            let gSid = i32ToInt(arrayGet(segI32, @ii));
+            let lSid = match mapGet(localMap, gSid) {
+                Some(lid) -> lid,
+                None -> {
+                    let lid = @localStrCount;
+                    if (lid >= @localStrCap) {
+                        let nc = @localStrCap * 2;
+                        let nb = arrayNew(nc, "");
+                        let ci = cell 0;
+                        while (@ci < lid) { arraySet(nb, @ci, arrayGet(@localStrs, @ci)); ci <- @ci + 1 };
+                        localStrs <- nb;
+                        localStrCap <- nc
+                    };
+                    arraySet(@localStrs, lid, arrayGet(srcStrs, gSid));
+                    localStrCount <- lid + 1;
+                    mapInsert(localMap, gSid, lid);
+                    lid
+                },
+            };
+            arraySet(segI32, @ii, intToI32(lSid));
+            ii <- @ii + 2
         } else if (op == opLayerMeta() && @ii + 4 <= iN) {
             ii <- @ii + 4
         };
@@ -1518,6 +1612,9 @@ pub def painterCaptureSegment(
         } else if (op == opImage() && @tfi + 14 <= fN) {
             if (arrayGet(segF32, @tfi + 11) != cy0 || arrayGet(segF32, @tfi + 13) != ch0) { canTranslateY <- false };
             tfi <- @tfi + 14
+        } else if (op == opIcon() && @tfi + 13 <= fN) {
+            if (arrayGet(segF32, @tfi + 10) != cy0 || arrayGet(segF32, @tfi + 12) != ch0) { canTranslateY <- false };
+            tfi <- @tfi + 13
         } else {
             canTranslateY <- false
         };
@@ -1614,6 +1711,12 @@ pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
             arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
             fi <- @fi + 14;
             ii <- @ii + 1
+        } else if (op == opIcon() && @fi + 13 <= fN && @ii + 2 <= iN) {
+            arraySet(dstF32, f0 + @fi + 1, arrayGet(seg.segF32s, @fi + 1) + dy32);
+            let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
+            arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
+            fi <- @fi + 13;
+            ii <- @ii + 2
         };
         oi <- @oi + 1
     };
@@ -1682,6 +1785,10 @@ pub def painterBlitSegment(p: Painter, seg: PaintSegment): Void = {
             let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
             arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
             ii <- @ii + 1
+        } else if (op == opIcon() && @ii + 2 <= iN) {
+            let lid = i32ToInt(arrayGet(seg.segI32s, @ii));
+            arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
+            ii <- @ii + 2
         } else if (op == opLayerMeta() && @ii + 4 <= iN) {
             ii <- @ii + 4
         };
@@ -1772,6 +1879,13 @@ def hashOpsRolling(
                 oh <- hashStr(@oh, arrayGet(strs, sid));
                 fi <- @fi + 14;
                 ii <- @ii + 1
+            } else if (op == opIcon() && @fi + 13 <= fEnd && @ii + 2 <= iEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 13);
+                let sid = i32ToInt(arrayGet(i32s, @ii));
+                oh <- hashStr(@oh, arrayGet(strs, sid));
+                oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)));
+                fi <- @fi + 13;
+                ii <- @ii + 2
             } else if (op == opLayerDef() && @fi + 20 <= fEnd && @ii + 6 <= iEnd) {
                 oh <- hashF32Slice(@oh, f32s, @fi, 20);
                 let lFlags = i32ToInt(arrayGet(i32s, @ii + 5));

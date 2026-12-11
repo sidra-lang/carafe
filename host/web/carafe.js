@@ -13,8 +13,8 @@
 //   3. `mountCarafe`: thin DOM/event/IME/file-picker/HMR bridge for `carafe_host_*` externs.
 
 const FONT_FAMILIES = {
-  0: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif',
-  1: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
+  0: '"Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif',
+  1: '"JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", monospace',
 };
 
 const SPECIAL_KEYS = new Set([
@@ -185,15 +185,20 @@ void main() {
          : (v_mode < 2.5) ? texture(u_atlas1, v_uv)
          : texture(u_image, v_uv);
   if (v_mode < 2.5) {
-    if (v_borders.x > 0.5 && u_textGamma > 1.01) {
+    if (v_borders.x > 0.5 && v_borders.y > 0.5 && u_textGamma > 1.01) {
       float aW = clamp(c.a, 0.0, 1.0);
       if (aW > 0.001 && aW < 0.999) {
-        float cov = pow(aW, u_textGamma);
-        float aB = 1.0 - pow(max(0.0, 1.0 - cov), 1.0 / u_textGamma);
         float fgLum = dot(v_borderColor.rgb, vec3(0.299, 0.587, 0.114));
-        float darkWeight = (u_bgLum >= 0.5)
-          ? (1.0 - smoothstep(0.72, 0.84, fgLum))
-          : (1.0 - smoothstep(0.16, 0.28, fgLum));
+        float lightTheme = smoothstep(0.35, 0.65, u_bgLum);
+        float darkWeight = mix(
+          1.0 - smoothstep(0.08, 0.32, fgLum),
+          1.0 - smoothstep(0.10, 0.92, fgLum),
+          lightTheme
+        );
+        float stemK = 0.26 * lightTheme * (1.0 - smoothstep(0.08, 0.78, fgLum));
+        float cov = pow(aW, u_textGamma);
+        float covDark = min(1.0, cov * (1.0 + stemK * (1.0 - 0.5 * cov)));
+        float aB = 1.0 - pow(max(0.0, 1.0 - covDark), 1.0 / u_textGamma);
         c = vec4(mix(aW, aB, darkWeight));
       }
     }
@@ -230,13 +235,19 @@ function compileProgram(gl, vsSrc, fsSrc) {
 
 const CSS_FONT_CACHE = new Map();
 function cssFont(familyId, sizePx, weight) {
+  const baseFam = familyId & 3;
   const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
-  const key = ((familyId & 7) << 21) | ((w & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
+  const key = ((baseFam & 7) << 21) | ((w & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
   let cached = CSS_FONT_CACHE.get(key);
   if (cached) return cached;
-  cached = `${familyId === 2 ? "italic " : ""}${w} ${sizePx}px ${FONT_FAMILIES[familyId === 1 ? 1 : 0] || FONT_FAMILIES[0]}`;
+  cached = `${baseFam === 2 ? "italic " : ""}${w} ${sizePx}px ${FONT_FAMILIES[baseFam === 1 ? 1 : 0] || FONT_FAMILIES[0]}`;
   if (CSS_FONT_CACHE.size < 512) CSS_FONT_CACHE.set(key, cached);
   return cached;
+}
+
+function hasAsciiDigit(str) {
+  for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); if (c >= 48 && c <= 57) return true; }
+  return false;
 }
 
 function hasSurrogatePair(str) { for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); if (c >= 0xD800 && c <= 0xDFFF) return true; } return false; }
@@ -275,7 +286,7 @@ export class CarafeWebGLRenderer {
     this.batches = []; this.lastCount = 0; this.ovBatches = []; this.ovCount = 0; this.lastOvSlot = null;
     this.nextTexId = 1; this.lastBgColor = 0; this.lastW = 0; this.lastH = 0; this.lastDpr = 1; this.lastHadImages = false;
     const isWin = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent || "");
-    this.textGamma = isWin ? 1.8 : 1.0;
+    this.textGamma = isWin ? 1.8 : 1.45;
     this.baseCacheHits = 0; this.baseUploads = 0; this.ovUploads = 0; this.layerCacheHits = 0; this.layerUploads = 0;
     this.atlasRasterizations = 0; this.culledBatches = 0; this.frameSeq = 0; this.atlasGen = 0; this.atlasEvictions = 0;
     this.fboBakes = 0; this.fboSlideBlits = 0; this.fboLayerBlits = 0;
@@ -286,7 +297,8 @@ export class CarafeWebGLRenderer {
     this.scratchCtx = this.scratchCanvas.getContext("2d", isWk ? { willReadFrequently: true } : undefined);
     this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
     this.mtHot = new Map(); this.mtWarm = new Map(); this.mtN = 0; this.atlasBatch = []; this.batchingAtlas = false;
-    this.monoStyleCache = new Map(); this.emojiStyleCache = new Map(); this.imgCache = new Map();
+    this.fontMetricsCache = new Map(); this.tabDigitCache = new Map();
+    this.monoStyleCache = new Map(); this.emojiStyleCache = new Map(); this.iconCache = new Map(); this.imgCache = new Map();
     this.initGl();
   }
 
@@ -311,7 +323,7 @@ export class CarafeWebGLRenderer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
     this.atlasSize = Math.min(4096, maxTex); this.pages = [this.makeAtlasPage(0), null]; this.activePage = 0;
-    this.atlasGen += 1; this.cachedDpr = 0; this.monoStyleCache.clear(); this.emojiStyleCache.clear();
+    this.atlasGen += 1; this.cachedDpr = 0; this.monoStyleCache.clear(); this.emojiStyleCache.clear(); this.iconCache.clear();
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); gl.useProgram(this.uberProg);
     gl.uniform1i(this.uAtlas0, 0); gl.uniform1i(this.uAtlas1, 1); gl.uniform1i(this.uImage, 2);
@@ -397,7 +409,7 @@ export class CarafeWebGLRenderer {
   resetAllPages(dpr) {
     this.atlasBatch.length = 0;
     for (let i = 0; i < this.pages.length; i++) if (this.pages[i]) this.clearAtlasPage(i, this.pages[i]);
-    this.activePage = 0; this.cachedDpr = dpr; this.monoStyleCache.clear(); this.emojiStyleCache.clear();
+    this.activePage = 0; this.cachedDpr = dpr; this.monoStyleCache.clear(); this.emojiStyleCache.clear(); this.iconCache.clear();
     this.atlasGen += 1; this.cachedBaseGen = -1;
     for (const ent of this.layers.values()) { ent.contentGen = -1; ent.atlasGen = -1; ent.vboVer += 1; }
   }
@@ -408,8 +420,62 @@ export class CarafeWebGLRenderer {
     if (!this.pages[nextIdx]) this.pages[nextIdx] = this.makeAtlasPage(nextIdx);
     else { this.clearAtlasPage(nextIdx, this.pages[nextIdx]); this.atlasEvictions += 1; }
     for (const outer of [this.monoStyleCache, this.emojiStyleCache]) for (const sub of outer.values()) for (const [k, v] of sub.entries()) if (v.page === nextIdx) sub.delete(k);
+    for (const [k, v] of this.iconCache.entries()) if (v.page === nextIdx) this.iconCache.delete(k);
     this.activePage = nextIdx; this.atlasGen += 1; this.cachedBaseGen = -1;
     return this.pages[nextIdx];
+  }
+
+  getFontMetrics(fid, sizePx, weight) {
+    const baseFam = fid & 3;
+    const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
+    const key = ((baseFam & 7) << 21) | ((w & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
+    let m = this.fontMetricsCache.get(key);
+    if (m) return m;
+    const ctx = this.measureCtx, font = cssFont(baseFam, sizePx, w);
+    if (this.lastMeasureFont !== font) { ctx.font = font; this.lastMeasureFont = font; }
+    ctx.textBaseline = "alphabetic";
+    const mCap = ctx.measureText("H"), mLat = ctx.measureText("Hg"), mCjk = ctx.measureText("国");
+    const hasFontBox = typeof mLat.fontBoundingBoxAscent === "number" && Number.isFinite(mLat.fontBoundingBoxAscent)
+      && typeof mLat.fontBoundingBoxDescent === "number" && Number.isFinite(mLat.fontBoundingBoxDescent);
+    const fontAsc = hasFontBox ? mLat.fontBoundingBoxAscent : (sizePx * 0.88);
+    const fontDesc = hasFontBox ? mLat.fontBoundingBoxDescent : (sizePx * 0.24);
+    const capH = (typeof mCap.actualBoundingBoxAscent === "number" && mCap.actualBoundingBoxAscent > sizePx * 0.25 && mCap.actualBoundingBoxAscent < sizePx * 1.1)
+      ? mCap.actualBoundingBoxAscent : 0;
+    const nominalH = sizePx * 1.44 + 2.0;
+    const baselineOff = capH > 0 ? (nominalH * 0.5 + capH * 0.5) : ((nominalH - (fontAsc + fontDesc)) * 0.5 + fontAsc);
+    const maxAsc = Math.max(
+      baselineOff,
+      hasFontBox ? (fontAsc + 1.0) : baselineOff,
+      (typeof mLat.actualBoundingBoxAscent === "number" ? mLat.actualBoundingBoxAscent + 1.5 : 0),
+      (typeof mCjk.actualBoundingBoxAscent === "number" ? mCjk.actualBoundingBoxAscent + 1.5 : 0)
+    );
+    const maxDesc = Math.max(
+      nominalH - baselineOff,
+      hasFontBox ? (fontDesc + 1.0) : (nominalH - baselineOff),
+      (typeof mLat.actualBoundingBoxDescent === "number" ? mLat.actualBoundingBoxDescent + 1.5 : 0),
+      (typeof mCjk.actualBoundingBoxDescent === "number" ? mCjk.actualBoundingBoxDescent + 1.5 : 0)
+    );
+    m = { nominalH, baselineOff, maxAsc, maxDesc };
+    if (this.fontMetricsCache.size < 256) this.fontMetricsCache.set(key, m);
+    return m;
+  }
+
+  getTabularDigitMetrics(fid, sizePx, weight) {
+    const baseFam = fid & 3;
+    const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
+    const key = ((baseFam & 7) << 21) | ((w & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
+    let td = this.tabDigitCache.get(key);
+    if (td) return td;
+    const widths = new Float64Array(10);
+    let digitW = 0;
+    for (let d = 0; d < 10; d++) {
+      const dw = this.measureText(String(d), baseFam, sizePx, w);
+      widths[d] = dw;
+      if (dw > digitW) digitW = dw;
+    }
+    td = { digitW, widths };
+    if (this.tabDigitCache.size < 256) this.tabDigitCache.set(key, td);
+    return td;
   }
 
   measureText(text, familyId, sizePx, weight) {
@@ -420,9 +486,26 @@ export class CarafeWebGLRenderer {
     if (hit !== undefined) return hit;
     const wb = this.mtWarm.get(sk); hit = wb && wb.get(text);
     if (hit !== undefined) { if (!b) { b = new Map(); this.mtHot.set(sk, b); } b.set(text, hit); this.mtN++; return hit; }
-    const font = cssFont(familyId, sizePx, weight);
-    if (this.lastMeasureFont !== font) { this.measureCtx.font = font; this.lastMeasureFont = font; }
-    const adv = this.measureCtx.measureText(text).width;
+    const baseFam = familyId & 3, isTab = (familyId & 4) !== 0 && baseFam !== 1;
+    let adv = 0;
+    if (isTab && hasAsciiDigit(text)) {
+      const td = this.getTabularDigitMetrics(baseFam, sizePx, w);
+      let pos = 0, n = text.length;
+      while (pos < n) {
+        const c = text.charCodeAt(pos);
+        if (c >= 48 && c <= 57) { adv += td.digitW; pos++; }
+        else {
+          let end = pos + 1;
+          while (end < n) { const cc = text.charCodeAt(end); if (cc >= 48 && cc <= 57) break; end++; }
+          adv += this.measureText(text.slice(pos, end), baseFam, sizePx, w);
+          pos = end;
+        }
+      }
+    } else {
+      const font = cssFont(baseFam, sizePx, w);
+      if (this.lastMeasureFont !== font) { this.measureCtx.font = font; this.lastMeasureFont = font; }
+      adv = this.measureCtx.measureText(text).width;
+    }
     if (text.length <= 512) {
       if (this.mtN >= 4096) { this.mtWarm = this.mtHot; this.mtHot = new Map(); this.mtN = 0; b = null; }
       if (!b) { b = new Map(); this.mtHot.set(sk, b); }
@@ -505,9 +588,26 @@ export class CarafeWebGLRenderer {
       for (let i = start; i < end; i++) {
         const it = batch[i], lx = it.x - bx, ly = it.y - by;
         ctx.save(); ctx.beginPath(); ctx.rect(lx, ly, it.pxW, it.pxH); ctx.clip();
-        ctx.translate(lx, ly); ctx.scale(it.dpr, it.dpr); ctx.font = it.font; ctx.textBaseline = "middle";
-        ctx.fillStyle = it.colorStr;
-        ctx.fillText(it.str, Math.max(1, Math.round(0.5 * it.dpr)) * it.invDpr, Math.round(it.pxH * 0.5) * it.invDpr);
+        if (it.kind === 1) {
+          ctx.translate(lx + it.padPx, ly + it.padPx);
+          const sc = it.iconPx / it.viewBox;
+          ctx.scale(sc, sc);
+          ctx.strokeStyle = "#FFFFFF"; ctx.fillStyle = "#FFFFFF";
+          ctx.lineCap = "round"; ctx.lineJoin = "round";
+          ctx.lineWidth = (it.strokePx * it.dpr) / sc;
+          if (typeof Path2D === "function") {
+            const p2d = new Path2D(it.str);
+            if (it.flags === 1 || it.flags === 2) ctx.fill(p2d);
+            if (it.flags !== 1 && it.strokePx > 0.001) ctx.stroke(p2d);
+          } else {
+            if (it.flags === 1 || it.flags === 2) { if (typeof ctx.fill === "function") ctx.fill(); }
+            if (it.flags !== 1 && it.strokePx > 0.001) { if (typeof ctx.stroke === "function") ctx.stroke(); }
+          }
+        } else {
+          ctx.translate(lx, ly); ctx.scale(it.dpr, it.dpr); ctx.font = it.font; ctx.textBaseline = "alphabetic";
+          ctx.fillStyle = it.colorStr;
+          ctx.fillText(it.str, (it.padLPx + it.subOff) * it.invDpr, it.pxTop * it.invDpr);
+        }
         ctx.restore();
       }
       gl.activeTexture(gl.TEXTURE0 + pageIdx); gl.bindTexture(gl.TEXTURE_2D, p.tex);
@@ -534,34 +634,72 @@ export class CarafeWebGLRenderer {
     batch.length = 0;
   }
 
-  getAtlasEntry(str, fid, sizePx, weight, r, g, b, dpr) {
+  getAtlasEntry(str, fid, sizePx, weight, r, g, b, dpr, subPhase = 0, subSteps = 1) {
     if (!str) return null;
     if (this.cachedDpr === 0) this.cachedDpr = dpr;
     else if (Math.abs(dpr - this.cachedDpr) > 0.01) this.resetAllPages(dpr);
-    const isColorEmoji = hasSurrogatePair(str), styleKey = ((fid & 7) << 21) | ((weight & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
+    const baseFam = fid & 3, isColorEmoji = hasSurrogatePair(str);
+    const ph = (subSteps > 1 && subPhase > 0) ? (subPhase & 3) : 0;
+    const styleKey = ((baseFam & 7) << 24) | (ph << 21) | ((weight & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
     const outer = isColorEmoji ? this.emojiStyleCache : this.monoStyleCache;
     const subKey = isColorEmoji ? `${styleKey}:${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)}` : styleKey;
     let sub = outer.get(subKey); if (!sub) { sub = new Map(); outer.set(subKey, sub); }
     const hit = sub.get(str); if (hit) return hit;
 
-    const font = cssFont(fid, sizePx, weight), invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
-    const adv = this.measureText(str, fid, sizePx, weight), padExtra = fid === 2 ? Math.ceil(sizePx * 0.25) : 0;
-    const pxW = Math.max(1, Math.ceil((adv + 2 + padExtra) * dpr)), pxH = Math.max(1, Math.ceil((sizePx * 1.44 + 2) * dpr));
+    const font = cssFont(baseFam, sizePx, weight), invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+    const fm = this.getFontMetrics(baseFam, sizePx, weight);
+    const adv = this.measureText(str, baseFam, sizePx, weight), padExtra = baseFam === 2 ? Math.ceil(sizePx * 0.25) : 0;
+    const padLPx = Math.max(1, Math.round(0.5 * dpr)), subOff = ph > 0 ? (ph / subSteps) : 0;
+    const pxW = Math.max(1, Math.ceil((adv + 2 + padExtra) * dpr) + (ph > 0 ? 1 : 0));
+    const pxTop = Math.max(1, Math.ceil(fm.maxAsc * dpr)), pxBot = Math.max(1, Math.ceil(fm.maxDesc * dpr));
+    const pxH = pxTop + pxBot;
     if (pxW > this.atlasSize - 4 || pxH > this.atlasSize - 4) return null;
     let p = this.pages[this.activePage];
     if (p.shelfX + pxW + 2 >= this.atlasSize) { p.shelfX = 2; p.shelfY += p.shelfH + 2; p.shelfH = 0; }
     if (p.shelfY + pxH + 2 >= this.atlasSize) p = this.rotatePage();
 
     const colorStr = isColorEmoji ? `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})` : "#FFFFFF";
-    this.atlasBatch.push({ page: this.activePage, x: p.shelfX, y: p.shelfY, pxW, pxH, str, font, colorStr, dpr, invDpr });
+    this.atlasBatch.push({ kind: 0, page: this.activePage, x: p.shelfX, y: p.shelfY, pxW, pxH, pxTop, padLPx, subOff, str, font, colorStr, dpr, invDpr });
     this.atlasRasterizations += 1;
     const entry = {
       page: this.activePage, u0: p.shelfX / this.atlasSize, v0: p.shelfY / this.atlasSize,
       u1: (p.shelfX + pxW) / this.atlasSize, v1: (p.shelfY + pxH) / this.atlasSize,
-      logicalW: pxW * invDpr, logicalH: pxH * invDpr, adv, tinted: !isColorEmoji,
+      logicalW: pxW * invDpr, logicalH: pxH * invDpr, pxTop, padLPx, baselineOff: fm.baselineOff, adv, tinted: !isColorEmoji,
     };
     p.shelfX += pxW + 2; if (pxH > p.shelfH) p.shelfH = pxH;
     sub.set(str, entry);
+    if (!this.batchingAtlas) this.flushAtlas();
+    return entry;
+  }
+
+  getIconAtlasEntry(pathD, sizePx, strokePx, viewBox, flags, dpr) {
+    if (!pathD || sizePx <= 0) return null;
+    if (this.cachedDpr === 0) this.cachedDpr = dpr;
+    else if (Math.abs(dpr - this.cachedDpr) > 0.01) this.resetAllPages(dpr);
+    const vb = viewBox > 0 ? viewBox : 24.0;
+    const iconPx = Math.max(1, Math.round(sizePx * dpr));
+    const stKey = Math.round(Math.max(0, strokePx) * 20);
+    const key = `${iconPx}:${stKey}:${Math.round(vb * 4)}:${flags}:${pathD}`;
+    const hit = this.iconCache.get(key);
+    if (hit) return hit;
+
+    const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+    const padPx = Math.max(1, Math.ceil(Math.max(1.0, strokePx * 0.5) * dpr));
+    const pxW = iconPx + padPx * 2, pxH = iconPx + padPx * 2;
+    if (pxW > this.atlasSize - 4 || pxH > this.atlasSize - 4) return null;
+    let p = this.pages[this.activePage];
+    if (p.shelfX + pxW + 2 >= this.atlasSize) { p.shelfX = 2; p.shelfY += p.shelfH + 2; p.shelfH = 0; }
+    if (p.shelfY + pxH + 2 >= this.atlasSize) p = this.rotatePage();
+
+    this.atlasBatch.push({ kind: 1, page: this.activePage, x: p.shelfX, y: p.shelfY, pxW, pxH, iconPx, padPx, str: pathD, strokePx, viewBox: vb, flags, dpr, invDpr });
+    this.atlasRasterizations += 1;
+    const entry = {
+      page: this.activePage, u0: p.shelfX / this.atlasSize, v0: p.shelfY / this.atlasSize,
+      u1: (p.shelfX + pxW) / this.atlasSize, v1: (p.shelfY + pxH) / this.atlasSize,
+      logicalW: pxW * invDpr, logicalH: pxH * invDpr, padPx,
+    };
+    p.shelfX += pxW + 2; if (pxH > p.shelfH) p.shelfH = pxH;
+    this.iconCache.set(key, entry);
     if (!this.batchingAtlas) this.flushAtlas();
     return entry;
   }
@@ -617,57 +755,96 @@ export class CarafeWebGLRenderer {
         fi += 12; ii += 3;
         if (sid >= 0 && sid < strCount && a > 0.001) {
           const fullStr = strs[sid];
+          const baseFam = fid & 3, isTab = (fid & 4) !== 0 && baseFam !== 1;
           const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+          const subSteps = tScale === 1.0 ? (dpr < 1.99 ? 4 : 2) : 1;
           const emitChunk = (chunk, drawX) => {
-            const e = this.getAtlasEntry(chunk, fid, sz, wt, r, g, bl, dpr);
+            let subPhase = 0, snapX = drawX;
+            if (tScale === 1.0) {
+              const q = Math.round(drawX * dpr * subSteps);
+              const basePx = Math.floor(q / subSteps);
+              subPhase = q - basePx * subSteps;
+              snapX = basePx * invDpr;
+            }
+            const e = this.getAtlasEntry(chunk, baseFam, sz, wt, r, g, bl, dpr, subPhase, subSteps);
             if (!e) return 0;
             if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
-            const snapX = tScale === 1.0 ? Math.round(drawX * dpr) * invDpr : drawX;
-            const snapY = tScale === 1.0 ? Math.round(ty * dpr) * invDpr : ty;
-            b[len + 0] = snapX; b[len + 1] = snapY; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
+            const finalX = tScale === 1.0 ? (snapX - e.padLPx * invDpr) : (drawX - e.padLPx * invDpr * tScale);
+            const finalY = tScale === 1.0
+              ? ((Math.round((ty + e.baselineOff) * dpr) - e.pxTop) * invDpr)
+              : (ty + (e.baselineOff - e.pxTop * invDpr) * tScale);
+            b[len + 0] = finalX; b[len + 1] = finalY; b[len + 2] = e.logicalW * tScale; b[len + 3] = e.logicalH * tScale;
             b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
             b[len + 8] = e.tinted ? r : 1.0; b[len + 9] = e.tinted ? g : 1.0; b[len + 10] = e.tinted ? bl : 1.0; b[len + 11] = a;
-            b[len + 12] = e.tinted ? 1.0 : 0.0; b[len + 13] = 0; b[len + 14] = 0; b[len + 15] = 0;
+            b[len + 12] = e.tinted ? 1.0 : 0.0; b[len + 13] = 1.0; b[len + 14] = 0; b[len + 15] = 0;
             b[len + 16] = 0.0; b[len + 17] = e.page === 0 ? 1.0 : 2.0;
             b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
             pushBatchInst(null, 0);
             len += 22;
             return e.adv;
           };
-          if (fullStr && canTokText(fullStr)) {
-            let pos = 0, curX = tx, spAdv = -1;
-            const flen = fullStr.length;
-            while (pos < flen) {
-              const c = fullStr.charCodeAt(pos);
-              if (c === 32) {
-                let end = pos + 1; while (end < flen && fullStr.charCodeAt(end) === 32) end++;
-                if (spAdv < 0) spAdv = this.measureText(" ", fid, sz, wt);
-                curX += spAdv * (end - pos) * tScale; pos = end;
-              } else if (isCjkCode(c)) {
-                curX += emitChunk(fullStr[pos], curX) * tScale; pos++;
-              } else {
-                let end = pos + 1;
-                while (end < flen && end - pos < 24) {
-                  const cc = fullStr.charCodeAt(end);
-                  if (cc === 32 || isCjkCode(cc)) break;
-                  end++;
-                  if (end - pos >= 16 && (cc === 47 || cc === 46 || cc === 45 || cc === 95)) break;
+          const emitTokenized = (seg, startX) => {
+            if (!seg) return startX;
+            if (seg.length <= 24) return startX + emitChunk(seg, startX) * tScale;
+            if (canTokText(seg)) {
+              let pos = 0, curX = startX, spAdv = -1;
+              const flen = seg.length;
+              while (pos < flen) {
+                const c = seg.charCodeAt(pos);
+                if (c === 32) {
+                  let end = pos + 1; while (end < flen && seg.charCodeAt(end) === 32) end++;
+                  if (spAdv < 0) spAdv = this.measureText(" ", baseFam, sz, wt);
+                  curX += spAdv * (end - pos) * tScale; pos = end;
+                } else if (isCjkCode(c)) {
+                  curX += emitChunk(seg[pos], curX) * tScale; pos++;
+                } else {
+                  let end = pos + 1;
+                  while (end < flen && end - pos < 24) {
+                    const cc = seg.charCodeAt(end);
+                    if (cc === 32 || isCjkCode(cc)) break;
+                    end++;
+                    if (end - pos >= 16 && (cc === 47 || cc === 46 || cc === 45 || cc === 95)) break;
+                  }
+                  curX += emitChunk(seg.slice(pos, end), curX) * tScale; pos = end;
                 }
-                curX += emitChunk(fullStr.slice(pos, end), curX) * tScale; pos = end;
               }
+              return curX;
             }
-          } else if (fullStr && fullStr.length > 120) {
+            if (seg.length > 120) {
+              let pos = 0, curX = startX, flen = seg.length;
+              while (pos < flen) {
+                let end = Math.min(flen, pos + 120);
+                if (end < flen) {
+                  const sp = seg.lastIndexOf(" ", end);
+                  if (sp > pos) end = sp + 1;
+                  else if (seg.charCodeAt(end - 1) >= 0xD800 && seg.charCodeAt(end - 1) <= 0xDBFF) end--;
+                }
+                curX += emitChunk(seg.slice(pos, end), curX) * tScale; pos = end;
+              }
+              return curX;
+            }
+            return startX + emitChunk(seg, startX) * tScale;
+          };
+          if (fullStr && isTab && hasAsciiDigit(fullStr)) {
+            const td = this.getTabularDigitMetrics(baseFam, sz, wt);
             let pos = 0, curX = tx, flen = fullStr.length;
             while (pos < flen) {
-              let end = Math.min(flen, pos + 120);
-              if (end < flen) {
-                const sp = fullStr.lastIndexOf(" ", end);
-                if (sp > pos) end = sp + 1;
-                else if (fullStr.charCodeAt(end - 1) >= 0xD800 && fullStr.charCodeAt(end - 1) <= 0xDBFF) end--;
+              const c = fullStr.charCodeAt(pos);
+              if (c >= 48 && c <= 57) {
+                const d = c - 48;
+                emitChunk(fullStr[pos], curX + (td.digitW - td.widths[d]) * 0.5 * tScale);
+                curX += td.digitW * tScale;
+                pos++;
+              } else {
+                let end = pos + 1;
+                while (end < flen) { const cc = fullStr.charCodeAt(end); if (cc >= 48 && cc <= 57) break; end++; }
+                curX = emitTokenized(fullStr.slice(pos, end), curX);
+                pos = end;
               }
-              curX += emitChunk(fullStr.slice(pos, end), curX) * tScale; pos = end;
             }
-          } else if (fullStr) emitChunk(fullStr, tx);
+          } else if (fullStr) {
+            emitTokenized(fullStr, tx);
+          }
         }
       } else if (op === 3 && fi + 13 <= f32Count) {
         if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
@@ -707,6 +884,29 @@ export class CarafeWebGLRenderer {
           }
         }
         fi += 14; ii += 1;
+      } else if (op === 7 && fi + 13 <= f32Count && ii + 2 <= i32Count) {
+        const ix = f32s[fi], iy = f32s[fi + 1], sz = f32s[fi + 2], sw = f32s[fi + 3];
+        const r = f32s[fi + 4], g = f32s[fi + 5], bl = f32s[fi + 6], a = f32s[fi + 7], vb = f32s[fi + 8];
+        const cx = f32s[fi + 9], cy = f32s[fi + 10], cw = f32s[fi + 11], ch = f32s[fi + 12];
+        const sid = i32s[ii], flags = i32s[ii + 1];
+        fi += 13; ii += 2;
+        if (sid >= 0 && sid < strCount && a > 0.001 && sz > 0) {
+          const e = this.getIconAtlasEntry(strs[sid], sz, sw, vb, flags, dpr);
+          if (e) {
+            if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
+            const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
+            b[len + 0] = (Math.round(ix * dpr) - e.padPx) * invDpr;
+            b[len + 1] = (Math.round(iy * dpr) - e.padPx) * invDpr;
+            b[len + 2] = e.logicalW; b[len + 3] = e.logicalH;
+            b[len + 4] = e.u0; b[len + 5] = e.v0; b[len + 6] = e.u1; b[len + 7] = e.v1;
+            b[len + 8] = r; b[len + 9] = g; b[len + 10] = bl; b[len + 11] = a;
+            b[len + 12] = 1.0; b[len + 13] = 0.0; b[len + 14] = 0; b[len + 15] = 0;
+            b[len + 16] = 0.0; b[len + 17] = e.page === 0 ? 1.0 : 2.0;
+            b[len + 18] = cx; b[len + 19] = cy; b[len + 20] = cw; b[len + 21] = ch;
+            pushBatchInst(null, 0);
+            len += 22;
+          }
+        }
       }
     }
     } finally { this.flushAtlas(); this.batchingAtlas = false; }
@@ -1821,6 +2021,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }
   const onLangChange = () => { if (api && typeof api.carafe_set_system_locale === "function") { api.carafe_set_system_locale((typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || ""); scheduleRedraw(); } };
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("languagechange", onLangChange); cleanups.push(() => window.removeEventListener("languagechange", onLangChange)); }
+  if (typeof document !== "undefined" && document.fonts && typeof document.fonts.addEventListener === "function") {
+    const onFontsLoaded = () => {
+      renderer.mtHot.clear(); renderer.mtWarm.clear(); renderer.mtN = 0;
+      renderer.fontMetricsCache.clear(); renderer.tabDigitCache.clear();
+      renderer.resetAllPages(curDpr);
+      scheduleRedraw();
+    };
+    document.fonts.addEventListener("loadingdone", onFontsLoaded);
+    cleanups.push(() => { try { document.fonts.removeEventListener("loadingdone", onFontsLoaded); } catch (_) {} });
+  }
 
   await glue.instantiate(null, { env: makeEnv(instanceGen) });
   api = glue;
