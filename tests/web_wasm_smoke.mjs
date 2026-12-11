@@ -460,16 +460,72 @@ assert(lastStrs.includes("tick 1s"));
       else delete globalThis.navigator;
     }
 
-    // DOM-attached antialiased scratch canvas, non-Windows pass-through gamma (1.0), whole-run CJK shaping (>24 chars in 1 fillText),
-    // tabular-nums digit alignment + zero-churn ticking, & OP_ICON tinting
+    // DOM-attached antialiased scratch canvas, non-Windows pass-through gamma (1.0), hybrid CJK single-char + punctuation-cluster shaping,
+    // compact flushAtlas upload bounding, 2048px 4-page atlas >95% hit rate, bindImgTex layer invalidation, tabular-nums & OP_ICON tinting
     assert.equal(r.textGamma, 1.0, "non-Windows WebGL2 renderer must use 1.0 pass-through gamma with DOM-attached antialiased scratch canvas");
     assert(r.scratchAttached && r.scratchCanvas.style.cssText.includes("-webkit-font-smoothing:antialiased"), "scratchCanvas must attach with -webkit-font-smoothing:antialiased");
     ctxOps.length = 0;
+    texSubUploads.length = 0;
     const cjkPunctLine = "标点挤压：（https://loom.hcyue.me/）：（强刷一次最稳）已发布上线，访问校验正常。";
     pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600], [0, 0, 400], [cjkPunctLine], 0xFFFFFFFF, 600, 600, 2.0);
-    const cjkFills = ctxOps.filter((c) => c.op === "fillText");
-    assert.equal(cjkFills.length, 1, ">24 char CJK+punctuation line must rasterize in 1 whole-run fillText to preserve kerning & punctuation compression");
-    assert.equal(cjkFills[0].txt, cjkPunctLine);
+    const cjkFillTexts = ctxOps.filter((c) => c.op === "fillText").map((c) => c.txt);
+    assert(cjkFillTexts.includes("：（"), "adjacent CJK punctuation `：（` must rasterize in 1 cluster fillText to preserve punctuation compression");
+    assert(cjkFillTexts.includes("）：（"), "adjacent CJK punctuation `）：（` must rasterize in 1 cluster fillText to preserve punctuation compression");
+    assert(cjkFillTexts.includes("标") && cjkFillTexts.includes("压"), "ordinary CJK Hanzi must cache per-character for high cross-line reuse");
+    for (const up of texSubUploads) {
+      assert(up.w <= 1024 && up.h <= 128, `flushAtlas upload must stay tightly bounded, got ${up.w}x${up.h}`);
+    }
+    assert(r.scratchCanvas.width <= 1024 && r.scratchCanvas.height <= 128, "scratchCanvas must remain compact");
+
+    // 2048px 4-page mobile/low-end GPU atlas: 240 distinct CJK+Latin chat lines must achieve >95% hit rate, 0 evictions, & <200KB max texSubImage2D
+    {
+      const mobUploads = [];
+      const mobGl = makeMockGl({
+        onTexSubImage: (unit, x, y, w, h) => mobUploads.push({ unit, x, y, w, h }),
+      });
+      mobGl.getParameter = () => 2048;
+      const mr = new CarafeWebGLRenderer({ width: 400, height: 600, getContext: () => mobGl }, null, {});
+      assert.equal(mr.atlasSize, 2048);
+      assert.equal(mr.pages.length, 4, "2048px GPU must allocate 4 lazy atlas pages");
+      const vocab = "标点挤压已完成全端部署测试任务访问校验正常性能根治缓存命中流式输出滚动隔离图层合成内存清理";
+      let mg = 1;
+      for (let lineIdx = 0; lineIdx < 240; lineIdx++) {
+        let s = "";
+        for (let k = 0; k < 28; k++) s += vocab[(lineIdx * 7 + k * 3) % vocab.length];
+        s += `：（https://loom.hcyue.me/task/${lineIdx % 12}），状态正常。`;
+        mr.present([6, 2], 2, new Float32Array([...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 32, [0, ++mg, 1, 12, 3, 4, 0, 0, 400], 9, [s], 1, 0xFFFFFFFF, 400, 600, 2.0);
+      }
+      const totalLookups = mr.atlasHits + mr.atlasRasterizations;
+      const hitRate = totalLookups > 0 ? (mr.atlasHits / totalLookups) : 0;
+      const maxUploadBytes = mobUploads.reduce((mx, u) => Math.max(mx, u.w * u.h * 4), 0);
+      assert.equal(mr.atlasEvictions, 0, "hybrid cache on 2048px 4-page atlas must incur 0 evictions across 240 mixed CJK+Latin lines");
+      assert(hitRate >= 0.95, `expected >=95% atlas hit rate across 240 chat lines, got ${(hitRate * 100).toFixed(2)}%`);
+      assert(maxUploadBytes < 200 * 1024, `expected <200KB max texSubImage2D upload, got ${maxUploadBytes} bytes`);
+      // Verify rotatePage cleans empty sub-Maps & layer raw.strs only slices layer-local strings
+      mr.present([6, 2, 6, 1], 4, new Float32Array([
+        ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+        ...mkHdr0(10, 10, 40, 40, 0, 0, 1, 1, 0, 0), 10, 10, 40, 40, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 400, 600,
+      ]), 74, [0, ++mg, 1, 12, 3, 4, 0, 0, 400, 20, 1, 1, 22, 0, 0], 15, ["BaseOnlyString", "UnusedGlobal"], 2, 0xFFFFFFFF, 400, 600, 2.0);
+      assert.deepEqual(mr.layers.get(0).raw.strs, ["BaseOnlyString"], "layer raw.strs must retain only strings referenced by that layer");
+      assert.deepEqual(mr.layers.get(20).raw.strs, [], "quad-only promoted layer must retain 0 strings");
+      // Verify bindImgTex invalidates pending-image layers' contentGen
+      let pendImg = null;
+      globalThis.Image = class PendMockImage {
+        constructor() { this.naturalWidth = 80; this.naturalHeight = 80; pendImg = this; }
+        set src(v) { this._src = v; }
+      };
+      mr.present([6, 4], 2, new Float32Array([
+        ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 20, 20, 80, 80, 0, 0, 1, 1, 4, 1, 0, 0, 400, 600,
+      ]), 34, [0, 777, 1, 14, 1, 4, 0], 7, ["/pending-avatar.png"], 1, 0xFFFFFFFF, 400, 600, 2.0);
+      assert.equal(mr.layers.get(0).hasPendingImages, true);
+      assert.equal(mr.layers.get(0).contentGen, 777);
+      pendImg.onload();
+      assert.equal(mr.layers.get(0).contentGen, -1, "bindImgTex must invalidate layers with pending images");
+      // Verify rotatePage deletes empty style sub-Maps
+      for (let p = 0; p < 4; p++) mr.rotatePage();
+      assert.equal(mr.monoStyleCache.size, 0, "rotatePage must prune empty style sub-Maps");
+      mr.dispose();
+    }
     const m1 = r.measureText("11:11.11", 4, 14, 400);
     const m8 = r.measureText("88:88.88", 4, 14, 400);
     assert(Math.abs(m1 - m8) < 1e-6, "tabular-nums (fid=4) must give identical advance for 11:11.11 and 88:88.88");
