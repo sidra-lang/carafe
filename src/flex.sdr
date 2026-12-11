@@ -37,7 +37,7 @@ use carafe.paint.{
     currentOpacity, pushOpacity, popOpacity,
     currentTransform, pushTransform, popTransform, transformRect,
     painterBeginLayeredBase, painterCommitBase, painterRewindToBase, painterHasBase,
-    layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll, layerFlagInOverlay,
+    layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll, layerFlagInOverlay, layerFlagHasScrollContainer,
     painterBeginUnifiedFrame, painterHasLayerCached, painterCachedLayerBounds, painterNextBaseGen,
     painterEmitLayerCached, painterBeginLayerInline, painterEndLayerInline, painterDropLayer,
     painterMark, painterCaptureSegment, painterBlitSegment, painterBlitSegmentDy
@@ -284,6 +284,7 @@ pub data Node {
     layerLastBounds: Cell Rect,
     layerTightBounds: Cell Rect,
     layerEmpty: Cell Bool,
+    layerHasScrollY: Cell Bool,
     layerChildLayers: Vec Int,
     fitCached: Cell Bool,
     fitNeedW: Cell Bool,
@@ -588,6 +589,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     layerLastBounds: cell rectZero(),
     layerTightBounds: cell rectZero(),
     layerEmpty: cell false,
+    layerHasScrollY: cell false,
     layerChildLayers: vecNew(),
     fitCached: cell false,
     fitNeedW: cell false,
@@ -801,7 +803,7 @@ def findIsolatedLayerBoundary(tree: UiTree, id: Int): Option (Node, Node) = {
     @found
 }
 
-def findEnclosingPromotedLayer(tree: UiTree, id: Int): Option Node = {
+pub def findEnclosingPromotedLayer(tree: UiTree, id: Int): Option Node = {
     let cur = cell id;
     let found: Cell (Option Node) = cell None;
     while (@cur >= 0 && match @found { None -> true, Some(_) -> false }) {
@@ -2194,6 +2196,7 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float, full: Bool): 
                 _ -> {
                     let p = @n.pad;
                     let innerW = maxFloat(0.0, availW - edgesHoriz(p));
+                    let isFitScroll = @n.scrollable && match @n.height { SizeFit -> true, _ -> false };
                     if (@n.hasRichText) {
                         let rh = ensureRichLayout(tree, n, innerW);
                         clampDim(rh + edgesVert(p), @n.minH, @n.maxH)
@@ -2203,9 +2206,11 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float, full: Bool): 
                         let lineCnt = if (vecLen(lines) > 0) vecLen(lines) else 1;
                         let h = intToFloat(lineCnt) * lh + edgesVert(p);
                         clampDim(h, @n.minH, @n.maxH)
-                    } else if (!(@n.hasText) && !(@n.isTextInput) && !(@n.scrollable) && strLen(@n.imageUrl) == 0) {
+                    } else if (!(@n.hasText) && !(@n.isTextInput) && (!(@n.scrollable) || isFitScroll) && strLen(@n.imageUrl) == 0) {
                         match @n.dir {
                             DirCol -> {
+                                let scrollPadRight = if (@n.scrollable) 10.0 else 0.0;
+                                let colAvailW = maxFloat(0.0, innerW - scrollPadRight);
                                 let chs = @n.children;
                                 let len = vecLen(chs);
                                 let sumH = cell 0.0;
@@ -2217,13 +2222,13 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float, full: Bool): 
                                             Some(cn) if (@cn.alive && @cn.visible) -> {
                                                 let cw = match @cn.width {
                                                     SizeFixed(fw) -> clampDim(fw, @cn.minW, @cn.maxW),
-                                                    SizePercent(pct) -> clampDim(innerW * pct, @cn.minW, @cn.maxW),
-                                                    SizeGrow(_) -> clampDim(innerW, @cn.minW, @cn.maxW),
+                                                    SizePercent(pct) -> clampDim(colAvailW * pct, @cn.minW, @cn.maxW),
+                                                    SizeGrow(_) -> clampDim(colAvailW, @cn.minW, @cn.maxW),
                                                     SizeFit -> if (@n.scrollXEnabled) {
-                                                        clampDim(maxFloat(innerW, @cn.fitW), @cn.minW, @cn.maxW)
+                                                        clampDim(maxFloat(colAvailW, @cn.fitW), @cn.minW, @cn.maxW)
                                                     } else match @n.align {
-                                                        AlignStretch -> clampDim(innerW, @cn.minW, @cn.maxW),
-                                                        _ -> clampDim(minFloat(@cn.fitW, innerW), @cn.minW, @cn.maxW),
+                                                        AlignStretch -> clampDim(colAvailW, @cn.minW, @cn.maxW),
+                                                        _ -> clampDim(minFloat(@cn.fitW, colAvailW), @cn.minW, @cn.maxW),
                                                     },
                                                 };
                                                 let ch = resolveFitHeightForWidth(tree, cid, cw, full);
@@ -5321,6 +5326,33 @@ def computeLayerWorldState(
     (baseXf, worldOp, @clip, @scrollOwner, @scrollClip, @vis)
 }
 
+def layerContainsDirectScrollY(tree: UiTree, id: Int, isRoot: Bool): Bool = match treeGet(tree, id) {
+    None -> false,
+    Some(n) -> if (!(@n.alive) || !(@n.visible)) false
+    else if (!isRoot && @n.isLayer) false
+    else if (@n.scrollable && !(@n.scrollXEnabled) && !(@n.isVirtualScroll)) true
+    else {
+        let chs = @n.children;
+        let len = vecLen(chs);
+        let found = cell false;
+        let i = cell 0;
+        while (@i < len && !(@found)) {
+            match vecGet(chs, @i) {
+                Some(cid) -> if (layerContainsDirectScrollY(tree, cid, false)) { found <- true },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    },
+}
+
+def nodeEnclosesScrollTarget(tree: UiTree, layerNodeId: Int, scrollNodeId: Int): Bool =
+    match findEnclosingPromotedLayer(tree, scrollNodeId) {
+        Some(enc) -> enc.id == layerNodeId,
+        None -> false,
+    }
+
 def emitPromotedLayer(
     tree: UiTree,
     p: Painter,
@@ -5338,15 +5370,23 @@ def emitPromotedLayer(
             let lid = n.id + 16;
             let inOv = @n.inOverlay;
             let isOvSlide = inOv && match ovSlide { Some(_) -> true, None -> false };
+            let inScrollTarget = match compScroll {
+                Some(cs) -> scrollOwner >= 0 && scrollOwner == cs.scrollNodeId,
+                None -> false,
+            };
+            let enclosesScrollTarget = match compScroll {
+                Some(cs) -> !inScrollTarget && nodeEnclosesScrollTarget(tree, n.id, cs.scrollNodeId),
+                None -> false,
+            };
             let (hasScroll, scClip, scDx, scTy, scVboY) = match ovSlide {
                 Some(os) if (inOv) -> (false, rect(0.0, 0.0, -1.0, vp.h), os.dx, os.scrimAlpha, 0.0),
                 _ -> match compScroll {
-                    Some(cs) if (scrollOwner >= 0 && scrollOwner == cs.scrollNodeId) ->
+                    Some(cs) if (inScrollTarget || enclosesScrollTarget) ->
                         (true, cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY, cs.scrollVboY),
                     _ -> (false, rectZero(), 0.0, 0.0, 0.0),
                 },
             };
-            let bakeY = if (hasScroll) {
+            let bakeY = if (hasScroll && inScrollTarget) {
                 let ownerTreeY = match treeGet(tree, scrollOwner) {
                     Some(sn) -> @sn.scrollY,
                     None -> 0.0,
@@ -5358,16 +5398,20 @@ def emitPromotedLayer(
             let rawR = @n.layoutRect;
             let r = if (asx == 0.0 && bakeY == 0.0) rawR else rect(rawR.x - asx, rawR.y - bakeY, rawR.w, rawR.h);
             let isAnim = wXf.tx != 0.0 || wXf.ty != 0.0 || wXf.scale != 1.0 || wOp < 0.999;
-            let lFlags = (if (hasScroll) layerFlagHasScroll() else 0)
-                | (if (scrollOwner >= 0) layerFlagInScroll() else 0)
-                | (if (inOv) layerFlagInOverlay() else 0)
-                | (if (isOvSlide) layerFlagOverlaySlide() else 0)
-                | (if (isAnim) layerFlagAnimating() else 0);
             let contentChanged = forceFull
                 || @n.layerContentDirty
                 || @n.layerGlobalPaintGen != @tree.globalPaintGen
                 || @n.layerLastBounds != r
                 || (!(@n.layerEmpty) && !painterHasLayerCached(p, lid, @n.layerContentGen));
+            if (contentChanged) {
+                n.layerHasScrollY <- layerContainsDirectScrollY(tree, n.id, true)
+            };
+            let lFlags = (if (hasScroll) layerFlagHasScroll() else 0)
+                | (if (scrollOwner >= 0) layerFlagInScroll() else 0)
+                | (if (inOv) layerFlagInOverlay() else 0)
+                | (if (isOvSlide) layerFlagOverlaySlide() else 0)
+                | (if (isAnim) layerFlagAnimating() else 0)
+                | (if (@n.layerHasScrollY) layerFlagHasScrollContainer() else 0);
 
             if (contentChanged) {
                 let nextGen = freshLayerContentGen(tree);
