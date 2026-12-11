@@ -115,14 +115,44 @@ static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     uint64_t key = (((uint64_t)(familyId & 0xFF)) << 44) | (((uint64_t)(weight & 0xFFF)) << 32) | (uint64_t)(uint32_t)llroundf(sizePx * 4.0f);
     NSNumber *keyObj = @(key); id cached = cache[keyObj];
     if (cached) return (__bridge CTFontRef)cached;
+    int32_t baseFam = familyId & 3;
+    BOOL isTab = ((familyId & 4) != 0 && baseFam != 1);
 #if CARAFE_IOS
     UIFontWeight w = weight >= 700 ? UIFontWeightBold : weight >= 600 ? UIFontWeightSemibold : weight >= 500 ? UIFontWeightMedium : UIFontWeightRegular;
-    UIFont *f = (familyId == 1) ? [UIFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w] : [UIFont systemFontOfSize:(CGFloat)sizePx weight:w];
-    if (familyId == 2 && f) { UIFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic)]; if (d) { UIFont *it = [UIFont fontWithDescriptor:d size:(CGFloat)sizePx]; if (it) f = it; } }
+    UIFont *f = (baseFam == 1)
+        ? [UIFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w]
+        : (isTab ? [UIFont monospacedDigitSystemFontOfSize:(CGFloat)sizePx weight:w]
+                 : [UIFont systemFontOfSize:(CGFloat)sizePx weight:w]);
+    if (baseFam == 2 && f) {
+        UIFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic)];
+        if (isTab && d) {
+            d = [d fontDescriptorByAddingAttributes:@{
+                UIFontDescriptorFeatureSettingsAttribute: @[@{
+                    UIFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
+                    UIFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
+                }],
+            }];
+        }
+        if (d) { UIFont *it = [UIFont fontWithDescriptor:d size:(CGFloat)sizePx]; if (it) f = it; }
+    }
 #else
     NSFontWeight w = weight >= 700 ? NSFontWeightBold : weight >= 600 ? NSFontWeightSemibold : weight >= 500 ? NSFontWeightMedium : NSFontWeightRegular;
-    NSFont *f = (familyId == 1) ? [NSFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w] : [NSFont systemFontOfSize:(CGFloat)sizePx weight:w];
-    if (familyId == 2 && f) { NSFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic)]; if (d) { NSFont *it = [NSFont fontWithDescriptor:d size:(CGFloat)sizePx]; if (it) f = it; } }
+    NSFont *f = (baseFam == 1)
+        ? [NSFont monospacedSystemFontOfSize:(CGFloat)sizePx weight:w]
+        : (isTab ? [NSFont monospacedDigitSystemFontOfSize:(CGFloat)sizePx weight:w]
+                 : [NSFont systemFontOfSize:(CGFloat)sizePx weight:w]);
+    if (baseFam == 2 && f) {
+        NSFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic)];
+        if (isTab && d) {
+            d = [d fontDescriptorByAddingAttributes:@{
+                NSFontFeatureSettingsAttribute: @[@{
+                    NSFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
+                    NSFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
+                }],
+            }];
+        }
+        if (d) { NSFont *it = [NSFont fontWithDescriptor:d size:(CGFloat)sizePx]; if (it) f = it; }
+    }
 #endif
     if (f && cache.count < 256) cache[keyObj] = f;
     return (__bridge CTFontRef)f;
@@ -481,10 +511,11 @@ static NSString * const kCarafeMetalShaders = @""
 "struct Uniforms {\n"
 "    float2 viewport;\n"
 "    float  dpr;\n"
-"    float  _pad;\n"
+"    float  textGamma;\n"
 "    float4 scrollClip;\n"
 "    float2 scrollShift;\n"
-"    float2 _pad2;\n"
+"    float  bgLum;\n"
+"    float  _pad2;\n"
 "    float4 layerXf;\n"
 "    float4 layerClip;\n"
 "};\n"
@@ -617,8 +648,29 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 c = (in.mode < 1.5)\n"
 "        ? atlas0.sample(smp, in.uv)\n"
 "        : ((in.mode < 2.5) ? atlas1.sample(smp, in.uv) : imgTex.sample(smp, in.uv));\n"
-"    if (in.mode < 2.5 && in.borders.x > 0.5) {\n"
-"        c *= float4(in.borderColor.rgb * in.borderColor.a, in.borderColor.a);\n"
+"    if (in.mode < 2.5) {\n"
+"        if (in.borders.x > 0.5 && in.borders.y > 0.5 && u.textGamma > 1.01) {\n"
+"            float aW = clamp(c.a, 0.0, 1.0);\n"
+"            if (aW > 0.001 && aW < 0.999) {\n"
+"                float fgLum = dot(in.borderColor.rgb, float3(0.299, 0.587, 0.114));\n"
+"                float lightTheme = smoothstep(0.35, 0.65, u.bgLum);\n"
+"                float darkWeight = mix(\n"
+"                    1.0 - smoothstep(0.08, 0.32, fgLum),\n"
+"                    1.0 - smoothstep(0.10, 0.92, fgLum),\n"
+"                    lightTheme\n"
+"                );\n"
+"                float stemK = 0.26 * lightTheme * (1.0 - smoothstep(0.08, 0.78, fgLum));\n"
+"                float cov = pow(aW, u.textGamma);\n"
+"                float covDark = min(1.0, cov * (1.0 + stemK * (1.0 - 0.5 * cov)));\n"
+"                float aB = 1.0 - pow(max(0.0, 1.0 - covDark), 1.0 / u.textGamma);\n"
+"                c = float4(mix(aW, aB, darkWeight));\n"
+"            }\n"
+"        }\n"
+"        if (in.borders.x > 0.5) {\n"
+"            c *= float4(in.borderColor.rgb * in.borderColor.a, in.borderColor.a);\n"
+"        } else {\n"
+"            c *= in.borderColor.a;\n"
+"        }\n"
 "    } else {\n"
 "        c *= in.borderColor.a;\n"
 "    }\n"
@@ -640,10 +692,11 @@ static NSString * const kCarafeMetalShaders = @""
 typedef struct {
     float viewport[2];
     float dpr;
-    float _pad;
+    float textGamma;
     float scrollClip[4];
     float scrollShift[2];
-    float _pad2[2];
+    float bgLum;
+    float _pad2;
     float layerXf[4];
     float layerClip[4];
 } UniformsCPU;
@@ -721,8 +774,8 @@ static inline void carafe_push_uber(
 
 @interface CarafeAtlasEntry : NSObject
 @property (nonatomic) float u0, v0, u1, v1;
-@property (nonatomic) float logicalW, logicalH;
-@property (nonatomic) int page;
+@property (nonatomic) float logicalW, logicalH, baselineOff;
+@property (nonatomic) int page, pxTop, padLPx;
 @property (nonatomic) BOOL tinted;
 @end
 @implementation CarafeAtlasEntry
@@ -1107,12 +1160,24 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr);
     if (!line) return nil;
 
-    CGFloat ascent = 0, descent = 0, leading = 0;
-    double adv = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-    float logicalW = (float)ceil(adv + 2.0);
-    float logicalH = (float)ceil(fmax(sz * 1.44 + 2.0, ascent + descent + 2.0));
-    int pxW = (int)ceilf(logicalW * dpr);
-    int pxH = (int)ceilf(logicalH * dpr);
+    CGFloat lineAsc = 0, lineDesc = 0, lineLead = 0;
+    double adv = CTLineGetTypographicBounds(line, &lineAsc, &lineDesc, &lineLead);
+    CGFloat fontAsc = CTFontGetAscent(font);
+    CGFloat fontDesc = CTFontGetDescent(font);
+    CGFloat capH = CTFontGetCapHeight(font);
+    float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
+    float nominalH = sz * 1.44f + 2.0f;
+    float baselineOff = (capH > sz * 0.25 && capH < sz * 1.1)
+        ? (nominalH * 0.5f + (float)capH * 0.5f)
+        : ((nominalH - (float)(fontAsc + fontDesc)) * 0.5f + (float)fontAsc);
+    float maxAsc = fmaxf(baselineOff, fmaxf((float)fontAsc, (float)lineAsc) + 1.5f);
+    float maxDesc = fmaxf(nominalH - baselineOff, fmaxf((float)fontDesc, (float)lineDesc) + 1.5f);
+    float padExtra = ((fid & 3) == 2) ? ceilf(sz * 0.25f) : 0.0f;
+    int padLPx = (int)fmaxf(1.0f, roundf(0.5f * dpr));
+    int pxW = (int)fmaxf(1.0f, ceilf(((float)adv + 2.0f + padExtra) * dpr));
+    int pxTop = (int)fmaxf(1.0f, ceilf(maxAsc * dpr));
+    int pxBot = (int)fmaxf(1.0f, ceilf(maxDesc * dpr));
+    int pxH = pxTop + pxBot;
     if (pxW <= 0 || pxH <= 0 || pxW > ATLAS_SIZE - 4 || pxH > ATLAS_SIZE - 4) {
         CFRelease(line);
         return nil;
@@ -1146,8 +1211,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         CGContextClipToRect(cg, CGRectMake(1.0, 1.0, (CGFloat)pxW, (CGFloat)pxH));
         CGContextTranslateCTM(cg, 1.0, 1.0);
         CGContextScaleCTM(cg, dpr, dpr);
-        float baselineY = (logicalH - (float)(ascent + descent)) * 0.5f + (float)descent;
-        CGContextSetTextPosition(cg, 0.5, baselineY);
+        CGContextSetTextPosition(cg, (CGFloat)padLPx * invDpr, (CGFloat)pxBot * invDpr);
         CTLineDraw(line, cg);
         CGContextRelease(cg);
 
@@ -1163,8 +1227,97 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     entry.v0 = (float)_shelfY / (float)ATLAS_SIZE;
     entry.u1 = (float)(_shelfX + pxW) / (float)ATLAS_SIZE;
     entry.v1 = (float)(_shelfY + pxH) / (float)ATLAS_SIZE;
-    entry.logicalW = logicalW; entry.logicalH = logicalH;
+    entry.logicalW = (float)pxW * invDpr; entry.logicalH = (float)pxH * invDpr;
+    entry.pxTop = pxTop; entry.padLPx = padLPx; entry.baselineOff = baselineOff;
     entry.page = _activePage; entry.tinted = !isColorEmoji;
+    _shelfX += pxW + 2;
+    if (pxH > _shelfH) _shelfH = pxH;
+    _textCache[_activePage][key] = entry;
+    return entry;
+}
+
+- (CarafeAtlasEntry *)atlasEntryForIconPath:(NSString *)pathD
+                                     sizePx:(float)sz
+                                   strokePx:(float)sw
+                                    viewBox:(float)vb
+                                      flags:(int32_t)flags
+                                        dpr:(float)dpr {
+    if (!pathD || pathD.length == 0 || sz <= 0.0f) return nil;
+    if (fabsf(dpr - _cachedDpr) > 0.01f) [self resetAtlasWithDpr:dpr];
+    float effVb = (vb > 0.0f) ? vb : 24.0f;
+    int iconPx = (int)fmaxf(1.0f, roundf(sz * dpr));
+    int stKey = (int)lrintf(fmaxf(0.0f, sw) * 20.0f);
+    NSString *key = [NSString stringWithFormat:@"I%d:%d:%d:%d:%@", iconPx, stKey, (int)lrintf(effVb * 4.0f), flags, pathD];
+    CarafeAtlasEntry *existing = _textCache[_activePage][key];
+    if (existing) return existing;
+    existing = _textCache[1 - _activePage][key];
+    if (existing) return existing;
+
+    float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
+    int padPx = (int)fmaxf(1.0f, ceilf(fmaxf(1.0f, sw * 0.5f) * dpr));
+    int pxW = iconPx + padPx * 2, pxH = iconPx + padPx * 2;
+    if (pxW <= 0 || pxH <= 0 || pxW > ATLAS_SIZE - 4 || pxH > ATLAS_SIZE - 4) return nil;
+
+    if (_shelfX + pxW + 2 >= ATLAS_SIZE) {
+        _shelfX = 2; _shelfY += _shelfH + 2; _shelfH = 0;
+    }
+    if (_shelfY + pxH + 2 >= ATLAS_SIZE) [self rotateAtlasPage];
+
+    int padW = pxW + 2, padH = pxH + 2;
+    size_t bytesPerRow = (size_t)padW * 4, needBytes = (size_t)padH * bytesPerRow;
+    uint8_t *buf = NULL;
+    BOOL usedTemp = NO;
+    if (needBytes <= 4u * 1024u * 1024u) {
+        if (needBytes > _glyphScratchCap) {
+            size_t nextCap = needBytes < 65536u ? 65536u : needBytes;
+            uint8_t *nb = (uint8_t *)realloc(_glyphScratch, nextCap);
+            if (nb) { _glyphScratch = nb; _glyphScratchCap = nextCap; }
+        }
+        if (_glyphScratch && _glyphScratchCap >= needBytes) { buf = _glyphScratch; memset(buf, 0, needBytes); }
+    }
+    if (!buf) { buf = (uint8_t *)calloc((size_t)padH, bytesPerRow); usedTemp = YES; }
+    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, carafe_srgb_colorspace(),
+                                            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    if (cg) {
+        CGContextSetAllowsAntialiasing(cg, true);
+        CGContextSetShouldAntialias(cg, true);
+        CGContextClipToRect(cg, CGRectMake(1.0, 1.0, (CGFloat)pxW, (CGFloat)pxH));
+        // SVG viewBox is Y-down; CoreGraphics bitmap context is Y-up.
+        CGFloat sc = (CGFloat)iconPx / (CGFloat)effVb;
+        CGContextTranslateCTM(cg, 1.0 + (CGFloat)padPx, 1.0 + (CGFloat)padPx + (CGFloat)iconPx);
+        CGContextScaleCTM(cg, sc, -sc);
+        CGContextSetRGBStrokeColor(cg, 1.0, 1.0, 1.0, 1.0);
+        CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+        CGContextSetLineCap(cg, kCGLineCapRound);
+        CGContextSetLineJoin(cg, kCGLineJoinRound);
+        CGContextSetLineWidth(cg, (sc > 0.0001) ? ((CGFloat)(sw * dpr) / sc) : (CGFloat)sw);
+        CGMutablePathRef path = carafe_svg_parse_path(pathD);
+        if (path) {
+            if (flags == 1 || flags == 2) {
+                CGContextAddPath(cg, path);
+                CGContextFillPath(cg);
+            }
+            if (flags != 1 && sw > 0.001f) {
+                CGContextAddPath(cg, path);
+                CGContextStrokePath(cg);
+            }
+            CGPathRelease(path);
+        }
+        CGContextRelease(cg);
+
+        MTLRegion reg = MTLRegionMake2D((NSUInteger)(_shelfX - 1), (NSUInteger)(_shelfY - 1), (NSUInteger)padW, (NSUInteger)padH);
+        [_atlasTex[_activePage] replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
+        _pageUsed[_activePage] = YES;
+    }
+    if (usedTemp) free(buf);
+
+    CarafeAtlasEntry *entry = [[CarafeAtlasEntry alloc] init];
+    entry.u0 = (float)_shelfX / (float)ATLAS_SIZE;
+    entry.v0 = (float)_shelfY / (float)ATLAS_SIZE;
+    entry.u1 = (float)(_shelfX + pxW) / (float)ATLAS_SIZE;
+    entry.v1 = (float)(_shelfY + pxH) / (float)ATLAS_SIZE;
+    entry.logicalW = (float)pxW * invDpr; entry.logicalH = (float)pxH * invDpr;
+    entry.padLPx = padPx; entry.page = _activePage; entry.tinted = YES;
     _shelfX += pxW + 2;
     if (pxH > _shelfH) _shelfH = pxH;
     _textCache[_activePage][key] = entry;
@@ -1208,13 +1361,13 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
                 CarafeAtlasEntry *e = [self atlasEntryForText:strs[(NSUInteger)sid] familyId:fid sizePx:sz weight:wt r:r g:g b:b dpr:dpr];
                 if (e) {
                     UberInstCPU gi; memset(&gi, 0, sizeof(gi));
-                    gi.bounds[0] = (tScale == 1.0f) ? (roundf(tx * dpr) * invDpr) : tx;
-                    gi.bounds[1] = (tScale == 1.0f) ? (roundf(ty * dpr) * invDpr) : ty;
+                    gi.bounds[0] = (tScale == 1.0f) ? ((roundf(tx * dpr) - (float)e.padLPx) * invDpr) : (tx - (float)e.padLPx * invDpr * tScale);
+                    gi.bounds[1] = (tScale == 1.0f) ? ((roundf((ty + e.baselineOff) * dpr) - (float)e.pxTop) * invDpr) : (ty + (e.baselineOff - (float)e.pxTop * invDpr) * tScale);
                     gi.bounds[2] = e.logicalW * tScale; gi.bounds[3] = e.logicalH * tScale;
                     gi.fill[0] = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
                     gi.borderColor[0] = e.tinted ? r : 1.0f; gi.borderColor[1] = e.tinted ? g : 1.0f;
                     gi.borderColor[2] = e.tinted ? b : 1.0f; gi.borderColor[3] = a;
-                    gi.borders[0] = e.tinted ? 1.0f : 0.0f; gi.extra[1] = (float)(1 + e.page);
+                    gi.borders[0] = e.tinted ? 1.0f : 0.0f; gi.borders[1] = 1.0f; gi.extra[1] = (float)(1 + e.page);
                     gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
                     carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1);
                 }
@@ -1254,6 +1407,26 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
                 }
             }
             fi += 14; ii += 1;
+        } else if (op == 7 && fi + 13 <= f32Count && ii + 2 <= i32Count) {
+            float ix = f32s[fi], iy = f32s[fi + 1], sz = f32s[fi + 2], sw = f32s[fi + 3];
+            float r = f32s[fi + 4], g = f32s[fi + 5], b = f32s[fi + 6], a = f32s[fi + 7], vb = f32s[fi + 8];
+            float cx = f32s[fi + 9], cy = f32s[fi + 10], cw = f32s[fi + 11], ch = f32s[fi + 12];
+            int32_t sid = i32s[ii], flags = i32s[ii + 1];
+            fi += 13; ii += 2;
+            if (sid >= 0 && sid < strCount && a > 0.001f && sz > 0.0f) {
+                CarafeAtlasEntry *e = [self atlasEntryForIconPath:strs[(NSUInteger)sid] sizePx:sz strokePx:sw viewBox:vb flags:flags dpr:dpr];
+                if (e) {
+                    UberInstCPU gi; memset(&gi, 0, sizeof(gi));
+                    gi.bounds[0] = (roundf(ix * dpr) - (float)e.padLPx) * invDpr;
+                    gi.bounds[1] = (roundf(iy * dpr) - (float)e.padLPx) * invDpr;
+                    gi.bounds[2] = e.logicalW; gi.bounds[3] = e.logicalH;
+                    gi.fill[0] = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
+                    gi.borderColor[0] = r; gi.borderColor[1] = g; gi.borderColor[2] = b; gi.borderColor[3] = a;
+                    gi.borders[0] = 1.0f; gi.borders[1] = 0.0f; gi.extra[1] = (float)(1 + e.page);
+                    gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
+                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1);
+                }
+            }
         }
     }
     *ioFi = fi; *ioIi = ii; ent->batchCount = batchCount; ent->count = instCount;
@@ -1341,7 +1514,11 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     [enc setFragmentTexture:(_atlasTex[1] ?: _dummyTex) atIndex:1];
     [enc setFragmentTexture:_dummyTex atIndex:2];
 
-    UniformsCPU uniFrag = { { w, h }, dpr, 0.0f, { 0, 0, 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0, 1, 1 }, { 0, 0, 0, 0 } };
+    float bgR = ((bgColor >> 24) & 0xFF) / 255.0f;
+    float bgG = ((bgColor >> 16) & 0xFF) / 255.0f;
+    float bgB = ((bgColor >> 8) & 0xFF) / 255.0f;
+    float bgLum = bgR * 0.299f + bgG * 0.587f + bgB * 0.114f;
+    UniformsCPU uniFrag = { { w, h }, dpr, 1.4f, { 0, 0, 0, 0 }, { 0, 0 }, bgLum, 0.0f, { 0, 0, 1, 1 }, { 0, 0, 0, 0 } };
     [enc setFragmentBytes:&uniFrag length:sizeof(uniFrag) atIndex:0];
     id<MTLTexture> boundImg = _dummyTex;
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
@@ -1388,9 +1565,9 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         float snapShY = (hasSc && scW >= 0.0f && shY > -9000.0f) ? (roundf(shY * dpr) * invDpr) : shY;
         float lcw = (fl.layerId >= 16 && fl.cw > 0.0f) ? fl.cw : 0.0f;
         UniformsCPU uni = {
-            { w, h }, dpr, 0.0f,
+            { w, h }, dpr, 1.4f,
             { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
-            { snapShX, hasSc ? snapShY : 0.0f }, { 0, 0 },
+            { snapShX, hasSc ? snapShY : 0.0f }, bgLum, 0.0f,
             { effTx, fl.ty, fl.sc, fl.op },
             { lcw > 0.0f ? effCx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
         };
