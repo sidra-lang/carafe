@@ -27,7 +27,7 @@ use carafe.text.{
     VisualLine, layoutVisualLines, layoutVisualLinesClamped, layoutNextVisualLine, caretVisualPos, hitTestTextX,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editSelected, editDisplayText, editSnippetAround,
     ChipIcon, ChipIconNone, ChipIconTask, ChipIconTrigger, ChipIconFile, ChipIconLink, ChipSpec,
-    TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanLink, SpanChip
+    TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanColor, SpanLink, SpanChip
 }
 use carafe.paint.{
     Painter, PaintSegment, PaintTransform, paintTransformIdentity,
@@ -1680,6 +1680,7 @@ def layoutRichSpans(
     let maxLineW = cell 0.0;
     let lineBuf = cell bytesNew();
     let lineHasBytes = cell false;
+    let endedWithNl = cell false;
     let lineStartByte = cell 0;
     let fullBuf = bytesNew();
 
@@ -1698,6 +1699,7 @@ def layoutRichSpans(
         });
         curByte <- eb;
         curX <- @curX + w;
+        endedWithNl <- false;
         if (strLen(txt) > 0) {
             bytesPushStr(@lineBuf, txt);
             lineHasBytes <- true
@@ -1715,9 +1717,11 @@ def layoutRichSpans(
         if (appendNl) {
             bytesPushStr(fullBuf, "\n");
             curByte <- eb + 1;
-            lineStartByte <- eb + 1
+            lineStartByte <- eb + 1;
+            endedWithNl <- true
         } else {
-            lineStartByte <- eb
+            lineStartByte <- eb;
+            endedWithNl <- false
         };
         maxLineW <- maxFloat(@maxLineW, @curX);
         curX <- 0.0;
@@ -1726,6 +1730,33 @@ def layoutRichSpans(
         if (@lineHasBytes) {
             lineBuf <- bytesNew();
             lineHasBytes <- false
+        }
+    };
+
+    let pushUnwrapped = (s: String, st: SpanStyle, f: FontSpec, extraPad: Float) -> {
+        let totalLen = strLen(s);
+        if (totalLen > 0) {
+            let segStart = cell 0;
+            let idx = cell 0;
+            while (@idx < totalLen) {
+                if (strByteAt(s, @idx) == 10) {
+                    if (@idx > @segStart) {
+                        let seg = strSlice(s, @segStart, @idx);
+                        let w = measureText(m, f, seg) + extraPad;
+                        pushRun(seg, st, w)
+                    };
+                    finishLine(true);
+                    idx <- @idx + 1;
+                    segStart <- @idx
+                } else {
+                    idx <- @idx + 1
+                }
+            };
+            if (@segStart < totalLen) {
+                let seg = if (@segStart == 0) s else strSlice(s, @segStart, totalLen);
+                let w = measureText(m, f, seg) + extraPad;
+                pushRun(seg, st, w)
+            }
         }
     };
 
@@ -1763,8 +1794,7 @@ def layoutRichSpans(
                     if (totalLen == 0) {
                         ()
                     } else if (maxW <= 0.0) {
-                        let w = measureText(m, f, s) + codePad;
-                        pushRun(s, sp.style, w)
+                        pushUnwrapped(s, sp.style, f, codePad)
                     } else {
                         let hasNl = richStrHasNewline(s);
                         let fullW = measureText(m, f, s) + codePad;
@@ -1810,8 +1840,7 @@ def layoutRichSpans(
                         }
                     }
                 } else if (maxW <= 0.0) {
-                    let w = measureText(m, f, sp.text);
-                    pushRun(sp.text, sp.style, w)
+                    pushUnwrapped(sp.text, sp.style, f, 0.0)
                 } else {
                     let s = sp.text;
                     let totalLen = strLen(s);
@@ -1850,7 +1879,7 @@ def layoutRichSpans(
         }
     };
 
-    if (@lineHasBytes || vecLen(vlines) == 0) {
+    if (@lineHasBytes || @endedWithNl || vecLen(vlines) == 0) {
         let lt = if (@lineHasBytes) bytesToString(@lineBuf) else "";
         let sb = @lineStartByte;
         let eb = sb + strLen(lt);
@@ -1866,18 +1895,50 @@ def layoutRichSpans(
 
 /// Fast unconstrained intrinsic width/height for rich spans without materializing runs or lines.
 def measureRichIntrinsic(m: TextMeasurer, base: FontSpec, lh: Float, spans: List TextSpan): (Float, Float) = {
-    let totalW = cell 0.0;
+    let curW = cell 0.0;
+    let maxW = cell 0.0;
+    let lineCount = cell 1;
     let cur = cell spans;
     while (match @cur { Nil -> false, _ -> true }) {
         match @cur {
             Cons(sp, rest) -> {
                 cur <- rest;
-                totalW <- @totalW + measureRichSpanWidth(m, base, sp)
+                let isChip = match sp.style { SpanChip(_) -> true, _ -> false };
+                if (isChip || !richStrHasNewline(sp.text)) {
+                    curW <- @curW + measureRichSpanWidth(m, base, sp)
+                } else {
+                    let f = fontForSpan(base, sp.style);
+                    let extraPad = match sp.style { SpanCode -> codePadTotal(), _ -> 0.0 };
+                    let s = sp.text;
+                    let n = strLen(s);
+                    let segStart = cell 0;
+                    let idx = cell 0;
+                    while (@idx < n) {
+                        if (strByteAt(s, @idx) == 10) {
+                            if (@idx > @segStart) {
+                                let seg = strSlice(s, @segStart, @idx);
+                                curW <- @curW + measureText(m, f, seg) + extraPad
+                            };
+                            maxW <- maxFloat(@maxW, @curW);
+                            curW <- 0.0;
+                            lineCount <- @lineCount + 1;
+                            idx <- @idx + 1;
+                            segStart <- @idx
+                        } else {
+                            idx <- @idx + 1
+                        }
+                    };
+                    if (@segStart < n) {
+                        let seg = strSlice(s, @segStart, n);
+                        curW <- @curW + measureText(m, f, seg) + extraPad
+                    }
+                }
             },
             Nil -> (),
         }
     };
-    (@totalW, lh)
+    maxW <- maxFloat(@maxW, @curW);
+    (@maxW, intToFloat(@lineCount) * lh)
 }
 
 /// Cached wrapped `VisualLine`s for a plain text node (O(1) hit when text, font, maxLines, and width are unchanged).
@@ -1904,14 +1965,15 @@ def cachedVisualLines(tree: UiTree, n: Node, maxW: Float): Vec VisualLine = {
 def ensureRichLayout(tree: UiTree, n: Node, maxW: Float): Float = {
     let f = @n.font;
     let lh = nodeLineHeight(n);
-    if (@n.richCacheValid && @n.richCacheFont == f && absFloat(@n.richCacheLineHeight - lh) < 0.01 && absFloat(@n.richCacheW - maxW) < 0.5) {
+    let effMaxW = if (@n.wrap) maxW else 0.0;
+    if (@n.richCacheValid && @n.richCacheFont == f && absFloat(@n.richCacheLineHeight - lh) < 0.01 && absFloat(@n.richCacheW - effMaxW) < 0.5) {
         @n.richCacheH
     } else {
-        let (runs, vlines, plainTxt, _, rh) = layoutRichSpans(tree.measurer, f, lh, @n.richSpans, maxW);
+        let (runs, vlines, plainTxt, _, rh) = layoutRichSpans(tree.measurer, f, lh, @n.richSpans, effMaxW);
         n.richRuns <- runs;
         n.visualLines <- vlines;
         n.richCacheValid <- true;
-        n.richCacheW <- maxW;
+        n.richCacheW <- effMaxW;
         n.richCacheH <- rh;
         n.richCacheFont <- f;
         n.richCacheLineHeight <- lh;
@@ -1983,12 +2045,13 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
         } else if (@n.hasRichText) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
-            if (!needW) {
+            if (!needW && @n.wrap) {
                 contentW <- 0.0;
                 contentH <- lh
             } else if (@n.intrinsicValid && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
                 contentW <- @n.intrinsicW;
-                contentH <- @n.intrinsicH
+                contentH <- @n.intrinsicH;
+                computedNeedW <- true
             } else {
                 let (rw, rh) = measureRichIntrinsic(tree.measurer, f, lh, @n.richSpans);
                 n.intrinsicValid <- true;
@@ -1997,7 +2060,8 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
                 n.intrinsicW <- rw;
                 n.intrinsicH <- rh;
                 contentW <- rw;
-                contentH <- rh
+                contentH <- rh;
+                computedNeedW <- true
             }
         } else if (@n.hasText) {
             let f = @n.font;
@@ -3393,6 +3457,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                                 },
                                 SpanMuted -> drawTextRun(p, rx, textY, run.w, f, @n.richMutedColor, run.text),
                                 SpanAccent -> drawTextRun(p, rx, textY, run.w, f, @n.richAccentColor, run.text),
+                                SpanColor(col) -> drawTextRun(p, rx, textY, run.w, f, col, run.text),
                                 _ -> drawTextRun(p, rx, textY, run.w, f, @n.textColor, run.text),
                             }
                         },
