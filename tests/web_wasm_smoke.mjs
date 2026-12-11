@@ -330,6 +330,20 @@ assert(lastStrs.includes("tick 1s"));
     assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500]);
     assert.deepEqual(drawLog[1].scrollClip, [0, 0, 0, 0]);
 
+    // Promoted scroll-container layer (lid=28, flags=64|128, even when Layer 1 is empty!) receives presentCompScroll while Base stays untouched
+    r.ovCount = 0; r.ovBatches = []; r.lastOvSlot = null;
+    r.present([6, 1, 6, 1], 4, new Float32Array([
+      ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600),
+      ...mkHdr(8, 100, 384, 300, 0, 0, 1, 1, 0, 0), ...quad(8, 100, 384, 300),
+    ]), 84, [0, 103, 1, 22, 0, 4, 28, 303, 1, 22, 0, 64 | 128], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    assert.equal(r.canCompScroll(true), true, "promoted overlay scroll container must enable canCompScroll(true) even when Layer 1 is empty");
+    drawLog.length = 0;
+    assert.equal(r.presentCompScroll(8, 100, 384, 300, -44, 150, true), true);
+    assert.equal(drawLog.length, 2);
+    assert.deepEqual(drawLog[0].scrollClip, [0, 0, 0, 0], "Base layer must remain untouched when promoted overlay scroll container scrolls");
+    assert.deepEqual(drawLog[1].scrollClip, [8, 100, 384, 300]);
+    assert.equal(drawLog[1].scrollShift[0], -44);
+
     // Off-screen OP_IMAGE batch culling during presentCompScroll
     const culledBefore = r.culledBatches;
     r.imgCache.set("on.png", { tex: { id: 901 }, texId: 901, width: 100, height: 100 });

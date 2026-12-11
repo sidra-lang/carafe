@@ -741,6 +741,7 @@ static inline void carafe_push_uber(
 
 typedef struct {
     int32_t layerId, flags;
+    float bx, by, bw, bh;
     float tx, ty, sc, op;
     float cx, cy, cw, ch;
     float scX, scY, scW, scH, shX, shY;
@@ -1346,6 +1347,18 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
     BOOL isCompSlide = compScroll && inOv && cw < -0.5f;
     float scR = cx + cw, scB = cy + ch;
+    BOOL hasPromOwner = NO;
+    if (compScroll && !isCompSlide) {
+        for (int32_t j = 0; j < _frameLayerCount; j++) {
+            MetalFrameLayer f = _frameLayers[j];
+            BOOL fInOv = (f.layerId == 1) || (f.layerId >= 16 && (f.flags & 64) != 0);
+            if (f.layerId >= 16 && fInOv == inOv && (f.flags & 128) != 0
+                && f.bx < scR + 0.5f && f.bx + f.bw > cx - 0.5f && f.by < scB + 0.5f && f.by + f.bh > cy - 0.5f) {
+                hasPromOwner = YES;
+                break;
+            }
+        }
+    }
 
     for (int32_t i = 0; i < _frameLayerCount; i++) {
         MetalFrameLayer fl = _frameLayers[i];
@@ -1359,7 +1372,11 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
                 isOvSlide = NO; isPromSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
                 if (isCompSlide && fl.layerId == 1) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
                 else if (isCompSlide && fl.layerId >= 16) { isPromSlide = YES; shX = dy; }
-                else if (!isCompSlide && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
+                else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
+                else if (!isCompSlide && hasPromOwner && fl.layerId >= 16 && (fl.flags & 128) != 0
+                    && fl.bx < scR + 0.5f && fl.bx + fl.bw > cx - 0.5f && fl.by < scB + 0.5f && fl.by + fl.bh > cy - 0.5f) {
+                    hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+                }
                 else if (!isCompSlide && fl.layerId >= 16 && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
                     hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
                 }
@@ -1402,7 +1419,16 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
 - (BOOL)canCompScroll:(BOOL)inOverlay {
     if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) return YES;
     CarafeMetalLayer *ent = _layers[inOverlay ? @(1) : @(0)];
-    return ent && ent->count > 0 && ent->lastBuf != nil && ent->batchCount > 0;
+    if (ent && ent->count > 0 && ent->lastBuf != nil && ent->batchCount > 0) return YES;
+    for (int32_t i = 0; i < _frameLayerCount; i++) {
+        MetalFrameLayer fl = _frameLayers[i];
+        BOOL layerInOv = (fl.layerId == 1) || (fl.layerId >= 16 && (fl.flags & 64) != 0);
+        if (fl.layerId >= 16 && layerInOv == inOverlay && (fl.flags & 128) != 0) {
+            CarafeMetalLayer *pe = _layers[@(fl.layerId)];
+            if (pe && pe->count > 0 && pe->lastBuf != nil && pe->batchCount > 0) return YES;
+        }
+    }
+    return NO;
 }
 
 - (void)uploadCapturedFrameW:(float)w h:(float)h dpr:(float)dpr {
@@ -1413,6 +1439,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         while (oi < g_op_count && g_ops[oi] == 6 && fi + 20 <= g_f32_count && ii + 6 <= g_i32_count) {
             MetalFrameLayer fl = {
                 g_i32s[ii], g_i32s[ii + 5],
+                g_f32s[fi + 0], g_f32s[fi + 1], g_f32s[fi + 2], g_f32s[fi + 3],
                 g_f32s[fi + 4], g_f32s[fi + 5], g_f32s[fi + 6], g_f32s[fi + 7],
                 g_f32s[fi + 10], g_f32s[fi + 11], g_f32s[fi + 12], g_f32s[fi + 13],
                 g_f32s[fi + 14], g_f32s[fi + 15], g_f32s[fi + 16], g_f32s[fi + 17], g_f32s[fi + 18], g_f32s[fi + 19]
@@ -1467,8 +1494,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     @autoreleasepool {
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
         if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) [self uploadCapturedFrameW:_lastW h:_lastH dpr:_lastDpr];
-        CarafeMetalLayer *ent = _layers[inOv ? @(1) : @(0)];
-        if (!ent || ent->count <= 0 || !ent->lastBuf || ent->batchCount <= 0) { dispatch_semaphore_signal(_inFlightSem); return NO; }
+        if (![self canCompScroll:inOv]) { dispatch_semaphore_signal(_inFlightSem); return NO; }
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:_lastW h:_lastH dpr:_lastDpr
                 compScroll:YES clipX:cx clipY:cy clipW:cw clipH:ch deltaY:dy thumbY:ty inOverlay:inOv syncTransaction:NO];
         return YES;
