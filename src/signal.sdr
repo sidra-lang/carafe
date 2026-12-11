@@ -3,8 +3,8 @@
 // ergonomic operators (`:=`, `+=`, `-=`, `~=`), and the `Live s a | s -> a` Concept.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
-use std.map.{Map, mapWithCapacity, mapContains, mapInsert}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecSet, vecClear}
+use std.map.{Map, mapWithCapacity, mapGet, mapContains, mapInsert, mapRemove}
 use carafe.geom.{Vec2, Rect, Edges, CursorKind}
 use carafe.color.Color
 
@@ -22,16 +22,18 @@ data EffectNode {
 }
 
 /// Monomorphic subscriber list shared by `Signal a` and referenced by `EffectNode.deps`
-/// so `disposeOwner` can sever closures and compact dead subscribers without per-sub closures.
+/// so `runEffectNode` and `disposeOwner` can unlink subscribers in O(1) amortized time.
 data SubList {
     subs: Cell (Vec EffectNode),
-    subIds: Cell (Option (Map Int Bool)),
+    subPos: Cell (Option (Map Int Int)),
     deadCount: Cell Int,
 }
 
 /// Disposal scope owning effects, child scopes, and teardown callbacks.
 pub opaque data Owner {
+    id: Int,
     disposed: Cell Bool,
+    parent: Cell (Option Owner),
     effects: Vec EffectNode,
     cleanups: Vec (() -> Void),
     children: Vec Owner,
@@ -83,17 +85,25 @@ pub def notifyDirty(): Void = match @rtDirtyHook {
 
 /// Create a new root disposal scope (`Owner`).
 pub def ownerNew(): Owner = Owner {
+    id: freshId(),
     disposed: cell false,
+    parent: cell None,
     effects: vecNew(),
     cleanups: vecNew(),
     children: vecNew(),
 }
 
+/// Number of live child scopes currently retained on `owner` (for leak regression tests).
+pub def ownerChildCount(owner: Owner): Int = vecLen(owner.children)
+
 /// Create a child disposal scope attached to the current `Owner` (if any).
 pub def ownerChild(): Owner = {
     let o = ownerNew();
     match @rtOwner {
-        Some(parent) -> if (!(@parent.disposed)) { vecPush(parent.children, o) },
+        Some(parent) -> if (!(@parent.disposed)) {
+            o.parent <- Some(parent);
+            vecPush(parent.children, o)
+        },
         None -> (),
     };
     o
@@ -119,7 +129,7 @@ def compactSubList(sl: SubList): Void = {
     let n = vecLen(oldSubs);
     if (@sl.deadCount >= n) {
         sl.subs <- vecNew();
-        sl.subIds <- None;
+        sl.subPos <- None;
         sl.deadCount <- 0
     } else {
         let kept = vecNew();
@@ -135,26 +145,129 @@ def compactSubList(sl: SubList): Void = {
         sl.deadCount <- 0;
         let kn = vecLen(kept);
         if (kn >= 16) {
-            let m: Map Int Bool = mapWithCapacity(kn + 8);
+            let m: Map Int Int = mapWithCapacity(kn + 8);
             let k = cell 0;
             while (@k < kn) {
                 match vecGet(kept, @k) {
-                    Some(e) -> mapInsert(m, e.id, true),
+                    Some(e) -> mapInsert(m, e.id, @k),
                     None -> (),
                 };
                 k <- @k + 1
             };
-            sl.subIds <- Some(m)
+            sl.subPos <- Some(m)
         } else {
-            sl.subIds <- None
+            sl.subPos <- None
         }
     }
 }
 
-/// Dispose an `Owner`, stopping all owned effects and recursively disposing children.
+def removeSubFromList(sl: SubList, targetId: Int): Void = {
+    let subs = @sl.subs;
+    let n = vecLen(subs);
+    if (n > 0) {
+        match @sl.subPos {
+            Some(posMap) -> match mapGet(posMap, targetId) {
+                Some(idx) -> {
+                    let _ = mapRemove(posMap, targetId);
+                    let lastIdx = n - 1;
+                    if (idx < lastIdx) {
+                        match vecGet(subs, lastIdx) {
+                            Some(lastEff) -> {
+                                vecSet(subs, idx, lastEff);
+                                mapInsert(posMap, lastEff.id, idx)
+                            },
+                            None -> (),
+                        }
+                    };
+                    let _ = vecPop(subs);
+                    if (n - 1 < 8) { sl.subPos <- None }
+                },
+                None -> (),
+            },
+            None -> {
+                let i = cell 0;
+                let found = cell (-1);
+                while (@i < n && @found < 0) {
+                    match vecGet(subs, @i) {
+                        Some(e) if (e.id == targetId) -> found <- @i,
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                };
+                let idx = @found;
+                if (idx >= 0) {
+                    // Preserve FIFO order on small subscriber lists via shift-left
+                    let k = cell idx;
+                    let last = n - 1;
+                    while (@k < last) {
+                        match vecGet(subs, @k + 1) {
+                            Some(nxt) -> vecSet(subs, @k, nxt),
+                            None -> (),
+                        };
+                        k <- @k + 1
+                    };
+                    let _ = vecPop(subs);
+                    ()
+                }
+            },
+        }
+    }
+}
+
+def unlinkEffectDeps(e: EffectNode): Void = {
+    let nd = vecLen(e.deps);
+    if (nd > 0) {
+        let di = cell 0;
+        while (@di < nd) {
+            match vecGet(e.deps, @di) {
+                Some(sl) -> removeSubFromList(sl, e.id),
+                None -> (),
+            };
+            di <- @di + 1
+        };
+        vecClear(e.deps)
+    }
+}
+
+def detachOwnerFromParent(owner: Owner): Void = {
+    match @owner.parent {
+        Some(p) -> {
+            owner.parent <- None;
+            if (!(@p.disposed)) {
+                let chs = p.children;
+                let n = vecLen(chs);
+                let i = cell 0;
+                let found = cell (-1);
+                while (@i < n && @found < 0) {
+                    match vecGet(chs, @i) {
+                        Some(ch) if (ch.id == owner.id) -> found <- @i,
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                };
+                let idx = @found;
+                if (idx >= 0) {
+                    let lastIdx = n - 1;
+                    if (idx < lastIdx) {
+                        match vecGet(chs, lastIdx) {
+                            Some(lastCh) -> vecSet(chs, idx, lastCh),
+                            None -> (),
+                        }
+                    };
+                    let _ = vecPop(chs);
+                    ()
+                }
+            }
+        },
+        None -> (),
+    }
+}
+
+/// Dispose an `Owner`, stopping all owned effects, unlinking dependencies, and detaching from its parent scope.
 pub def disposeOwner(owner: Owner): Void = {
     if (!(@owner.disposed)) {
         owner.disposed <- true;
+        detachOwnerFromParent(owner);
         let nChildren = vecLen(owner.children);
         let ci = cell 0;
         while (@ci < nChildren) {
@@ -173,24 +286,10 @@ pub def disposeOwner(owner: Owner): Void = {
                     e.alive <- false;
                     e.run <- None;
                     if (wasAlive) {
-                        let nd = vecLen(e.deps);
-                        let di = cell 0;
-                        while (@di < nd) {
-                            match vecGet(e.deps, @di) {
-                                Some(sl) -> {
-                                    let dc = @sl.deadCount + 1;
-                                    sl.deadCount <- dc;
-                                    let sn = vecLen(@sl.subs);
-                                    if (sn > 0 && (dc >= sn || dc * 2 >= sn)) {
-                                        compactSubList(sl)
-                                    }
-                                },
-                                None -> (),
-                            };
-                            di <- @di + 1
-                        }
-                    };
-                    vecClear(e.deps)
+                        unlinkEffectDeps(e)
+                    } else {
+                        vecClear(e.deps)
+                    }
                 },
                 None -> (),
             };
@@ -215,6 +314,7 @@ def runEffectNode(e: EffectNode): Void = {
     if (@e.alive) {
         match @e.run {
             Some(fn) -> {
+                unlinkEffectDeps(e);
                 let prev = @rtObserver;
                 rtObserver <- Some(e);
                 fn();
@@ -292,7 +392,7 @@ pub def signal(initial: a): Signal a = Signal {
     value: cell initial,
     subList: SubList {
         subs: cell vecNew(),
-        subIds: cell None,
+        subPos: cell None,
         deadCount: cell 0,
     },
 }
@@ -307,11 +407,12 @@ pub def get(sig: Signal a): a = {
             let sl = sig.subList;
             let subs = @sl.subs;
             let n = vecLen(subs);
-            match @sl.subIds {
-                Some(idMap) -> {
-                    if (!mapContains(idMap, obs.id)) {
+            match @sl.subPos {
+                Some(posMap) -> {
+                    if (!mapContains(posMap, obs.id)) {
+                        let idx = vecLen(subs);
                         vecPush(subs, obs);
-                        mapInsert(idMap, obs.id, true);
+                        mapInsert(posMap, obs.id, idx);
                         vecPush(obs.deps, sl)
                     }
                 },
@@ -334,9 +435,10 @@ pub def get(sig: Signal a): a = {
                         compactSubList(sl);
                         if (!(@found)) {
                             let curSubs = @sl.subs;
+                            let idx = vecLen(curSubs);
                             vecPush(curSubs, obs);
-                            match @sl.subIds {
-                                Some(m) -> mapInsert(m, obs.id, true),
+                            match @sl.subPos {
+                                Some(m) -> mapInsert(m, obs.id, idx),
                                 None -> (),
                             };
                             vecPush(obs.deps, sl)
@@ -345,17 +447,17 @@ pub def get(sig: Signal a): a = {
                         vecPush(subs, obs);
                         vecPush(obs.deps, sl);
                         if (n + 1 >= 16) {
-                            let m: Map Int Bool = mapWithCapacity(n + 16);
+                            let m: Map Int Int = mapWithCapacity(n + 16);
                             let k = cell 0;
                             let kn = n + 1;
                             while (@k < kn) {
                                 match vecGet(subs, @k) {
-                                    Some(e) if (@e.alive) -> mapInsert(m, e.id, true),
+                                    Some(e) if (@e.alive) -> mapInsert(m, e.id, @k),
                                     _ -> (),
                                 };
                                 k <- @k + 1
                             };
-                            sl.subIds <- Some(m)
+                            sl.subPos <- Some(m)
                         }
                     }
                 },
@@ -369,18 +471,20 @@ pub def get(sig: Signal a): a = {
 /// Read a `Signal` without registering a reactive dependency.
 pub def peek(sig: Signal a): a = @sig.value
 
-/// Write a new value to `sig` and notify live subscribers.
+/// Write a new value to `sig` and notify live subscribers (no-op redraw when `sig` has zero live subscribers).
 pub def set(sig: Signal a, nextVal: a): Void = {
     sig.value <- nextVal;
     let sl = sig.subList;
     let oldSubs = @sl.subs;
     let n = vecLen(oldSubs);
+    let enqueued = cell false;
     if (n > 0) {
         let hasDead = cell false;
         let i = cell 0;
         while (@i < n) {
             match vecGet(oldSubs, @i) {
                 Some(e) -> if (@e.alive) {
+                    enqueued <- true;
                     if (!(@e.queued)) {
                         e.queued <- true;
                         vecPush(@rtPending, e)
@@ -396,11 +500,13 @@ pub def set(sig: Signal a, nextVal: a): Void = {
             compactSubList(sl)
         }
     };
-    if (@rtBatchDepth == 0) {
-        flushPending();
-        notifyDirty()
-    } else {
-        rtBatchDirty <- true
+    if (@enqueued) {
+        if (@rtBatchDepth == 0) {
+            flushPending();
+            notifyDirty()
+        } else {
+            rtBatchDirty <- true
+        }
     }
 }
 

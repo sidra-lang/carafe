@@ -359,7 +359,7 @@ pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float =
     measureTextImpl(m, font, text, true)
 
 /// Probe width of transient substrings (e.g. binary-search wrap/hitTest prefixes) without polluting the cache on miss.
-def measureTextProbe(m: TextMeasurer, font: FontSpec, text: String): Float =
+pub def measureTextProbe(m: TextMeasurer, font: FontSpec, text: String): Float =
     measureTextImpl(m, font, text, false)
 
 /// Default line-height ratio relative to font size (compact UI controls default; prose/Markdown override via `lineHeight(ratio)`).
@@ -398,25 +398,38 @@ pub def utf8CodepointAt(s: String, i: Int): Int = {
     }
 }
 
-/// Closing/terminating punctuation that must not begin a wrapped line (CJK Kinsoku 避头 + ASCII closers).
-pub def isNoLineStart(cp: Int): Bool =
+/// Canonical CJK / fullwidth closing & terminating punctuation (Kinsoku 避头).
+def isCjkNoLineStartCp(cp: Int): Bool =
     cp == 0xFF0C || cp == 0x3002 || cp == 0x3001 || cp == 0xFF1B || cp == 0xFF1A
     || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF09 || cp == 0x300D || cp == 0x300F
     || cp == 0x300B || cp == 0x3009 || cp == 0x3011 || cp == 0x3015 || cp == 0x3017
     || cp == 0x3019 || cp == 0x301B || cp == 0xFF3D || cp == 0xFF5D || cp == 0x201D
     || cp == 0x2019 || cp == 0x2026 || cp == 0x2014 || cp == 0x00B7 || cp == 0x30FB
     || cp == 0xFF0E || cp == 0x30FC || cp == 0xFF5E || cp == 0xFF05
+
+/// Canonical CJK / fullwidth opening punctuation (Kinsoku 避尾).
+def isCjkNoLineEndCp(cp: Int): Bool =
+    cp == 0xFF08 || cp == 0x300C || cp == 0x300E || cp == 0x300A || cp == 0x3008
+    || cp == 0x3010 || cp == 0x3014 || cp == 0x3016 || cp == 0x3018 || cp == 0x301A
+    || cp == 0xFF3B || cp == 0xFF5B || cp == 0x201C || cp == 0x2018
+
+/// Single authoritative CJK / fullwidth punctuation predicate (shared by Kinsoku line breaking & word boundaries).
+pub def isCjkPunct(cp: Int): Bool =
+    isCjkNoLineStartCp(cp) || isCjkNoLineEndCp(cp) || cp == 0x3000 || cp == 0x2013
+
+/// Closing/terminating punctuation that must not begin a wrapped line (CJK Kinsoku 避头 + ASCII closers).
+pub def isNoLineStart(cp: Int): Bool =
+    isCjkNoLineStartCp(cp)
     || cp == 44 || cp == 46 || cp == 59 || cp == 58 || cp == 33 || cp == 63 || cp == 41 || cp == 93 || cp == 125
 
 /// Opening punctuation that must not end a wrapped line (CJK Kinsoku 避尾 + ASCII openers).
 pub def isNoLineEnd(cp: Int): Bool =
-    cp == 0xFF08 || cp == 0x300C || cp == 0x300E || cp == 0x300A || cp == 0x3008
-    || cp == 0x3010 || cp == 0x3014 || cp == 0x3016 || cp == 0x3018 || cp == 0x301A
-    || cp == 0xFF3B || cp == 0xFF5B || cp == 0x201C || cp == 0x2018
+    isCjkNoLineEndCp(cp)
     || cp == 40 || cp == 91 || cp == 123
 
-/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)).
-def layoutNextVisualLineInRange(
+/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)),
+/// returning `(VisualLine, nextPos, hitNewline, measuredWidth)` so callers avoid redundant `measureText` calls.
+pub def layoutNextVisualLineInRangeMeasured(
     m: TextMeasurer,
     font: FontSpec,
     text: String,
@@ -424,15 +437,15 @@ def layoutNextVisualLineInRange(
     paraEnd: Int,
     hasNl: Bool,
     maxWidth: Float
-): (VisualLine, Int, Bool) = {
+): (VisualLine, Int, Bool, Float) = {
     let n = strLen(text);
     if (paraEnd <= startPos) {
         let nextPos = if (hasNl) paraEnd + 1 else n;
-        (VisualLine { text: "", startByte: startPos, endByte: startPos }, nextPos, hasNl)
+        (VisualLine { text: "", startByte: startPos, endByte: startPos }, nextPos, hasNl, 0.0)
     } else if (maxWidth <= 0.0) {
         let seg = strSlice(text, startPos, paraEnd);
         let nextPos = if (hasNl) paraEnd + 1 else n;
-        (VisualLine { text: seg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl)
+        (VisualLine { text: seg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl, measureText(m, font, seg))
     } else {
         // Reuse scratch codepoint-bounds buffer and exponentially grow only as far as needed to exceed `maxWidth`
         let bounds = m.scratchBounds;
@@ -443,9 +456,11 @@ def layoutNextVisualLineInRange(
         let cursor = cell startPos;
         let lo = cell 1;
         let best = cell 1;
+        let bestW = cell (-1.0);
         let exceeded = cell false;
         let fitsAll = cell false;
         let fitAllSeg = cell "";
+        let fitAllW = cell 0.0;
         let hi = cell 1;
 
         while (!(@exceeded) && !(@fitsAll)) {
@@ -460,10 +475,12 @@ def layoutNextVisualLineInRange(
             let w = if (@cursor >= paraEnd) measureText(m, font, seg) else measureTextProbe(m, font, seg);
             if (w <= maxWidth) {
                 best <- curCps;
+                bestW <- w;
                 lo <- curCps + 1;
                 if (@cursor >= paraEnd) {
                     fitsAll <- true;
-                    fitAllSeg <- seg
+                    fitAllSeg <- seg;
+                    fitAllW <- w
                 } else {
                     step <- @step * 2
                 }
@@ -476,14 +493,16 @@ def layoutNextVisualLineInRange(
         let totalCollected = vecLen(bounds) - 1;
         if (@fitsAll) {
             let nextPos = if (hasNl) paraEnd + 1 else n;
-            (VisualLine { text: @fitAllSeg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl)
+            (VisualLine { text: @fitAllSeg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl, @fitAllW)
         } else {
             // Binary search largest cpEnd in [lo, hi] that fits maxWidth (transient probes skip cache insert)
             while (@lo <= @hi) {
                 let mid = (@lo + @hi) / 2;
                 let eByte = vecGetOr(bounds, mid, paraEnd);
-                if (measureTextProbe(m, font, strSlice(text, startPos, eByte)) <= maxWidth) {
+                let mw = measureTextProbe(m, font, strSlice(text, startPos, eByte));
+                if (mw <= maxWidth) {
                     best <- mid;
+                    bestW <- mw;
                     lo <- mid + 1
                 } else {
                     hi <- mid - 1
@@ -534,6 +553,7 @@ def layoutNextVisualLineInRange(
             };
             let endByte = vecGetOr(bounds, @chosen, paraEnd);
             let take = strSlice(text, startPos, endByte);
+            let takeW = if (@chosen == fitEnd && @bestW >= 0.0) @bestW else measureText(m, font, take);
             let nextPos = if (endByte >= paraEnd) {
                 if (hasNl) paraEnd + 1 else n
             } else if (strByteAt(text, endByte) == 32) {
@@ -541,9 +561,23 @@ def layoutNextVisualLineInRange(
             } else {
                 endByte
             };
-            (VisualLine { text: take, startByte: startPos, endByte: endByte }, nextPos, endByte >= paraEnd && hasNl)
+            (VisualLine { text: take, startByte: startPos, endByte: endByte }, nextPos, endByte >= paraEnd && hasNl, takeW)
         }
     }
+}
+
+/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)).
+def layoutNextVisualLineInRange(
+    m: TextMeasurer,
+    font: FontSpec,
+    text: String,
+    startPos: Int,
+    paraEnd: Int,
+    hasNl: Bool,
+    maxWidth: Float
+): (VisualLine, Int, Bool) = {
+    let (vl, nextPos, hitNl, _) = layoutNextVisualLineInRangeMeasured(m, font, text, startPos, paraEnd, hasNl, maxWidth);
+    (vl, nextPos, hitNl)
 }
 
 /// Fit a single visual line starting at byte offset `startPos` within `text[startPos..paraEnd)`
@@ -809,7 +843,7 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
                 let byteOff = vecGetOr(bounds, mid, n);
                 let w = if (byteOff == 0) 0.0
                         else if (byteOff == n) fullW
-                        else measureText(m, font, strSlice(text, 0, byteOff));
+                        else measureTextProbe(m, font, strSlice(text, 0, byteOff));
                 if (w <= x) {
                     best <- mid;
                     bestW <- w;
@@ -823,7 +857,7 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
             else {
                 let b0 = vecGetOr(bounds, k, 0);
                 let b1 = vecGetOr(bounds, k + 1, n);
-                let w1 = if (b1 == n) fullW else measureText(m, font, strSlice(text, 0, b1));
+                let w1 = if (b1 == n) fullW else measureTextProbe(m, font, strSlice(text, 0, b1));
                 let midX = (@bestW + w1) * 0.5;
                 if (x < midX) b0 else b1
             }
@@ -1239,14 +1273,7 @@ def isLineBreakByte(b: Int): Bool = b == 10 || b == 13
 def isWhitespaceByte(b: Int): Bool = b == 32 || b == 9 || b == 10 || b == 13
 
 /// Common CJK / fullwidth punctuation and typographic symbols treated as word boundaries.
-def isCjkPunctCp(cp: Int): Bool =
-    cp == 0xFF0C || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0x3001
-    || cp == 0xFF1B || cp == 0xFF1A || cp == 0xFF08 || cp == 0xFF09 || cp == 0x3010
-    || cp == 0x3011 || cp == 0x300A || cp == 0x300B || cp == 0x3008 || cp == 0x3009
-    || cp == 0x201C || cp == 0x201D || cp == 0x2018 || cp == 0x2019 || cp == 0x2014
-    || cp == 0x2013 || cp == 0x2026 || cp == 0x00B7 || cp == 0x30FB || cp == 0x300C
-    || cp == 0x300D || cp == 0x300E || cp == 0x300F || cp == 0x3000 || cp == 0xFF0E
-    || cp == 0xFF5E || cp == 0xFF3B || cp == 0xFF3D || cp == 0xFF5B || cp == 0xFF5D
+def isCjkPunctCp(cp: Int): Bool = isCjkPunct(cp)
 
 def isWordLetterOrDigitAt(s: String, bytePos: Int): Bool = {
     let n = strLen(s);

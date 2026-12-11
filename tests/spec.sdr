@@ -14,7 +14,7 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.str.{intToStr, strContains, strStartsWith}
 use carafe.{
-    signal, signalSubCount, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
+    signal, signalSubCount, ownerNew, ownerChild, ownerChildCount, withOwner, disposeOwner, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
     Color, rgb, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
@@ -8604,6 +8604,233 @@ def testKinsokuPlainAndRichTypography(): Void = {
     printLn("[PASS] CJK Kinsoku Shori (plain + cross-span richText 避头/避尾, narrow fallback, & selection parity)")
 }
 
+def testWave1APerfDirtyAnimSignalsAndRichKinsoku(): Void = {
+    // 1. Signal dynamic conditional branch unsubscribe + Owner child chain cleanup + 0-sub set() skips notifyDirty
+    let branchFlag = signal(true);
+    let sigA = signal(1);
+    let sigB = signal(10);
+    let unsubSig = signal(0);
+    let runs = cell 0;
+    let lastVal = cell 0;
+    let rootOwn = ownerNew();
+    withOwner(rootOwn, () -> {
+        effect(() -> {
+            runs <- @runs + 1;
+            lastVal <- if (get(branchFlag)) get(sigA) else get(sigB)
+        })
+    });
+    assert(@runs == 1 && @lastVal == 1);
+    assert(signalSubCount(sigA) == 1 && signalSubCount(sigB) == 0);
+    branchFlag := false;
+    assert(@runs == 2 && @lastVal == 10);
+    assert(signalSubCount(sigA) == 0 && signalSubCount(sigB) == 1);
+    // Writing old branch signal `sigA` must fire 0 effects!
+    sigA := 999;
+    assert(@runs == 2 && @lastVal == 10);
+    sigB := 42;
+    assert(@runs == 3 && @lastVal == 42);
+    // Child owner disposal detaches from parent.children (zero owner accumulation)
+    let ci = cell 0;
+    while (@ci < 200) {
+        let ch = withOwner(rootOwn, () -> ownerChild());
+        withOwner(ch, () -> effect(() -> { let _ = get(sigA); () }));
+        disposeOwner(ch);
+        ci <- @ci + 1
+    };
+    assert(ownerChildCount(rootOwn) == 0);
+    assert(signalSubCount(sigA) == 0);
+    disposeOwner(rootOwn);
+    assert(signalSubCount(branchFlag) == 0 && signalSubCount(sigB) == 0);
+
+    // 2. Typing & local clicks NEVER increment `tree.globalPaintGen`; unsubscribed signal writes cause 0 redraws
+    let draft = signal("");
+    let clicks = signal(0);
+    let t1 = testerNew(600.0, 420.0, () -> {
+        let _ = col(() -> {
+            let _ = col(() -> {
+                let _ = text("Message 1") |> size(14.0);
+                let _ = text("Message 2") |> size(14.0);
+                let _ = text("Message 3") |> size(14.0);
+                let _ = text("Message 4") |> size(14.0);
+                let _ = text("Message 5") |> size(14.0);
+                let _ = text("Message 6") |> size(14.0);
+                ()
+            }) |> fillW |> pad(8.0) |> bg(rgb(248, 248, 248)) |> testId("static-feed");
+            let _ = row(() -> {
+                let _ = textArea(draft, "输入消息…") |> fillW |> height(60.0) |> testId("composer-ta");
+                let _ = button("Send", () -> clicks += 1) |> testId("send-btn");
+                ()
+            }) |> fillW |> gap(8.0) |> layer;
+            ()
+        }) |> fill |> pad(12.0) |> gap(8.0);
+        ()
+    });
+    let _ = testerStep(t1);
+    let gGen0 = @(t1.rt.tree.globalPaintGen);
+    let baseRep0 = @(t1.rt.baseRepaintCount);
+    let redraws0 = @(t1.redrawRequests);
+    // Writing an unsubscribed signal must trigger 0 redraws
+    unsubSig := 1;
+    unsubSig := 2;
+    assert(@(t1.redrawRequests) == redraws0);
+    // Clicking & typing into promoted-layer composer must preserve globalPaintGen AND Base layer!
+    assert(testerClickTag(t1, "composer-ta"));
+    let _ = testerStep(t1);
+    testerType(t1, "hello");
+    let _ = testerStep(t1);
+    testerKey(t1, "Backspace", false, false);
+    let _ = testerStep(t1);
+    testerType(t1, "世界");
+    let _ = testerStep(t1);
+    assert(peek(draft) == "hell世界");
+    assert(@(t1.rt.tree.globalPaintGen) == gGen0);
+    assert(@(t1.rt.baseRepaintCount) == baseRep0);
+    // Clicking a button + Tab + Escape must NOT bump globalPaintGen
+    assert(testerClickTag(t1, "send-btn"));
+    let _ = testerStep(t1);
+    assert(peek(clicks) == 1);
+    testerKey(t1, "Tab", false, false);
+    let _ = testerStep(t1);
+    testerKey(t1, "Escape", false, false);
+    let _ = testerStep(t1);
+    assert(@(t1.rt.tree.globalPaintGen) == gGen0);
+
+    // 3. Offscreen scrollBox animation sleep (60fps unthrottled `animLoop` sleeps at 0 FPS offscreen & resumes on scroll)
+    let sc2 = scrollController();
+    let t2 = testerNew(360.0, 260.0, () -> {
+        let _ = scrollBox(() -> {
+            let i = cell 0;
+            while (@i < 35) {
+                let _ = text("Item " + intToStr(@i)) |> fillW |> height(40.0);
+                i <- @i + 1
+            };
+            let pulse60 = animLoop(() -> true, 900.0, LoopPingPong, EaseInOut);
+            let _ = emptyBox() |> width(10.0) |> height(10.0) |> bg(rgb(16, 185, 129))
+                |> opacity(() -> 0.3 + 0.7 * getAnim(pulse60))
+                |> testId("offscreen-pulse60");
+            ()
+        }) |> fill |> bindScroll(sc2) |> stickToBottom;
+        ()
+    });
+    // Initially at bottom (visible): actively animating
+    assert(testerIsAnimating(t2));
+    // Scroll to top (>1000px away from pulse dot): driver auto-sleeps -> 0 active animations, 0 presents!
+    scrollToTop(sc2);
+    let _ = testerStep(t2);
+    testerAdvanceMs(t2, 16);
+    assert(!testerIsAnimating(t2));
+    let pOff0 = testerPresentCount(t2);
+    testerAdvanceMs(t2, 16);
+    testerAdvanceMs(t2, 16);
+    testerAdvanceMs(t2, 16);
+    assert(testerPresentCount(t2) == pOff0);
+    // Scroll back to bottom: driver seamlessly wakes and resumes animating!
+    scrollToBottom(sc2);
+    let _ = testerStep(t2);
+    assert(testerIsAnimating(t2));
+    let pOn0 = testerPresentCount(t2);
+    testerAdvanceMs(t2, 32);
+    assert(testerPresentCount(t2) > pOn0);
+
+    // 4. `animTickEx` accurately classifies base-dirtying vs layer-safe animations (`touchesBase` outside batch!)
+    let baseLoopOn = signal(true);
+    let layerLoopOn = signal(true);
+    let sc3 = scrollController();
+    let t3 = testerNew(400.0, 300.0, () -> {
+        let baseAnim = animLoop(baseLoopOn, 800.0, LoopPingPong, Linear);
+        let layerAnim = animLoop(layerLoopOn, 800.0, LoopPingPong, Linear);
+        let _ = stack(() -> {
+            let _ = scrollBox(() -> {
+                let _ = emptyBox() |> fillW |> height(24.0)
+                    |> bg(() -> rgb(100 + floatToInt(getAnim(baseAnim) * 100.0), 120, 200));
+                let i = cell 0;
+                while (@i < 30) {
+                    let _ = text("Scroll line " + intToStr(@i)) |> fillW |> height(36.0);
+                    i <- @i + 1
+                };
+                ()
+            }) |> fill |> bindScroll(sc3) |> testId("sc3");
+            let _ = emptyBox() |> width(40.0) |> height(20.0) |> bg(rgb(30, 64, 175))
+                |> opacity(() -> 0.4 + 0.6 * getAnim(layerAnim));
+            ()
+        }) |> fill;
+        ()
+    });
+    // Tick twice on clean frames so `animTickEx` anchors & classifies `baseAnim` (`touchesBase=true`) vs `layerAnim` (`touchesBase=false`)
+    testerAdvanceMs(t3, 16);
+    testerAdvanceMs(t3, 16);
+    // Enter GPU compositor scroll (`skipBaseTouching=true`): once drag breaks deadzone, `baseAnim` is deferred -> 0 Base repaints!
+    runtimeTouchStart(t3.rt, 200.0, 220.0);
+    runtimeTouchMove(t3.rt, 200.0, 180.0);
+    let baseRepBeforeScroll = @(t3.rt.baseRepaintCount);
+    testerAdvanceMs(t3, 16);
+    runtimeTouchMove(t3.rt, 200.0, 140.0);
+    testerAdvanceMs(t3, 16);
+    runtimeTouchMove(t3.rt, 200.0, 80.0);
+    testerAdvanceMs(t3, 16);
+    assert(@(t3.rt.baseRepaintCount) == baseRepBeforeScroll);
+    runtimeTouchEnd(t3.rt, 200.0, 80.0);
+    baseLoopOn := false;
+    layerLoopOn := false;
+    let _ = testerStep(t3);
+
+    // 5. Long multi-paragraph richText O(N) Kinsoku layout (with `\n`, inline SpanCode, selectable + non-selectable)
+    let longBuf = std.bytes.bytesNew();
+    let pi = cell 0;
+    while (@pi < 40) {
+        std.bytes.bytesPushStr(longBuf, "标点挤压：（https://loom.hcyue.me/）：（强刷一次最稳）已发布上线，访问校验正常。\n");
+        pi <- @pi + 1
+    };
+    let longPara = std.bytes.bytesToString(longBuf);
+    let t4 = testerNew(320.0, 400.0, () -> {
+        let _ = col(() -> {
+            let _ = richText([
+                spanPlain(longPara),
+                spanCode("carafe_host_present_scroll_long_identifier_token"),
+                spanPlain("，验证长富文本排版正确性。"),
+            ]) |> size(14.0) |> width(280.0) |> selectable |> testId("long-rich-sel");
+            let _ = richText([
+                spanPlain(longPara),
+                spanPlain("非可选富文本零冗余拷贝测试。"),
+            ]) |> size(14.0) |> width(280.0) |> testId("long-rich-nosel");
+            ()
+        });
+        ()
+    });
+    let _ = testerStep(t4);
+    match testerFindTag(t4, "long-rich-sel") {
+        Some(nd) -> {
+            let vls = @nd.visualLines;
+            let nl = vecLen(vls);
+            assert(nl >= 80);
+            let li = cell 0;
+            while (@li < nl) {
+                match vecGet(vls, @li) {
+                    Some(vl) -> {
+                        let ln = strLen(vl.text);
+                        if (ln > 0) {
+                            if (@li > 0) { assert(!carafe.text.isNoLineStart(carafe.text.utf8CodepointAt(vl.text, 0))) };
+                            if (@li + 1 < nl) {
+                                let lastB = carafe.text.utf8Prev(vl.text, ln);
+                                assert(!carafe.text.isNoLineEnd(carafe.text.utf8CodepointAt(vl.text, lastB)))
+                            }
+                        }
+                    },
+                    None -> (),
+                };
+                li <- @li + 1
+            }
+        },
+        None -> assert(false),
+    };
+    match testerFindTag(t4, "long-rich-nosel") {
+        Some(nd) -> assert((@nd.layoutRect).h > 1000.0),
+        None -> assert(false),
+    };
+
+    printLn("[PASS] Wave 1A: narrowed globalPaintGen, offscreen anim sleep, touchesBase scroll shield, signal dep/owner cleanup & O(N) rich Kinsoku")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -8666,5 +8893,6 @@ def main(): Void = {
     testPromotedLayerScrollAndFitHeightScrollBox();
     testTabularNumsAndVectorIcons();
     testKinsokuPlainAndRichTypography();
+    testWave1APerfDirtyAnimSignalsAndRichKinsoku();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

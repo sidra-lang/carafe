@@ -194,27 +194,18 @@ pub opaque data Painter {
     lineCount: Cell Int,
     imageCount: Cell Int,
 
-    // Retained base-layer (`rootId`) watermark for O(1) overlay-only repaints
-    baseValid: Cell Bool,
+    // Base layer content generation counter
     baseGen: Cell Int,
-    baseOpCount: Cell Int,
-    baseF32Count: Cell Int,
-    baseI32Count: Cell Int,
-    baseStrCount: Cell Int,
-    baseQuadCount: Cell Int,
-    baseTextCount: Cell Int,
-    baseLineCount: Cell Int,
-    baseImageCount: Cell Int,
 
     // Incremental visual hash for O(1) identical-frame skip on cached subtrees & base layer
     visHash: Cell Int,
     visHashOpIdx: Cell Int,
     visHashF32Idx: Cell Int,
     visHashI32Idx: Cell Int,
-    baseVisHash: Cell Int,
 
     // Subtree paint cache telemetry
     segCacheHits: Cell Int,
+    collectLayerStrs: Cell Bool,
 
     // Unified Multi-Layer Compositor buffers (compact delta buffers keep Wasm->JS marshaling tiny on cached-base frames)
     fullOpsBuf: Cell (MutArray Int32),
@@ -277,24 +268,15 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         lineCount: cell 0,
         imageCount: cell 0,
 
-        baseValid: cell false,
         baseGen: cell 0,
-        baseOpCount: cell 0,
-        baseF32Count: cell 0,
-        baseI32Count: cell 0,
-        baseStrCount: cell 0,
-        baseQuadCount: cell 0,
-        baseTextCount: cell 0,
-        baseLineCount: cell 0,
-        baseImageCount: cell 0,
 
         visHash: cell 0,
         visHashOpIdx: cell 0,
         visHashF32Idx: cell 0,
         visHashI32Idx: cell 0,
-        baseVisHash: cell 0,
 
         segCacheHits: cell 0,
+        collectLayerStrs: cell false,
 
         fullOpsBuf: cell fOps,
         fullF32Buf: cell fF32,
@@ -355,7 +337,6 @@ pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
     p.textCount <- 0;
     p.lineCount <- 0;
     p.imageCount <- 0;
-    p.baseValid <- false;
     p.unifiedValid <- false;
     vecClear(p.activeLayers);
     p.layerTrackBounds <- false;
@@ -368,9 +349,13 @@ pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
 
 /// Invalidate retained base-layer cache (e.g. on theme or layout change).
 pub def painterInvalidateBase(p: Painter): Void = {
-    p.baseValid <- false;
     p.unifiedValid <- false;
     mapClear(p.layerStats)
+}
+
+/// Enable or disable per-layer `LayerStats.strs` text capture (enabled only in `Tester` / diagnostics; zero-copy in production).
+pub def painterSetCollectLayerStrs(p: Painter, enabled: Bool): Void = {
+    p.collectLayerStrs <- enabled
 }
 
 /// Begin a Unified Multi-Layer Compositor frame (`OP_LAYER_DEF`).
@@ -624,26 +609,28 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
         arraySet(fb, m.headerF32Idx + 8, floatToF32(tight.x + tight.w * 0.5));
         arraySet(fb, m.headerF32Idx + 9, floatToF32(tight.y + tight.h * 0.5));
 
-        // Collect strings referenced by OP_TEXT in this layer for Tester inspection
+        // Collect strings referenced by OP_TEXT in this layer only in test/diagnostic mode (zero-copy in production)
         let lStrs: Vec String = vecNew();
-        let ops = @p.opsBuf;
-        let strs = @p.strBuf;
-        let oi = cell m.opStart;
-        let ii = cell m.i32Start;
-        let opEnd = @p.opCount;
-        let iEnd = @p.i32Count;
-        while (@oi < opEnd) {
-            let op = arrayGet(ops, @oi);
-            if (op == opText() && @ii + 3 <= iEnd) {
-                let sid = i32ToInt(arrayGet(ib, @ii));
-                if (sid >= 0 && sid < @p.strCount) { vecPush(lStrs, arrayGet(strs, sid)) };
-                ii <- @ii + 3
-            } else if (op == opImage() && @ii + 1 <= iEnd) {
-                ii <- @ii + 1
-            } else if (op == opIcon() && @ii + 2 <= iEnd) {
-                ii <- @ii + 2
-            };
-            oi <- @oi + 1
+        if (@p.collectLayerStrs) {
+            let ops = @p.opsBuf;
+            let strs = @p.strBuf;
+            let oi = cell m.opStart;
+            let ii = cell m.i32Start;
+            let opEnd = @p.opCount;
+            let iEnd = @p.i32Count;
+            while (@oi < opEnd) {
+                let op = arrayGet(ops, @oi);
+                if (op == opText() && @ii + 3 <= iEnd) {
+                    let sid = i32ToInt(arrayGet(ib, @ii));
+                    if (sid >= 0 && sid < @p.strCount) { vecPush(lStrs, arrayGet(strs, sid)) };
+                    ii <- @ii + 3
+                } else if (op == opImage() && @ii + 1 <= iEnd) {
+                    ii <- @ii + 1
+                } else if (op == opIcon() && @ii + 2 <= iEnd) {
+                    ii <- @ii + 2
+                };
+                oi <- @oi + 1
+            }
         };
 
         let qN = @p.quadCount - m.quadStart;
@@ -740,9 +727,6 @@ def trackLayerBounds(p: Painter, x0: Float, y0: Float, x1: Float, y1: Float): Vo
     }
 }
 
-/// Whether `p` holds a valid retained base-layer (`rootId`) snapshot ready for overlay-only rewind.
-pub def painterHasBase(p: Painter): Bool = @p.baseValid
-
 /// Current base-layer generation counter (monotonically incremented on each base repaint).
 pub def painterBaseGen(p: Painter): Int = @p.baseGen
 
@@ -834,74 +818,6 @@ def pushI32(p: Painter, v: Int32): Void = {
     let n = @p.i32Count;
     arraySet(@p.i32Buf, n, v);
     p.i32Count <- n + 1
-}
-
-/// Emit the leading `OP_LAYER_META` placeholder at `ops[0]` before painting `rootId`.
-pub def painterBeginLayeredBase(p: Painter, w: Float, h: Float, bg: Color): Int = {
-    painterReset(p, w, h, bg);
-    let nextGen = @p.baseGen + 1;
-    p.baseGen <- nextGen;
-    pushOp(p, opLayerMeta());
-    ensureI32(p, 4);
-    let ib = @p.i32Buf;
-    arraySet(ib, 0, intToI32(nextGen));
-    arraySet(ib, 1, 1i32);
-    arraySet(ib, 2, 0i32);
-    arraySet(ib, 3, 4i32);
-    p.i32Count <- 4;
-    p.visHashOpIdx <- 1;
-    p.visHashI32Idx <- 4;
-    nextGen
-}
-
-/// Seal the base layer (`rootId`) watermark in-place inside `OP_LAYER_META` so subsequent
-/// overlay-only frames can rewind in O(1) without touching base data.
-pub def painterCommitBase(p: Painter): Void = {
-    flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
-    let opEnd = @p.opCount;
-    let f32End = @p.f32Count;
-    let i32End = @p.i32Count;
-    if (opEnd >= 1 && i32End >= 4 && arrayGet(@p.opsBuf, 0) == opLayerMeta()) {
-        let ib = @p.i32Buf;
-        arraySet(ib, 1, intToI32(opEnd));
-        arraySet(ib, 2, intToI32(f32End));
-        arraySet(ib, 3, intToI32(i32End))
-    };
-    p.baseOpCount <- opEnd;
-    p.baseF32Count <- f32End;
-    p.baseI32Count <- i32End;
-    p.baseStrCount <- @p.strCount;
-    p.baseQuadCount <- @p.quadCount;
-    p.baseTextCount <- @p.textCount;
-    p.baseLineCount <- @p.lineCount;
-    p.baseImageCount <- @p.imageCount;
-    p.baseVisHash <- @p.visHash;
-    p.baseValid <- true
-}
-
-/// Rewind `p` in-place to the committed base-layer watermark (O(1) base preservation + cleans only overlay strings).
-pub def painterRewindToBase(p: Painter): Void = {
-    let baseS = @p.baseStrCount;
-    let curS = @p.strCount;
-    let sb = @p.strBuf;
-    let si = cell baseS;
-    while (@si < curS) {
-        let _ = mapRemove(p.strMap, arrayGet(sb, @si));
-        si <- @si + 1
-    };
-    p.opCount <- @p.baseOpCount;
-    p.f32Count <- @p.baseF32Count;
-    p.i32Count <- @p.baseI32Count;
-    p.strCount <- baseS;
-    p.quadCount <- @p.baseQuadCount;
-    p.textCount <- @p.baseTextCount;
-    p.lineCount <- @p.baseLineCount;
-    p.imageCount <- @p.baseImageCount;
-    p.visHash <- @p.baseVisHash;
-    p.visHashOpIdx <- @p.baseOpCount;
-    p.visHashF32Idx <- @p.baseF32Count;
-    p.visHashI32Idx <- @p.baseI32Count;
-    resetStacks(p, @p.viewport)
 }
 
 /// Get current vertical overscan cull margin (GPU clip remains exact; only CPU culling expands).
