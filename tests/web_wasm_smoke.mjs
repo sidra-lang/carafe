@@ -80,7 +80,7 @@ function makeMockCanvas2d(ctxOps = [], onFont = null) {
     save: () => {}, beginPath: () => {}, rect: (x, y, w, h) => ctxOps.push({ op: "rect", x, y, w, h }),
     clip: () => {}, translate: () => {}, scale: () => {}, drawImage: (img, x, y, w, h) => ctxOps.push({ op: "drawImage", img, x, y, w, h }), fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }), restore: () => {},
   };
-  return { width: 0, height: 0, getContext: () => ctx };
+  return { width: 0, height: 0, style: { cssText: "" }, setAttribute: () => {}, getContext: () => ctx };
 }
 
 // ============================================================================
@@ -220,7 +220,14 @@ assert(lastStrs.includes("tick 1s"));
     onTexImage: (unit, tex, w, h, data) => { if (w >= 2048 && data === null) texClears.push({ unit, tex, w, h }); },
     onTexSubImage: (unit, x, y, w, h) => texSubUploads.push({ unit, x, y, w, h }),
   });
-  globalThis.document = { createElement: () => makeMockCanvas2d(ctxOps, (f) => { lastCtxFont = f; }) };
+  const appendedNodes = [];
+  globalThis.document = {
+    createElement: () => makeMockCanvas2d(ctxOps, (f) => { lastCtxFont = f; }),
+    body: {
+      appendChild: (el) => { el.parentNode = globalThis.document.body; appendedNodes.push(el); return el; },
+      removeChild: (el) => { el.parentNode = null; return el; },
+    },
+  };
 
   try {
     const r = new CarafeWebGLRenderer({ width: 400, height: 600, getContext: () => mockGl }, null, {});
@@ -446,15 +453,23 @@ assert(lastStrs.includes("tick 1s"));
         configurable: true,
       });
       const winR = new CarafeWebGLRenderer({ width: 400, height: 600, getContext: () => mockGl }, null, {});
-      assert.equal(winR.textGamma, 1.8);
-      assert.equal(curTextGamma, 1.8);
+      assert.equal(winR.textGamma, 1.6);
+      assert.equal(curTextGamma, 1.6);
     } finally {
       if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
       else delete globalThis.navigator;
     }
 
-    // Alphabetic baseline, non-Windows gamma (1.45), tabular-nums digit alignment + zero-churn ticking, & OP_ICON tinting
-    assert.equal(r.textGamma, 1.45, "non-Windows WebGL2 renderer must enable 1.45 light-theme gamma correction");
+    // DOM-attached antialiased scratch canvas, non-Windows pass-through gamma (1.0), whole-run CJK shaping (>24 chars in 1 fillText),
+    // tabular-nums digit alignment + zero-churn ticking, & OP_ICON tinting
+    assert.equal(r.textGamma, 1.0, "non-Windows WebGL2 renderer must use 1.0 pass-through gamma with DOM-attached antialiased scratch canvas");
+    assert(r.scratchAttached && r.scratchCanvas.style.cssText.includes("-webkit-font-smoothing:antialiased"), "scratchCanvas must attach with -webkit-font-smoothing:antialiased");
+    ctxOps.length = 0;
+    const cjkPunctLine = "标点挤压：（https://loom.hcyue.me/）：（强刷一次最稳）已发布上线，访问校验正常。";
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600], [0, 0, 400], [cjkPunctLine], 0xFFFFFFFF, 600, 600, 2.0);
+    const cjkFills = ctxOps.filter((c) => c.op === "fillText");
+    assert.equal(cjkFills.length, 1, ">24 char CJK+punctuation line must rasterize in 1 whole-run fillText to preserve kerning & punctuation compression");
+    assert.equal(cjkFills[0].txt, cjkPunctLine);
     const m1 = r.measureText("11:11.11", 4, 14, 400);
     const m8 = r.measureText("88:88.88", 4, 14, 400);
     assert(Math.abs(m1 - m8) < 1e-6, "tabular-nums (fid=4) must give identical advance for 11:11.11 and 88:88.88");
