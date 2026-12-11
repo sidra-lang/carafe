@@ -195,10 +195,8 @@ void main() {
           1.0 - smoothstep(0.10, 0.92, fgLum),
           lightTheme
         );
-        float stemK = 0.26 * lightTheme * (1.0 - smoothstep(0.08, 0.78, fgLum));
         float cov = pow(aW, u_textGamma);
-        float covDark = min(1.0, cov * (1.0 + stemK * (1.0 - 0.5 * cov)));
-        float aB = 1.0 - pow(max(0.0, 1.0 - covDark), 1.0 / u_textGamma);
+        float aB = 1.0 - pow(max(0.0, 1.0 - cov), 1.0 / u_textGamma);
         c = vec4(mix(aW, aB, darkWeight));
       }
     }
@@ -251,14 +249,8 @@ function hasAsciiDigit(str) {
 }
 
 function hasSurrogatePair(str) { for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); if (c >= 0xD800 && c <= 0xDFFF) return true; } return false; }
-function canTokText(s) {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if ((c >= 0xD800 && c <= 0xDFFF) || (c >= 0x0300 && c <= 0x036F) || (c >= 0x0590 && c <= 0x1FFF) || (c >= 0x200B && c <= 0x200F) || (c >= 0xFE00 && c <= 0xFE0F)) return false;
-  }
-  return true;
-}
 function isCjkCode(c) { return (c >= 0x3000 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF); }
+function isCjkPunct(c) { return (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFF65) || c === 0x2014 || c === 0x2018 || c === 0x2019 || c === 0x201C || c === 0x201D || c === 0x2026; }
 const sliceArr = (a, s, e) => (a.subarray && (e - s) * 2 >= a.length) ? a.subarray(s, e) : a.slice(s, e);
 
 export class CarafeWebGLRenderer {
@@ -286,7 +278,7 @@ export class CarafeWebGLRenderer {
     this.batches = []; this.lastCount = 0; this.ovBatches = []; this.ovCount = 0; this.lastOvSlot = null;
     this.nextTexId = 1; this.lastBgColor = 0; this.lastW = 0; this.lastH = 0; this.lastDpr = 1; this.lastHadImages = false;
     const isWin = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent || "");
-    this.textGamma = isWin ? 1.8 : 1.45;
+    this.textGamma = isWin ? 1.6 : 1.0;
     this.baseCacheHits = 0; this.baseUploads = 0; this.ovUploads = 0; this.layerCacheHits = 0; this.layerUploads = 0;
     this.atlasRasterizations = 0; this.culledBatches = 0; this.frameSeq = 0; this.atlasGen = 0; this.atlasEvictions = 0;
     this.fboBakes = 0; this.fboSlideBlits = 0; this.fboLayerBlits = 0;
@@ -294,6 +286,8 @@ export class CarafeWebGLRenderer {
     const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
     const isWk = /iPhone|iPad|iPod/i.test(ua) || (/AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Android/i.test(ua));
     this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1536; this.scratchCanvas.height = 128;
+    this.scratchAttached = false;
+    this.ensureScratchAttached();
     this.scratchCtx = this.scratchCanvas.getContext("2d", isWk ? { willReadFrequently: true } : undefined);
     this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
     this.mtHot = new Map(); this.mtWarm = new Map(); this.mtN = 0; this.atlasBatch = []; this.batchingAtlas = false;
@@ -578,8 +572,21 @@ export class CarafeWebGLRenderer {
     return entry;
   }
 
+  ensureScratchAttached() {
+    if (this.scratchAttached || typeof document === "undefined" || !document.body || typeof document.body.appendChild !== "function") return;
+    const sc = this.scratchCanvas;
+    if (!sc) return;
+    if (typeof sc.setAttribute === "function") sc.setAttribute("aria-hidden", "true");
+    if (sc.style) {
+      sc.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;visibility:hidden;pointer-events:none;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;";
+    }
+    if (!sc.parentNode) document.body.appendChild(sc);
+    this.scratchAttached = true;
+  }
+
   flushAtlas() {
     const batch = this.atlasBatch; if (batch.length === 0) return;
+    this.ensureScratchAttached();
     const gl = this.gl, sc = this.scratchCanvas, ctx = this.scratchCtx;
     const flushBand = (start, end, pageIdx, bx, by, bw, bh) => {
       const p = this.pages[pageIdx]; if (!p) return;
@@ -649,8 +656,8 @@ export class CarafeWebGLRenderer {
     const font = cssFont(baseFam, sizePx, weight), invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
     const fm = this.getFontMetrics(baseFam, sizePx, weight);
     const adv = this.measureText(str, baseFam, sizePx, weight), padExtra = baseFam === 2 ? Math.ceil(sizePx * 0.25) : 0;
-    const padLPx = Math.max(1, Math.round(0.5 * dpr)), subOff = ph > 0 ? (ph / subSteps) : 0;
-    const pxW = Math.max(1, Math.ceil((adv + 2 + padExtra) * dpr) + (ph > 0 ? 1 : 0));
+    const padLPx = Math.max(2, Math.ceil(1.0 * dpr)), subOff = ph > 0 ? (ph / subSteps) : 0;
+    const pxW = padLPx + Math.max(1, Math.ceil((adv + 2 + padExtra) * dpr)) + (ph > 0 ? 1 : 0);
     const pxTop = Math.max(1, Math.ceil(fm.maxAsc * dpr)), pxBot = Math.max(1, Math.ceil(fm.maxDesc * dpr));
     const pxH = pxTop + pxBot;
     if (pxW > this.atlasSize - 4 || pxH > this.atlasSize - 4) return null;
@@ -783,47 +790,48 @@ export class CarafeWebGLRenderer {
             len += 22;
             return e.adv;
           };
-          const emitTokenized = (seg, startX) => {
+          const maxChunkPx = Math.min(1800, Math.max(512, this.atlasSize - 16));
+          const maxChunkW = maxChunkPx * invDpr;
+          const emitRun = (seg, startX) => {
             if (!seg) return startX;
-            if (seg.length <= 24) return startX + emitChunk(seg, startX) * tScale;
-            if (canTokText(seg)) {
-              let pos = 0, curX = startX, spAdv = -1;
-              const flen = seg.length;
-              while (pos < flen) {
-                const c = seg.charCodeAt(pos);
-                if (c === 32) {
-                  let end = pos + 1; while (end < flen && seg.charCodeAt(end) === 32) end++;
-                  if (spAdv < 0) spAdv = this.measureText(" ", baseFam, sz, wt);
-                  curX += spAdv * (end - pos) * tScale; pos = end;
-                } else if (isCjkCode(c)) {
-                  curX += emitChunk(seg[pos], curX) * tScale; pos++;
+            if (seg.length <= 160 && this.measureText(seg, baseFam, sz, wt) <= maxChunkW) {
+              return startX + emitChunk(seg, startX) * tScale;
+            }
+            let pos = 0, curX = startX;
+            const flen = seg.length;
+            const approxChars = Math.max(16, Math.floor(maxChunkW / Math.max(4, sz * 0.62)));
+            while (pos < flen) {
+              if (flen - pos <= approxChars && this.measureText(seg.slice(pos), baseFam, sz, wt) <= maxChunkW) {
+                curX += emitChunk(seg.slice(pos), curX) * tScale;
+                break;
+              }
+              let lo = pos + 1, hi = Math.min(flen, pos + approxChars * 2), best = pos + 1;
+              while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (this.measureText(seg.slice(pos, mid), baseFam, sz, wt) <= maxChunkW) {
+                  best = mid; lo = mid + 1;
                 } else {
-                  let end = pos + 1;
-                  while (end < flen && end - pos < 24) {
-                    const cc = seg.charCodeAt(end);
-                    if (cc === 32 || isCjkCode(cc)) break;
-                    end++;
-                    if (end - pos >= 16 && (cc === 47 || cc === 46 || cc === 45 || cc === 95)) break;
-                  }
-                  curX += emitChunk(seg.slice(pos, end), curX) * tScale; pos = end;
+                  hi = mid - 1;
                 }
               }
-              return curX;
-            }
-            if (seg.length > 120) {
-              let pos = 0, curX = startX, flen = seg.length;
-              while (pos < flen) {
-                let end = Math.min(flen, pos + 120);
-                if (end < flen) {
-                  const sp = seg.lastIndexOf(" ", end);
-                  if (sp > pos) end = sp + 1;
-                  else if (seg.charCodeAt(end - 1) >= 0xD800 && seg.charCodeAt(end - 1) <= 0xDBFF) end--;
+              let end = best;
+              if (end < flen) {
+                const prevC = seg.charCodeAt(end - 1);
+                if (prevC >= 0xD800 && prevC <= 0xDBFF && end > pos + 1) end--;
+                const minBack = pos + Math.max(1, ((end - pos) * 0.65) | 0);
+                let chosen = end;
+                for (let k = end; k > minBack; k--) {
+                  const cPrev = seg.charCodeAt(k - 1), cNext = seg.charCodeAt(k);
+                  if (cPrev === 32) { chosen = k; break; }
+                  if (isCjkCode(cPrev) && !isCjkPunct(cPrev) && !isCjkPunct(cNext)) { chosen = k; break; }
                 }
-                curX += emitChunk(seg.slice(pos, end), curX) * tScale; pos = end;
+                end = chosen;
               }
-              return curX;
+              if (end <= pos) end = Math.min(flen, pos + 1);
+              curX += emitChunk(seg.slice(pos, end), curX) * tScale;
+              pos = end;
             }
-            return startX + emitChunk(seg, startX) * tScale;
+            return curX;
           };
           if (fullStr && isTab && hasAsciiDigit(fullStr)) {
             const td = this.getTabularDigitMetrics(baseFam, sz, wt);
@@ -838,12 +846,12 @@ export class CarafeWebGLRenderer {
               } else {
                 let end = pos + 1;
                 while (end < flen) { const cc = fullStr.charCodeAt(end); if (cc >= 48 && cc <= 57) break; end++; }
-                curX = emitTokenized(fullStr.slice(pos, end), curX);
+                curX = emitRun(fullStr.slice(pos, end), curX);
                 pos = end;
               }
             }
           } else if (fullStr) {
-            emitTokenized(fullStr, tx);
+            emitRun(fullStr, tx);
           }
         }
       } else if (op === 3 && fi + 13 <= f32Count) {
@@ -1115,8 +1123,10 @@ export class CarafeWebGLRenderer {
         const snapShX = (isScroll || isOvSlide) ? Math.round(fl.shX * dpr) * invDpr : 0;
         const snapShY = (isScroll && fl.scW >= 0 && fl.shY > -9000) ? Math.round(fl.shY * dpr) * invDpr : fl.shY;
         this.setScrollUniform(isScroll || isOvSlide, fl.scX, fl.scY, fl.scW, fl.scH, snapShX, snapShY);
-        const hasXf = effTx !== 0 || fl.ty !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);
-        this.setLayerUniform(hasXf, effTx, fl.ty, fl.sc, fl.op, effCx, fl.cy, fl.cw, fl.ch);
+        const snapTx = fl.sc === 1.0 ? Math.round(effTx * dpr) * invDpr : effTx;
+        const snapTy = fl.sc === 1.0 ? Math.round(fl.ty * dpr) * invDpr : fl.ty;
+        const hasXf = snapTx !== 0 || snapTy !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);
+        this.setLayerUniform(hasXf, snapTx, snapTy, fl.sc, fl.op, effCx, fl.cy, fl.cw, fl.ch);
         this.drawLayerBatches(ent.slot, ent.batches, isScroll ? fl.scX : 0, isScroll ? fl.scY : 0, isScroll ? fl.scW : 0, isScroll ? fl.scH : 0, isScroll ? snapShX : 0);
       }
     }
@@ -1226,6 +1236,10 @@ export class CarafeWebGLRenderer {
       for (const e of this.imgCache.values()) if (e && e.tex && gl.deleteTexture) gl.deleteTexture(e.tex);
       this.imgCache.clear();
       if (this.uberProg && gl.deleteProgram) gl.deleteProgram(this.uberProg);
+      if (this.scratchCanvas && this.scratchCanvas.parentNode && typeof this.scratchCanvas.parentNode.removeChild === "function") {
+        this.scratchCanvas.parentNode.removeChild(this.scratchCanvas);
+      }
+      this.scratchAttached = false;
     } catch (_) {}
   }
 }

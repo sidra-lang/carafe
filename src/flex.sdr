@@ -23,7 +23,7 @@ use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.locale.peekUiLabels
 use carafe.text.{
     FontSpec, FontSans, FontMono, FontSansItalic, FontSansItalicTabular, fontSans, fontMono, fontIsTabular, TextMeasurer, measureText, lineHeightOf, lineHeightWith,
-    utf8LeadLen, utf8Next, utf8Prev,
+    utf8LeadLen, utf8Next, utf8Prev, utf8CodepointAt, isNoLineStart, isNoLineEnd,
     VisualLine, layoutVisualLines, layoutVisualLinesClamped, layoutNextVisualLine, caretVisualPos, hitTestTextX,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editSelected, editDisplayText, editSnippetAround,
     ChipIcon, ChipIconNone, ChipIconTask, ChipIconTrigger, ChipIconFile, ChipIconLink, ChipSpec,
@@ -1665,8 +1665,8 @@ def richStrHasSpace(s: String): Bool = {
     @found
 }
 
-/// Return true when breaking `s` at `endByte` falls on a natural boundary (space, `-`, `/`, CJK)
-/// rather than a forced mid-word ASCII split.
+/// Return true when breaking `s` at `endByte` falls on a natural, Kinsoku-legal boundary
+/// (space, `-`, `/`, CJK, and neither `isNoLineStart(next)` nor `isNoLineEnd(prev)`).
 def isCleanWrapBoundary(s: String, totalLen: Int, startPos: Int, endByte: Int): Bool = {
     if (endByte <= startPos || endByte >= totalLen) true
     else {
@@ -1675,9 +1675,102 @@ def isCleanWrapBoundary(s: String, totalLen: Int, startPos: Int, endByte: Int): 
         let prevLen = endByte - prevB;
         let nextCh = strByteAt(s, endByte);
         let nextLen = utf8LeadLen(nextCh);
-        prevCh == 32 || prevCh == 45 || prevCh == 47 || prevLen >= 3
-            || nextCh == 32 || nextLen >= 3
+        let prevCp = utf8CodepointAt(s, prevB);
+        let nextCp = utf8CodepointAt(s, endByte);
+        !isNoLineStart(nextCp) && !isNoLineEnd(prevCp)
+            && (prevCh == 32 || prevCh == 45 || prevCh == 47 || prevLen >= 3
+                || nextCh == 32 || nextLen >= 3)
     }
+}
+
+/// Byte offset where trailing `isNoLineEnd` opening punctuation begins in `s` (`strLen(s)` if none).
+def trailingNoLineEndCut(s: String): Int = {
+    let n = strLen(s);
+    let cut = cell n;
+    let scanning = cell true;
+    while (@cut > 0 && @scanning) {
+        let p = utf8Prev(s, @cut);
+        if (isNoLineEnd(utf8CodepointAt(s, p))) {
+            cut <- p
+        } else {
+            scanning <- false
+        }
+    };
+    @cut
+}
+
+/// Byte offset immediately after any leading `isNoLineStart` closing punctuation cluster starting at `pos`.
+def leadingNoLineStartEnd(s: String, pos: Int): Int = {
+    let n = strLen(s);
+    let e = cell pos;
+    let scanning = cell true;
+    while (@e < n && @scanning) {
+        if (isNoLineStart(utf8CodepointAt(s, @e))) {
+            e <- utf8Next(s, @e)
+        } else {
+            scanning <- false
+        }
+    };
+    @e
+}
+
+/// Find the rightmost byte offset `cut` (`0 <= cut < strLen(s)`) to split a trailing rich-text run
+/// so its suffix can be pulled onto the next line with an incoming `isNoLineStart` span.
+/// Prefers a natural Kinsoku-legal break; falls back to any Kinsoku-legal codepoint boundary;
+/// returns `0` when the entire run should be pulled as one unit.
+def findRichKinsokuPullCut(s: String): Int = {
+    let n = strLen(s);
+    if (n <= 0) 0
+    else {
+        let lastStart = utf8Prev(s, n);
+        if (lastStart <= 0) 0
+        else {
+            let scan = cell lastStart;
+            let found = cell 0;
+            let done = cell false;
+            while (@scan > 0 && !(@done)) {
+                let prevB = utf8Prev(s, @scan);
+                let prevCh = strByteAt(s, prevB);
+                let nextCh = strByteAt(s, @scan);
+                let prevLen = @scan - prevB;
+                let nextLen = utf8LeadLen(nextCh);
+                let prevCp = utf8CodepointAt(s, prevB);
+                let nextCp = utf8CodepointAt(s, @scan);
+                let isNat = prevCh == 32 || prevCh == 45 || prevCh == 47
+                    || prevLen >= 3 || nextLen >= 3;
+                if (isNat && !isNoLineStart(nextCp) && !isNoLineEnd(prevCp)) {
+                    found <- @scan;
+                    done <- true
+                } else {
+                    scan <- prevB
+                }
+            };
+            if (@done) {
+                @found
+            } else {
+                // Fallback: rightmost Kinsoku-legal codepoint split inside a single ASCII token
+                let kScan = cell lastStart;
+                let kFound = cell 0;
+                let kDone = cell false;
+                while (@kScan > 0 && !(@kDone)) {
+                    let prevB = utf8Prev(s, @kScan);
+                    if (!isNoLineStart(utf8CodepointAt(s, @kScan)) && !isNoLineEnd(utf8CodepointAt(s, prevB))) {
+                        kFound <- @kScan;
+                        kDone <- true
+                    } else {
+                        kScan <- prevB
+                    }
+                };
+                @kFound
+            }
+        }
+    }
+}
+
+def isAtomicRichStyle(st: SpanStyle): Bool = match st {
+    SpanChip(_) -> true,
+    SpanCode -> true,
+    _ -> false,
 }
 
 /// Effective line height for `n` (uses explicit `lineHeightRatio` when `> 0.0`, otherwise `lineHeightOf(@n.font)`).
@@ -1689,9 +1782,9 @@ def glyphBoxH(f: FontSpec): Float = f.size * 1.44 + 2.0
 /// Vertical draw coordinate that centers `f`'s glyph atlas box inside a line box `[rowY, rowY + lh]`.
 def lineTextY(rowY: Float, lh: Float, f: FontSpec): Float = rowY + (lh - glyphBoxH(f)) * 0.5
 
-/// Lay out inline `TextSpan`s with automatic CJK/word line-wrapping for long spans — including long
-/// inline `SpanCode` pills (O(N) cursor-based single-line extraction + O(N) Bytes string builders),
-/// plus parallel `VisualLine`s for text selection.
+/// Lay out inline `TextSpan`s with automatic CJK/word line-wrapping + cross-span Kinsoku
+/// (避头/避尾禁则 across `SpanPlain`/`SpanBold`/`SpanCode`/`SpanChip`/etc.), plus parallel
+/// `VisualLine`s for text selection & hit-testing.
 def layoutRichSpans(
     m: TextMeasurer,
     base: FontSpec,
@@ -1704,17 +1797,13 @@ def layoutRichSpans(
     let curX = cell 0.0;
     let curY = cell 0.0;
     let curLineIdx = cell 0;
-    let curByte = cell 0;
+    let lineRunStart = cell 0;
     let maxLineW = cell 0.0;
-    let lineBuf = cell bytesNew();
-    let lineHasBytes = cell false;
     let endedWithNl = cell false;
     let lineStartByte = cell 0;
     let fullBuf = bytesNew();
 
     let pushRun = (txt: String, st: SpanStyle, w: Float) -> {
-        let sb = @curByte;
-        let eb = sb + strLen(txt);
         vecPush(runs, RichRun {
             text: txt,
             style: st,
@@ -1722,20 +1811,49 @@ def layoutRichSpans(
             dy: @curY,
             w: w,
             lineIdx: @curLineIdx,
-            startByte: sb,
-            endByte: eb,
+            startByte: 0,
+            endByte: 0,
         });
-        curByte <- eb;
         curX <- @curX + w;
-        endedWithNl <- false;
-        if (strLen(txt) > 0) {
-            bytesPushStr(@lineBuf, txt);
-            lineHasBytes <- true
-        }
+        endedWithNl <- false
     };
 
     let finishLine = (appendNl: Bool) -> {
-        let lt = if (@lineHasBytes) bytesToString(@lineBuf) else "";
+        let rStart = @lineRunStart;
+        let rEnd = vecLen(runs);
+        let lineBuf = bytesNew();
+        let lineHasBytes = cell false;
+        let byteCur = cell @lineStartByte;
+        let xEnd = cell 0.0;
+        let ri = cell rStart;
+        while (@ri < rEnd) {
+            match vecGet(runs, @ri) {
+                Some(rr) -> {
+                    let tlen = strLen(rr.text);
+                    let sb = @byteCur;
+                    let eb = sb + tlen;
+                    vecSet(runs, @ri, RichRun {
+                        text: rr.text,
+                        style: rr.style,
+                        dx: rr.dx,
+                        dy: @curY,
+                        w: rr.w,
+                        lineIdx: @curLineIdx,
+                        startByte: sb,
+                        endByte: eb,
+                    });
+                    byteCur <- eb;
+                    xEnd <- rr.dx + rr.w;
+                    if (tlen > 0) {
+                        bytesPushStr(lineBuf, rr.text);
+                        lineHasBytes <- true
+                    }
+                },
+                None -> (),
+            };
+            ri <- @ri + 1
+        };
+        let lt = if (@lineHasBytes) bytesToString(lineBuf) else "";
         let sb = @lineStartByte;
         let eb = sb + strLen(lt);
         vecPush(vlines, VisualLine { text: lt, startByte: sb, endByte: eb });
@@ -1744,20 +1862,161 @@ def layoutRichSpans(
         };
         if (appendNl) {
             bytesPushStr(fullBuf, "\n");
-            curByte <- eb + 1;
             lineStartByte <- eb + 1;
             endedWithNl <- true
         } else {
             lineStartByte <- eb;
             endedWithNl <- false
         };
-        maxLineW <- maxFloat(@maxLineW, @curX);
+        maxLineW <- maxFloat(@maxLineW, @xEnd);
         curX <- 0.0;
         curY <- @curY + lh;
         curLineIdx <- @curLineIdx + 1;
-        if (@lineHasBytes) {
-            lineBuf <- bytesNew();
-            lineHasBytes <- false
+        lineRunStart <- rEnd
+    };
+
+    let hasBreakablePrefix = (rStart: Int, endIdx: Int) -> {
+        let ok = cell false;
+        let idx = cell rStart;
+        while (@idx < endIdx && !(@ok)) {
+            match vecGet(runs, @idx) {
+                Some(rr) -> if (isAtomicRichStyle(rr.style) || trailingNoLineEndCut(rr.text) > 0) {
+                    ok <- true
+                },
+                None -> (),
+            };
+            idx <- @idx + 1
+        };
+        @ok
+    };
+
+    // Soft-break the current visual line while enforcing cross-span Kinsoku:
+    //  1. When `pullForNoLineStart` is true (next span begins with `，` / `。` / `）` / etc.),
+    //     pull the last breakable unit (or atomic `SpanCode`/`SpanChip`) down to the new line
+    //     so closing punctuation never starts a line alone (provided Line 1 retains real non-opener content).
+    //  2. Always move trailing `isNoLineEnd` opening punctuation (`（` / `「` / `(`) off the end
+    //     of Line 1 onto the start of Line 2 (provided Line 1 retains real non-opener content).
+    let softBreakWithKinsoku = (pullForNoLineStart: Bool) -> {
+        let carried: Vec RichRun = vecNew();
+        let rStart = @lineRunStart;
+        if (pullForNoLineStart && vecLen(runs) > rStart) {
+            let lastIdx = vecLen(runs) - 1;
+            match vecGet(runs, lastIdx) {
+                Some(last) -> if (isAtomicRichStyle(last.style)) {
+                    if (hasBreakablePrefix(rStart, lastIdx)) {
+                        let _ = vecPop(runs);
+                        vecPush(carried, last);
+                        curX <- last.dx
+                    }
+                } else {
+                    let cut = findRichKinsokuPullCut(last.text);
+                    if (cut > 0) {
+                        let lf = fontForSpan(base, last.style);
+                        let preTxt = strSlice(last.text, 0, cut);
+                        let sufTxt = strSlice(last.text, cut, strLen(last.text));
+                        let preW = measureText(m, lf, preTxt);
+                        let sufW = measureText(m, lf, sufTxt);
+                        vecSet(runs, lastIdx, RichRun {
+                            text: preTxt,
+                            style: last.style,
+                            dx: last.dx,
+                            dy: last.dy,
+                            w: preW,
+                            lineIdx: last.lineIdx,
+                            startByte: 0,
+                            endByte: 0,
+                        });
+                        vecPush(carried, RichRun {
+                            text: sufTxt,
+                            style: last.style,
+                            dx: 0.0,
+                            dy: 0.0,
+                            w: sufW,
+                            lineIdx: 0,
+                            startByte: 0,
+                            endByte: 0,
+                        });
+                        curX <- last.dx + preW
+                    } else if (hasBreakablePrefix(rStart, lastIdx)) {
+                        let _ = vecPop(runs);
+                        vecPush(carried, last);
+                        curX <- last.dx
+                    }
+                },
+                None -> (),
+            }
+        };
+        // Cross-span 避尾 (No-Line-End): never strand opening brackets/quotes at end of line
+        let cleanEnd = cell true;
+        while (@cleanEnd && vecLen(runs) > rStart) {
+            let tailIdx = vecLen(runs) - 1;
+            let lineRuns = vecLen(runs) - rStart;
+            match vecGet(runs, tailIdx) {
+                Some(tail) -> if (isAtomicRichStyle(tail.style)) {
+                    cleanEnd <- false
+                } else {
+                    let tlen = strLen(tail.text);
+                    let cut = trailingNoLineEndCut(tail.text);
+                    if (cut >= tlen) {
+                        cleanEnd <- false
+                    } else if (cut > 0) {
+                        let tf = fontForSpan(base, tail.style);
+                        let preTxt = strSlice(tail.text, 0, cut);
+                        let sufTxt = strSlice(tail.text, cut, tlen);
+                        let preW = measureText(m, tf, preTxt);
+                        let sufW = measureText(m, tf, sufTxt);
+                        vecSet(runs, tailIdx, RichRun {
+                            text: preTxt,
+                            style: tail.style,
+                            dx: tail.dx,
+                            dy: tail.dy,
+                            w: preW,
+                            lineIdx: tail.lineIdx,
+                            startByte: 0,
+                            endByte: 0,
+                        });
+                        vecPush(carried, RichRun {
+                            text: sufTxt,
+                            style: tail.style,
+                            dx: 0.0,
+                            dy: 0.0,
+                            w: sufW,
+                            lineIdx: 0,
+                            startByte: 0,
+                            endByte: 0,
+                        });
+                        curX <- tail.dx + preW;
+                        cleanEnd <- false
+                    } else if (hasBreakablePrefix(rStart, tailIdx)) {
+                        let _ = vecPop(runs);
+                        vecPush(carried, tail);
+                        curX <- tail.dx
+                    } else {
+                        cleanEnd <- false
+                    }
+                },
+                None -> cleanEnd <- false,
+            }
+        };
+        finishLine(false);
+        // Re-push carried runs in forward order onto the fresh line
+        let ci = cell (vecLen(carried) - 1);
+        while (@ci >= 0) {
+            match vecGet(carried, @ci) {
+                Some(cr) -> {
+                    let rw = match cr.style {
+                        SpanChip(spec) -> {
+                            let cf = fontForSpan(base, cr.style);
+                            let pillW = chipChromeW(spec) + measureText(m, cf, cr.text);
+                            chipMarginL(@curX) + pillW + chipMarginR()
+                        },
+                        _ -> cr.w,
+                    };
+                    pushRun(cr.text, cr.style, rw)
+                },
+                None -> (),
+            };
+            ci <- @ci - 1
         }
     };
 
@@ -1810,7 +2069,7 @@ def layoutRichSpans(
                         let pillW = chrome + dispTextW;
                         let needW = chipMarginL(@curX) + pillW + chipMarginR();
                         if (@curX > 0.5 && maxW > 0.0 && @curX + needW > maxW) {
-                            finishLine(false)
+                            softBreakWithKinsoku(false)
                         };
                         let mL = chipMarginL(@curX);
                         pushRun(dispText, sp.style, mL + pillW + chipMarginR())
@@ -1831,7 +2090,7 @@ def layoutRichSpans(
                         } else if (!hasNl && fullW <= maxW && (!richStrHasSpace(s) || fullW <= maxW * 0.45)) {
                             // Short or single-token inline code pill fits whole on one line: keep unbroken.
                             if (@curX > 0.0) {
-                                finishLine(false)
+                                softBreakWithKinsoku(false)
                             };
                             pushRun(s, sp.style, fullW)
                         } else {
@@ -1841,16 +2100,16 @@ def layoutRichSpans(
                             while (@pos < totalLen) {
                                 let availTextW = maxW - @curX - codePad;
                                 if (@curX > 0.0 && availTextW < f.size * 2.5) {
-                                    finishLine(false)
+                                    softBreakWithKinsoku(false)
                                 } else {
                                     let segW = if (@curX > 0.0) availTextW else lineTextW;
                                     let (first, nextPos, hitNl) = layoutNextVisualLine(m, f, s, @pos, segW);
                                     let take = first.text;
                                     if (@curX > 0.0 && !hitNl && nextPos < totalLen
                                         && (strLen(take) == 0 || !isCleanWrapBoundary(s, totalLen, @pos, first.endByte))) {
-                                        finishLine(false)
+                                        softBreakWithKinsoku(false)
                                     } else if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
-                                        finishLine(false)
+                                        softBreakWithKinsoku(false)
                                     } else {
                                         if (strLen(take) > 0) {
                                             let tw = measureText(m, f, take) + codePad;
@@ -1873,19 +2132,40 @@ def layoutRichSpans(
                     let s = sp.text;
                     let totalLen = strLen(s);
                     let pos = cell 0;
+                    let pulledPos = cell (-1);
                     while (@pos < totalLen) {
                         let avail = maxW - @curX;
-                        if (@curX > 0.0 && avail < base.size * 1.1) {
-                            finishLine(false)
+                        let leadEnd = leadingNoLineStartEnd(s, @pos);
+                        let startsNoStart = leadEnd > @pos;
+                        let canPull = startsNoStart && @pulledPos != @pos;
+                        if (@curX > 0.0 && startsNoStart && measureText(m, f, strSlice(s, @pos, leadEnd)) > avail) {
+                            if (canPull) {
+                                pulledPos <- @pos;
+                                softBreakWithKinsoku(true)
+                            } else {
+                                finishLine(false)
+                            }
+                        } else if (@curX > 0.0 && !startsNoStart && avail < base.size * 1.1) {
+                            softBreakWithKinsoku(false)
                         } else {
                             let segW = if (@curX > 0.0) avail else maxW;
                             let (first, nextPos, hitNl) = layoutNextVisualLine(m, f, s, @pos, segW);
                             let take = first.text;
                             if (@curX > 0.0 && !hitNl && nextPos < totalLen
                                 && (strLen(take) == 0 || !isCleanWrapBoundary(s, totalLen, @pos, first.endByte))) {
-                                finishLine(false)
+                                if (canPull) {
+                                    pulledPos <- @pos;
+                                    softBreakWithKinsoku(true)
+                                } else {
+                                    softBreakWithKinsoku(false)
+                                }
                             } else if (strLen(take) == 0 && !hitNl && @curX > 0.0) {
-                                finishLine(false)
+                                if (canPull) {
+                                    pulledPos <- @pos;
+                                    softBreakWithKinsoku(true)
+                                } else {
+                                    softBreakWithKinsoku(false)
+                                }
                             } else {
                                 if (strLen(take) > 0) {
                                     let tw = measureText(m, f, take);
@@ -1907,15 +2187,8 @@ def layoutRichSpans(
         }
     };
 
-    if (@lineHasBytes || @endedWithNl || vecLen(vlines) == 0) {
-        let lt = if (@lineHasBytes) bytesToString(@lineBuf) else "";
-        let sb = @lineStartByte;
-        let eb = sb + strLen(lt);
-        vecPush(vlines, VisualLine { text: lt, startByte: sb, endByte: eb });
-        if (strLen(lt) > 0) {
-            bytesPushStr(fullBuf, lt)
-        };
-        maxLineW <- maxFloat(@maxLineW, @curX)
+    if (vecLen(runs) > @lineRunStart || @endedWithNl || vecLen(vlines) == 0) {
+        finishLine(false)
     };
     let totalH = intToFloat(if (vecLen(vlines) > 0) vecLen(vlines) else 1) * lh;
     (runs, vlines, bytesToString(fullBuf), @maxLineW, totalH)

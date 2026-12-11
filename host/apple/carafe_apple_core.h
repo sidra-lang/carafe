@@ -659,10 +659,8 @@ static NSString * const kCarafeMetalShaders = @""
 "                    1.0 - smoothstep(0.10, 0.92, fgLum),\n"
 "                    lightTheme\n"
 "                );\n"
-"                float stemK = 0.26 * lightTheme * (1.0 - smoothstep(0.08, 0.78, fgLum));\n"
 "                float cov = pow(aW, u.textGamma);\n"
-"                float covDark = min(1.0, cov * (1.0 + stemK * (1.0 - 0.5 * cov)));\n"
-"                float aB = 1.0 - pow(max(0.0, 1.0 - covDark), 1.0 / u.textGamma);\n"
+"                float aB = 1.0 - pow(max(0.0, 1.0 - cov), 1.0 / u.textGamma);\n"
 "                c = float4(mix(aW, aB, darkWeight));\n"
 "            }\n"
 "        }\n"
@@ -1173,8 +1171,8 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     float maxAsc = fmaxf(baselineOff, fmaxf((float)fontAsc, (float)lineAsc) + 1.5f);
     float maxDesc = fmaxf(nominalH - baselineOff, fmaxf((float)fontDesc, (float)lineDesc) + 1.5f);
     float padExtra = ((fid & 3) == 2) ? ceilf(sz * 0.25f) : 0.0f;
-    int padLPx = (int)fmaxf(1.0f, roundf(0.5f * dpr));
-    int pxW = (int)fmaxf(1.0f, ceilf(((float)adv + 2.0f + padExtra) * dpr));
+    int padLPx = (int)fmaxf(2.0f, ceilf(1.0f * dpr));
+    int pxW = padLPx + (int)fmaxf(1.0f, ceilf(((float)adv + 2.0f + padExtra) * dpr));
     int pxTop = (int)fmaxf(1.0f, ceilf(maxAsc * dpr));
     int pxBot = (int)fmaxf(1.0f, ceilf(maxDesc * dpr));
     int pxH = pxTop + pxBot;
@@ -1206,8 +1204,8 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     if (cg) {
         CGContextSetAllowsAntialiasing(cg, true);
         CGContextSetShouldAntialias(cg, true);
-        CGContextSetAllowsFontSmoothing(cg, true);
-        CGContextSetShouldSmoothFonts(cg, true);
+        CGContextSetAllowsFontSmoothing(cg, false);
+        CGContextSetShouldSmoothFonts(cg, false);
         CGContextClipToRect(cg, CGRectMake(1.0, 1.0, (CGFloat)pxW, (CGFloat)pxH));
         CGContextTranslateCTM(cg, 1.0, 1.0);
         CGContextScaleCTM(cg, dpr, dpr);
@@ -1518,7 +1516,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     float bgG = ((bgColor >> 16) & 0xFF) / 255.0f;
     float bgB = ((bgColor >> 8) & 0xFF) / 255.0f;
     float bgLum = bgR * 0.299f + bgG * 0.587f + bgB * 0.114f;
-    UniformsCPU uniFrag = { { w, h }, dpr, 1.4f, { 0, 0, 0, 0 }, { 0, 0 }, bgLum, 0.0f, { 0, 0, 1, 1 }, { 0, 0, 0, 0 } };
+    UniformsCPU uniFrag = { { w, h }, dpr, 1.0f, { 0, 0, 0, 0 }, { 0, 0 }, bgLum, 0.0f, { 0, 0, 1, 1 }, { 0, 0, 0, 0 } };
     [enc setFragmentBytes:&uniFrag length:sizeof(uniFrag) atIndex:0];
     id<MTLTexture> boundImg = _dummyTex;
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
@@ -1564,11 +1562,13 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         float snapShX = hasSc ? (roundf(shX * dpr) * invDpr) : 0.0f;
         float snapShY = (hasSc && scW >= 0.0f && shY > -9000.0f) ? (roundf(shY * dpr) * invDpr) : shY;
         float lcw = (fl.layerId >= 16 && fl.cw > 0.0f) ? fl.cw : 0.0f;
+        float snapTx = (fl.sc == 1.0f) ? (roundf(effTx * dpr) * invDpr) : effTx;
+        float snapTy = (fl.sc == 1.0f) ? (roundf(fl.ty * dpr) * invDpr) : fl.ty;
         UniformsCPU uni = {
-            { w, h }, dpr, 1.4f,
+            { w, h }, dpr, 1.0f,
             { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
             { snapShX, hasSc ? snapShY : 0.0f }, bgLum, 0.0f,
-            { effTx, fl.ty, fl.sc, fl.op },
+            { snapTx, snapTy, fl.sc, fl.op },
             { lcw > 0.0f ? effCx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
         };
         [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
