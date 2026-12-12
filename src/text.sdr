@@ -843,7 +843,7 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
                 let byteOff = vecGetOr(bounds, mid, n);
                 let w = if (byteOff == 0) 0.0
                         else if (byteOff == n) fullW
-                        else measureTextProbe(m, font, strSlice(text, 0, byteOff));
+                        else measureLineOffsetProbe(m, font, text, byteOff);
                 if (w <= x) {
                     best <- mid;
                     bestW <- w;
@@ -857,10 +857,103 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
             else {
                 let b0 = vecGetOr(bounds, k, 0);
                 let b1 = vecGetOr(bounds, k + 1, n);
-                let w1 = if (b1 == n) fullW else measureTextProbe(m, font, strSlice(text, 0, b1));
+                let w1 = if (b1 == n) fullW else measureLineOffsetProbe(m, font, text, b1);
                 let midX = (@bestW + w1) * 0.5;
                 if (x < midX) b0 else b1
             }
+        }
+    }
+}
+
+/// True for full-width CJK punctuation whose standalone trailing advance can be compressed
+/// by CoreText/HarfBuzz `chws`/`halt`/`palt` when measured at the end of a sliced prefix.
+def isContextualCjkPunctCp(cp: Int): Bool =
+    (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFF65)
+    || cp == 0x2013 || cp == 0x2014 || cp == 0x2018 || cp == 0x2019
+    || cp == 0x201C || cp == 0x201D || cp == 0x2026 || cp == 0x00B7 || cp == 0x30FB
+
+/// True for CJK ideographs / kana / hangul whose boundary against Latin/digits receives
+/// automatic inter-script spacing in CoreText (PingFang SC + SF Pro).
+def isCjkIdeographCp(cp: Int): Bool =
+    !isContextualCjkPunctCp(cp) && (
+        (cp >= 0x3040 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+        || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF66 && cp <= 0xFFEF)
+    )
+
+/// True for non-whitespace Latin / ASCII word / digit characters that trigger CoreText
+/// CJK-Latin inter-script spacing when adjacent to `isCjkIdeographCp`.
+def isLatinLikeCp(cp: Int): Bool =
+    (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+    || (cp >= 0xC0 && cp <= 0x024F)
+
+/// Measure visual X offset of `byteOffset` inside `lineText` (cached), preserving contextual CJK
+/// punctuation advances (`chws`/`halt`) when `byteOffset` sits mid-line after CJK punctuation.
+pub def measureLineOffset(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int): Float = {
+    let n = strLen(lineText);
+    let b = clampInt(0, n, byteOffset);
+    if (b <= 0) 0.0
+    else if (b >= n) measureText(m, font, lineText)
+    else {
+        let prevStart = utf8Prev(lineText, b);
+        let prevCp = utf8CodepointAt(lineText, prevStart);
+        if (isContextualCjkPunctCp(prevCp)) {
+            let nextEnd = utf8Next(lineText, b);
+            let wWithNext = measureText(m, font, strSlice(lineText, 0, nextEnd));
+            let wNext = measureText(m, font, strSlice(lineText, b, nextEnd));
+            maxFloat(0.0, wWithNext - wNext)
+        } else {
+            measureText(m, font, strSlice(lineText, 0, b))
+        }
+    }
+}
+
+/// Measure visual X offset of `byteOffset` inside `lineText` without populating the measure cache (for hit-testing probes).
+def measureLineOffsetProbe(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int): Float = {
+    let n = strLen(lineText);
+    let b = clampInt(0, n, byteOffset);
+    if (b <= 0) 0.0
+    else if (b >= n) measureTextProbe(m, font, lineText)
+    else {
+        let prevStart = utf8Prev(lineText, b);
+        let prevCp = utf8CodepointAt(lineText, prevStart);
+        if (isContextualCjkPunctCp(prevCp)) {
+            let nextEnd = utf8Next(lineText, b);
+            let wWithNext = measureTextProbe(m, font, strSlice(lineText, 0, nextEnd));
+            let wNext = measureTextProbe(m, font, strSlice(lineText, b, nextEnd));
+            maxFloat(0.0, wWithNext - wNext)
+        } else {
+            measureTextProbe(m, font, strSlice(lineText, 0, b))
+        }
+    }
+}
+
+/// Measure exact visual start X of a non-empty span `[startByte, endByte)` inside `lineText`,
+/// accounting for both contextual CJK punctuation width and CoreText CJK↔Latin inter-script spacing.
+pub def measureLineSpanStart(
+    m: TextMeasurer,
+    font: FontSpec,
+    lineText: String,
+    startByte: Int,
+    endByte: Int
+): Float = {
+    let n = strLen(lineText);
+    let s0 = clampInt(0, n, startByte);
+    let s1 = clampInt(s0, n, endByte);
+    if (s0 <= 0) 0.0
+    else if (s0 >= s1) measureLineOffset(m, font, lineText, s0)
+    else {
+        let prevStart = utf8Prev(lineText, s0);
+        let prevCp = utf8CodepointAt(lineText, prevStart);
+        let nextCp = utf8CodepointAt(lineText, s0);
+        let cjkLatinBoundary = (isCjkIdeographCp(prevCp) && isLatinLikeCp(nextCp))
+            || (isLatinLikeCp(prevCp) && isCjkIdeographCp(nextCp));
+        if (isContextualCjkPunctCp(prevCp) || cjkLatinBoundary) {
+            let nextEnd = utf8Next(lineText, s0);
+            let wWithNext = measureText(m, font, strSlice(lineText, 0, nextEnd));
+            let wNext = measureText(m, font, strSlice(lineText, s0, nextEnd));
+            maxFloat(0.0, wWithNext - wNext)
+        } else {
+            measureText(m, font, strSlice(lineText, 0, s0))
         }
     }
 }
@@ -942,7 +1035,7 @@ pub def caretVisualPos(
     match vecGet(lines, idx) {
         Some(vl) -> {
             let rel = clampInt(0, strLen(vl.text), pos - vl.startByte);
-            let x = measureText(m, font, strSlice(vl.text, 0, rel));
+            let x = measureLineOffset(m, font, vl.text, rel);
             (idx, x)
         },
         None -> (0, 0.0),

@@ -799,42 +799,6 @@ typedef struct {
     BOOL hasThumb;
 } UberBatchCPU;
 
-static inline BOOL carafe_has_surrogate(NSString *s) {
-    NSUInteger n = s.length;
-    for (NSUInteger i = 0; i < n; i++) {
-        unichar ch = [s characterAtIndex:i];
-        if (ch >= 0xD800 && ch <= 0xDFFF) return YES;
-    }
-    return NO;
-}
-
-static inline BOOL carafe_has_complex_shaping(NSString *s) {
-    NSUInteger n = s.length;
-    for (NSUInteger i = 0; i < n; i++) {
-        unichar c = [s characterAtIndex:i];
-        if ((c >= 0x0300 && c <= 0x036F) || (c >= 0x0590 && c <= 0x0EFF) || (c >= 0x1000 && c <= 0x109F)
-            || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x1780 && c <= 0x17FF)
-            || c == 0x200D || (c >= 0xFE00 && c <= 0xFE0F)) return YES;
-    }
-    return NO;
-}
-
-static inline BOOL carafe_is_cjk_punct(unichar c) {
-    return (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFF65)
-        || c == 0x2013 || c == 0x2014 || c == 0x2018 || c == 0x2019
-        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x00B7 || c == 0x30FB;
-}
-
-static inline BOOL carafe_is_cjk_single(unichar c) {
-    return !carafe_is_cjk_punct(c) && ((c >= 0x3040 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
-        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF66 && c <= 0xFFEF));
-}
-
-static inline BOOL carafe_is_token_break(unichar c) {
-    return c == '/' || c == '.' || c == ':' || c == '-' || c == '_' || c == ',' || c == ';'
-        || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}';
-}
-
 static inline float carafe_atlas_page_mode(int page) {
     return (page == 0) ? 1.0f : (page == 1) ? 2.0f : 5.0f;
 }
@@ -901,6 +865,22 @@ static inline void carafe_push_uber(
 #define ATLAS_SIZE 4096
 #define CARAFE_ATLAS_PAGES 3
 #define CARAFE_MAX_IN_FLIGHT 3
+#define CARAFE_GLYPH_SLOTS 16384
+#define CARAFE_GLYPH_MASK  (CARAFE_GLYPH_SLOTS - 1)
+#define CARAFE_MAX_FONTS   256
+
+typedef struct {
+    uint64_t key;
+    float    u0, v0, u1, v1;
+    int16_t  minXPx, maxYPx, pxW, pxH;
+    uint8_t  page, tinted, empty, _pad;
+} CarafeGlyphSlot;
+
+typedef struct {
+    CTFontRef font;
+    CGAffineTransform tm;
+    BOOL hasTm;
+} CarafeFontEntry;
 
 typedef struct {
     int32_t layerId, flags;
@@ -948,6 +928,12 @@ typedef struct {
     id<MTLCommandBuffer> _pageLastCmd[CARAFE_ATLAS_PAGES];
     int32_t _atlasGen, _atlasEvictionGen;
     NSMutableDictionary<NSString *, CarafeAtlasEntry *> *_textCache[CARAFE_ATLAS_PAGES];
+    CarafeGlyphSlot *_glyphTables[CARAFE_ATLAS_PAGES];
+    int32_t _glyphCounts[CARAFE_ATLAS_PAGES];
+    CarafeFontEntry _fonts[CARAFE_MAX_FONTS];
+    int32_t _fontCount;
+    CTFontRef _lastFontRef;
+    uint32_t _lastFontId;
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
     float _cachedDpr;
 
@@ -1008,11 +994,17 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     _device = device;
     _queue = [device newCommandQueue];
     for (int p = 0; p < CARAFE_ATLAS_PAGES; p++) {
-        _textCache[p] = [[NSMutableDictionary alloc] initWithCapacity:(p == 0 ? 512 : 256)];
+        _textCache[p] = [[NSMutableDictionary alloc] initWithCapacity:(p == 0 ? 128 : 64)];
+        _glyphTables[p] = (p == 0) ? (CarafeGlyphSlot *)calloc(CARAFE_GLYPH_SLOTS, sizeof(CarafeGlyphSlot)) : NULL;
+        _glyphCounts[p] = 0;
         _pageUsed[p] = NO;
         _pageLastCmd[p] = nil;
         _atlasTex[p] = nil;
     }
+    memset(_fonts, 0, sizeof(_fonts));
+    _fontCount = 0;
+    _lastFontRef = NULL;
+    _lastFontId = 0;
     _imgCache = [[NSMutableDictionary alloc] initWithCapacity:64];
     _cachedDpr = 0.0f;
     _activePage = 0;
@@ -1070,6 +1062,8 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
 
 - (void)dealloc {
     if (_lastCmd) { [_lastCmd waitUntilCompleted]; _lastCmd = nil; }
+    for (int p = 0; p < CARAFE_ATLAS_PAGES; p++) { free(_glyphTables[p]); _glyphTables[p] = NULL; }
+    for (int i = 0; i < _fontCount; i++) { if (_fonts[i].font) CFRelease(_fonts[i].font); }
     free(_instBuf); free(_frameLayers); free(_glyphScratch);
 }
 
@@ -1091,6 +1085,8 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         if (_pageUsed[p]) [self waitForPageIfInFlight:p];
         _pageUsed[p] = NO;
         [_textCache[p] removeAllObjects];
+        if (_glyphTables[p]) memset(_glyphTables[p], 0, sizeof(CarafeGlyphSlot) * CARAFE_GLYPH_SLOTS);
+        _glyphCounts[p] = 0;
     }
     _activePage = 0;
     _shelfX = 2; _shelfY = 2; _shelfH = 0; _cachedDpr = dpr;
@@ -1111,6 +1107,12 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     _shelfX = 2; _shelfY = 2; _shelfH = 0; _atlasGen++;
     if (evicted) _atlasEvictionGen++;
     [_textCache[nextPage] removeAllObjects];
+    if (!_glyphTables[nextPage]) {
+        _glyphTables[nextPage] = (CarafeGlyphSlot *)calloc(CARAFE_GLYPH_SLOTS, sizeof(CarafeGlyphSlot));
+    } else {
+        memset(_glyphTables[nextPage], 0, sizeof(CarafeGlyphSlot) * CARAFE_GLYPH_SLOTS);
+    }
+    _glyphCounts[nextPage] = 0;
 }
 
 - (id<MTLTexture>)decodeImageData:(NSData *)data outW:(float *)outW outH:(float *)outH {
@@ -1253,66 +1255,80 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     return e;
 }
 
-- (CarafeAtlasEntry *)atlasEntryForText:(NSString *)str
-                               familyId:(int32_t)fid
-                                 sizePx:(float)sz
-                                 weight:(int32_t)wt
-                                      r:(float)r g:(float)g b:(float)b
-                                    dpr:(float)dpr {
-    if (!str || str.length == 0) return nil;
+- (uint32_t)fontIdForFont:(CTFontRef)runFont textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm dpr:(float)dpr {
+    if (!nonIdTm && runFont == _lastFontRef && _lastFontId > 0) return _lastFontId;
+    for (int32_t i = 0; i < _fontCount; i++) {
+        if (_fonts[i].hasTm != nonIdTm) continue;
+        if (nonIdTm && !CGAffineTransformEqualToTransform(_fonts[i].tm, tm)) continue;
+        if (_fonts[i].font == runFont || CFEqual(_fonts[i].font, runFont)) {
+            uint32_t fid = (uint32_t)(i + 1);
+            if (!nonIdTm) { _lastFontRef = runFont; _lastFontId = fid; }
+            return fid;
+        }
+    }
+    if (_fontCount >= CARAFE_MAX_FONTS) {
+        for (int32_t i = 0; i < _fontCount; i++) { if (_fonts[i].font) CFRelease(_fonts[i].font); }
+        memset(_fonts, 0, sizeof(_fonts));
+        _fontCount = 0; _lastFontRef = NULL; _lastFontId = 0;
+        [self resetAtlasWithDpr:dpr];
+    }
+    int32_t idx = _fontCount++;
+    _fonts[idx].font = (CTFontRef)CFRetain(runFont);
+    _fonts[idx].tm = tm;
+    _fonts[idx].hasTm = nonIdTm;
+    uint32_t fid = (uint32_t)(idx + 1);
+    if (!nonIdTm) { _lastFontRef = runFont; _lastFontId = fid; }
+    return fid;
+}
+
+- (const CarafeGlyphSlot *)glyphSlotForFont:(CTFontRef)runFont fontId:(uint32_t)fontId glyph:(CGGlyph)glyph
+                                 textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm
+                                    isColor:(BOOL)isColor dpr:(float)dpr {
     if (fabsf(dpr - _cachedDpr) > 0.01f) [self resetAtlasWithDpr:dpr];
-    BOOL isColorEmoji = carafe_has_surrogate(str);
-    NSString *key;
-    if (!isColorEmoji) {
-        key = [NSString stringWithFormat:@"%d:%.1f:%d:%@", fid, sz, wt, str];
-    } else {
-        uint32_t colKey = (((uint32_t)lrintf(r * 255.0f) & 0xFF) << 16)
-                        | (((uint32_t)lrintf(g * 255.0f) & 0xFF) << 8)
-                        |  ((uint32_t)lrintf(b * 255.0f) & 0xFF);
-        key = [NSString stringWithFormat:@"E%d:%.1f:%d:%06x:%@", fid, sz, wt, colKey, str];
-    }
+    uint64_t key = ((uint64_t)fontId << 16) | (uint64_t)glyph;
+    uint32_t startIdx = (uint32_t)((key * 11400714819323198485ULL) >> 48) & CARAFE_GLYPH_MASK;
     for (int p = 0; p < CARAFE_ATLAS_PAGES; p++) {
-        CarafeAtlasEntry *existing = _textCache[(_activePage + p) % CARAFE_ATLAS_PAGES][key];
-        if (existing) return existing;
+        int pg = (_activePage + p) % CARAFE_ATLAS_PAGES;
+        CarafeGlyphSlot *tbl = _glyphTables[pg];
+        if (!tbl) continue;
+        for (uint32_t probe = 0; probe < CARAFE_GLYPH_SLOTS; probe++) {
+            CarafeGlyphSlot *sl = &tbl[(startIdx + probe) & CARAFE_GLYPH_MASK];
+            if (sl->key == 0) break;
+            if (sl->key == key) return sl;
+        }
     }
 
-    CTFontRef font = carafe_ctfont(fid, sz, wt);
-    CGColorSpaceRef srgb = carafe_srgb_colorspace();
-    CGFloat comps[4] = { isColorEmoji ? r : 1.0, isColorEmoji ? g : 1.0, isColorEmoji ? b : 1.0, 1.0 };
-    CGColorRef fgCol = CGColorCreate(srgb, comps);
+    CGRect bb = CGRectZero;
+    CTFontGetBoundingRectsForGlyphs(runFont, kCTFontOrientationDefault, &glyph, &bb, 1);
+    if (nonIdTm) bb = CGRectApplyAffineTransform(bb, tm);
 
-    NSDictionary *attrs = @{
-        (id)kCTFontAttributeName: (__bridge id)font,
-        (id)kCTForegroundColorAttributeName: (__bridge id)fgCol,
-    };
-    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
-    CGColorRelease(fgCol);
-    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr);
-    if (!line) return nil;
+    if (bb.size.width <= 0.001 || bb.size.height <= 0.001) {
+        if (!_glyphTables[_activePage] || _glyphCounts[_activePage] >= 12000) [self rotateAtlasPage];
+        CarafeGlyphSlot *tbl = _glyphTables[_activePage];
+        if (!tbl) return NULL;
+        for (uint32_t probe = 0; probe < CARAFE_GLYPH_SLOTS; probe++) {
+            CarafeGlyphSlot *sl = &tbl[(startIdx + probe) & CARAFE_GLYPH_MASK];
+            if (sl->key == 0 || sl->key == key) {
+                if (sl->key == 0) _glyphCounts[_activePage]++;
+                memset(sl, 0, sizeof(*sl));
+                sl->key = key; sl->empty = 1; sl->page = (uint8_t)_activePage;
+                return sl;
+            }
+        }
+        return NULL;
+    }
 
-    CGFloat lineAsc = 0, lineDesc = 0, lineLead = 0;
-    double adv = CTLineGetTypographicBounds(line, &lineAsc, &lineDesc, &lineLead);
-    CGFloat fontAsc = CTFontGetAscent(font);
-    CGFloat fontDesc = CTFontGetDescent(font);
-    CGFloat capH = CTFontGetCapHeight(font);
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
-    float nominalH = sz * 1.44f + 2.0f;
-    float baselineOff = (capH > sz * 0.25 && capH < sz * 1.1)
-        ? (nominalH * 0.5f + (float)capH * 0.5f)
-        : ((nominalH - (float)(fontAsc + fontDesc)) * 0.5f + (float)fontAsc);
-    float maxAsc = fmaxf(baselineOff, fmaxf((float)fontAsc, (float)lineAsc) + 1.5f);
-    float maxDesc = fmaxf(nominalH - baselineOff, fmaxf((float)fontDesc, (float)lineDesc) + 1.5f);
-    float padExtra = ((fid & 3) == 2) ? ceilf(sz * 0.25f) : 0.0f;
-    int padLPx = (int)fmaxf(2.0f, ceilf(1.0f * dpr));
-    int pxW = padLPx + (int)fmaxf(1.0f, ceilf(((float)adv + 2.0f + padExtra) * dpr));
-    int pxTop = (int)fmaxf(1.0f, ceilf(maxAsc * dpr));
-    int pxBot = (int)fmaxf(1.0f, ceilf(maxDesc * dpr));
-    int pxH = pxTop + pxBot;
-    if (pxW <= 0 || pxH <= 0 || pxW > ATLAS_SIZE - 4 || pxH > ATLAS_SIZE - 4) {
-        CFRelease(line);
-        return nil;
-    }
+    int padPx = (int)fmaxf(2.0f, ceilf(1.5f * dpr));
+    int minXPx = (int)floorf((float)bb.origin.x * dpr) - padPx;
+    int maxXPx = (int)ceilf((float)(bb.origin.x + bb.size.width) * dpr) + padPx;
+    int minYPx = (int)floorf((float)bb.origin.y * dpr) - padPx;
+    int maxYPx = (int)ceilf((float)(bb.origin.y + bb.size.height) * dpr) + padPx;
+    int pxW = maxXPx - minXPx;
+    int pxH = maxYPx - minYPx;
+    if (pxW <= 0 || pxH <= 0 || pxW > ATLAS_SIZE - 4 || pxH > ATLAS_SIZE - 4) return NULL;
 
+    if (!_glyphTables[_activePage] || _glyphCounts[_activePage] >= 12000) [self rotateAtlasPage];
     if (_shelfX + pxW + 2 >= ATLAS_SIZE) {
         _shelfX = 2; _shelfY += _shelfH + 2; _shelfH = 0;
     }
@@ -1331,7 +1347,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         if (_glyphScratch && _glyphScratchCap >= needBytes) { buf = _glyphScratch; memset(buf, 0, needBytes); }
     }
     if (!buf) { buf = (uint8_t *)calloc((size_t)padH, bytesPerRow); usedTemp = YES; }
-    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, srgb,
+    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, carafe_srgb_colorspace(),
                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     if (cg) {
         CGContextSetAllowsAntialiasing(cg, true);
@@ -1341,8 +1357,16 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         CGContextClipToRect(cg, CGRectMake(1.0, 1.0, (CGFloat)pxW, (CGFloat)pxH));
         CGContextTranslateCTM(cg, 1.0, 1.0);
         CGContextScaleCTM(cg, dpr, dpr);
-        CGContextSetTextPosition(cg, (CGFloat)padLPx * invDpr, (CGFloat)pxBot * invDpr);
-        CTLineDraw(line, cg);
+        CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+        CGPoint origin = CGPointMake((CGFloat)(-minXPx) * invDpr, (CGFloat)(-minYPx) * invDpr);
+        if (nonIdTm) {
+            CGContextTranslateCTM(cg, origin.x, origin.y);
+            CGContextConcatCTM(cg, tm);
+            CGPoint zeroPt = CGPointZero;
+            CTFontDrawGlyphs(runFont, &glyph, &zeroPt, 1, cg);
+        } else {
+            CTFontDrawGlyphs(runFont, &glyph, &origin, 1, cg);
+        }
         CGContextRelease(cg);
 
         MTLRegion reg = MTLRegionMake2D((NSUInteger)(_shelfX - 1), (NSUInteger)(_shelfY - 1), (NSUInteger)padW, (NSUInteger)padH);
@@ -1350,20 +1374,30 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         _pageUsed[_activePage] = YES;
     }
     if (usedTemp) free(buf);
-    CFRelease(line);
 
-    CarafeAtlasEntry *entry = [[CarafeAtlasEntry alloc] init];
-    entry.u0 = (float)_shelfX / (float)ATLAS_SIZE;
-    entry.v0 = (float)_shelfY / (float)ATLAS_SIZE;
-    entry.u1 = (float)(_shelfX + pxW) / (float)ATLAS_SIZE;
-    entry.v1 = (float)(_shelfY + pxH) / (float)ATLAS_SIZE;
-    entry.logicalW = (float)pxW * invDpr; entry.logicalH = (float)pxH * invDpr;
-    entry.pxTop = pxTop; entry.padLPx = padLPx; entry.baselineOff = baselineOff; entry.adv = (float)adv;
-    entry.page = _activePage; entry.tinted = !isColorEmoji;
+    CarafeGlyphSlot *tbl = _glyphTables[_activePage];
+    CarafeGlyphSlot *outSlot = NULL;
+    for (uint32_t probe = 0; probe < CARAFE_GLYPH_SLOTS; probe++) {
+        CarafeGlyphSlot *sl = &tbl[(startIdx + probe) & CARAFE_GLYPH_MASK];
+        if (sl->key == 0 || sl->key == key) { outSlot = sl; break; }
+    }
+    if (!outSlot) return NULL;
+    if (outSlot->key == 0) _glyphCounts[_activePage]++;
+    outSlot->key = key;
+    outSlot->u0 = (float)_shelfX / (float)ATLAS_SIZE;
+    outSlot->v0 = (float)_shelfY / (float)ATLAS_SIZE;
+    outSlot->u1 = (float)(_shelfX + pxW) / (float)ATLAS_SIZE;
+    outSlot->v1 = (float)(_shelfY + pxH) / (float)ATLAS_SIZE;
+    outSlot->minXPx = (int16_t)minXPx;
+    outSlot->maxYPx = (int16_t)maxYPx;
+    outSlot->pxW = (int16_t)pxW;
+    outSlot->pxH = (int16_t)pxH;
+    outSlot->page = (uint8_t)_activePage;
+    outSlot->tinted = isColor ? 0 : 1;
+    outSlot->empty = 0;
     _shelfX += pxW + 2;
     if (pxH > _shelfH) _shelfH = pxH;
-    _textCache[_activePage][key] = entry;
-    return entry;
+    return outSlot;
 }
 
 - (CarafeAtlasEntry *)atlasEntryForIconPath:(NSString *)pathD
@@ -1461,49 +1495,98 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     return ent;
 }
 
-- (void)emitTextChunk:(NSString *)chunk fid:(int32_t)fid sz:(float)sz wt:(int32_t)wt
-                    r:(float)r g:(float)g b:(float)b a:(float)a
-                   ty:(float)ty tScale:(float)tScale dpr:(float)dpr invDpr:(float)invDpr
-                   cx:(float)cx cy:(float)cy cw:(float)cw ch:(float)ch
-                 curX:(float *)ioCurX layer:(CarafeMetalLayer *)ent
-            instCount:(int32_t *)ioInstCount batchCount:(int32_t *)ioBatchCount curBatchImgIdx:(int32_t *)ioCurBatchImgIdx {
-    if (!chunk || chunk.length == 0) return;
-    CarafeAtlasEntry *e = [self atlasEntryForText:chunk familyId:fid sizePx:sz weight:wt r:r g:g b:b dpr:dpr];
-    if (!e) return;
-    float drawX = *ioCurX;
-    UberInstCPU gi; memset(&gi, 0, sizeof(gi));
-    gi.bounds[0] = (tScale == 1.0f) ? ((roundf(drawX * dpr) - (float)e.padLPx) * invDpr) : (drawX - (float)e.padLPx * invDpr * tScale);
-    gi.bounds[1] = (tScale == 1.0f) ? ((roundf((ty + e.baselineOff) * dpr) - (float)e.pxTop) * invDpr) : (ty + (e.baselineOff - (float)e.pxTop * invDpr) * tScale);
-    gi.bounds[2] = e.logicalW * tScale; gi.bounds[3] = e.logicalH * tScale;
-    gi.fill[0] = e.u0; gi.fill[1] = e.v0; gi.fill[2] = e.u1; gi.fill[3] = e.v1;
-    gi.borderColor[0] = e.tinted ? r : 1.0f; gi.borderColor[1] = e.tinted ? g : 1.0f;
-    gi.borderColor[2] = e.tinted ? b : 1.0f; gi.borderColor[3] = a;
-    gi.borders[0] = e.tinted ? 1.0f : 0.0f; gi.borders[1] = 1.0f; gi.extra[1] = carafe_atlas_page_mode(e.page);
-    gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
-    carafe_push_uber(&_instBuf, ioInstCount, &_instCap, &ent->batches, ioBatchCount, &ent->batchCap, ioCurBatchImgIdx, &gi, -1);
-    *ioCurX = drawX + e.adv * tScale;
-}
+// Shape `fullStr` via CoreText `CTLine` once (preserving exact kerning, OpenType chws/halt CJK
+// punctuation width, CJK-Latin inter-script spacing, ligatures, emoji & BiDi) and emit per-glyph
+// quads from the 3-page Metal glyph atlas at exact CoreText positions.
+- (void)emitShapedLine:(NSString *)fullStr fid:(int32_t)fid sz:(float)sz wt:(int32_t)wt
+                     r:(float)r g:(float)g b:(float)b a:(float)a
+                    tx:(float)tx ty:(float)ty tScale:(float)tScale dpr:(float)dpr invDpr:(float)invDpr
+                    cx:(float)cx cy:(float)cy cw:(float)cw ch:(float)ch
+                 layer:(CarafeMetalLayer *)ent
+             instCount:(int32_t *)ioInstCount batchCount:(int32_t *)ioBatchCount curBatchImgIdx:(int32_t *)ioCurBatchImgIdx {
+    if (!fullStr || fullStr.length == 0) return;
+    CTFontRef primaryFont = carafe_ctfont(fid, sz, wt);
+    if (!primaryFont) return;
+    CGFloat fontAsc = CTFontGetAscent(primaryFont);
+    CGFloat fontDesc = CTFontGetDescent(primaryFont);
+    CGFloat capH = CTFontGetCapHeight(primaryFont);
+    float nominalH = sz * 1.44f + 2.0f;
+    float baselineOff = (capH > sz * 0.25 && capH < sz * 1.1)
+        ? (nominalH * 0.5f + (float)capH * 0.5f)
+        : ((nominalH - (float)(fontAsc + fontDesc)) * 0.5f + (float)fontAsc);
 
-- (void)emitTextSafeWide:(NSString *)seg fid:(int32_t)fid sz:(float)sz wt:(int32_t)wt
-                       r:(float)r g:(float)g b:(float)b a:(float)a
-                      ty:(float)ty tScale:(float)tScale dpr:(float)dpr invDpr:(float)invDpr
-                      cx:(float)cx cy:(float)cy cw:(float)cw ch:(float)ch
-               maxChunkW:(float)maxChunkW curX:(float *)ioCurX layer:(CarafeMetalLayer *)ent
-               instCount:(int32_t *)ioInstCount batchCount:(int32_t *)ioBatchCount curBatchImgIdx:(int32_t *)ioCurBatchImgIdx {
-    NSUInteger slen = seg.length, sp = 0;
-    NSUInteger step = (NSUInteger)fmaxf(16.0f, floorf(maxChunkW / fmaxf(4.0f, sz * 0.7f)));
-    while (sp < slen) {
-        NSUInteger end = (sp + step < slen) ? (sp + step) : slen;
-        if (end < slen) {
-            unichar prevC = [seg characterAtIndex:(end - 1)];
-            if (prevC >= 0xD800 && prevC <= 0xDBFF && end > sp + 1) end--;
+    const void *attrKeys[1] = { kCTFontAttributeName };
+    const void *attrVals[1] = { primaryFont };
+    CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, attrKeys, attrVals, 1,
+                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef attrStr = CFAttributedStringCreate(kCFAllocatorDefault, (__bridge CFStringRef)fullStr, attrs);
+    CFRelease(attrs);
+    if (!attrStr) return;
+    CTLineRef line = CTLineCreateWithAttributedString(attrStr);
+    CFRelease(attrStr);
+    if (!line) return;
+
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    CFIndex runCount = CFArrayGetCount(runs);
+    CGGlyph gStack[128];
+    CGPoint pStack[128];
+
+    for (CFIndex ri = 0; ri < runCount; ri++) {
+        CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, ri);
+        CFIndex gc = CTRunGetGlyphCount(run);
+        if (gc <= 0) continue;
+        CFDictionaryRef runAttrs = CTRunGetAttributes(run);
+        CTFontRef runFont = runAttrs ? (CTFontRef)CFDictionaryGetValue(runAttrs, kCTFontAttributeName) : primaryFont;
+        if (!runFont) runFont = primaryFont;
+        CGAffineTransform tm = CTRunGetTextMatrix(run);
+        BOOL nonIdTm = !CGAffineTransformIsIdentity(tm);
+        BOOL isColor = (CTFontGetSymbolicTraits(runFont) & kCTFontTraitColorGlyphs) != 0;
+        uint32_t fontId = [self fontIdForFont:runFont textMatrix:tm hasNonIdTm:nonIdTm dpr:dpr];
+
+        const CGGlyph *glyphs = CTRunGetGlyphsPtr(run);
+        CGGlyph *gHeap = NULL;
+        if (!glyphs) {
+            CGGlyph *dst = (gc <= 128) ? gStack : (gHeap = (CGGlyph *)malloc(sizeof(CGGlyph) * (size_t)gc));
+            if (dst) { CTRunGetGlyphs(run, CFRangeMake(0, gc), dst); glyphs = dst; }
         }
-        if (end <= sp) end = sp + 1;
-        [self emitTextChunk:[seg substringWithRange:NSMakeRange(sp, end - sp)] fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                         ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                       curX:ioCurX layer:ent instCount:ioInstCount batchCount:ioBatchCount curBatchImgIdx:ioCurBatchImgIdx];
-        sp = end;
+        const CGPoint *positions = CTRunGetPositionsPtr(run);
+        CGPoint *pHeap = NULL;
+        if (!positions) {
+            CGPoint *dst = (gc <= 128) ? pStack : (pHeap = (CGPoint *)malloc(sizeof(CGPoint) * (size_t)gc));
+            if (dst) { CTRunGetPositions(run, CFRangeMake(0, gc), dst); positions = dst; }
+        }
+        if (glyphs && positions) {
+            for (CFIndex giIdx = 0; giIdx < gc; giIdx++) {
+                const CarafeGlyphSlot *sl = [self glyphSlotForFont:runFont fontId:fontId glyph:glyphs[giIdx]
+                                                        textMatrix:tm hasNonIdTm:nonIdTm isColor:isColor dpr:dpr];
+                if (!sl || sl->empty) continue;
+                float drawX = tx + (float)positions[giIdx].x * tScale;
+                float drawBaseY = ty + (baselineOff - (float)positions[giIdx].y) * tScale;
+                UberInstCPU gi; memset(&gi, 0, sizeof(gi));
+                if (tScale == 1.0f) {
+                    gi.bounds[0] = (roundf(drawX * dpr) + (float)sl->minXPx) * invDpr;
+                    gi.bounds[1] = (roundf(drawBaseY * dpr) - (float)sl->maxYPx) * invDpr;
+                    gi.bounds[2] = (float)sl->pxW * invDpr;
+                    gi.bounds[3] = (float)sl->pxH * invDpr;
+                } else {
+                    gi.bounds[0] = drawX + (float)sl->minXPx * invDpr * tScale;
+                    gi.bounds[1] = drawBaseY - (float)sl->maxYPx * invDpr * tScale;
+                    gi.bounds[2] = (float)sl->pxW * invDpr * tScale;
+                    gi.bounds[3] = (float)sl->pxH * invDpr * tScale;
+                }
+                gi.fill[0] = sl->u0; gi.fill[1] = sl->v0; gi.fill[2] = sl->u1; gi.fill[3] = sl->v1;
+                gi.borderColor[0] = sl->tinted ? r : 1.0f; gi.borderColor[1] = sl->tinted ? g : 1.0f;
+                gi.borderColor[2] = sl->tinted ? b : 1.0f; gi.borderColor[3] = a;
+                gi.borders[0] = sl->tinted ? 1.0f : 0.0f; gi.borders[1] = 1.0f;
+                gi.extra[1] = carafe_atlas_page_mode(sl->page);
+                gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
+                carafe_push_uber(&_instBuf, ioInstCount, &_instCap, &ent->batches, ioBatchCount, &ent->batchCap, ioCurBatchImgIdx, &gi, -1);
+            }
+        }
+        free(gHeap);
+        free(pHeap);
     }
+    CFRelease(line);
 }
 
 - (int32_t)packOps:(const int32_t *)ops startOi:(int32_t)startOi endOi:(int32_t)endOi
@@ -1534,77 +1617,10 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
             fi += 12; ii += 3;
             if (sid >= 0 && sid < strCount && a > 0.001f) {
                 NSString *fullStr = strs[(NSUInteger)sid];
-                NSUInteger flen = fullStr.length;
-                if (flen > 0) {
-                    float maxChunkW = ((float)(ATLAS_SIZE - 32)) * invDpr;
-                    float curX = tx;
-                    if (carafe_has_complex_shaping(fullStr)) {
-                        const char *u8 = fullStr.UTF8String;
-                        if (u8 && carafe_host_measure_text(u8, fid, sz, wt) <= maxChunkW) {
-                            [self emitTextChunk:fullStr fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                             ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                           curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                        } else {
-                            [self emitTextSafeWide:fullStr fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                                ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                         maxChunkW:maxChunkW curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                        }
-                    } else {
-                        NSUInteger pos = 0;
-                        while (pos < flen) {
-                            unichar c = [fullStr characterAtIndex:pos];
-                            if (c == ' ') {
-                                NSUInteger end = pos + 1;
-                                while (end < flen && [fullStr characterAtIndex:end] == ' ') end++;
-                                NSString *spStr = [fullStr substringWithRange:NSMakeRange(pos, end - pos)];
-                                const char *u8 = spStr.UTF8String;
-                                if (u8) curX += carafe_host_measure_text(u8, fid, sz, wt) * tScale;
-                                pos = end;
-                            } else if (c >= 0xD800 && c <= 0xDBFF && pos + 1 < flen) {
-                                [self emitTextChunk:[fullStr substringWithRange:NSMakeRange(pos, 2)] fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                                 ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                               curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                                pos += 2;
-                            } else if (carafe_is_cjk_punct(c)) {
-                                NSUInteger end = pos + 1;
-                                NSUInteger lim = (pos + 8 < flen) ? (pos + 8) : flen;
-                                while (end < lim && carafe_is_cjk_punct([fullStr characterAtIndex:end])) end++;
-                                [self emitTextChunk:[fullStr substringWithRange:NSMakeRange(pos, end - pos)] fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                                 ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                               curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                                pos = end;
-                            } else if (carafe_is_cjk_single(c)) {
-                                [self emitTextChunk:[fullStr substringWithRange:NSMakeRange(pos, 1)] fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                                 ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                               curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                                pos += 1;
-                            } else {
-                                NSUInteger end = pos + 1;
-                                NSUInteger lim = (pos + 20 < flen) ? (pos + 20) : flen;
-                                while (end < lim) {
-                                    unichar cc = [fullStr characterAtIndex:end];
-                                    if (cc == ' ' || (cc >= 0xD800 && cc <= 0xDFFF) || carafe_is_cjk_punct(cc) || carafe_is_cjk_single(cc)) break;
-                                    end++;
-                                    if (end - pos >= 4 && carafe_is_token_break(cc)) {
-                                        while (end < lim && carafe_is_token_break([fullStr characterAtIndex:end]) && end - pos < 10) end++;
-                                        break;
-                                    }
-                                }
-                                NSString *tok = [fullStr substringWithRange:NSMakeRange(pos, end - pos)];
-                                const char *u8 = tok.UTF8String;
-                                if (u8 && carafe_host_measure_text(u8, fid, sz, wt) > maxChunkW) {
-                                    [self emitTextSafeWide:tok fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                                        ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                                 maxChunkW:maxChunkW curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                                } else {
-                                    [self emitTextChunk:tok fid:fid sz:sz wt:wt r:r g:g b:b a:a
-                                                     ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
-                                                   curX:&curX layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
-                                }
-                                pos = end;
-                            }
-                        }
-                    }
+                if (fullStr.length > 0) {
+                    [self emitShapedLine:fullStr fid:fid sz:sz wt:wt r:r g:g b:b a:a
+                                      tx:tx ty:ty tScale:tScale dpr:dpr invDpr:invDpr cx:cx cy:cy cw:cw ch:ch
+                                   layer:ent instCount:&instCount batchCount:&batchCount curBatchImgIdx:&curBatchImgIdx];
                 }
             }
         } else if (op == 3 && fi + 13 <= f32Count) {

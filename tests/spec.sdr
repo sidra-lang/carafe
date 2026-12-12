@@ -8831,6 +8831,148 @@ def testWave1APerfDirtyAnimSignalsAndRichKinsoku(): Void = {
     printLn("[PASS] Wave 1A: narrowed globalPaintGen, offscreen anim sleep, touchesBase scroll shield, signal dep/owner cleanup & O(N) rich Kinsoku")
 }
 
+/// Regression test for iOS/macOS CoreText contextual CJK punctuation (`chws`/`halt`) width,
+/// CJK-Latin inter-script spacing, and multiline wrapped IME preedit underline + caret alignment.
+def testCjkPunctuationAndWrappedPreeditUnderline(): Void = {
+    // 1. Contextual PingFang SC + SF Pro simulator:
+    //    - `。` / `，` has full advance `16.0` mid-string, but `8.0` when trailing at end of string
+    //    - CJK ideograph adjacent to ASCII `v` adds `+2.0` inter-script spacing
+    let ctxMeasureFn = (s: String, _fid: Int, _sz: Float, _wt: Int) -> {
+        let n = strLen(s);
+        let i = cell 0;
+        let w = cell 0.0;
+        let prevKind = cell 0; // 0=none, 1=cjk, 2=latin, 3=other
+        while (@i < n) {
+            let cp = carafe.text.utf8CodepointAt(s, @i);
+            let nextI = carafe.text.utf8Next(s, @i);
+            let isLast = nextI >= n;
+            let isPunct = cp == 0x3002 || cp == 0xFF0C;
+            let isCjk = !isPunct && (cp >= 0x4E00 && cp <= 0x9FFF);
+            let isLatin = (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A);
+            if ((@prevKind == 1 && isLatin) || (@prevKind == 2 && isCjk)) {
+                w <- @w + 2.0
+            };
+            if (isPunct) {
+                w <- @w + (if (isLast) 8.0 else 16.0);
+                prevKind <- 3
+            } else if (isCjk) {
+                w <- @w + 16.0;
+                prevKind <- 1
+            } else if (isLatin) {
+                w <- @w + 8.0;
+                prevKind <- 2
+            } else {
+                w <- @w + 4.0;
+                prevKind <- 3
+            };
+            i <- nextI
+        };
+        @w
+    };
+    let cm = measurerNew(ctxMeasureFn);
+    let f16 = fontSans(16.0);
+
+    // "执行。v": 执(16)+行(16)+。(16 mid-line)+v(8) = 56.0; standalone "执行。" = 40.0 (-8.0 drift!)
+    let s1 = "执行。v";
+    let bAfterPunct = strLen("执行。");
+    let bEnd1 = strLen(s1);
+    assert(absFloat(measureText(cm, f16, "执行。") - 40.0) < 0.01);
+    assert(absFloat(measureText(cm, f16, s1) - 56.0) < 0.01);
+    assert(absFloat(carafe.text.measureLineOffset(cm, f16, s1, bAfterPunct) - 48.0) < 0.01);
+    assert(absFloat(carafe.text.measureLineSpanStart(cm, f16, s1, bAfterPunct, bEnd1) - 48.0) < 0.01);
+    assert(absFloat(carafe.text.measureLineOffset(cm, f16, s1, bEnd1) - 56.0) < 0.01);
+    // Hit-test at x=47.5 (just left of v, inside full-width 。's right half) lands right after 。
+    assert(carafe.text.hitTestTextX(cm, f16, s1, 47.5) == bAfterPunct);
+
+    // "cli 来执行。如果切换模型就触v": 3*8 + 4 + 3*16 + 16(。) + 8*16 + 2(CJK-Latin) + 8(v) = 230.0
+    let s2 = "cli 来执行。如果切换模型就触v";
+    let bBeforeV = strLen("cli 来执行。如果切换模型就触");
+    let bEnd2 = strLen(s2);
+    // Prefix end of 触 is 220.0; v glyph itself starts at 222.0 (+2.0 CJK-Latin gap) and ends at 230.0
+    assert(absFloat(carafe.text.measureLineOffset(cm, f16, s2, bBeforeV) - 220.0) < 0.01);
+    assert(absFloat(carafe.text.measureLineSpanStart(cm, f16, s2, bBeforeV, bEnd2) - 222.0) < 0.01);
+    assert(absFloat(carafe.text.measureLineOffset(cm, f16, s2, bEnd2) - 230.0) < 0.01);
+
+    // 2. Multiline TextArea: preedit underline wraps cleanly onto the new line when preedit crosses
+    //    or pushes onto a visual line boundary (instead of hanging off the right edge of the prior line)
+    let draft = signal("abcdefghij");
+    let t = testerNew(124.0, 200.0, () -> {
+        let _ = col(() -> {
+            let _ = textArea(draft, "")
+                |> width(110.0)
+                |> height(100.0)
+                |> size(16.0)
+                |> testId("wrap-preedit-ta");
+            ()
+        });
+        ()
+    });
+    assert(testerClickTag(t, "wrap-preedit-ta"));
+    let _ = testerStep(t);
+    // Move cursor to end of "abcdefghij" and set a multi-char preedit that wraps to line 1
+    runtimeImeSetSelection(t.rt, 10, 10);
+    testerImePreedit(t, "vwxyz");
+    let _ = testerStep(t);
+    let fb = testerFrame(t);
+
+    // Inspect emitted opLine commands for the preedit underline: every underline segment must stay
+    // inside the textArea's inner bounds and at least one segment must sit on line 1 (matching caret Y)
+    let caretX = runtimeImeCaretRect(t.rt, 15, 0);
+    let caretY = runtimeImeCaretRect(t.rt, 15, 1);
+    let caretH = runtimeImeCaretRect(t.rt, 15, 2);
+    let taRect = match testerFindTag(t, "wrap-preedit-ta") {
+        Some(nd) -> @nd.innerRect,
+        None -> rect(0.0, 0.0, 0.0, 0.0),
+    };
+    let fi = cell 0;
+    let ii = cell 0;
+    let oi = cell 0;
+    let foundLineOnCaretRow = cell false;
+    let maxEndX = cell 0.0;
+    let foundCount = cell 0;
+    while (@oi < fb.opCount) {
+        let op = arrayGet(fb.ops, @oi);
+        if (op == opQuad()) {
+            fi <- @fi + 22
+        } else if (op == opText()) {
+            fi <- @fi + 12;
+            ii <- @ii + 3
+        } else if (op == opLine()) {
+            let x1 = f32ToFloat(arrayGet(fb.f32s, @fi));
+            let y1 = f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+            let x2 = f32ToFloat(arrayGet(fb.f32s, @fi + 2));
+            let y2 = f32ToFloat(arrayGet(fb.f32s, @fi + 3));
+            if (absFloat(y1 - y2) < 0.5 && x2 > x1) {
+                foundCount <- @foundCount + 1;
+                assert(x1 >= taRect.x - 0.5 && x2 <= taRect.x + taRect.w + 1.0);
+                if (y1 >= caretY && y1 <= caretY + caretH) {
+                    foundLineOnCaretRow <- true;
+                    if (x2 > @maxEndX) { maxEndX <- x2 }
+                }
+            };
+            fi <- @fi + 13
+        } else if (op == opImage()) {
+            fi <- @fi + 14;
+            ii <- @ii + 1
+        } else if (op == opIcon()) {
+            fi <- @fi + 14;
+            ii <- @ii + 2
+        } else if (op == opLayerMeta()) {
+            fi <- @fi + 2;
+            ii <- @ii + 4
+        } else if (op == opLayerDef()) {
+            fi <- @fi + 20;
+            ii <- @ii + 6
+        };
+        oi <- @oi + 1
+    };
+    assert(@foundCount >= 1);
+    assert(@foundLineOnCaretRow);
+    assert(absFloat(@maxEndX - caretX) < 1.0);
+
+    printLn("[PASS] Contextual CJK punctuation width, CJK-Latin span start & wrapped multiline preedit underline")
+}
+
 def main(): Void = {
     testSignalsAndOperators();
     testLivePolymorphicAndCounter();
@@ -8894,5 +9036,6 @@ def main(): Void = {
     testTabularNumsAndVectorIcons();
     testKinsokuPlainAndRichTypography();
     testWave1APerfDirtyAnimSignalsAndRichKinsoku();
+    testCjkPunctuationAndWrappedPreeditUnderline();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }

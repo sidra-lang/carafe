@@ -477,6 +477,40 @@ assert(lastStrs.includes("tick 1s"));
     }
     assert(r.scratchCanvas.width <= 1024 && r.scratchCanvas.height <= 128, "scratchCanvas must remain compact");
 
+    // Contextual CoreText/WebKit CJK punctuation (`。` = 8px trailing vs 16px mid-line) + CJK-Latin (+2px)
+    // chunk anchoring: hybrid emitRun must place `v` at exact whole-run measureText position with 0 drift!
+    {
+      const origMeasure = r.measureCtx.measureText.bind(r.measureCtx);
+      r.measureCtx.measureText = (txt) => {
+        let w = 0, prevKind = 0;
+        for (let i = 0; i < txt.length; i++) {
+          const cp = txt.charCodeAt(i);
+          const isLast = i === txt.length - 1;
+          const isPunct = cp === 0x3002 || cp === 0xff0c;
+          const isCjk = !isPunct && cp >= 0x4e00 && cp <= 0x9fff;
+          const isLat = (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+          if ((prevKind === 1 && isLat) || (prevKind === 2 && isCjk)) w += 2;
+          if (isPunct) { w += isLast ? 8 : 16; prevKind = 3; }
+          else if (isCjk) { w += 16; prevKind = 1; }
+          else if (isLat) { w += 8; prevKind = 2; }
+          else { w += 4; prevKind = 3; }
+        }
+        return { width: w };
+      };
+      r.mtHot.clear(); r.mtWarm.clear(); r.mtN = 0;
+      const sample = "cli 来执行。如果切换模型就触v";
+      const tx0 = 10;
+      pBase([2], [tx0, 20, 1, 16, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600], [0, 0, 400], [sample], 0xFFFFFFFF, 600, 600, 2.0);
+      const baseLayer = r.layers.get(0);
+      const lastInstOff = (baseLayer.count - 1) * 22;
+      const vEntry = r.getAtlasEntry("v", 0, 16, 400, 0.1, 0.1, 0.1, 2.0);
+      const drawnVX = r.buf[lastInstOff] + vEntry.padLPx / 2.0;
+      const expectedVX = tx0 + r.measureText(sample, 0, 16, 400) - r.measureText("v", 0, 16, 400);
+      assert(Math.abs(drawnVX - expectedVX) <= 0.5, `hybrid emitRun drifted: drawnVX=${drawnVX} expectedVX=${expectedVX}`);
+      r.measureCtx.measureText = origMeasure;
+      r.mtHot.clear(); r.mtWarm.clear(); r.mtN = 0;
+    }
+
     // 2048px 4-page mobile/low-end GPU atlas: 240 distinct CJK+Latin chat lines must achieve >95% hit rate, 0 evictions, & <200KB max texSubImage2D
     {
       const mobUploads = [];
