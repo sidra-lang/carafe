@@ -409,7 +409,7 @@ export class CarafeWebGLRenderer {
     }
     if (this.activeFrameLayers.length > 0 && this.lastW > 0 && this.lastH > 0) {
       for (let i = 0; i < this.activeFrameLayers.length; i++) if (this.activeFrameLayers[i].ent.raw) this.repackLayerRaw(this.activeFrameLayers[i].ent, this.lastDpr, this.lastH);
-      this.compositeUnifiedFrame(this.activeFrameLayers, this.lastBgColor, this.lastW, this.lastH, this.lastDpr);
+      this.compositeUnifiedFrame(this.displayedLayers, this.lastBgColor, this.lastW, this.lastH, this.lastDpr);
     }
   }
 
@@ -1204,6 +1204,9 @@ export class CarafeWebGLRenderer {
   }
 
   compositeUnifiedFrame(frameLayers, bgColor, w, h, dpr) {
+    // Restore exactly what was displayed, without modifying the source
+    // layer definitions used by independent, absolute uniform replays.
+    this.displayedLayers = frameLayers;
     const gl = this.gl, pxW = Math.max(1, Math.round(w * dpr)), pxH = Math.max(1, Math.round(h * dpr));
     const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0, vpW = pxW * invDpr, vpH = pxH * invDpr;
     const hasFbo = typeof gl.createFramebuffer === "function" && typeof gl.framebufferTexture2D === "function";
@@ -2363,6 +2366,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     addEvt(surf, "gestureend", onSurfaceGestureEnd, { passive: false });
   }
   addEvt(window, "pointermove", (ev) => { if (ev.pointerType === "touch" || !pointerDown || ev.target === canvas || ev.target === imeInput) return; const [x, y] = localXY(ev.clientX, ev.clientY); pendingDrag = { x, y }; scheduleRedraw(); }, { passive: true });
+  addEvt(window, "pointercancel", (ev) => {
+    if (ev.pointerType === "touch" || !pointerDown) return;
+    pointerDown = false; pendingDrag = null;
+    if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel();
+    flushPendingKbdDismiss(true); scheduleRedraw();
+  }, { passive: true });
   addEvt(window, "pointerup", (ev) => {
     if (ev.pointerType === "touch" || !pointerDown) return; pointerDown = false;
     if (pendingDrag) { const pd = pendingDrag; pendingDrag = null; api.carafe_pointer_drag(pd.x, pd.y); }
@@ -2636,7 +2645,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     addEvt(document, "visibilitychange", () => {
       isHidden = !!document.hidden;
       if (isHidden) {
-        touchActive = false; pointerDown = false; clearKbdDismiss(); cancelFrameWake();
+        touchActive = touchPinchActive = gestureActive = pointerDown = false; pendingDrag = null; clearKbdDismiss(); cancelFrameWake();
         if (api && typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel();
       } else {
         if (api && typeof api.carafe_reset_anim_clock === "function") api.carafe_reset_anim_clock();
@@ -2647,7 +2656,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }
   addEvt(canvas, "webglcontextlost", (ev) => { if (ev && typeof ev.preventDefault === "function") ev.preventDefault(); cancelFrameWake(); });
   addEvt(canvas, "webglcontextrestored", () => { renderer.restoreContext(); scheduleRedraw(); });
-  addEvt(window, "blur", () => { touchActive = false; pointerDown = false; clearKbdDismiss(); blurImeSilently(true); });
+  addEvt(window, "blur", () => { touchActive = touchPinchActive = gestureActive = pointerDown = false; pendingDrag = null; clearKbdDismiss(); blurImeSilently(true); });
   addEvt(window, "focus", () => { touchActive = false; pointerDown = false; releaseFileFocus(triggerFileInput); releaseFileFocus(fileInput); metricsDirty = true; scheduleRedraw(); });
 
   // ============================================================================

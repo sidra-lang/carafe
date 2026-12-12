@@ -9524,7 +9524,223 @@ def testRetainedRowAnchor(): Void = {
     runtimeTouchCancel(t.rt)
 }
 
+def testScrollOwnership(): Void = {
+    let sc = scrollController();
+    let clicks = cell 0;
+    let redirect = cell false;
+    let status = signal(0.0);
+    let t = testerNew(360.0, 400.0, () -> {
+        let _ = stack(() -> {
+            let _ = emptyBox() |> width(36.0) |> height(36.0) |> bg(rgb(255, 0, 0));
+            let _ = col(() -> {
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> fillW |> height(2400.0) |> bg(rgba(1, 2, 3, 100))
+                        |> onClick(() -> clicks <- @clicks + 1);
+                    ()
+                }) |> fill |> bindScroll(sc) |> onScroll((_, y) -> {
+                    if (@redirect && y > 0.0) { redirect <- false; scrollToY(sc, 300.0) }
+                });
+                ()
+            }) |> fill |> layer |> testId("owner");
+            let _ = emptyBox() |> width(30.0) |> height(20.0) |> bg(rgb(1, 2, 3))
+                |> layer |> offsetX(status) |> pointerEvents(false);
+            ()
+        }) |> fill;
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    let lid = match testerFindTag(t, "owner") { Some(n) -> n.id + 16, None -> panic("missing owner") };
+    let step = () -> testerAdvanceMs(t, 16);
+    let wheel = () -> runtimeScrollWheel(t.rt, 100.0, 160.0, 0.0, 80.0);
+    let down = () -> runtimeTouchStart(t.rt, 100.0, 160.0);
+    let up = () -> runtimeTouchEnd(t.rt, 100.0, 160.0);
+    let reset = () -> {
+        runtimeTouchCancel(t.rt);
+        scrollToTop(sc);
+        step()
+    };
+    // The 110 ms settle timer can beat the first display tick.
+    step();
+    wheel();
+    testerAdvanceMs(t, 120);
+    assert(absFloat(scrollOffsetY(sc) - 80.0) < 0.01);
+    // An independent layer update must leave the red base marker fixed.
+    reset();
+    wheel();
+    step();
+    status := 1.0;
+    step();
+    let (rootFound, rootFlags, _, rootShift) = inspectLayerDefById(lastFrameOrEmpty(t), 0);
+    assert(rootFound && (rootFlags & carafe.paint.layerFlagHasScroll()) == 0);
+    assert(absFloat(rootShift) < 0.01);
+    // The tree still reads zero. Explicit top must supersede GPU Y=80.
+    scrollToTop(sc);
+    testerAdvanceMs(t, 120);
+    assert(absFloat(scrollOffsetY(sc)) < 0.01);
+    // Dropping a carried buffer must invalidate its actual paint owner.
+    reset();
+    wheel();
+    step();
+    testerAdvanceMs(t, 120);
+    runtimeBlur(t.rt);
+    step();
+    let (found, flags, _, shift) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
+    assert(found);
+    assert((flags & layerFlagCached()) == 0 || absFloat(shift + 80.0) < 0.01);
+    // A resize or forced repaint cannot turn a recognized pan into a tap.
+    reset();
+    down();
+    step();
+    runtimeTouchMove(t.rt, 100.0, 76.0);
+    step();
+    let _ = runtimeStepFrame(t.rt, 360.0, 320.0);
+    runtimeTouchEnd(t.rt, 100.0, 76.0);
+    assert(@clicks == 0);
+    reset();
+    clicks <- 0;
+    down();
+    step();
+    runtimeTouchMove(t.rt, 100.0, 76.0);
+    step();
+    let _ = testerFrame(t);
+    runtimeTouchEnd(t.rt, 100.0, 76.0);
+    assert(@clicks == 0);
+    reset();
+    // Navigation from the live scroll callback wins within this tick.
+    redirect <- true;
+    wheel();
+    step();
+    testerAdvanceMs(t, 120);
+    assert(absFloat(scrollOffsetY(sc) - 300.0) < 0.01);
+    reset();
+    clicks <- 0;
+    down();
+    runtimeTouchCancel(t.rt);
+    up();
+    assert(@clicks == 0);
+    down();
+    carafe.app.runtimePinchTouch(t.rt, 0, 80.0, 160.0, 120.0, 160.0);
+    runtimeBlur(t.rt);
+    clicks <- 0;
+    down();
+    up();
+    assert(@clicks == 1);
+    reset();
+    down();
+    step();
+    // Catch the spring, update another layer, then resize while held.
+    runtimeTouchMove(t.rt, 100.0, 244.0);
+    testerAdvanceMs(t, 180);
+    runtimeTouchEnd(t.rt, 100.0, 244.0);
+    step();
+    let (bounce, _) = testerLastCompScroll(t);
+    assert(bounce > 1.0);
+    down();
+    status := 2.0;
+    step();
+    let (_, _, _, held) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
+    assert(absFloat(held - bounce) < 0.01);
+    let presented = testerPresentScrollCount(t);
+    let _ = runtimeStepFrame(t.rt, 360.0, 350.0);
+    let (_, _, _, newHeld) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
+    assert(absFloat(newHeld - bounce) < 0.01);
+    assert(testerPresentScrollCount(t) == presented);
+    runtimeTouchCancel(t.rt);
+    clicks <- 0;
+    runtimePointerDown(t.rt, 100.0, 160.0);
+    runtimeTouchCancel(t.rt);
+    runtimePointerUp(t.rt, 100.0, 160.0);
+    assert(@clicks == 0);
+    down();
+    carafe.app.runtimeOnLifecycle(t.rt, false);
+    testerAdvanceMs(t, 410);
+    assert(!@t.rt.scroll.longPressFired && !@t.rt.scroll.touchActive);
+    carafe.app.runtimeOnLifecycle(t.rt, true);
+    runtimeTouchCancel(t.rt)
+}
+
+def testScrollOverlayHandoff(): Void = {
+    let base = signal(rgb(10, 10, 10));
+    let visiblePage = signal(true);
+    let page = testerNew(360.0, 400.0, () -> {
+        let _ = emptyBox() |> fill |> bg(base);
+        let _ = overlay(visiblePage, () -> (), () -> {
+            let _ = scrollBox(() -> {
+                let _ = emptyBox() |> fillW |> height(2400.0) |> bg(rgb(30, 20, 40));
+                ()
+            }) |> fill;
+            ()
+        });
+        ()
+    });
+    testerSetCompScrollEnabled(page, true);
+    runtimeScrollWheel(page.rt, 100.0, 160.0, 0.0, 80.0);
+    testerAdvanceMs(page, 16);
+    match @page.rt.scroll.comp { Some(c) -> assert(c.inOverlay), None -> panic("missing overlay scroll") };
+    let count = testerBaseRepaintCount(page);
+    base := rgb(50, 60, 70);
+    testerAdvanceMs(page, 16);
+    assert(testerBaseRepaintCount(page) > count);
+    runtimeTouchCancel(page.rt);
+    testerAdvanceMs(page, 16);
+    // Slide and vertical scroll share one GPU override slot.
+    let beforeSlide = testerPresentCount(page);
+    runtimeSetOverlaySlide(page.rt, true, 70.0, 0.75);
+    testerAdvanceMs(page, 16);
+    let (ovFound, ovFlags, _, ovShift) = inspectLayerDefById(lastFrameOrEmpty(page), 1);
+    assert(testerPresentCount(page) > beforeSlide && ovFound && (ovFlags & layerFlagCached()) == 0 && ovShift == 70.0);
+    runtimeSetOverlaySlide(page.rt, false, 0.0, 1.0)
+}
+
+def testFlickOwnership(): Void = {
+    let pair = testerNew(360.0, 400.0, () -> {
+        let _ = row(() -> {
+            for i in [1, 2] {
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> fillW |> height(2400.0) |> bg(rgb(i, 2, 3));
+                    ()
+                }) |> width(180.0) |> fillH;
+                ()
+            }
+        }) |> fill;
+        ()
+    });
+    testerSetCompScrollEnabled(pair, true);
+    let flick = (x: Float) -> {
+        runtimeTouchStart(pair.rt, x, 160.0);
+        testerAdvanceMs(pair, 16);
+        runtimeTouchMove(pair.rt, x, 128.0);
+        runtimeTouchEnd(pair.rt, x, 128.0);
+        match @pair.rt.scroll.comp { Some(c) -> @c.velY, None -> panic("missing coast") }
+    };
+    // Catch an overscroll on another viewport without moving the new finger.
+    runtimeTouchStart(pair.rt, 100.0, 140.0);
+    testerAdvanceMs(pair, 16);
+    runtimeTouchMove(pair.rt, 100.0, 204.0);
+    testerAdvanceMs(pair, 160);
+    runtimeTouchEnd(pair.rt, 100.0, 204.0);
+    testerAdvanceMs(pair, 16);
+    let (over, _) = testerLastCompScroll(pair);
+    assert(over > 1.0);
+    runtimeTouchStart(pair.rt, 260.0, 140.0);
+    assert(testerStep(pair));
+    let (_, _, _, after) = inspectLayerDefById(lastFrameOrEmpty(pair), 0);
+    assert(absFloat(after) < 0.01);
+    runtimeTouchCancel(pair.rt);
+    let first = flick(100.0);
+    let second = flick(260.0);
+    // A catch can only boost the same scroll container.
+    assert(absFloat(second - first) < 0.01);
+    assert(first > 0.35);
+    let third = flick(260.0);
+    assert(third > second);
+    runtimeTouchCancel(pair.rt)
+}
+
 def main(): Void = {
+    testScrollOwnership();
+    testScrollOverlayHandoff();
+    testFlickOwnership();
     testScrollCatchBeforePan();
     testRetainedRowAnchor();
     testSignalsAndOperators();

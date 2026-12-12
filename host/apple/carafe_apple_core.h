@@ -994,6 +994,8 @@ typedef struct {
     float _lastW, _lastH, _lastDpr;
     uint32_t _lastBgColor;
     uint64_t _uploadedFrameSeq;
+    // Last absolute uniform override for drawable-only redraws.
+    struct { BOOL active, overlay; float x, y, w, h, dy, thumb; } _replay;
     id<MTLCommandBuffer> _lastCmd;
     UberInstCPU *_instBuf;
     int32_t _instCap;
@@ -2008,6 +2010,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     }
     _lastBgColor = g_bg_color; _lastW = w; _lastH = h; _lastDpr = dpr;
     _uploadedFrameSeq = g_frame_seq;
+    _replay.active = NO;
 }
 
 - (BOOL)renderCompScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable
@@ -2018,6 +2021,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
         if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) [self uploadCapturedFrameW:_lastW h:_lastH dpr:_lastDpr];
         if (![self canCompScroll:inOv]) { dispatch_semaphore_signal(_inFlightSem); return NO; }
+        _replay = (typeof(_replay)){ YES, inOv, cx, cy, cw, ch, dy, ty };
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:_lastW h:_lastH dpr:_lastDpr
                 compScroll:YES clipX:cx clipY:cy clipW:cw clipH:ch deltaY:dy thumbY:ty inOverlay:inOv syncTransaction:NO];
         return YES;
@@ -2036,9 +2040,14 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     if (!target || !_uberPipe) return;
     @autoreleasepool {
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
-        [self uploadCapturedFrameW:w h:h dpr:dpr];
+        // layoutSubviews and AppKit may request another drawable without
+        // a new command stream. Re-decoding it would restore pre-replay uniforms.
+        if (_uploadedFrameSeq != g_frame_seq || _lastW != w || _lastH != h || _lastDpr != dpr) {
+            [self uploadCapturedFrameW:w h:h dpr:dpr];
+        }
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:w h:h dpr:dpr
-                compScroll:NO clipX:0 clipY:0 clipW:0 clipH:0 deltaY:0 thumbY:0 inOverlay:NO syncTransaction:syncTx];
+                compScroll:_replay.active clipX:_replay.x clipY:_replay.y clipW:_replay.w clipH:_replay.h
+                deltaY:_replay.dy thumbY:_replay.thumb inOverlay:_replay.overlay syncTransaction:syncTx];
     }
 }
 @end

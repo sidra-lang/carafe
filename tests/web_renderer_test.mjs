@@ -32,6 +32,9 @@ function testPixels() {
     const first = center();
     if (!renderer.presentCompScroll(0, 8, 64, 112, -64, 10)) throw Error("replay failed");
     const second = center();
+    renderer.restoreContext();
+    const restored = center();
+    if (!(Math.abs(restored - 16) < 0.1)) throw Error("restored center " + restored + ", expected 16");
     if (!(Math.abs(first - 40) < 0.1 && Math.abs(second - 16) < 0.1)) {
       throw Error("scale " + s + " expected centers 40 and 16, got " + first + " and " + second);
     }
