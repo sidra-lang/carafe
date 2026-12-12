@@ -664,6 +664,12 @@ def markScrollOwnerLayerDirty(rt: Runtime, inOverlay: Bool): Void = {
     rt.dirty <- true
 }
 
+def scrollSnapshot(c: CompSession, y: Float): CarriedVbo = CarriedVbo {
+    nodeId: c.nodeId, nodeGen: c.nodeGen, inOverlay: c.inOverlay,
+    vboScrollY: @c.vboScrollY, curScrollY: y, contentH: c.contentH,
+    clipX: c.clipX, clipY: c.clipY, clipW: c.clipW, clipH: c.clipH,
+}
+
 def dropCarriedVbo(rt: Runtime): Void = match @rt.scroll.carriedVbo {
     Some(cv) -> {
         rt.scroll.carriedVbo <- None;
@@ -742,18 +748,7 @@ def releaseCompSession(rt: Runtime): Void = {
                 if (withinOverscan && layerClean && !(@rt.tree.layoutDirty)) {
                     syncCompToTreeQuiet(rt, c, clamped);
                     dropCarriedVbo(rt);
-                    se.carriedVbo <- Some(CarriedVbo {
-                        nodeId: c.nodeId,
-                        nodeGen: c.nodeGen,
-                        inOverlay: c.inOverlay,
-                        vboScrollY: @c.vboScrollY,
-                        curScrollY: clamped,
-                        contentH: c.contentH,
-                        clipX: c.clipX,
-                        clipY: c.clipY,
-                        clipW: c.clipW,
-                        clipH: c.clipH,
-                    })
+                    se.carriedVbo <- Some(scrollSnapshot(c, clamped))
                 } else {
                     syncCompToTree(rt, c, clamped);
                     dropCarriedVbo(rt)
@@ -885,18 +880,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
                 syncCompToTreeQuiet(rt, c, clamped);
                 let _ = animWakeVisible();
                 dropCarriedVbo(rt);
-                se.carriedVbo <- Some(CarriedVbo {
-                    nodeId: c.nodeId,
-                    nodeGen: c.nodeGen,
-                    inOverlay: c.inOverlay,
-                    vboScrollY: @c.vboScrollY,
-                    curScrollY: clamped,
-                    contentH: c.contentH,
-                    clipX: c.clipX,
-                    clipY: c.clipY,
-                    clipW: c.clipW,
-                    clipH: c.clipH,
-                });
+                se.carriedVbo <- Some(scrollSnapshot(c, clamped));
                 if (!preserveVbo) {
                     let hadDeferred = @se.deferredRedraw;
                     se.deferredRedraw <- false;
@@ -1664,8 +1648,19 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                 t.pendingFocusIme <- false;
                 applyHostEffect(rt, imeEffectForFocus(t))
             };
+            // Touch-down transfers the retained buffer to CompDrag immediately,
+            // but pan recognition may take several frames. Layer updates in that
+            // interval still need the same transform as the settled viewport.
+            let pendingDrag = match @se.comp {
+                Some(c) if (!@compRefillActive && @c.phase == CompDrag && !@se.touchPanned) -> Some(c),
+                _ -> None,
+            };
+            let retained = match pendingDrag {
+                Some(c) -> Some(scrollSnapshot(c, @c.curScrollY)),
+                None -> @se.carriedVbo,
+            };
             let carriedSpec: Option CompScrollSpec = if (!(@compRefillActive) && !resized) {
-                match @se.carriedVbo {
+                match retained {
                     Some(cv) if (!compOwnerDirty(t, cv.nodeId, cv.inOverlay) && !(cv.inOverlay && @rt.ovSlideActive)) -> {
                         match treeGetGen(t, cv.nodeId, cv.nodeGen) {
                             Some(n) if (@n.alive && @n.visible && @n.scrollable && @n.inOverlay == cv.inOverlay) -> {
@@ -1701,7 +1696,20 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             if (!(@compRefillActive)) {
                 match carriedSpec {
                     Some(_) -> (),
-                    None -> dropCarriedVbo(rt),
+                    None -> match pendingDrag {
+                        // Layout or animation invalidated the buffer while held.
+                        // Repaint its owner and continue from the new coordinates.
+                        Some(c) -> {
+                            match treeGetGen(t, c.nodeId, c.nodeGen) {
+                                Some(n) -> markNodePaintDirty(t, n.id),
+                                None -> (),
+                            };
+                            compRefillActive <- true;
+                            compPostVisualY <- @c.curScrollY;
+                            compPostClampedY <- @c.wasmScrollY
+                        },
+                        None -> dropCarriedVbo(rt),
+                    },
                 }
             };
             let ovSlideOpt = if (@rt.ovSlideActive) {
