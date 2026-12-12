@@ -85,6 +85,7 @@
 @property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
 @property (nonatomic, copy) NSDictionary<NSAttributedStringKey, id> *markedTextStyle;
 @property (nonatomic) UITextStorageDirection selectionAffinity;
+- (UIViewController *)topPresentingVC;
 - (void)redrawIfDirty:(BOOL)force;
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
@@ -159,7 +160,23 @@ void carafe_host_clipboard_read(void) {
 void carafe_host_open_url(const char *url) {
     if (!url || url[0] == '\0') return;
     NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
-    if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+    if (u.isFileURL) {
+        // UIApplication cannot open private sandbox files. Export only an
+        // explicit staging copy, never arbitrary file URLs from rich text.
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:@"CarafeExports"];
+        NSString *prefix = [root.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+        NSString *path = u.path.stringByResolvingSymlinksInPath;
+        BOOL directory = NO;
+        if (![path hasPrefix:prefix] || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&directory] || directory) return;
+        NSURL *file = [NSURL fileURLWithPath:path];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+                initForExportingURLs:@[file] asCopy:YES];
+            [[g_ios_view topPresentingVC] presentViewController:picker animated:YES completion:nil];
+        });
+    } else if (u) {
+        [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+    }
 }
 
 void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple, int32_t maxBytes) {
