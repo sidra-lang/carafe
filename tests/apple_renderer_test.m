@@ -1,0 +1,87 @@
+// Exercise the shared Metal/CoreText renderer without an application or window.
+#import "../host/apple/carafe_apple_core.h"
+#include <assert.h>
+
+static void carafe_platform_schedule_redraw(void) {}
+static int32_t carafe_platform_present_scroll(float x, float y, float w, float h, float dy, float ty, int32_t ov) { return 0; }
+void carafe_on_image_loaded(const char *url, double w, double h, void *fv) {}
+void carafe_on_sse_error(int32_t sid, const char *msg, void *fv) {}
+
+static void testFallbackFonts(void) {
+    CarafeMetalRenderer *renderer = [CarafeMetalRenderer new];
+    uint32_t ids[2] = {0};
+    CGFloat weights[2] = {0};
+    // Let each CTLine release its transient fallback before shaping the next.
+    // Repeated equivalent runs followed by a weight change exercise address reuse.
+    for (int i = 0; i < 300; ++i) @autoreleasepool {
+        int bold = (i / 3) % 2;
+        CTFontRef primary = carafe_ctfont(0, 14, bold ? 600 : 400);
+        NSAttributedString *str = [[NSAttributedString alloc] initWithString:@"建议实施顺序"
+            attributes:@{(id)kCTFontAttributeName: (__bridge id)primary}];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)str);
+        CTRunRef run = CFArrayGetValueAtIndex(CTLineGetGlyphRuns(line), 0);
+        CTFontRef font = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+        assert(!CFEqual(font, primary));
+        CGAffineTransform tm = CTRunGetTextMatrix(run);
+        uint32_t fid = [renderer fontIdForFont:font textMatrix:tm hasNonIdTm:!CGAffineTransformIsIdentity(tm) dpr:3];
+        if (!ids[bold]) {
+            ids[bold] = fid;
+            NSDictionary *traits = CFBridgingRelease(CTFontCopyTraits(font));
+            weights[bold] = [traits[(id)kCTFontWeightTrait] doubleValue];
+        }
+        assert(fid == ids[bold]);
+        CFRelease(line);
+    }
+    assert(ids[0] != ids[1] && weights[0] < weights[1]);
+    puts("PASS CoreText CJK fallback weights and stable atlas font IDs");
+}
+
+static void checkCenter(id<MTLTexture> target, float expected) {
+    uint8_t pixels[128][64][4];
+    [target getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    double sum = 0, moment = 0;
+    for (int y = 0; y < 128; ++y) {
+        double red = pixels[y][32][2];
+        sum += red;
+        moment += red * (y + .5);
+    }
+    printf("Metal center %.2f expected %.2f\n", moment / sum, expected);
+    assert(sum > 0 && fabs(moment / sum - expected) < 0.1);
+}
+
+static void testLayerScroll(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal pixel test (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    // Base plus a red promoted dot scaled about (32,80) inside a stationary scroll clip.
+    int32_t ops[] = {6,1,6,1};
+    int32_t ints[] = {0,1,1,22,0,6, 16,1,1,22,0,32|16|2};
+    float floats[] = {
+        0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,8,64,112,-40,10,
+        0,0,64,128, 0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        26,74,12,12, 8,20,.75,1, 32,80, 0,8,64,112, 0,8,64,112,-40,10,
+        26,74,12,12, 1,0,0,1, 0,0,0,0, 0,0,0,0, 6,0, 0,8,64,112
+    };
+    g_ops = ops; g_op_count = 4;
+    g_i32s = ints; g_i32_count = 12;
+    g_f32s = floats; g_f32_count = 84;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    checkCenter(target, 40);
+    BOOL ok = [renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:64 clipH:112
+                                           deltaY:-64 thumbY:10 inOverlay:NO];
+    assert(ok);
+    checkCenter(target, 16);
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal scaled layer scroll and zero-upload replay");
+}
+
+int main(void) {
+    @autoreleasepool {
+        testFallbackFonts();
+        testLayerScroll();
+    }
+}
