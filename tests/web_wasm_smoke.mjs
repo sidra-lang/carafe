@@ -371,6 +371,11 @@ assert(lastStrs.includes("tick 1s"));
       constructor() { this.naturalWidth = 390; this.naturalHeight = 844; lastImg = this; }
       set src(v) { this._src = v; }
     };
+    const custom = new CarafeWebGLRenderer({ width: 400, height: 600, getContext: () => mockGl }, null, {
+      loadImage: (img, url) => { img.src = "blob:" + url; },
+    });
+    custom.getImageEntry("/picture");
+    assert.equal(lastImg._src, "blob:/picture");
     const gEntry = r.getAtlasEntry("AtlasGuard", 0, 14, 500, 0.1, 0.1, 0.1, 2);
     assert(gEntry && gEntry.page === 0);
     const imgEntry = r.getImageEntry("/shot.png");
@@ -780,12 +785,22 @@ assert(lastStrs.includes("tick 1s"));
   };
 
   try {
+    const calls = [];
     const mounted = await mountCarafe(mockCanvas, testGlueUrl, {
+      fetchImpl: (url, init) => { calls.push([url, init.method]); return new Promise(() => {}); },
+      openUrl: url => calls.push([url, "open"]),
       hmr: false,
       initialSnapshot: JSON.stringify({ "loom.darkMode": "1" }),
     });
     const st = globalThis.__carafeHostTest;
     assert.deepEqual(st.initOrder, ['restore:{"loom.darkMode":"1"}', "init"]);
+
+    st.env.carafe_host_http_send(81, "POST", "/text", "", "x");
+    st.env.carafe_host_http_send_bytes(82, "PUT", "/bytes", "", new Uint8Array(1), 1);
+    st.env.carafe_host_sse_open(83, "/stream");
+    st.env.carafe_host_sse_close(83);
+    st.env.carafe_host_open_url("/file");
+    assert.deepEqual(calls, [["/text", "POST"], ["/bytes", "PUT"], ["/stream", "GET"], ["/file", "open"]]);
 
     // Thin touch forwarding + carafe_host_present_scroll -> WebGL2 u_scrollShift
     mockCanvas.dispatch("touchstart", { touches: [{ clientX: 200, clientY: 400 }] });

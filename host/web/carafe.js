@@ -324,6 +324,7 @@ export class CarafeWebGLRenderer {
   constructor(canvas, onImageLoaded, opts) {
     this.canvas = canvas;
     this.onImageLoaded = onImageLoaded;
+    this.loadImage = opts?.loadImage;
     const gl = canvas.getContext("webgl2", {
       alpha: false, antialias: false, depth: false, stencil: false,
       preserveDrawingBuffer: !!(opts && opts.preserveDrawingBuffer),
@@ -652,7 +653,10 @@ export class CarafeWebGLRenderer {
     if (!url.startsWith("data:")) img.crossOrigin = "anonymous";
     img.onload = () => { const ok = this.bindImgTex(img, entry, isSvg); if (this.onImageLoaded) this.onImageLoaded(url, ok ? entry.width : -1, ok ? entry.height : -1); };
     img.onerror = () => { entry.tex = null; entry.loading = false; if (this.onImageLoaded) this.onImageLoaded(url, -1, -1); };
-    img.src = url;
+    if (this.loadImage) {
+      try { Promise.resolve(this.loadImage(img, url)).catch(() => img.onerror()); }
+      catch (_) { img.onerror(); }
+    } else img.src = url;
     return entry;
   }
 
@@ -1463,7 +1467,12 @@ function diffMirrorChange(prev, next, prevStart, prevEnd) {
   return { delStart: p, delEnd: prev.length - s, inserted: next.slice(p, next.length - s) };
 }
 
+// Optional per-mount IO hooks. fetchImpl covers requests, file slices and SSE,
+// never glue/Wasm/HMR. loadImage(img, url) owns assigning src (reject to fail).
+// openUrl(url) owns navigation. No implicit retry when a hook fails.
 export async function mountCarafe(canvas, glueUrl, opts) {
+  const request = opts?.fetchImpl || globalThis.fetch;
+  const openUrl = opts?.openUrl || (url => window.open(url, "_blank", "noopener,noreferrer"));
   const cmdKeys = new Set(CMD_KEYS);
   if (Array.isArray(opts && opts.cmdKeys)) for (const k of opts.cmdKeys) if (k) { cmdKeys.add(String(k).toLowerCase()); cmdKeys.add(String(k).toUpperCase()); }
   const cleanups = [];
@@ -2012,7 +2021,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const init = { method: m, headers, cache: "no-store" };
     if (ac) init.signal = ac.signal;
     if (bodyPayload != null && m !== "GET" && m !== "HEAD") init.body = bodyPayload;
-    fetch(url, init)
+    request(url, init)
       .then(async (res) => {
         const text = await res.text();
         httpAbortMap.delete(reqId);
@@ -2133,7 +2142,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       sseMap.set(subId, openSseStream(url, {
         onChunk: (chunk) => { if (gen === instanceGen && api && typeof api.carafe_on_sse_chunk === "function") api.carafe_on_sse_chunk(subId, chunk); },
         onError: (errMsg) => { if (gen === instanceGen && api) { sseMap.delete(subId); api.carafe_on_sse_error(subId, errMsg); } },
-      }));
+      }, request));
     },
     carafe_host_sse_close: (subId) => {
       if (gen !== instanceGen) return;
@@ -2181,7 +2190,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
         }).catch(readTxt);
       } else readTxt();
     },
-    carafe_host_open_url: (url) => { if (gen === instanceGen && url) window.open(url, "_blank", "noopener,noreferrer"); },
+    carafe_host_open_url: (url) => { if (gen === instanceGen && url) openUrl(url); },
     carafe_host_request_redraw: () => { if (gen === instanceGen) scheduleRedraw(inStepFrame); },
     carafe_host_reduced_motion: () =>
       (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) ? 1 : 0,
