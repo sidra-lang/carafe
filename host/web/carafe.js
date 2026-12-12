@@ -33,6 +33,7 @@ precision highp float;
 uniform vec2 u_viewport;
 uniform vec4 u_scrollClip;
 uniform vec2 u_scrollShift;
+uniform float u_scrollChild;
 uniform vec4 u_layerXf;
 uniform vec4 u_layerClip;
 
@@ -67,8 +68,9 @@ void main() {
   if (u_scrollClip.z > 0.0) {
     float scR = u_scrollClip.x + u_scrollClip.z;
     float scB = u_scrollClip.y + u_scrollClip.w;
-    bool inScroll = (c.x >= u_scrollClip.x - 0.5) && (c.y >= u_scrollClip.y - 0.5)
-                 && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5);
+    // A scroll child can retain horizontal geometry wider than the viewport.
+    bool inScroll = u_scrollChild > 0.5 || ((c.x >= u_scrollClip.x - 0.5) && (c.y >= u_scrollClip.y - 0.5)
+                 && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5));
     if (inScroll) {
       if (mode < -0.5 && mode > -1.5) { b.y = u_scrollShift.y; }
       else { scrollContent = true; }
@@ -369,6 +371,7 @@ export class CarafeWebGLRenderer {
     this.uberProg = compileProgram(gl, UBER_VS, UBER_FS);
     const uLoc = (n) => gl.getUniformLocation(this.uberProg, n);
     this.uViewport = uLoc("u_viewport"); this.uScrollClip = uLoc("u_scrollClip"); this.uScrollShift = uLoc("u_scrollShift");
+    this.uScrollChild = uLoc("u_scrollChild");
     this.uLayerXf = uLoc("u_layerXf"); this.uLayerClip = uLoc("u_layerClip");
     this.uDpr = uLoc("u_dpr"); this.uTextGamma = uLoc("u_textGamma"); this.uBgLum = uLoc("u_bgLum");
     this.uAtlas0 = uLoc("u_atlas0"); this.uAtlas1 = uLoc("u_atlas1"); this.uAtlas2 = uLoc("u_atlas2"); this.uAtlas3 = uLoc("u_atlas3"); this.uImage = uLoc("u_image");
@@ -1107,10 +1110,10 @@ export class CarafeWebGLRenderer {
     if (this.glUniformDpr !== dpr) { gl.uniform1f(this.uDpr, dpr); this.glUniformDpr = dpr; }
   }
 
-  setScrollUniform(active, x = 0, y = 0, w = 0, h = 0, dy = 0, ty = 0) {
+  setScrollUniform(active, x = 0, y = 0, w = 0, h = 0, dy = 0, ty = 0, child = false) {
     const gl = this.gl;
     if (!active) { if (!this.glScrollActive) return; gl.uniform4f(this.uScrollClip, 0, 0, 0, 0); gl.uniform2f(this.uScrollShift, 0, 0); this.glScrollActive = false; return; }
-    gl.uniform4f(this.uScrollClip, x, y, w, h); gl.uniform2f(this.uScrollShift, dy, ty); this.glScrollActive = true;
+    gl.uniform4f(this.uScrollClip, x, y, w, h); gl.uniform2f(this.uScrollShift, dy, ty); gl.uniform1f(this.uScrollChild, child ? 1 : 0); this.glScrollActive = true;
   }
 
   setLayerUniform(active, tx = 0, ty = 0, sc = 1, op = 1, cx = 0, cy = 0, cw = 0, ch = 0) {
@@ -1283,7 +1286,7 @@ export class CarafeWebGLRenderer {
       } else {
         const snapShX = (isScroll || isOvSlide) ? Math.round(fl.shX * dpr) * invDpr : 0;
         const snapShY = (isScroll && fl.scW >= 0 && fl.shY > -9000) ? Math.round(fl.shY * dpr) * invDpr : fl.shY;
-        this.setScrollUniform(isScroll || isOvSlide, fl.scX, fl.scY, fl.scW, fl.scH, snapShX, snapShY);
+        this.setScrollUniform(isScroll || isOvSlide, fl.scX, fl.scY, fl.scW, fl.scH, snapShX, snapShY, (fl.flags & 32) !== 0);
         const snapTx = fl.sc === 1.0 ? Math.round(effTx * dpr) * invDpr : effTx;
         const snapTy = fl.sc === 1.0 ? Math.round(fl.ty * dpr) * invDpr : fl.ty;
         const hasXf = snapTx !== 0 || snapTy !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);

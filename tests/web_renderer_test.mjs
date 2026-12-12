@@ -36,6 +36,35 @@ function testPixels() {
       throw Error("scale " + s + " expected centers 40 and 16, got " + first + " and " + second);
     }
   }
+
+  // Same retained cell and fixed viewport as the Metal pixel test.
+  const data = new Float32Array([
+    0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,0,0,0,0,0,
+    0,0,64,128, 0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+    8,8,160,112, 0,0,1,1, 0,0, 8,8,48,112, 0,0,0,0,0,0,
+    64,72,64,16, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 72,8,48,112,
+  ]);
+  renderer.present([6,1,6,1], 4, data, data.length, [0,2,1,22,0,4, 17,2,1,22,0,32], 12, [], 0, 0x000000ff, 64, 128, 1);
+  const layer = renderer.layers.get(17), version = layer.vboVer;
+  data.copyWithin(20, 42, 62);
+  for (let step = 0; step < 3; step++) {
+    if (step === 2) {
+      if (!renderer.presentCompScroll(0, 8, 64, 112, -68, 10)) throw Error("parent replay failed");
+    } else {
+      data[24] = step ? -80 : -48;
+      renderer.present([6,6], 2, data, 40, [0,2,0,0,0,5, 17,2,0,0,0,33], 12, [], 0, 0x000000ff, 64, 128, 1);
+    }
+    if (layer.vboVer !== version) throw Error("horizontal replay uploaded geometry");
+    const pixels = new Uint8Array(128 * 64 * 4);
+    gl.readPixels(0, 0, 64, 128, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    for (let y = 0; y < 128; ++y) for (let x = 0; x < 64; ++x) {
+      const red = x >= (step ? 8 : 24) && x < (step ? 40 : 56)
+        && y >= (step === 2 ? 8 : 72) && y < (step === 2 ? 20 : 88);
+      if (pixels[((127 - y) * 64 + x) * 4] !== (red ? 255 : 0)) {
+        throw Error("horizontal replay " + step + " pixel mismatch at " + x + "," + y);
+      }
+    }
+  }
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"
@@ -54,7 +83,7 @@ try {
     "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--dump-dom", pathToFileURL(file).href],
     { encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
   assert.equal(html.match(/<output>([\s\S]*?)<\/output>/)?.[1], "PASS");
-  console.log("PASS WebGL2 scaled layer scroll and zero-upload replay");
+  console.log("PASS WebGL2 scaled and horizontal layer scroll and zero-upload replay");
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 }

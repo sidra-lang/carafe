@@ -612,7 +612,7 @@ static NSString * const kCarafeMetalShaders = @""
 "    float4 scrollClip;\n"
 "    float2 scrollShift;\n"
 "    float  bgLum;\n"
-"    float  _pad2;\n"
+"    float  scrollChild;\n"
 "    float4 layerXf;\n"
 "    float4 layerClip;\n"
 "};\n"
@@ -659,8 +659,9 @@ static NSString * const kCarafeMetalShaders = @""
 "    if (u.scrollClip.z > 0.0) {\n"
 "        float scR = u.scrollClip.x + u.scrollClip.z;\n"
 "        float scB = u.scrollClip.y + u.scrollClip.w;\n"
-"        bool inScroll = (c.x >= u.scrollClip.x - 0.5) && (c.y >= u.scrollClip.y - 0.5)\n"
-"                     && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5);\n"
+"        // A scroll child can retain horizontal geometry wider than the viewport.\n"
+"        bool inScroll = u.scrollChild > 0.5 || ((c.x >= u.scrollClip.x - 0.5) && (c.y >= u.scrollClip.y - 0.5)\n"
+"                     && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5));\n"
 "        if (inScroll) {\n"
 "            if (mode < -0.5 && mode > -1.5) { b.y = u.scrollShift.y; }\n"
 "            else { scrollContent = true; }\n"
@@ -819,7 +820,7 @@ typedef struct {
     float scrollClip[4];
     float scrollShift[2];
     float bgLum;
-    float _pad2;
+    float scrollChild;
     float layerXf[4];
     float layerClip[4];
 } UniformsCPU;
@@ -979,6 +980,9 @@ typedef struct {
     int32_t _fontCount;
     uint32_t _lastFontId;
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
+    // Short immutable CoreText runs recur across cells and overscan refills.
+    // Keep shaping independent of atlas coordinates, ink and device scale.
+    NSCache<NSArray *, id> *_lines;
     float _cachedDpr;
 
     dispatch_semaphore_t _inFlightSem;
@@ -1049,6 +1053,8 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     _fontCount = 0;
     _lastFontId = 0;
     _imgCache = [[NSMutableDictionary alloc] initWithCapacity:64];
+    _lines = [NSCache new];
+    _lines.countLimit = 1024;
     _cachedDpr = 0.0f;
     _activePage = 0;
     _atlasGen = 1; _atlasEvictionGen = 1;
@@ -1560,17 +1566,16 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         ? (nominalH * 0.5f + (float)capH * 0.5f)
         : ((nominalH - (float)(fontAsc + fontDesc)) * 0.5f + (float)fontAsc);
 
-    const void *attrKeys[1] = { kCTFontAttributeName };
-    const void *attrVals[1] = { primaryFont };
-    CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, attrKeys, attrVals, 1,
-                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFAttributedStringRef attrStr = CFAttributedStringCreate(kCFAllocatorDefault, (__bridge CFStringRef)fullStr, attrs);
-    CFRelease(attrs);
-    if (!attrStr) return;
-    CTLineRef line = CTLineCreateWithAttributedString(attrStr);
-    CFRelease(attrStr);
-    if (!line) return;
-
+    NSArray *key = fullStr.length <= CARAFE_MT_MAXB ? @[fullStr, (__bridge id)primaryFont] : nil;
+    __attribute__((objc_precise_lifetime)) id shaped = key ? [_lines objectForKey:key] : nil;
+    if (!shaped) {
+        NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
+        NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:fullStr attributes:attrs];
+        shaped = CFBridgingRelease(CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr));
+        if (!shaped) return;
+        if (key) [_lines setObject:shaped forKey:key];
+    }
+    CTLineRef line = (__bridge CTLineRef)shaped;
     CFArrayRef runs = CTLineGetGlyphRuns(line);
     CFIndex runCount = CFArrayGetCount(runs);
     CGGlyph gStack[128];
@@ -1631,7 +1636,6 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         free(gHeap);
         free(pHeap);
     }
-    CFRelease(line);
 }
 
 - (int32_t)packOps:(const int32_t *)ops startOi:(int32_t)startOi endOi:(int32_t)endOi
@@ -1899,7 +1903,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
         UniformsCPU uni = {
             { w, h }, dpr, 1.0f,
             { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
-            { snapShX, hasSc ? snapShY : 0.0f }, bgLum, 0.0f,
+            { snapShX, hasSc ? snapShY : 0.0f }, bgLum, (fl.flags & 32) ? 1.0f : 0.0f,
             { snapTx, snapTy, fl.sc, fl.op },
             { lcw > 0.0f ? effCx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
         };

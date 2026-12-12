@@ -38,7 +38,7 @@ use carafe.paint.{
     currentOpacity, pushOpacity, popOpacity,
     currentTransform, pushTransform, popTransform, transformRect,
     layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll, layerFlagInOverlay, layerFlagHasScrollContainer,
-    painterBeginUnifiedFrame, painterHasLayerCached, painterCachedLayerBounds, painterNextBaseGen,
+    painterSetLayerClip, painterBeginUnifiedFrame, painterHasLayerCached, painterCachedLayerBounds, painterNextBaseGen,
     painterEmitLayerCached, painterBeginLayerInline, painterEndLayerInline, painterDropLayer,
     painterMark, painterCaptureSegment, painterBlitSegment, painterBlitSegmentDy
 }
@@ -1093,6 +1093,20 @@ pub def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
     }
 }
 
+/// A horizontal offset changes layer transforms and screen-space selection
+/// handles. Keep the tree offset live for hit testing between display ticks.
+pub def markScrollOffsetDirty(tree: UiTree, n: Node, changedY: Bool): Void = {
+    if (!changedY && hasHorizontalLayer(n)) {
+        tree.compositorDirty <- true;
+        if (@tree.selMultiActive || findScrollAncestorX(tree, @tree.focusedId) == n.id) {
+            tree.selPaintDirty <- true
+        };
+        notifyDirty()
+    } else {
+        markNodePaintDirty(tree, n.id)
+    }
+}
+
 /// Mark ONLY a promoted compositor layer's transform/opacity dirty (0 layout, 0 Base repaint, 0 layer content repaint!).
 pub def markLayerTransformDirty(tree: UiTree, id: Int): Void = {
     match treeGet(tree, id) {
@@ -1414,7 +1428,8 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.subtreePaintDirty <- true;
         n.paintCache <- None;
         n.isOverlayScrim <- false;
-        if (@n.isLayer && id != tree.rootId && id != tree.overlayRootId) {
+        if (@n.scrollXEnabled) { vecPush(tree.disposedLayers, thumbLayerId(id)) };
+        if ((@n.isLayer || @n.scrollXEnabled) && id != tree.rootId && id != tree.overlayRootId) {
             vecPush(tree.disposedLayers, id + 16);
             n.isLayer <- false;
             vecClear(n.layerChildLayers)
@@ -3925,6 +3940,76 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
     }
 }
 
+/// Overflowing horizontal containers use their layer slot for the moving
+/// content. Explicitly promoted boxes already own that slot for the whole node.
+def hasHorizontalLayer(n: Node): Bool =
+    @n.scrollXEnabled && !(@n.scrollable) && !(@n.isLayer)
+    && @n.contentW > (@n.innerRect).w && vecLen(@n.children) > 0
+    && !(@n.hasText || @n.hasRichText || @n.isTextInput) && strLen(@n.imageUrl) == 0
+
+// Keep the recording bounded to one viewport of overscan per side.
+// At an edge use the entire spare width in the available direction.
+def horizontalWindow(n: Node, r: Rect): Rect = {
+    let maxX = @n.contentW - (@n.innerRect).w;
+    let extra = minFloat(maxX, minFloat(2400.0, r.w * 2.0));
+    let left = clampFloat(0.0, maxX - extra, @n.scrollX - extra * 0.5);
+    rect(r.x + left, r.y, r.w + extra, r.h)
+}
+
+def horizontalThumb(n: Node): (Rect, Float) = {
+    let inner = @n.innerRect;
+    let r = @n.layoutRect;
+    let w = maxFloat(24.0, inner.w * clampFloat(0.08, 1.0, inner.w / @n.contentW));
+    let frac = clampFloat(0.0, 1.0, @n.scrollX / maxFloat(1.0, @n.contentW - inner.w));
+    (rect(inner.x, r.y + r.h - 6.0, w, 4.0), frac * (inner.w - w))
+}
+
+// Separate namespace from node layers (id + 16), with the same lifetime.
+def thumbLayerId(id: Int): Int = 0x40000000 + id
+
+def paintChildren(tree: UiTree, p: Painter, n: Node): Bool = {
+    let childrenSafe = cell true;
+    let chs = @n.children;
+    let len = vecLen(chs);
+    let isStack = @n.dir == DirStack;
+    let stackSawPromoted = cell false;
+    let i = cell 0;
+    while (@i < len) {
+        match vecGet(chs, @i) {
+            Some(cid) -> {
+                // Exact z-order guard for DirStack: if an earlier child contained a promoted layer,
+                // auto-promote subsequent visible non-scrollable siblings so they stay strictly on top.
+                if (isStack && @stackSawPromoted) {
+                    match treeGet(tree, cid) {
+                        Some(cn) if (@cn.alive && @cn.visible && !(@cn.isLayer) && !(@cn.scrollable)) -> {
+                            cn.isLayer <- true;
+                            cn.layerContentDirty <- true
+                        },
+                        _ -> (),
+                    }
+                };
+                let preLen = match @tree.activeLayerCollect {
+                    Some(dst) -> vecLen(dst),
+                    None -> 0,
+                };
+                if (!paintNode(tree, p, cid)) {
+                    childrenSafe <- false
+                };
+                if (isStack) {
+                    let postLen = match @tree.activeLayerCollect {
+                        Some(dst) -> vecLen(dst),
+                        None -> 0,
+                    };
+                    if (postLen > preLen) { stackSawPromoted <- true }
+                }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    @childrenSafe
+}
+
 def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id) {
     None -> true,
     Some(n) -> {
@@ -4237,6 +4322,11 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 };
                 li <- @li + 1
             }
+        } else if (hasHorizontalLayer(n) && match @tree.activeLayerCollect { Some(_) -> true, None -> false }) {
+            // Keep the frame/background in its owner. Only its children move.
+            if (@n.subtreePaintDirty) { n.layerContentDirty <- true };
+            match @tree.activeLayerCollect { Some(dst) -> vecPush(dst, id), None -> () };
+            childrenSafe <- false
         } else if (strLen(@n.imageUrl) == 0) {
             let scOx = if (@n.scrollXEnabled) @n.scrollX else 0.0;
             let scOy = if (@n.scrollable) @n.scrollY else 0.0;
@@ -4244,44 +4334,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             if (pushedScrollXf) {
                 pushTransform(p, 0.0 - scOx, 0.0 - scOy, 1.0, 0.0, 0.0)
             };
-            let chs = @n.children;
-            let len = vecLen(chs);
-            let isStack = @n.dir == DirStack;
-            let stackSawPromoted = cell false;
-            let i = cell 0;
-            while (@i < len) {
-                match vecGet(chs, @i) {
-                    Some(cid) -> {
-                        // Exact z-order guard for DirStack: if an earlier child contained a promoted layer,
-                        // auto-promote subsequent visible non-scrollable siblings so they stay strictly on top.
-                        if (isStack && @stackSawPromoted) {
-                            match treeGet(tree, cid) {
-                                Some(cn) if (@cn.alive && @cn.visible && !(@cn.isLayer) && !(@cn.scrollable)) -> {
-                                    cn.isLayer <- true;
-                                    cn.layerContentDirty <- true
-                                },
-                                _ -> (),
-                            }
-                        };
-                        let preLen = match @tree.activeLayerCollect {
-                            Some(dst) -> vecLen(dst),
-                            None -> 0,
-                        };
-                        if (!paintNode(tree, p, cid)) {
-                            childrenSafe <- false
-                        };
-                        if (isStack) {
-                            let postLen = match @tree.activeLayerCollect {
-                                Some(dst) -> vecLen(dst),
-                                None -> 0,
-                            };
-                            if (postLen > preLen) { stackSawPromoted <- true }
-                        }
-                    },
-                    None -> (),
-                };
-                i <- @i + 1
-            };
+            if (!paintChildren(tree, p, n)) { childrenSafe <- false };
             if (pushedScrollXf) {
                 popTransform(p)
             };
@@ -4296,16 +4349,9 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 let thumbX = r.x + r.w - 7.0;
                 drawQuadFlagged(p, rect(thumbX, thumbY, 4.0, thumbH), @tree.scrollBarColor, transparent(), edgesZero(), 2.0, -1.0)
             };
-            // Horizontal scrollbar thumb
             if (@n.scrollXEnabled && @n.contentW > inner.w && inner.w > 8.0) {
-                let trackW = inner.w;
-                let ratio = clampFloat(0.08, 1.0, inner.w / @n.contentW);
-                let thumbW = maxFloat(24.0, trackW * ratio);
-                let maxScrollX = maxFloat(1.0, @n.contentW - inner.w);
-                let frac = clampFloat(0.0, 1.0, @n.scrollX / maxScrollX);
-                let thumbX = inner.x + frac * (trackW - thumbW);
-                let thumbY = r.y + r.h - 6.0;
-                drawQuad(p, rect(thumbX, thumbY, thumbW, 4.0), @tree.scrollBarColor, transparent(), edgesZero(), 2.0)
+                let (thumb, dx) = horizontalThumb(n);
+                drawQuad(p, shiftRect(thumb, dx, 0.0), @tree.scrollBarColor, transparent(), edgesZero(), 2.0)
             }
         };
 
@@ -5743,7 +5789,7 @@ def computeLayerWorldState(
     n: Node,
     vp: Rect,
     compScroll: Option CompScrollSpec
-): (PaintTransform, Float, Rect, Int, Rect, Bool, (Float, Float)) = {
+): (PaintTransform, Float, Rect, Int, Rect, Bool, (Float, Float, Rect)) = {
     let chain: Vec Int = vecNew();
     let cur = cell @n.parent;
     while (@cur >= 0) {
@@ -5759,6 +5805,7 @@ def computeLayerWorldState(
     let scrollOwner = cell (-1);
     let scrollClip = cell rectZero();
     let inOverscan = cell false;
+    let xBand = cell rectZero();
     let sx = cell 0.0;
     let sy = cell 0.0;
     let vis = cell (@n.alive && @n.visible);
@@ -5801,7 +5848,18 @@ def computeLayerWorldState(
                                 clip <- rectIntersect(@clip, transformRectByXf(@xf, cr))
                             }
                         };
-                        if (@a.scrollXEnabled) { sx <- @sx + @a.scrollX };
+                        if (hasHorizontalLayer(a)) {
+                            // Promoted descendants share the same recording band.
+                            // Bake only its origin, never the live scroll offset.
+                            let window = @a.layerTightBounds;
+                            let origin = window.x - ar.x;
+                            xBand <- rect(ar.x, ar.y, window.w, ar.h);
+                            sx <- @sx + origin;
+                            let t = @xf;
+                            xf <- PaintTransform { ..t, tx: t.tx - t.scale * (@a.scrollX - origin) }
+                        } else if (@a.scrollXEnabled) {
+                            sx <- @sx + @a.scrollX
+                        };
                         if (@a.scrollable) {
                             // Keep every descendant pivot and its geometry in the same
                             // retained vertex space, even after the tree catches up.
@@ -5823,13 +5881,13 @@ def computeLayerWorldState(
     let rawNr = @n.layoutRect;
     let nr = if (@sx == 0.0 && @sy == 0.0) rawNr else rect(rawNr.x - @sx, rawNr.y - @sy, rawNr.w, rawNr.h);
     let baseXf = composeNodeXfWithRect(@xf, n, nr);
-    (baseXf, worldOp, @clip, @scrollOwner, @scrollClip, @vis, (@sx, @sy))
+    (baseXf, worldOp, @clip, @scrollOwner, @scrollClip, @vis, (@sx, @sy, @xBand))
 }
 
 def layerContainsDirectScrollY(tree: UiTree, id: Int, isRoot: Bool): Bool = match treeGet(tree, id) {
     None -> false,
     Some(n) -> if (!(@n.alive) || !(@n.visible)) false
-    else if (!isRoot && @n.isLayer) false
+    else if (!isRoot && (@n.isLayer || hasHorizontalLayer(n))) false
     else if (@n.scrollable && !(@n.scrollXEnabled) && !(@n.isVirtualScroll)) true
     else {
         let chs = @n.children;
@@ -5864,7 +5922,7 @@ def emitPromotedLayer(
 ): Void = match treeGet(tree, nodeId) {
     None -> (),
     Some(n) -> if (@n.alive && @n.visible) {
-        let (wXf, wOp, wClip, scrollOwner, scrollClip, effVis, (asx, bakeY)) = computeLayerWorldState(tree, n, vp, compScroll);
+        let (wXf, wOp, wClip, scrollOwner, scrollClip, effVis, (asx, bakeY, xBand)) = computeLayerWorldState(tree, n, vp, compScroll);
         if (effVis) {
             let lid = n.id + 16;
             let inOv = @n.inOverlay;
@@ -5887,13 +5945,30 @@ def emitPromotedLayer(
             };
             let rawR = @n.layoutRect;
             let r = if (asx == 0.0 && bakeY == 0.0) rawR else rect(rawR.x - asx, rawR.y - bakeY, rawR.w, rawR.h);
+            let horizontal = hasHorizontalLayer(n);
+            let scrollX = if (horizontal) @n.scrollX else 0.0;
+            let tx = wXf.tx - wXf.scale * scrollX;
+            let clip = if (horizontal) {
+                let frame = transformRectByXf(wXf, r);
+                let fixed = if (scrollOwner >= 0) rect(frame.x, wClip.y, frame.w, wClip.h) else frame;
+                rectIntersect(wClip, fixed)
+            } else wClip;
+            // An empty layer clip disables clipping on both hosts, so hide
+            // fully clipped content while retaining its geometry.
+            let opacity = if (rectIsEmpty(clip)) 0.0 else wOp;
+            let overscanY = horizontal && scrollOwner >= 0 && @n.contentH <= (@n.innerRect).h + 1.0;
+            let band = if (overscanY) scrollClip else r;
+            let marginY = if (overscanY) minFloat(2400.0, band.h * 3.0) else 0.0;
+            let oldWindow = @n.layerTightBounds;
+            let refill = horizontal && (r.x + scrollX < oldWindow.x - 0.001
+                || r.x + scrollX + r.w > oldWindow.x + oldWindow.w + 0.001);
             let isAnim = wXf.tx != 0.0 || wXf.ty != 0.0 || wXf.scale != 1.0 || wOp < 0.999;
-            let contentChanged = forceFull
+            let contentDirty = forceFull
                 || @n.layerContentDirty
                 || @n.layerGlobalPaintGen != @tree.globalPaintGen
                 || @n.layerLastBounds != r
                 || (!(@n.layerEmpty) && !painterHasLayerCached(p, lid, @n.layerContentGen));
-            if (contentChanged) {
+            if (contentDirty) {
                 n.layerHasScrollY <- layerContainsDirectScrollY(tree, n.id, true)
             };
             let lFlags = (if (hasScroll) layerFlagHasScroll() else 0)
@@ -5903,15 +5978,23 @@ def emitPromotedLayer(
                 | (if (isAnim) layerFlagAnimating() else 0)
                 | (if (@n.layerHasScrollY) layerFlagHasScrollContainer() else 0);
 
-            if (contentChanged) {
+            if (contentDirty || refill) {
                 let nextGen = freshLayerContentGen(tree);
                 vecClear(n.layerChildLayers);
+                let window = if (horizontal) horizontalWindow(n, r) else r;
                 let lm = painterBeginLayerInline(
-                    p, lid, nextGen, lFlags, r,
-                    wXf.tx, wXf.ty, wXf.scale, wOp, wClip,
-                    scClip, scDx, scTy, true
+                    p, lid, nextGen, lFlags, window,
+                    tx, wXf.ty, wXf.scale, opacity, clip,
+                    scClip, scDx, scTy, !horizontal
                 );
-                if (scrollOwner >= 0 && !rectIsEmpty(scrollClip)) {
+                if (horizontal) {
+                    painterSetLayerClip(p, rect(window.x, band.y, window.w, band.h));
+                    setCullMarginY(p, marginY)
+                } else if (xBand.w > 0.0) {
+                    let yBand = if (scrollOwner >= 0) scrollClip else vp;
+                    painterSetLayerClip(p, rect(xBand.x, yBand.y, xBand.w, yBand.h));
+                    if (scrollOwner >= 0) { setCullMarginY(p, minFloat(2400.0, scrollClip.h * 3.0)) }
+                } else if (scrollOwner >= 0 && !rectIsEmpty(scrollClip)) {
                     pushClip(p, scrollClip);
                     setCullMarginY(p, minFloat(2400.0, scrollClip.h * 3.0))
                 };
@@ -5921,13 +6004,13 @@ def emitPromotedLayer(
                 };
                 tree.activeLayerCollect <- Some(n.layerChildLayers);
                 tree.layerRootPaintId <- n.id;
-                let _ = paintNode(tree, p, n.id);
+                let _ = if (horizontal) paintChildren(tree, p, n) else paintNode(tree, p, n.id);
                 tree.layerRootPaintId <- -1;
                 tree.activeLayerCollect <- None;
                 if (pushedLayerScroll) {
                     popTransform(p)
                 };
-                let (tb, hasPrims) = painterEndLayerInline(p, lm, r);
+                let (tb, hasPrims) = painterEndLayerInline(p, lm, window);
                 n.layerContentDirty <- false;
                 n.layerContentGen <- nextGen;
                 n.layerGlobalPaintGen <- @tree.globalPaintGen;
@@ -5937,11 +6020,32 @@ def emitPromotedLayer(
             } else if (!(@n.layerEmpty)) {
                 painterEmitLayerCached(
                     p, lid, @n.layerContentGen, lFlags, @n.layerTightBounds,
-                    wXf.tx, wXf.ty, wXf.scale, wOp, wClip,
+                    tx, wXf.ty, wXf.scale, opacity, clip,
                     scClip, scDx, scTy
                 )
             };
 
+            // The thumb moves in the opposite direction, so give it its
+            // own cached quad under the same fixed clip and Y transform.
+            if (horizontal && (@n.innerRect).w > 8.0) {
+                let (thumb, dx) = horizontalThumb(n);
+                let tid = thumbLayerId(n.id);
+                let thumbTx = wXf.tx + dx * wXf.scale;
+                let gen = @n.layerContentGen;
+                let bounds = shiftRect(thumb, 0.0 - asx, 0.0 - bakeY);
+                if (painterHasLayerCached(p, tid, gen)) {
+                    painterEmitLayerCached(p, tid, gen, lFlags, bounds, thumbTx, wXf.ty, wXf.scale,
+                        opacity, clip, scClip, scDx, scTy)
+                } else if (bounds.y < band.y + band.h + marginY && bounds.y + bounds.h > band.y - marginY) {
+                    let mark = painterBeginLayerInline(p, tid, gen, lFlags, bounds, thumbTx, wXf.ty, wXf.scale,
+                        opacity, clip, scClip, scDx, scTy, false);
+                    painterSetLayerClip(p, rect(r.x, band.y, r.w, band.h));
+                    setCullMarginY(p, marginY);
+                    drawQuad(p, bounds, @tree.scrollBarColor, transparent(), edgesZero(), 2.0);
+                    let _ = painterEndLayerInline(p, mark, bounds);
+                    ()
+                }
+            };
             let nc = vecLen(n.layerChildLayers);
             let ci = cell 0;
             while (@ci < nc) {
