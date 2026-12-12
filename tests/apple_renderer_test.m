@@ -79,6 +79,55 @@ static void testLayerScroll(void) {
     puts("PASS Metal scaled layer scroll and zero-upload replay");
 }
 
+// The red cell starts beyond the viewport. Replay it through a fixed
+// horizontal mask and a moving cell clip, then scroll the parent vertically.
+static void testHorizontalScroll(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal horizontal scroll (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    int32_t ops[] = {6,1,6,1};
+    int32_t ints[] = {0,2,1,22,0,4, 17,2,1,22,0,32};
+    float data[] = {
+        0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,128, 0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        8,8,160,112, 0,0,1,1, 0,0, 8,8,48,112, 0,0,0,0,0,0,
+        64,72,64,16, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 72,8,48,112
+    };
+    g_ops = ops; g_op_count = 4; g_i32s = ints; g_i32_count = 12; g_f32s = data; g_f32_count = 84;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    CarafeMetalLayer *layer = [renderer layerForId:17];
+    id<MTLBuffer> original = layer->lastBuf;
+    assert(original);
+    int32_t cached[] = {6,6};
+    int32_t headers[] = {0,2,0,0,0,5, 17,2,0,0,0,33};
+    memmove(data + 20, data + 42, 20 * sizeof(float));
+    g_ops = cached; g_op_count = 2; g_i32s = headers; g_f32_count = 40;
+    for (int step = 0; step < 3; step++) {
+        if (step == 2) {
+            BOOL ok = [renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:64 clipH:112
+                                                   deltaY:-68 thumbY:10 inOverlay:NO];
+            assert(ok);
+        } else {
+            data[24] = step ? -80 : -48;
+            [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+        }
+        assert(layer->lastBuf == original);
+        uint8_t pixels[128][64][4];
+        [target getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+        for (int y = 0; y < 128; ++y) for (int x = 0; x < 64; ++x) {
+            BOOL red = x >= (step ? 8 : 24) && x < (step ? 40 : 56)
+                && y >= (step == 2 ? 8 : 72) && y < (step == 2 ? 20 : 88);
+            assert(pixels[y][x][2] == (red ? 255 : 0));
+        }
+    }
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal retained horizontal cell, stationary viewport and parent scroll");
+}
+
 static void testFileHandle(void) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSURL *url = [NSURL fileURLWithPath:path];
@@ -102,5 +151,6 @@ int main(void) {
         testFileHandle();
         testFallbackFonts();
         testLayerScroll();
+        testHorizontalScroll();
     }
 }
