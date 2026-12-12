@@ -75,6 +75,13 @@ static void testLayerScroll(void) {
                                            deltaY:-64 thumbY:10 inOverlay:NO];
     assert(ok);
     checkCenter(target, 16);
+    // layoutSubviews / a forced macOS draw without a new Sidra frame.
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    checkCenter(target, 16);
+    // A fresh capture replaces the replay, even with the same geometry.
+    g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    checkCenter(target, 40);
     g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
     puts("PASS Metal scaled layer scroll and zero-upload replay");
 }
@@ -113,6 +120,7 @@ static void testHorizontalScroll(void) {
             assert(ok);
         } else {
             data[24] = step ? -80 : -48;
+            g_frame_seq++;
             [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
         }
         assert(layer->lastBuf == original);

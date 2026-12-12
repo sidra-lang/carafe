@@ -699,7 +699,7 @@ assert(lastStrs.includes("tick 1s"));
       return true;
     }
     export function carafe_pointer_move() {}
-    export function carafe_pointer_drag() {}
+    export function carafe_pointer_drag() { st.touchEvents.push(["drag"]); }
     export function carafe_pointer_down() {}
     export function carafe_pointer_up() {}
     export function carafe_touch_start(x, y) { st.touchEvents.push(["start", x, y]); }
@@ -801,6 +801,13 @@ assert(lastStrs.includes("tick 1s"));
     st.env.carafe_host_sse_close(83);
     st.env.carafe_host_open_url("/file");
     assert.deepEqual(calls, [["/text", "POST"], ["/bytes", "PUT"], ["/stream", "GET"], ["/file", "open"]]);
+
+    // OS cancellation must discard a pointer sample queued for the next rAF.
+    mockCanvas.dispatch("pointerdown", { pointerType: "pen", clientX: 10, clientY: 40 });
+    mockCanvas.dispatch("pointermove", { pointerType: "pen", clientX: 30, clientY: 50 });
+    mockWin.dispatch("pointercancel", { pointerType: "pen" });
+    flushRaf();
+    assert.deepEqual(st.touchEvents, [["cancel"]]);
 
     // Thin touch forwarding + carafe_host_present_scroll -> WebGL2 u_scrollShift
     mockCanvas.dispatch("touchstart", { touches: [{ clientX: 200, clientY: 400 }] });
