@@ -2397,7 +2397,18 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     }
     if (committed.length > 0) { lastCompCommitText = committed; lastCompCommitTs = now; }
     else lastCompCommitText = "";
+    // A commit may synchronously refocus and resync the mirror. Snapshot the
+    // browser's final UTF-16 selection first, only for an exact DOM commit.
+    const value = imeInput.value, start = imeInput.selectionStart, end = imeInput.selectionEnd;
+    const back = imeInput.selectionDirection === "backward";
+    const limit = compPrefix.length + committed.length;
+    const preserve = committed.length > 0 && start >= compPrefix.length && start < limit && end <= limit
+      && value === compPrefix + committed + compSuffix;
+    const inputId = preserve ? api.carafe_ime_info?.(1) : -1;
     api.carafe_ime_commit(committed);
+    if (inputId >= 0 && inputId === api.carafe_ime_info(1) && api.carafe_ime_text?.() === value) {
+      api.carafe_ime_set_selection?.(back ? end : start, back ? start : end);
+    }
     syncImeMirror(true);
     scheduleRedraw();
   });
