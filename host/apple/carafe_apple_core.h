@@ -372,6 +372,26 @@ static void carafe_ensure_http_maps(void) {
     if (!g_aborted_http_reqs) g_aborted_http_reqs = [[NSMutableSet alloc] init];
 }
 
+#if !CARAFE_IOS
+// The handle registry unlinks on close. Only give it a private snapshot,
+// never the user's original file. Do not recursively copy directories.
+static NSString *carafe_copy_for_pick(NSURL *url, int32_t limit, int32_t *size) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:NULL];
+    if (![attrs[NSFileType] isEqual:NSFileTypeRegular]) return nil;
+    *size = (int32_t)MIN(attrs.fileSize, (unsigned long long)INT32_MAX);
+    if (limit < 0 || attrs.fileSize > (unsigned long long)limit) return nil;
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    if (![fm copyItemAtPath:url.path toPath:tmp error:NULL]) return nil;
+    NSDictionary *copy = [fm attributesOfItemAtPath:tmp error:NULL];
+    if (![copy[NSFileType] isEqual:NSFileTypeRegular] || copy.fileSize != attrs.fileSize) {
+        [fm removeItemAtPath:tmp error:NULL];
+        return nil;
+    }
+    return tmp;
+}
+#endif
+
 static int32_t carafe_register_file_handle_path(NSString *path) {
     if (!path || path.length == 0) return 0;
     if (!g_file_handle_paths) g_file_handle_paths = [[NSMutableDictionary alloc] init];
