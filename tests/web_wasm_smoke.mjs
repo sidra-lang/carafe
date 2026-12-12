@@ -899,6 +899,21 @@ assert(lastStrs.includes("tick 1s"));
     createdTa.dispatch("compositionend", { data: "a" });
     assert.equal(st.text, "你们好😀\nworld", "stale compositionend after composing Backspace must not commit");
 
+    // The browser may commit marked text with a selection inside it.
+    // A subsequent space accepts the separator by advancing one position.
+    nowMs += 500;
+    st.text = "汉字"; st.anchor = st.cursor = 0; st.gen++;
+    mounted.redraw();
+    createdTa.dispatch("compositionstart", {});
+    createdTa.dispatch("compositionupdate", { data: "abc " });
+    createdTa._browserSet("abc 汉字", 3);
+    createdTa.dispatch("input", { inputType: "insertCompositionText", data: "abc ", isComposing: true });
+    createdTa.dispatch("compositionend", { data: "abc " });
+    const committedCaret = createdTa.selectionStart;
+    createdTa.selectionStart = createdTa.selectionEnd = committedCaret + 1;
+    createdTa.dispatch("selectionchange", {});
+    assert.deepEqual([st.text, committedCaret, st.cursor], ["abc 汉字", 3, 4]);
+
     // Cmd+V + native paste inserts text exactly once (zero double-paste!)
     st.textInputs.length = 0;
     const kdPaste = mockWin.dispatch("keydown", { key: "v", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false });

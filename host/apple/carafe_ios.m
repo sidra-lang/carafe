@@ -798,11 +798,20 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (_markedText.length > 0) {
         _inUIKitMutation = YES;
         NSString *committed = [_markedText copy];
+        // Unmark removes the marking, preserving UIKit's document selection.
+        // Capture it before clearing the marked overlay. Sidra's normal insert
+        // collapses the selection to the end of the inserted text.
+        NSRange selected = ((CarafeTextRng *)self.selectedTextRange).range;
+        int32_t inputId = _focusedInputId;
+        NSString *expected = _markedSel.location == committed.length ? nil : [self effectiveDocText];
         [_markedText setString:@""];
         _markedSel = NSMakeRange(0, 0);
         carafe_ime_preedit("", NULL);
         carafe_ime_commit(committed.UTF8String ?: "", NULL);
         [self syncImeFromSidraNotify:NO];
+        if (expected && _imeFocused && inputId == _focusedInputId && [_docText isEqualToString:expected]) {
+            self.selectedTextRange = [CarafeTextRng rng:selected];
+        }
         _inUIKitMutation = NO;
         carafe_platform_schedule_redraw();
     }

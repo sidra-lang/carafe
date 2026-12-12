@@ -1,7 +1,7 @@
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: check verify test test-apple-svg test-apple-renderer check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
+.PHONY: check verify test test-apple-svg test-apple-renderer test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
 
 check:
 	sidra check
@@ -21,6 +21,15 @@ test-apple-renderer:
 	mkdir -p build
 	clang -fobjc-arc -O2 -Wall -Wno-unused-function -mmacosx-version-min=14.0 -Wl,-dead_strip tests/apple_renderer_test.m -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -o build/apple_renderer_test
 	./build/apple_renderer_test
+
+# Requires a booted iOS simulator. Set SIM_DEVICE to select one by UDID.
+SIM_DEVICE ?= booted
+IOS_TEST_CC = xcrun --sdk iphonesimulator clang -target $(shell uname -m)-apple-ios16.0-simulator -fobjc-arc -O1
+test-ios-input:
+	mkdir -p build
+	$(IOS_TEST_CC) -Dmain=carafe_ios_main -c host/apple/carafe_ios.m -o build/ios_view.o
+	$(IOS_TEST_CC) tests/ios_text_input_test.m build/ios_view.o -Wl,-dead_strip -framework UIKit -framework Foundation -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework ImageIO -framework PhotosUI -framework UniformTypeIdentifiers -o build/ios_text_input_test
+	xcrun simctl spawn $(SIM_DEVICE) "$(CURDIR)/build/ios_text_input_test"
 
 check-host-budget:
 	@WEB_LINES=$$(wc -l < host/web/carafe.js | tr -d ' '); \
