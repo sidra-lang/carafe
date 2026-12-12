@@ -179,6 +179,7 @@ pub data Node {
     stickToBottom: Cell Bool,
     pinnedBottom: Cell Bool,
     onScrollChange: Cell (Option ((Float, Float) -> Void)),
+    anchorRows: Cell (Option (Int, Int, Float -> Void)),
     onInnerHeightChange: Cell (Option (Float -> Void)),
     scrollbarTrackRect: Cell Rect,
 
@@ -499,6 +500,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     stickToBottom: cell false,
     pinnedBottom: cell true,
     onScrollChange: cell None,
+    anchorRows: cell None,
     onInnerHeightChange: cell None,
     scrollbarTrackRect: cell rectZero(),
 
@@ -1510,6 +1512,7 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         n.filePasteMaxBytes <- 0;
         n.onFilePaste <- None;
         n.onScrollChange <- None;
+        n.anchorRows <- None;
         n.onInnerHeightChange <- None;
         n.onEditChange <- None;
         n.onEditSubmit <- None;
@@ -2725,7 +2728,44 @@ def layoutSubtree(tree: UiTree, id: Int, bounds: Rect, full: Bool): Void = match
     },
 }
 
+/// Reading an anchored list takes precedence over following the tail, even
+/// during the first small trackpad tick. Other scrollBoxes retain their slack.
+pub def shouldPinBottom(n: Node, remaining: Float): Bool = match @n.anchorRows {
+    Some(_) -> remaining <= 0.01,
+    None -> remaining <= 32.0,
+}
+
+// The retained children already have their new order but still carry the last
+// layout. Only surviving rows with real geometry can anchor a reflow.
+def visibleScrollAnchor(tree: UiTree, n: Node): Option (Int, Int, Float) =
+    match @n.anchorRows {
+        Some((id, gen, _)) if (!(@n.stickToBottom && @n.pinnedBottom)) -> match treeGetGen(tree, id, gen) {
+            Some(rows) -> {
+                let top = (@n.innerRect).y + @n.scrollY;
+                let bottom = top + (@n.innerRect).h;
+                let found: Cell (Option (Int, Int, Float)) = cell None;
+                for cid in @rows.children {
+                    match treeGet(tree, cid) {
+                        Some(row) if (@row.visible && @row.layoutValid) -> {
+                            let r = @row.layoutRect;
+                            if (r.h > 0.0 && r.y < bottom && r.y + r.h > top) {
+                                found <- Some((cid, @row.gen, r.y - top));
+                                break
+                            }
+                        },
+                        _ -> (),
+                    }
+                };
+                @found
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+
 def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
+        let anchor = if (@n.scrollable) visibleScrollAnchor(tree, n) else None;
+        let prevY = @n.scrollY;
         let prevInnerH = (@n.innerRect).h;
         n.layoutRect <- bounds;
         let inner = rectInsetEdges(bounds, @n.pad);
@@ -3066,6 +3106,25 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
                     },
                 }
             }
+        };
+        // Child rects are in unscrolled coordinates. Correct the transform once,
+        // before paint, using the new bounds (including changed siblings/gaps).
+        match anchor {
+            Some((id, gen, offset)) -> match treeGetGen(tree, id, gen) {
+                Some(row) if (@row.visible && @row.layoutValid) -> {
+                    let target = (@row.layoutRect).y - inner.y - offset;
+                    n.scrollY <- clampFloat(0.0, maxFloat(0.0, @n.contentH - inner.h), target);
+                    let delta = @n.scrollY - prevY;
+                    if (absFloat(delta) > 0.001) {
+                        if (@tree.dragMode == 4 && @tree.dragScrollYNodeId == n.id) {
+                            tree.dragInitScrollY <- @tree.dragInitScrollY + delta
+                        };
+                        match @n.anchorRows { Some((_, _, cb)) -> cb(@n.scrollY), None -> () }
+                    }
+                },
+                _ -> (),
+            },
+            None -> (),
         };
         if (absFloat(inner.h - prevInnerH) > 0.5) {
             match @n.onInnerHeightChange {
