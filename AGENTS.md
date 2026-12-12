@@ -35,7 +35,7 @@
 4. **Sidra Taste & Flat Visual Identity**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Rect { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
-   - Built-in theme & kit use flat solid fills and crisp 1px borders (no gradients, no drop shadows).
+   - Keep flat content gradient-free and shadow-free. Reserve restrained, soft diffuse shadows and translucent hairlines for floating surfaces (menus, tooltips and dialogs).
 5. **macOS deployment target**:
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` when building native macOS binaries.
 

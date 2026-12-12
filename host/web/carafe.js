@@ -84,7 +84,7 @@ void main() {
       }
     }
   } else if (u_scrollClip.z < -0.5) {
-    if (mode < -1.5) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
+    if (mode == -2.0) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
     else { b.x += u_scrollShift.x; c.x += u_scrollShift.x; }
   }
   if (u_layerXf.z != 1.0 || u_layerXf.x != 0.0 || u_layerXf.y != 0.0 || u_layerXf.w < 0.999 || u_layerClip.z > 0.0) {
@@ -97,10 +97,11 @@ void main() {
       c = vec4(c0, max(vec2(0.0), c1 - c0));
     }
     rad *= ls;
+    if (mode < -2.5) borderCol.x *= ls;
     if (mode < 0.5 || (mode > 3.5 && mode < 4.5)) { borders *= ls; fill.a *= u_layerXf.w; borderCol.a *= u_layerXf.w; }
     else { borderCol.a *= u_layerXf.w; }
   }
-  float pad = (mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;
+  float pad = (mode > -2.5 && mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;
   vec2 visMin = max(b.xy - pad, c.xy);
   vec2 visMax = min(b.xy + b.zw + pad, c.xy + c.zw);
   if (c.z <= 0.0 || c.w <= 0.0 || visMin.x >= visMax.x || visMin.y >= visMax.y) {
@@ -145,6 +146,24 @@ float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
 }
 
 void main() {
+  if (v_mode < -2.5) {
+    // Outer shadow. Discard the covered interior before evaluating the Gaussian.
+    vec2 pos = v_localPos - v_size * 0.5;
+    vec2 extent = v_size * 0.5 - v_borderColor.x;
+    float spread = v_borders.z, sigma = v_borders.w;
+    float aa = 0.65 / max(1.0, u_dpr);
+    float caster = sdRoundedBox(pos + v_borders.xy, extent - spread, v_radius);
+    if (caster <= -aa) discard;
+    // Broaden tight corners as sigma grows. Approximate the normal survival
+    // function along the SDF normal with the cubic tanh approximation.
+    float r = max(0.0, v_radius + spread);
+    float d = sdRoundedBox(pos, extent, sqrt(r * r + 1.5 * sigma * sigma));
+    float z = clamp(d / max(sigma, aa * 0.5), -4.0, 4.0);
+    float coverage = 0.5 - 0.5 * tanh(0.79788456 * z * (1.0 + 0.044715 * z * z));
+    float al = v_fill.a * coverage * smoothstep(-aa, aa, caster);
+    fragColor = vec4(v_fill.rgb * al, al);
+    return;
+  }
   if (v_mode > 3.5 && v_mode < 4.5) {
     vec2 a = v_borders.xy, ba = v_borders.zw - a, pa = v_localPos - a;
     float d = length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0)) - v_radius;
@@ -817,7 +836,7 @@ export class CarafeWebGLRenderer {
         if (len + 22 > b.length) b = this.ensureCapacity(len + 22, isOverlay);
         for (let k = 0; k < 22; k++) b[len + k] = f32s[fi + k];
         const qf = f32s[fi + 17];
-        b[len + 17] = qf < -1.5 ? -2.0 : (qf < -0.5 ? -1.0 : 0.0);
+        b[len + 17] = qf === -3 ? -3 : qf < -1.5 ? -2.0 : (qf < -0.5 ? -1.0 : 0.0);
         pushBatchInst(null, 0);
         len += 22; fi += 22;
       } else if (op === 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
@@ -1125,7 +1144,7 @@ export class CarafeWebGLRenderer {
       let sr = 0, sg = 0, sb = 0, sa = 0;
       for (let i = 0, n = Math.min(8, ent.count); i < n; i++) {
         const o = i * 22;
-        if (srcBuf[o + 17] < -1.5) { sr = srcBuf[o + 4]; sg = srcBuf[o + 5]; sb = srcBuf[o + 6]; sa = srcBuf[o + 7]; break; }
+        if (srcBuf[o + 17] === -2) { sr = srcBuf[o + 4]; sg = srcBuf[o + 5]; sb = srcBuf[o + 6]; sa = srcBuf[o + 7]; break; }
       }
       ent.scrim = [sr, sg, sb, sa];
     } else { this.layerUploads += 1; }
