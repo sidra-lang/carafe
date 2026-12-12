@@ -23,6 +23,7 @@ use carafe.hmr.{
 use carafe.text.{FontMono, MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash, recordImageNaturalSize, clearImageNaturalSizes}
 use carafe.flex.{
+    shouldPinBottom,
     Node, UiTree, CompScrollSpec, OvSlideSpec,
     treeNew, treeGet, treeGetGen, treeClearChildren, nodeLineHeight, textByteScreenPos,
     layoutTree, paintTreeUnified, hasVisibleOverlay, hasInteractiveOverlay,
@@ -40,7 +41,7 @@ use carafe.scroll.{
     TouchSample, CompPhase, CompIdle, CompDrag, CompInertia, CompWheel,
     CompSession, CarriedVbo, ScrollEngine, scrollEngineNew, scrollEngineReset, scrollEngineResetDesktopClick,
     scrollEngineCompInFlight, scrollEngineHasActiveLoop, scrollAdvanceFrameDt,
-    rubberBand, applyRubberBandY, stepInertiaVelocity, stepInertiaDelta, stepEdgeSpring,
+    rubberBand, applyRubberBandY, rawDragY, stepInertiaVelocity, stepInertiaDelta, stepEdgeSpring,
     computeScrollThumbY, stackFlickVelocity, isDoubleTap, nextDesktopClickCount, matchesCarriedVbo,
     scrollRecordTouchSample, scrollEstimateReleaseVelocity, computeDragEffectiveY,
     edgeSwipeResetSamples, edgeSwipePushSample, edgeSwipeEstimateVx, edgeSwipeLastSampleTs
@@ -225,7 +226,7 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
                                         let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
                                         n.scrollY <- clampFloat(0.0, maxY, sy);
                                         if (@n.stickToBottom) {
-                                            n.pinnedBottom <- (pinStr == "1") || ((maxY - @n.scrollY) <= 32.0)
+                                            n.pinnedBottom <- (pinStr == "1") || shouldPinBottom(n, maxY - @n.scrollY)
                                         }
                                     },
                                     Err(_) -> (),
@@ -677,15 +678,35 @@ def dropCarriedVbo(rt: Runtime): Void = match @rt.scroll.carriedVbo {
     None -> (),
 }
 
+// An explicit scrollTo between frames supersedes queued wheel/drag work.
+// Never let a settle timer write stale offsets into a recycled node.
+def discardSupersededScroll(rt: Runtime): Void = match @rt.scroll.comp {
+    Some(c) -> match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
+        Some(n) if (@n.visible && absFloat(@n.scrollY - @c.wasmScrollY) < 0.01) -> (),
+        _ -> {
+            rt.scroll.comp <- None;
+            cancelWheelSettleTimer(rt.scroll)
+        },
+    },
+    None -> (),
+}
+
+def recordCompSync(rt: Runtime, c: CompSession, clampedY: Float): Void = {
+    c.wasmScrollY <- clampedY;
+    c.notifiedScrollY <- clampedY;
+    c.notifiedNearBot <- (c.maxScrollY - clampedY) <= 32.0;
+    c.notifiedPinned <- match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
+        Some(n) -> shouldPinBottom(n, c.maxScrollY - clampedY),
+        None -> false,
+    }
+}
+
 def syncCompToTree(rt: Runtime, c: CompSession, clampedY: Float): Void = {
     let delta = clampedY - @c.wasmScrollY;
     let vboStale = absFloat(clampedY - @c.vboScrollY) > 0.01;
     if (absFloat(delta) > 0.01) {
         runtimeScrollSetY(rt, c.nodeId, clampedY);
-        c.wasmScrollY <- clampedY;
-        c.notifiedScrollY <- clampedY;
-        c.notifiedNearBot <- (c.maxScrollY - clampedY) <= 32.0;
-        c.notifiedPinned <- (c.maxScrollY - clampedY) <= 32.0
+        recordCompSync(rt, c, clampedY)
     };
     if (vboStale) {
         markScrollOwnerLayerDirty(rt, c.inOverlay)
@@ -702,6 +723,7 @@ def compOwnerDirty(t: UiTree, nodeId: Int, inOverlay: Bool): Bool = {
 }
 
 def releaseCompSession(rt: Runtime): Void = {
+    discardSupersededScroll(rt);
     let se = rt.scroll;
     cancelWheelSettleTimer(se);
     se.prevStepTs <- 0.0;
@@ -748,7 +770,10 @@ def releaseCompSession(rt: Runtime): Void = {
 /// real time while scrolling stays 120Hz zero-Base-upload!
 def notifyCompScrollProgress(rt: Runtime, c: CompSession, clampedY: Float): Void = {
     let nearBot = (c.maxScrollY - clampedY) <= 32.0;
-    let pinned = nearBot;
+    let pinned = nearBot && match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
+        Some(n) -> shouldPinBottom(n, c.maxScrollY - clampedY),
+        None -> false,
+    };
     let moved = absFloat(clampedY - @c.notifiedScrollY) >= 12.0;
     let hitEdge = (clampedY <= 0.5 && @c.notifiedScrollY > 0.5)
         || (clampedY >= c.maxScrollY - 0.5 && @c.notifiedScrollY < c.maxScrollY - 0.5);
@@ -782,6 +807,45 @@ def emitCompScroll(rt: Runtime, c: CompSession, visualY: Float): Bool = {
     ok
 }
 
+// A VBO refill paints the post-layout offset. Translate every absolute
+// coordinate into that same space, retaining input deltas and inertia velocity.
+def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Float): Void = {
+    let se = rt.scroll;
+    se.carriedVbo <- None;
+    match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
+        Some(n) if (@n.visible && @n.scrollable) -> {
+            let clip = nodeScreenLayoutRect(rt.tree, n);
+            let inner = nodeScreenInnerRect(rt.tree, n);
+            let maxY = maxFloat(0.0, @n.contentH - inner.h);
+            let y = @n.scrollY;
+            let shift = y - oldY;
+            let over = visualY - oldY;
+            let next = CompSession {
+                ..c, contentH: @n.contentH, maxScrollY: maxY,
+                clipX: clip.x, clipY: clip.y, clipW: clip.w, clipH: clip.h,
+                innerY: inner.y, innerH: inner.h, overscanY: minFloat(2400.0, clip.h * 3.0),
+            };
+            se.comp <- Some(next);
+            let dragShift = if (@c.phase == CompDrag && over != 0.0) {
+                rawDragY(y + over, maxY, clip.h) - rawDragY(visualY, c.maxScrollY, c.clipH)
+            } else shift;
+            next.startScrollY <- @c.startScrollY + dragShift;
+            next.targetScrollY <- clampFloat(0.0, maxY, @c.targetScrollY + shift);
+            next.curScrollY <- y + over;
+            next.wasmScrollY <- y;
+            next.vboScrollY <- y;
+            next.renderedY <- y;
+            next.notifiedScrollY <- y;
+            next.notifiedNearBot <- maxY - y <= 32.0;
+            next.notifiedPinned <- @n.pinnedBottom;
+            if (absFloat(over) > 0.05 && emitCompScroll(rt, next, y + over)) {
+                next.renderedY <- y + over
+            }
+        },
+        _ -> se.comp <- None,
+    }
+}
+
 def syncCompToTreeQuiet(rt: Runtime, c: CompSession, clampedY: Float): Void = {
     let delta = clampedY - @c.wasmScrollY;
     if (absFloat(delta) > 0.01) {
@@ -792,7 +856,7 @@ def syncCompToTreeQuiet(rt: Runtime, c: CompSession, clampedY: Float): Void = {
                 let nextY = clampFloat(0.0, maxY, clampedY);
                 n.scrollY <- nextY;
                 if (@n.stickToBottom) {
-                    n.pinnedBottom <- (maxY - nextY) <= 32.0
+                    n.pinnedBottom <- shouldPinBottom(n, maxY - nextY)
                 };
                 match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, nextY), None -> () };
                 if (hasActiveOverlaySelection(t)) {
@@ -801,14 +865,12 @@ def syncCompToTreeQuiet(rt: Runtime, c: CompSession, clampedY: Float): Void = {
             },
             _ -> (),
         };
-        c.wasmScrollY <- clampedY;
-        c.notifiedScrollY <- clampedY;
-        c.notifiedNearBot <- (c.maxScrollY - clampedY) <= 32.0;
-        c.notifiedPinned <- (c.maxScrollY - clampedY) <= 32.0
+        recordCompSync(rt, c, clampedY)
     }
 }
 
 def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
+    discardSupersededScroll(rt);
     let se = rt.scroll;
     cancelWheelSettleTimer(se);
     se.prevStepTs <- 0.0;
@@ -956,7 +1018,7 @@ def armCompForNode(
                 velY: cell 0.0,
                 notifiedScrollY: cell curSy,
                 notifiedNearBot: cell ((maxY - curSy) <= 32.0),
-                notifiedPinned: cell ((maxY - curSy) <= 32.0),
+                notifiedPinned: cell (shouldPinBottom(n, maxY - curSy)),
             });
             true
         }
@@ -1289,6 +1351,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
     let now = (rt.host.nowMs)();
     let t = rt.tree;
     let se = rt.scroll;
+    discardSupersededScroll(rt);
     let resized = @t.viewportW != w || @t.viewportH != h;
     if (resized) {
         flushCompScroll(rt, false, false)
@@ -1675,18 +1738,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             // If we just refilled VBO mid-scroll, update anchor and re-apply rubber-band offset in same frame
             if (@compRefillActive) {
                 match @se.comp {
-                    Some(c) -> {
-                        let clampedY = @compPostClampedY;
-                        let visualY = @compPostVisualY;
-                        c.vboScrollY <- clampedY;
-                        c.renderedY <- clampedY;
-                        se.carriedVbo <- None;
-                        if (absFloat(visualY - clampedY) > 0.05) {
-                            if (emitCompScroll(rt, c, visualY)) {
-                                c.renderedY <- visualY
-                            }
-                        }
-                    },
+                    Some(c) -> rebaseCompAfterLayout(rt, c, @compPostClampedY, @compPostVisualY),
                     None -> (),
                 }
             };
@@ -2333,7 +2385,7 @@ pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = {
             if (absFloat(dy) > 0.001) {
                 n.scrollY <- nextY;
                 if (@n.stickToBottom) {
-                    n.pinnedBottom <- (maxY - nextY) <= 32.0
+                    n.pinnedBottom <- shouldPinBottom(n, maxY - nextY)
                 };
                 match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, nextY), None -> () };
                 markNodePaintDirty(t, n.id)
@@ -2344,6 +2396,7 @@ pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = {
 }
 
 pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = {
+    discardSupersededScroll(rt);
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
     rt.tree.lastClickTargetId <- -1;
