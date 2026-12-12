@@ -24,12 +24,12 @@ use carafe.signal.{
     Signal, signal, get, set, setEq, peek, effect, batch, untracked, Live, liveIsDyn, bindLive,
     Owner, ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
 }
-use carafe.anim.{Anim, Motion, animValue, animTo, animToThen, animSnap, getAnim, reducedMotion, animWithNodeBind}
+use carafe.anim.{Anim, Motion, Instant, animValue, animTo, animToThen, animSnap, getAnim, reducedMotion, animWithNodeBind}
 use carafe.text.{FontSpec, FontSans, FontMono, fontWithTabular, TextSpan, editMoveEnd}
 use carafe.paint.{Painter, ImageFit, imageFitCode}
 use carafe.flex.{
     UiTree, Node, SelectionAction, TextBlockRole, treeGet, treeGetGen, treeAddChild, treeAddOverlayChild, treeDisposeNode, treeClearChildren, treeSetChildren,
-    markLayoutDirty, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markLayerTransformDirty, promoteNodeLayer,
+    markLayoutDirty, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markLayerTransformDirty, promoteNodeLayer, demoteNodeLayer,
     hasVisibleOverlay, pushOverlayDismiss, removeOverlayDismiss, nodeScreenLayoutRect, nodeScreenInnerRect
 }
 
@@ -1965,6 +1965,62 @@ pub def overlayScrim(v: View): View = withNode(v, n -> n.isOverlayScrim <- true)
 /// Content is cached in its own retained VBO / pooled offscreen FBO texture; transforms and opacity
 /// updates composite with zero Base repaint and zero VBO re-upload.
 pub def layer(v: View): View = withNode(v, _ -> promoteNodeLayer(v.tree, v.id))
+
+/// Reveal retained content when its identity changes, optionally also on mount.
+/// Apply to a non-scrolling wrapper whose opacity and offsets this modifier owns.
+/// Only the incoming content is interactive and painted. Layout, child owners,
+/// focus and scroll controllers survive. Equal keys never replay the transition.
+pub def (Live s a, Eq a) => contentTransition(
+    key: s, onMount: Bool, motion: Motion, fromOpacity: Float, dx: Float, dy: Float
+): View -> View = (v: View) -> withNode(v, n -> withOwner(n.owner, () -> {
+    let prev: Cell (Option a) = cell None;
+    let run: Cell (Option Owner) = cell None;
+    let temporary = cell false;
+    let alpha = clampFloat(0.0, 1.0, fromOpacity);
+    let apply = (t: Float) -> {
+        let remaining = 1.0 - clampFloat(0.0, 1.0, t);
+        n.opacity <- 1.0 - (1.0 - alpha) * remaining;
+        n.offsetX <- dx * remaining;
+        n.offsetY <- dy * remaining;
+        markLayerTransformDirty(v.tree, v.id)
+    };
+    let cancel = () -> match @run {
+        Some(o) -> { run <- None; disposeOwner(o) },
+        None -> (),
+    };
+    let finish = () -> {
+        cancel();
+        apply(1.0);
+        if (@temporary) {
+            temporary <- false;
+            demoteNodeLayer(v.tree, v.id)
+        }
+    };
+    bindLive(key, value -> {
+        let play = match @prev { None -> onMount, Some(old) -> value != old };
+        prev <- Some(value);
+        if (play) {
+            if (reducedMotion() || motion == Instant) {
+                match @run { Some(_) -> finish(), None -> () }
+            } else {
+                cancel();
+                if (!(@n.isLayer)) {
+                    promoteNodeLayer(v.tree, v.id);
+                    temporary <- @n.isLayer
+                };
+                // A fresh child scope drops both the previous driver and its
+                // completion callback, even for multiple changes before vsync.
+                let o = withOwner(n.owner, () -> ownerChild());
+                run <- Some(o);
+                withOwner(o, () -> {
+                    let p = animValue(0.0);
+                    bindLive(p, apply);
+                    animToThen(p, 1.0, motion, finish)
+                })
+            }
+        }
+    })
+}))
 
 /// Multiplicative subtree opacity in `[0.0, 1.0]` (polymorphic over `Live s Float`, paint-only).
 /// Dynamic bindings automatically promote the node into an independent GPU Compositor Layer.
