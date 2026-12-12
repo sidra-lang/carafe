@@ -79,8 +79,27 @@ static void testLayerScroll(void) {
     puts("PASS Metal scaled layer scroll and zero-upload replay");
 }
 
+static void testFileHandle(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSData *bytes = [@"hello" dataUsingEncoding:NSUTF8StringEncoding];
+    assert([bytes writeToURL:url atomically:YES]);
+    int32_t size = 0;
+    assert(!carafe_copy_for_pick(url, 4, &size));
+    NSString *copy = carafe_copy_for_pick(url, 5, &size);
+    assert(size == 5 && copy && ![path isEqual:copy]);
+    int32_t handle = carafe_register_file_handle_path(copy);
+    assert(handle > 0 && [[NSData dataWithContentsOfFile:copy] isEqual:bytes]);
+    carafe_host_file_close(handle);
+    assert(![[NSFileManager defaultManager] fileExistsAtPath:copy]);
+    assert([[NSData dataWithContentsOfURL:url] isEqual:bytes]);
+    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    puts("PASS bounded file handle owns only its temporary copy");
+}
+
 int main(void) {
     @autoreleasepool {
+        testFileHandle();
         testFallbackFonts();
         testLayerScroll();
     }

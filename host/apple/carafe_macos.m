@@ -103,7 +103,50 @@ void carafe_host_open_url(const char *url) {
 }
 
 void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple, int32_t maxBytes) {
-    (void)reqId; (void)accept; (void)multiple; (void)maxBytes;
+    NSString *types = accept ? [NSString stringWithUTF8String:accept] : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = multiple != 0;
+        NSMutableArray<UTType *> *allowed = [NSMutableArray array];
+        for (NSString *item in [types componentsSeparatedByString:@","]) {
+            NSString *type = [item stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (!type.length || [type isEqual:@"*/*"]) { [allowed removeAllObjects]; break; }
+            UTType *ut = [type hasPrefix:@"."] ? [UTType typeWithFilenameExtension:[type substringFromIndex:1]]
+                : [type isEqual:@"image/*"] ? UTTypeImage : [type isEqual:@"video/*"] ? UTTypeMovie
+                : [type isEqual:@"audio/*"] ? UTTypeAudio : [UTType typeWithMIMEType:type];
+            if (ut) [allowed addObject:ut];
+        }
+        if (allowed.count) panel.allowedContentTypes = allowed;
+        [panel beginWithCompletionHandler:^(NSModalResponse result) {
+            if (result != NSModalResponseOK) {
+                if (!carafe_on_file_handle("pick", reqId, 0, "", "", 0, "cancelled", NULL))
+                    carafe_on_file_picked(reqId, "", "", 0, "", "cancelled", NULL);
+                carafe_platform_schedule_redraw();
+                return;
+            }
+            NSArray<NSURL *> *files = panel.URLs;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                for (NSURL *url in files) @autoreleasepool {
+                    BOOL scoped = [url startAccessingSecurityScopedResource];
+                    int32_t size = 0;
+                    NSString *tmp = carafe_copy_for_pick(url, maxBytes, &size);
+                    if (scoped) [url stopAccessingSecurityScopedResource];
+                    NSString *mime = [UTType typeWithFilenameExtension:url.pathExtension].preferredMIMEType ?: @"application/octet-stream";
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        int32_t hid = tmp ? carafe_register_file_handle_path(tmp) : 0;
+                        const char *err = hid ? "" : (size > maxBytes ? "file exceeds size limit" : "read failed");
+                        const char *name = url.lastPathComponent.UTF8String;
+                        if (!carafe_on_file_handle("pick", reqId, hid, name, mime.UTF8String, size, err, NULL)) {
+                            if (hid) carafe_host_file_close(hid);
+                            carafe_on_file_picked(reqId, name, mime.UTF8String, size, "", hid ? "file handles unsupported" : err, NULL);
+                        }
+                        carafe_platform_schedule_redraw();
+                    });
+                }
+            });
+        }];
+    });
 }
 
 void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
@@ -505,7 +548,14 @@ int main(int argc, char **argv) {
                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        [win setTitle:@"Carafe — Pure Sidra GPU UI"];
+        [win setTitle:[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Carafe — Pure Sidra GPU UI"];
+        for (NSString *name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:NSApp queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    carafe_on_lifecycle([note.name isEqual:NSApplicationDidBecomeActiveNotification], NULL);
+                    carafe_platform_schedule_redraw();
+                }];
+        }
         [win setAcceptsMouseMovedEvents:YES];
 
         CarafeMetalView *view = [[CarafeMetalView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)];
