@@ -236,7 +236,8 @@ pub opaque data Painter {
     emptyStrs: MutArray String,
     usingDelta: Cell Bool,
     unifiedValid: Cell Bool,
-    layerStats: Map Int LayerStats,
+    unifiedFrame: Cell Int,
+    layerStats: Map Int (LayerStats, Cell Int), // stats and last emitted frame
     activeLayers: Vec (Int, Float),
     layerTrackBounds: Cell Bool,
     layerMinX: Cell Float,
@@ -306,6 +307,7 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         emptyStrs: arrayNew(0, ""),
         usingDelta: cell false,
         unifiedValid: cell false,
+        unifiedFrame: cell 0,
         layerStats: mapWithCapacity(32),
         activeLayers: vecNew(),
         layerTrackBounds: cell false,
@@ -416,22 +418,25 @@ pub def painterBeginUnifiedFrame(p: Painter, w: Float, h: Float, bg: Color, useC
     p.visHashOpIdx <- 0;
     p.visHashF32Idx <- 0;
     p.visHashI32Idx <- 0;
+    p.unifiedFrame <- @p.unifiedFrame + 1;
     p.unifiedValid <- true;
     resetStacks(p, vp)
 }
 
-/// Whether `p` holds a valid cached layer snapshot for `layerId` at `contentGen`.
+/// WebGL and Metal may recycle absent promoted layers independently of the
+/// retained tree. Only consecutive frames guarantee host residency. A returning
+/// layer must send its payload once, regardless of its unchanged contentGen.
 pub def painterHasLayerCached(p: Painter, layerId: Int, contentGen: Int): Bool =
     if (!(@p.unifiedValid) || contentGen <= 0) false
     else match mapGet(p.layerStats, layerId) {
-        Some(st) -> st.contentGen == contentGen,
+        Some((st, lastFrame)) -> st.contentGen == contentGen && (layerId < 16 || @lastFrame >= @p.unifiedFrame - 1),
         None -> false,
     }
 
 /// Cached local paint bounds for `layerId`, or `fallback` if not yet cached.
 pub def painterCachedLayerBounds(p: Painter, layerId: Int, fallback: Rect): Rect =
     match mapGet(p.layerStats, layerId) {
-        Some(st) -> st.bounds,
+        Some((st, _)) -> st.bounds,
         None -> fallback,
     }
 
@@ -512,23 +517,24 @@ pub def painterEmitLayerCached(
     scShiftX: Float,
     scShiftY: Float
 ): Void = {
-    let effBounds = painterCachedLayerBounds(p, layerId, bounds);
-    let _ = emitLayerDefRaw(
-        p, layerId, contentGen, flags | layerFlagCached(),
-        effBounds, tx, ty, sc, opacity, clip, scClip, scShiftX, scShiftY
-    );
-    vecPush(p.activeLayers, (layerId, opacity));
-    if (opacity > 0.001) {
-        match mapGet(p.layerStats, layerId) {
-            Some(st) -> {
+    let effBounds = match mapGet(p.layerStats, layerId) {
+        Some((st, lastFrame)) -> {
+            lastFrame <- @p.unifiedFrame;
+            if (opacity > 0.001) {
                 p.quadCount <- @p.quadCount + st.quadCount;
                 p.textCount <- @p.textCount + st.textCount;
                 p.lineCount <- @p.lineCount + st.lineCount;
                 p.imageCount <- @p.imageCount + st.imageCount
-            },
-            None -> (),
-        }
-    }
+            };
+            st.bounds
+        },
+        None -> bounds,
+    };
+    let _ = emitLayerDefRaw(
+        p, layerId, contentGen, flags | layerFlagCached(),
+        effBounds, tx, ty, sc, opacity, clip, scClip, scShiftX, scShiftY
+    );
+    vecPush(p.activeLayers, (layerId, opacity))
 }
 
 /// Begin recording an inline compositor layer (`OP_LAYER_DEF` followed by its local draw ops).
@@ -590,7 +596,7 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
         p.f32Count <- m.f32Start - 20;
         p.i32Count <- m.i32Start - 6;
         if (m.layerId == 0) {
-            mapInsert(p.layerStats, 0, LayerStats {
+            mapInsert(p.layerStats, 0, (LayerStats {
                 contentGen: m.contentGen,
                 quadCount: 0,
                 textCount: 0,
@@ -598,7 +604,7 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
                 imageCount: 0,
                 bounds: fallbackBounds,
                 strs: vecNew(),
-            })
+            }, cell (@p.unifiedFrame)))
         };
         (fallbackBounds, false)
     } else {
@@ -652,7 +658,7 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
         let tN = @p.textCount - m.textStart;
         let lN = @p.lineCount - m.lineStart;
         let imN = @p.imageCount - m.imageStart;
-        mapInsert(p.layerStats, m.layerId, LayerStats {
+        mapInsert(p.layerStats, m.layerId, (LayerStats {
             contentGen: m.contentGen,
             quadCount: qN,
             textCount: tN,
@@ -660,7 +666,7 @@ pub def painterEndLayerInline(p: Painter, m: LayerMark, fallbackBounds: Rect): (
             imageCount: imN,
             bounds: tight,
             strs: lStrs,
-        });
+        }, cell (@p.unifiedFrame)));
         vecPush(p.activeLayers, (m.layerId, m.opacity));
         if (m.opacity <= 0.001) {
             p.quadCount <- m.quadStart;
@@ -690,7 +696,7 @@ pub def painterHasDrawnText(p: Painter, needle: String): Bool = {
         while (@i < nAct && !(@found)) {
             match vecGet(p.activeLayers, @i) {
                 Some((lid, op)) if (op > 0.001) -> match mapGet(p.layerStats, lid) {
-                    Some(st) -> {
+                    Some((st, _)) -> {
                         let ns = vecLen(st.strs);
                         let j = cell 0;
                         while (@j < ns && !(@found)) {
