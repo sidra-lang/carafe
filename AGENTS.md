@@ -47,5 +47,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 make check-host-budget
 make showcase-web && node tests/web_wasm_smoke.mjs
+node tests/web_renderer_test.mjs  # Chrome or CHROME_BIN
+make test-apple-svg test-apple-renderer  # macOS
 MACOSX_DEPLOYMENT_TARGET=14.0 make showcase-native && ./build/carafe-showcase --smoke
 ```

@@ -1,7 +1,7 @@
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: check verify test test-apple-svg check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
+.PHONY: check verify test test-apple-svg test-apple-renderer check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
 
 check:
 	sidra check
@@ -16,6 +16,11 @@ test-apple-svg:
 	mkdir -p build
 	clang -fobjc-arc -O2 -Wall -Wextra -mmacosx-version-min=14.0 tests/apple_svg_test.m -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -o build/apple_svg_test
 	./build/apple_svg_test
+
+test-apple-renderer:
+	mkdir -p build
+	clang -fobjc-arc -O2 -Wall -Wno-unused-function -mmacosx-version-min=14.0 -Wl,-dead_strip tests/apple_renderer_test.m -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -o build/apple_renderer_test
+	./build/apple_renderer_test
 
 check-host-budget:
 	@WEB_LINES=$$(wc -l < host/web/carafe.js | tr -d ' '); \

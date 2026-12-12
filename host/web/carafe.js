@@ -62,26 +62,16 @@ void main() {
   vec4 borders = a_borders;
   float rad = a_extra.x;
   float mode = a_extra.y;
+  // Classify using retained clips. Scroll is a viewport translation after local scale.
+  bool scrollContent = false;
   if (u_scrollClip.z > 0.0) {
     float scR = u_scrollClip.x + u_scrollClip.z;
     float scB = u_scrollClip.y + u_scrollClip.w;
-    bool inScroll = (c.x >= u_scrollClip.x - 0.5)
-                 && (c.y >= u_scrollClip.y - 0.5)
-                 && (c.x + c.z <= scR + 0.5)
-                 && (c.y + c.w <= scB + 0.5);
+    bool inScroll = (c.x >= u_scrollClip.x - 0.5) && (c.y >= u_scrollClip.y - 0.5)
+                 && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5);
     if (inScroll) {
-      bool isThumb = (mode < -0.5 && mode > -1.5);
-      if (isThumb) {
-        b.y = u_scrollShift.y;
-      } else {
-        b.y += u_scrollShift.x;
-        if (c.y > u_scrollClip.y + 0.5 || (c.y + c.w) < scB - 0.5) {
-          float ny0 = max(u_scrollClip.y, c.y + u_scrollShift.x);
-          float ny1 = min(scB, c.y + c.w + u_scrollShift.x);
-          c.y = ny0;
-          c.w = max(0.0, ny1 - ny0);
-        }
-      }
+      if (mode < -0.5 && mode > -1.5) { b.y = u_scrollShift.y; }
+      else { scrollContent = true; }
     }
   } else if (u_scrollClip.z < -0.5) {
     if (mode == -2.0) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
@@ -91,15 +81,25 @@ void main() {
     float ls = u_layerXf.z;
     b.xy = b.xy * ls + u_layerXf.xy; b.zw *= ls;
     c.xy = c.xy * ls + u_layerXf.xy; c.zw *= ls;
-    if (u_layerClip.z > 0.0) {
-      vec2 c0 = max(c.xy, u_layerClip.xy);
-      vec2 c1 = min(c.xy + c.zw, u_layerClip.xy + u_layerClip.zw);
-      c = vec4(c0, max(vec2(0.0), c1 - c0));
-    }
     rad *= ls;
     if (mode < -2.5) borderCol.x *= ls;
     if (mode < 0.5 || (mode > 3.5 && mode < 4.5)) { borders *= ls; fill.a *= u_layerXf.w; borderCol.a *= u_layerXf.w; }
     else { borderCol.a *= u_layerXf.w; }
+  }
+  if (scrollContent) {
+    b.y += u_scrollShift.x;
+    // The viewport stays fixed. A tighter content clip travels with its primitive.
+    float scB = u_scrollClip.y + u_scrollClip.w;
+    if (a_clip.y > u_scrollClip.y + 0.5 || a_clip.y + a_clip.w < scB - 0.5) {
+      float ny0 = max(u_scrollClip.y, c.y + u_scrollShift.x);
+      float ny1 = min(scB, c.y + c.w + u_scrollShift.x);
+      c.y = ny0; c.w = max(0.0, ny1 - ny0);
+    } else { c.yw = a_clip.yw; }
+  }
+  if (u_layerClip.z > 0.0) {
+    vec2 c0 = max(c.xy, u_layerClip.xy);
+    vec2 c1 = min(c.xy + c.zw, u_layerClip.xy + u_layerClip.zw);
+    c = vec4(c0, max(vec2(0.0), c1 - c0));
   }
   float pad = (mode > -2.5 && mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;
   vec2 visMin = max(b.xy - pad, c.xy);

@@ -634,20 +634,16 @@ static NSString * const kCarafeMetalShaders = @""
 "    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));\n"
 "    float4 b = q.bounds, c = q.clip, fill = q.fill, borderCol = q.borderColor, borders = q.borders;\n"
 "    float rad = q.extra.x, mode = q.extra.y;\n"
+"    // Classify using retained clips. Scroll is a viewport translation after local scale.\n"
+"    bool scrollContent = false;\n"
 "    if (u.scrollClip.z > 0.0) {\n"
-"        float scR = u.scrollClip.x + u.scrollClip.z, scB = u.scrollClip.y + u.scrollClip.w;\n"
+"        float scR = u.scrollClip.x + u.scrollClip.z;\n"
+"        float scB = u.scrollClip.y + u.scrollClip.w;\n"
 "        bool inScroll = (c.x >= u.scrollClip.x - 0.5) && (c.y >= u.scrollClip.y - 0.5)\n"
 "                     && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5);\n"
 "        if (inScroll) {\n"
-"            bool isThumb = (mode < -0.5 && mode > -1.5);\n"
-"            if (isThumb) { b.y = u.scrollShift.y; }\n"
-"            else {\n"
-"                b.y += u.scrollShift.x;\n"
-"                if (c.y > u.scrollClip.y + 0.5 || (c.y + c.w) < scB - 0.5) {\n"
-"                    float ny0 = max(u.scrollClip.y, c.y + u.scrollShift.x), ny1 = min(scB, c.y + c.w + u.scrollShift.x);\n"
-"                    c.y = ny0; c.w = max(0.0, ny1 - ny0);\n"
-"                }\n"
-"            }\n"
+"            if (mode < -0.5 && mode > -1.5) { b.y = u.scrollShift.y; }\n"
+"            else { scrollContent = true; }\n"
 "        }\n"
 "    } else if (u.scrollClip.z < -0.5) {\n"
 "        if (mode == -2.0) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
@@ -657,14 +653,25 @@ static NSString * const kCarafeMetalShaders = @""
 "        float ls = u.layerXf.z;\n"
 "        b.xy = b.xy * ls + u.layerXf.xy; b.zw *= ls;\n"
 "        c.xy = c.xy * ls + u.layerXf.xy; c.zw *= ls;\n"
-"        if (u.layerClip.z > 0.0) {\n"
-"            float2 c0 = max(c.xy, u.layerClip.xy), c1 = min(c.xy + c.zw, u.layerClip.xy + u.layerClip.zw);\n"
-"            c = float4(c0, max(float2(0.0), c1 - c0));\n"
-"        }\n"
 "        rad *= ls;\n"
 "        if (mode < -2.5) borderCol.x *= ls;\n"
 "        if (mode < 0.5 || (mode > 3.5 && mode < 4.5)) { borders *= ls; fill.a *= u.layerXf.w; borderCol.a *= u.layerXf.w; }\n"
 "        else { borderCol.a *= u.layerXf.w; }\n"
+"    }\n"
+"    if (scrollContent) {\n"
+"        b.y += u.scrollShift.x;\n"
+"        // The viewport stays fixed. A tighter content clip travels with its primitive.\n"
+"        float scB = u.scrollClip.y + u.scrollClip.w;\n"
+"        if (q.clip.y > u.scrollClip.y + 0.5 || q.clip.y + q.clip.w < scB - 0.5) {\n"
+"            float ny0 = max(u.scrollClip.y, c.y + u.scrollShift.x);\n"
+"            float ny1 = min(scB, c.y + c.w + u.scrollShift.x);\n"
+"            c.y = ny0; c.w = max(0.0, ny1 - ny0);\n"
+"        } else { c.yw = q.clip.yw; }\n"
+"    }\n"
+"    if (u.layerClip.z > 0.0) {\n"
+"        float2 c0 = max(c.xy, u.layerClip.xy);\n"
+"        float2 c1 = min(c.xy + c.zw, u.layerClip.xy + u.layerClip.zw);\n"
+"        c = float4(c0, max(float2(0.0), c1 - c0));\n"
 "    }\n"
 "    float pad = (mode > -2.5 && mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;\n"
 "    float2 visMin = max(b.xy - pad, c.xy), visMax = min(b.xy + b.zw + pad, c.xy + c.zw);\n"
@@ -950,7 +957,6 @@ typedef struct {
     int32_t _glyphCounts[CARAFE_ATLAS_PAGES];
     CarafeFontEntry _fonts[CARAFE_MAX_FONTS];
     int32_t _fontCount;
-    CTFontRef _lastFontRef;
     uint32_t _lastFontId;
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
     float _cachedDpr;
@@ -1021,7 +1027,6 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     }
     memset(_fonts, 0, sizeof(_fonts));
     _fontCount = 0;
-    _lastFontRef = NULL;
     _lastFontId = 0;
     _imgCache = [[NSMutableDictionary alloc] initWithCapacity:64];
     _cachedDpr = 0.0f;
@@ -1274,20 +1279,22 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
 }
 
 - (uint32_t)fontIdForFont:(CTFontRef)runFont textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm dpr:(float)dpr {
-    if (!nonIdTm && runFont == _lastFontRef && _lastFontId > 0) return _lastFontId;
+    // CFEqual runs may have distinct, short-lived CTFont objects. Only compare
+    // addresses against the retained entry, never the previous line's borrowed font.
+    if (!nonIdTm && _lastFontId && _fonts[_lastFontId - 1].font == runFont) return _lastFontId;
     for (int32_t i = 0; i < _fontCount; i++) {
         if (_fonts[i].hasTm != nonIdTm) continue;
         if (nonIdTm && !CGAffineTransformEqualToTransform(_fonts[i].tm, tm)) continue;
         if (_fonts[i].font == runFont || CFEqual(_fonts[i].font, runFont)) {
             uint32_t fid = (uint32_t)(i + 1);
-            if (!nonIdTm) { _lastFontRef = runFont; _lastFontId = fid; }
+            if (!nonIdTm) _lastFontId = fid;
             return fid;
         }
     }
     if (_fontCount >= CARAFE_MAX_FONTS) {
         for (int32_t i = 0; i < _fontCount; i++) { if (_fonts[i].font) CFRelease(_fonts[i].font); }
         memset(_fonts, 0, sizeof(_fonts));
-        _fontCount = 0; _lastFontRef = NULL; _lastFontId = 0;
+        _fontCount = 0; _lastFontId = 0;
         [self resetAtlasWithDpr:dpr];
     }
     int32_t idx = _fontCount++;
@@ -1295,7 +1302,7 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     _fonts[idx].tm = tm;
     _fonts[idx].hasTm = nonIdTm;
     uint32_t fid = (uint32_t)(idx + 1);
-    if (!nonIdTm) { _lastFontRef = runFont; _lastFontId = fid; }
+    if (!nonIdTm) _lastFontId = fid;
     return fid;
 }
 
