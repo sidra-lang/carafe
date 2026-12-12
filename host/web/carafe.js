@@ -904,31 +904,46 @@ export class CarafeWebGLRenderer {
             return curX;
           };
           // Hybrid atlas segmentation: CJK single-char reuse + CJK punctuation-compression clusters
-          // + Latin/code word tokens (preserving kerning, ligatures, & OpenType chws/halt compression).
+          // + Latin/code word tokens. Re-anchors non-ideograph/script/punctuation boundaries against
+          // whole-run `measureText` so Safari/CoreText `chws`/`halt` & CJK-Latin spacing stay pixel-exact.
           const emitRun = (seg, startX) => {
             if (!seg) return startX;
             if (hasComplexShaping(seg)) return emitWholeRun(seg, startX);
-            let pos = 0, curX = startX;
+            let pos = 0, curX = startX, prevKind = 0; // 0=start, 1=cjkIdeograph, 2=other
             const flen = seg.length;
+            const emitAnchored = (tok, end, kind) => {
+              let drawX = curX;
+              if (pos > 0 && !(prevKind === 1 && kind === 1)) {
+                const prefW = this.measureText(seg.slice(0, end), baseFam, sz, wt);
+                const tokW = this.measureText(tok, baseFam, sz, wt);
+                drawX = startX + (prefW - tokW) * tScale;
+              }
+              const adv = emitChunk(tok, drawX);
+              curX = drawX + adv * tScale;
+              prevKind = kind;
+            };
             while (pos < flen) {
               const c = seg.charCodeAt(pos);
               if (c === 32) {
                 let end = pos + 1;
                 while (end < flen && seg.charCodeAt(end) === 32) end++;
                 curX += this.measureText(seg.slice(pos, end), baseFam, sz, wt) * tScale;
+                prevKind = 2;
                 pos = end;
               } else if (c >= 0xD800 && c <= 0xDBFF && pos + 1 < flen) {
-                curX += emitChunk(seg.slice(pos, pos + 2), curX) * tScale;
-                pos += 2;
+                const end = pos + 2;
+                emitAnchored(seg.slice(pos, end), end, 2);
+                pos = end;
               } else if (isCjkPunct(c)) {
                 let end = pos + 1;
                 const lim = Math.min(flen, pos + 8);
                 while (end < lim && isCjkPunct(seg.charCodeAt(end))) end++;
-                curX += emitChunk(seg.slice(pos, end), curX) * tScale;
+                emitAnchored(seg.slice(pos, end), end, 2);
                 pos = end;
               } else if (isCjkSingleChar(c)) {
-                curX += emitChunk(seg[pos], curX) * tScale;
-                pos += 1;
+                const end = pos + 1;
+                emitAnchored(seg[pos], end, 1);
+                pos = end;
               } else {
                 let end = pos + 1;
                 const lim = Math.min(flen, pos + 20);
@@ -942,12 +957,17 @@ export class CarafeWebGLRenderer {
                   }
                 }
                 const tok = seg.slice(pos, end);
-                if (this.measureText(tok, baseFam, sz, wt) > maxChunkW) curX = emitWholeRun(tok, curX);
-                else curX += emitChunk(tok, curX) * tScale;
+                if (this.measureText(tok, baseFam, sz, wt) > maxChunkW) {
+                  if (pos > 0) curX = startX + this.measureText(seg.slice(0, pos), baseFam, sz, wt) * tScale;
+                  curX = emitWholeRun(tok, curX);
+                  prevKind = 2;
+                } else {
+                  emitAnchored(tok, end, 2);
+                }
                 pos = end;
               }
             }
-            return curX;
+            return prevKind === 2 ? (startX + this.measureText(seg, baseFam, sz, wt) * tScale) : curX;
           };
           if (fullStr && isTab && hasAsciiDigit(fullStr)) {
             const td = this.getTabularDigitMetrics(baseFam, sz, wt);
