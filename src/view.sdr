@@ -384,6 +384,9 @@ def activeParent(): Int = {
     }
 }
 
+/// Access the currently active `UiTree` during a `mountView` / `withBuildScope` build pass.
+pub def currentBuildTree(): Option UiTree = @ctxTree
+
 /// Run `build` with `tree` and `parentId` bound as the implicit build scope.
 pub def withBuildScope(tree: UiTree, parentId: Int, owner: Owner, build: () -> a): a = {
     let prevTree = @ctxTree;
@@ -1305,19 +1308,130 @@ pub def (Live s Bool) => presentPassiveOverlay(
     anchor
 }
 
-/// Animated top-level floating popover anchored to `anchor` inside `overlayRootId`.
-/// - Zero layout or paint dirtying on the base tree (`rootId` is never reflowed or repainted).
-/// - Aligns horizontally per `PopoverAlign` (`PopoverStart` / `PopoverCenter` / `PopoverEnd`), opens below
-///   `anchor` with automatic flip-above when space below is tight and space above is larger, and clamps
-///   strictly inside `[margin, viewport - margin]` so the popover never overflows on any screen size.
-/// - Click-away backdrop (`scrimTid`, optional `scrimColor`) and `Escape` dismiss cleanly via `onDismiss`
-///   without letting clicks pass through to underlying content.
-/// - `render(prog, maxH)` receives the enter/exit animation `Anim Float` and available height budget `maxH`.
-pub def (Live s Bool) => presentAnchoredOverlay(
+/// Animated top-level floating overlay (`overlayTop = true`, never steals `Escape`, never occludes base UI)
+/// whose backdrop passes pointer events through (`pointerEventsSelf = false`) while interactive descendants
+/// (e.g. an Undo button inside a Toast pill) remain clickable.
+pub def (Live s Bool) => presentFloatingOverlay(
+    open: s,
+    enter: Motion,
+    exit: Motion,
+    render: Anim Float -> Void
+): View = {
+    let anchor = allocNode();
+    let mountedId: Cell Int = cell (-1);
+    let wantOpen: Cell Bool = cell false;
+    let first: Cell Bool = cell true;
+    let t = anchor.tree;
+    let unmount = () -> {
+        let mid = @mountedId;
+        if (mid >= 0) {
+            treeDisposeNode(t, mid);
+            match treeGet(t, t.overlayRootId) {
+                Some(ov) -> {
+                    let old = @ov.children;
+                    let kept: Vec Int = vecNew();
+                    let n = vecLen(old);
+                    let i = cell 0;
+                    while (@i < n) {
+                        match vecGet(old, @i) {
+                            Some(cid) if (cid != mid) -> vecPush(kept, cid),
+                            _ -> (),
+                        };
+                        i <- @i + 1
+                    };
+                    ov.children <- kept
+                },
+                None -> (),
+            };
+            mountedId <- -1;
+            markNodeLayoutDirty(t, t.overlayRootId)
+        }
+    };
+    match treeGet(t, anchor.id) {
+        Some(an) -> {
+            an.visible <- false;
+            withOwner(an.owner, () -> {
+                let prog = animValue(0.0);
+                onCleanup(unmount);
+                bindLive(open, isOpen -> {
+                    let isFirst = @first;
+                    first <- false;
+                    let prevWant = @wantOpen;
+                    wantOpen <- isOpen;
+                    if (isFirst) {
+                        if (isOpen) {
+                            let ovOwn = ownerNew();
+                            let nid = treeAddOverlayChild(t, ovOwn, true);
+                            match treeGet(t, nid) {
+                                Some(onode) -> {
+                                    onode.dir <- DirStack;
+                                    onode.width <- SizeGrow(1.0);
+                                    onode.height <- SizeGrow(1.0);
+                                    onode.align <- AlignMid;
+                                    onode.justify <- JustifyMid;
+                                    onode.pointerEvents <- true;
+                                    onode.pointerEventsSelf <- false
+                                },
+                                None -> (),
+                            };
+                            mountedId <- nid;
+                            animSnap(prog, 1.0);
+                            untracked(() -> withBuildScope(t, nid, ovOwn, () -> render(prog)));
+                            markNodeLayoutDirty(t, t.overlayRootId)
+                        } else {
+                            animSnap(prog, 0.0)
+                        }
+                    } else if (isOpen != prevWant) {
+                        if (isOpen) {
+                            if (@mountedId < 0) {
+                                let ovOwn = ownerNew();
+                                let nid = treeAddOverlayChild(t, ovOwn, true);
+                                match treeGet(t, nid) {
+                                    Some(onode) -> {
+                                        onode.dir <- DirStack;
+                                        onode.width <- SizeGrow(1.0);
+                                        onode.height <- SizeGrow(1.0);
+                                        onode.align <- AlignMid;
+                                        onode.justify <- JustifyMid;
+                                        onode.pointerEvents <- true;
+                                        onode.pointerEventsSelf <- false
+                                    },
+                                    None -> (),
+                                };
+                                mountedId <- nid;
+                                animSnap(prog, 0.0);
+                                untracked(() -> withBuildScope(t, nid, ovOwn, () -> render(prog)));
+                                markNodeLayoutDirty(t, t.overlayRootId)
+                            };
+                            animTo(prog, 1.0, enter)
+                        } else if (@mountedId >= 0) {
+                            match treeGet(t, @mountedId) {
+                                Some(onode) -> onode.pointerEvents <- false,
+                                None -> (),
+                            };
+                            animToThen(prog, 0.0, exit, () -> {
+                                if (!(@wantOpen)) {
+                                    unmount()
+                                }
+                            })
+                        }
+                    }
+                })
+            })
+        },
+        None -> (),
+    };
+    anchor
+}
+
+/// Animated top-level floating popover anchored to `anchor` inside `overlayRootId`,
+/// with configurable `flipThresholdH` (minimum space below before flipping above when space above is larger).
+pub def (Live s Bool) => presentAnchoredOverlayWithThreshold(
     open: s,
     anchor: PopoverAnchor,
     align: PopoverAlign,
     preferredW: Float,
+    flipThresholdH: Float,
     gapY: Float,
     margin: Float,
     scrimColor: Color,
@@ -1337,6 +1451,7 @@ pub def (Live s Bool) => presentAnchoredOverlay(
         let saLeft = maxFloat(0.0, @t.safeAreaLeft);
         let safeMargin = maxFloat(0.0, margin);
         let safeGap = maxFloat(0.0, gapY);
+        let flipMin = maxFloat(64.0, flipThresholdH);
         let minTop = safeMargin + saTop;
         let minBot = safeMargin + saBottom;
         let minLeft = safeMargin + saLeft;
@@ -1353,7 +1468,7 @@ pub def (Live s Bool) => presentAnchoredOverlay(
                 let lx = clampFloat(minLeft, maxLeft, rawX);
                 let spaceBelow = maxFloat(0.0, vpH - (ar.y + ar.h + safeGap) - minBot);
                 let spaceAbove = maxFloat(0.0, ar.y - safeGap - minTop);
-                let flip = spaceBelow < 160.0 && spaceAbove > spaceBelow;
+                let flip = spaceBelow < flipMin && spaceAbove > spaceBelow;
                 if (flip) {
                     let bp = clampFloat(minBot, maxFloat(minBot, vpH - minTop - 48.0), vpH - ar.y + safeGap);
                     let ah = maxFloat(64.0, vpH - bp - minTop);
@@ -1407,6 +1522,32 @@ pub def (Live s Bool) => presentAnchoredOverlay(
         }) |> fill;
         ()
     })
+
+/// Animated top-level floating popover anchored to `anchor` inside `overlayRootId`.
+/// - Zero layout or paint dirtying on the base tree (`rootId` is never reflowed or repainted).
+/// - Aligns horizontally per `PopoverAlign` (`PopoverStart` / `PopoverCenter` / `PopoverEnd`), opens below
+///   `anchor` with automatic flip-above when space below is tight and space above is larger, and clamps
+///   strictly inside `[margin, viewport - margin]` so the popover never overflows on any screen size.
+/// - Click-away backdrop (`scrimTid`, optional `scrimColor`) and `Escape` dismiss cleanly via `onDismiss`
+///   without letting clicks pass through to underlying content.
+/// - `render(prog, maxH)` receives the enter/exit animation `Anim Float` and available height budget `maxH`.
+pub def (Live s Bool) => presentAnchoredOverlay(
+    open: s,
+    anchor: PopoverAnchor,
+    align: PopoverAlign,
+    preferredW: Float,
+    gapY: Float,
+    margin: Float,
+    scrimColor: Color,
+    scrimTid: String,
+    onDismiss: () -> Void,
+    enter: Motion,
+    exit: Motion,
+    render: (Anim Float, Float) -> Void
+): View =
+    presentAnchoredOverlayWithThreshold(
+        open, anchor, align, preferredW, 160.0, gapY, margin, scrimColor, scrimTid, onDismiss, enter, exit, render
+    )
 
 /// Pre-mounted warm top-level floating overlay (`presentOverlay` without cold-mount teardown/rebuild).
 /// Mounts `render(prog)` once inside `overlayRootId` and keeps it hidden (`visible = false`,
@@ -1669,17 +1810,25 @@ pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withNode(v
     })))
 )
 
-/// Minimum width.
-pub def minWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.minW <- w;
-    markNodeLayoutDirty(v.tree, v.id)
-})
+/// Minimum width (polymorphic over `Live s Float`).
+pub def (Live s Float) => minWidth(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, w -> {
+        if (@n.minW != w) {
+            n.minW <- w;
+            markNodeLayoutDirty(v.tree, v.id)
+        }
+    }))
+)
 
-/// Minimum height.
-pub def minHeight(h: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.minH <- h;
-    markNodeLayoutDirty(v.tree, v.id)
-})
+/// Minimum height (polymorphic over `Live s Float`).
+pub def (Live s Float) => minHeight(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, h -> {
+        if (@n.minH != h) {
+            n.minH <- h;
+            markNodeLayoutDirty(v.tree, v.id)
+        }
+    }))
+)
 
 /// Maximum width.
 pub def maxWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
@@ -1935,20 +2084,24 @@ pub def (Live s Color) => activeBg(src: s): View -> View = (v: View) -> withNode
     }))
 )
 
-/// Crisp uniform border with width & color (color polymorphic over `Live s Color`).
-pub def (Live s Color) => border(w: Float, src: s): View -> View = (v: View) -> withNode(v, n -> {
+/// Crisp uniform border with width & color (both polymorphic over `Live`).
+pub def (Live sw Float, Live sc Color) => border(wSrc: sw, colSrc: sc): View -> View = (v: View) -> withNode(v, n -> {
     n.customBorderColor <- true;
-    let nextB = edgesAll(w);
-    if (@n.borders != nextB) {
-        n.borders <- nextB;
-        markNodePaintDirty(v.tree, v.id)
-    };
-    withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, col -> {
-        if (@n.borderColor != col) {
-            n.borderColor <- col;
-            markNodePaintDirty(v.tree, v.id)
-        }
-    })))
+    withOwner(n.owner, () -> {
+        bindLive(wSrc, w -> {
+            let nextB = edgesAll(w);
+            if (@n.borders != nextB) {
+                n.borders <- nextB;
+                markNodePaintDirty(v.tree, v.id)
+            }
+        });
+        animWithNodeBind(v.id, () -> bindLive(colSrc, col -> {
+            if (@n.borderColor != col) {
+                n.borderColor <- col;
+                markNodePaintDirty(v.tree, v.id)
+            }
+        }))
+    })
 })
 
 /// Independent 4-side border widths (`top, right, bottom, left`) with color.
@@ -1976,6 +2129,12 @@ pub def (Live s Color) => focusBorder(src: s): View -> View = (v: View) -> withN
             markNodePaintDirty(v.tree, v.id)
         }
     }))
+})
+
+/// Highlight `focusBorder` when this node OR any descendant inside it is focused (CSS `:focus-within`).
+pub def focusWithin(v: View): View = withNode(v, n -> {
+    n.focusWithin <- true;
+    markNodePaintDirty(v.tree, v.id)
 })
 
 /// Corner radius in logical pixels (polymorphic over `Live s Float`, paint-only).
@@ -2130,15 +2289,24 @@ pub def (Live s Bool) => pointerEvents(src: s): View -> View = (v: View) -> with
     }))
 )
 
-/// Text font size in logical pixels.
-pub def size(px: Float): View -> View = (v: View) -> withNode(v, n -> {
-    let f = @n.font;
-    n.font <- FontSpec { family: f.family, size: px, weight: f.weight };
-    n.wrapCacheValid <- false;
-    n.richCacheValid <- false;
-    n.intrinsicValid <- false;
-    markNodeLayoutDirty(v.tree, v.id)
+/// Pass pointer hits through this container's own empty area while keeping interactive children clickable (`box-none`).
+pub def pointerPassThrough(v: View): View = withNode(v, n -> {
+    n.pointerEventsSelf <- false
 })
+
+/// Text font size in logical pixels (polymorphic over `Live s Float`).
+pub def (Live s Float) => size(src: s): View -> View = (v: View) -> withNode(v, n ->
+    withOwner(n.owner, () -> bindLive(src, px -> {
+        let f = @n.font;
+        if (f.size != px) {
+            n.font <- FontSpec { family: f.family, size: px, weight: f.weight };
+            n.wrapCacheValid <- false;
+            n.richCacheValid <- false;
+            n.intrinsicValid <- false;
+            markNodeLayoutDirty(v.tree, v.id)
+        }
+    }))
+)
 
 /// Text line-height multiplier relative to font size (polymorphic over `Live s Float`; `<= 0.0` resets to framework default).
 pub def (Live s Float) => lineHeight(src: s): View -> View = (v: View) -> withNode(v, n ->
@@ -2387,6 +2555,13 @@ pub def onKey(cb: (String, Bool, Bool) -> Bool): View -> View = (v: View) -> wit
 pub def (Live s CursorKind) => cursor(src: s): View -> View = (v: View) -> withNode(v, (n: Node) ->
     withOwner(n.owner, () -> bindLive(src, c -> {
         n.cursor <- c
+    }))
+)
+
+/// Attach a semantic accessibility label to a node (e.g. icon-only buttons).
+pub def (Live s String) => ariaLabel(src: s): View -> View = (v: View) -> withNode(v, (n: Node) ->
+    withOwner(n.owner, () -> bindLive(src, lbl -> {
+        n.ariaLabel <- lbl
     }))
 )
 

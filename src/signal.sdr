@@ -12,6 +12,11 @@ use carafe.color.Color
 // Reactive Graph & Ownership Scopes
 // ============================================================================
 
+/// Opaque snapshot of active scoped build/effect contexts (e.g., `provideTheme`, `overlayHost`).
+pub opaque data ScopeSnapshot {
+    enter: () -> (() -> Void),
+}
+
 /// Internal reactive effect node.
 data EffectNode {
     id: Int,
@@ -19,6 +24,7 @@ data EffectNode {
     queued: Cell Bool,
     run: Cell (Option (() -> Void)),
     deps: Vec SubList,
+    scope: Option ScopeSnapshot,
 }
 
 /// Monomorphic subscriber list shared by `Signal a` and referenced by `EffectNode.deps`
@@ -61,6 +67,78 @@ def rtFlushing: Cell Bool = cell false
 def rtPending: Cell (Vec EffectNode) = cell vecNew()
 def rtPendingAlt: Cell (Vec EffectNode) = cell vecNew()
 def rtDirtyHook: Cell (Option (() -> Void)) = cell None
+def rtScopeDepth: Cell Int = cell 0
+def rtScopeContexts: Vec (() -> (() -> (() -> Void))) = vecNew()
+
+/// Register a typed scoped-context capturer (called once by context modules such as `carafe.theme` / `carafe.overlay`).
+/// Each capturer snapshots its current cell value and returns a thunk that installs the snapshot and returns a restore thunk.
+pub def registerScopeContext(capturer: () -> (() -> (() -> Void))): Void =
+    vecPush(rtScopeContexts, capturer)
+
+/// Mark entry into a scoped context provider (enables O(1) fast-path skip when depth == 0).
+pub def pushScopeDepth(): Void = rtScopeDepth <- @rtScopeDepth + 1
+
+/// Mark exit from a scoped context provider.
+pub def popScopeDepth(): Void = {
+    let next = @rtScopeDepth - 1;
+    rtScopeDepth <- if (next < 0) 0 else next
+}
+
+/// Snapshot all active scoped contexts (zero allocation when no scoped provider is active).
+pub def captureScope(): Option ScopeSnapshot = {
+    let depth = @rtScopeDepth;
+    let n = vecLen(rtScopeContexts);
+    if (depth <= 0 || n <= 0) {
+        None
+    } else {
+        let entries: Vec (() -> (() -> Void)) = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(rtScopeContexts, @i) {
+                Some(cap) -> vecPush(entries, cap()),
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        Some(ScopeSnapshot {
+            enter: () -> {
+                let m = vecLen(entries);
+                let restores: Vec (() -> Void) = vecNew();
+                let j = cell 0;
+                while (@j < m) {
+                    match vecGet(entries, @j) {
+                        Some(ent) -> vecPush(restores, ent()),
+                        None -> (),
+                    };
+                    j <- @j + 1
+                };
+                () -> {
+                    let k = cell (vecLen(restores) - 1);
+                    while (@k >= 0) {
+                        match vecGet(restores, @k) {
+                            Some(rest) -> rest(),
+                            None -> (),
+                        };
+                        k <- @k - 1
+                    }
+                }
+            },
+        })
+    }
+}
+
+/// Execute `body` with a previously captured `ScopeSnapshot` restored.
+pub def withScope(snap: Option ScopeSnapshot, body: () -> a): a = match snap {
+    None -> body(),
+    Some(s) -> {
+        let restore = (s.enter)();
+        pushScopeDepth();
+        let res = body();
+        popScopeDepth();
+        restore();
+        res
+    },
+}
 
 def freshId(): Int = {
     let id = @rtNextId;
@@ -320,7 +398,7 @@ def runEffectNode(e: EffectNode): Void = {
                 unlinkEffectDeps(e);
                 let prev = @rtObserver;
                 rtObserver <- Some(e);
-                fn();
+                withScope(e.scope, fn);
                 rtObserver <- prev
             },
             None -> (),
@@ -537,6 +615,7 @@ pub def effect(run: () -> Void): Void = {
         queued: cell false,
         run: cell Some(run),
         deps: vecNew(),
+        scope: captureScope(),
     };
     match @rtOwner {
         Some(o) -> if (!(@o.disposed)) { vecPush(o.effects, node) },
