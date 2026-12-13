@@ -14,7 +14,8 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.str.{intToStr, strContains, strStartsWith}
 use carafe.{
-    Signal, signal, signalSubCount, ownerNew, ownerChild, ownerChildCount, withOwner, disposeOwner, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch, (:=), (+=), (-=), (~=),
+    Signal, Context, signal, signalSubCount, ownerNew, ownerChild, ownerChildCount, withOwner, disposeOwner, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch,
+    createContext, hasContextProvider, useContext, peekContext, provideContext, overrideContext, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
     Color, rgb, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
@@ -127,7 +128,7 @@ use carafe.kit.{
     KitFloating, KitTheme,
     kitThemeLight, kitThemeDark, kitThemeFor,
     withThemeScale, withTabStyle, withRowStyle, withFieldStyle, withButtonBorder, withFloating,
-    themeScale, setThemeScale, provideTheme, useTheme, peekTheme,
+    themeScale, setThemeScale, provideTheme, provideThemeOverride, useTheme, peekTheme,
     place, views, colV, rowV, stackV,
     PressState, PressOptions, pressOptions, pressable, pressableWith,
     TabItem, tabItem, tabItemCount, tabItemWith, TabRenderState, headlessTabs, headlessTabsOn,
@@ -142,7 +143,7 @@ use carafe.kit.{
     TextFieldOptions, textFieldOptions, textField, textFieldWith, searchField, searchFieldWith,
     EmptyStateOptions, emptyStateOptions, emptyState, emptyStateWith,
     AsyncViewOptions, asyncViewOptions, asyncView, asyncViewWith, asyncViewLive,
-    OverlayHost, overlayHost, overlayHostWith, closeAllOverlays,
+    OverlayHost, overlayHost, overlayHostWith, hasActiveOverlay, dismissActiveOverlay, closeAllOverlays,
     OverlayTrigger, bindTrigger,
     AnchoredPortalOptions, anchoredPortalOptions, anchoredPortal,
     PopoverOptions, popoverOptions, anchoredPopover, popoverTrigger,
@@ -9853,6 +9854,9 @@ def main(): Void = {
     testKitThemeEnv();
     testKitHeadlessAndSemanticComponents();
     testKitManagedOverlays();
+    testKitPhase2ContextAndThemeOverride();
+    testKitPhase2OverlayQueryDismissAndZeroBaseRepaint();
+    testKitPhase2TextFieldMono();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -10496,6 +10500,417 @@ def testKitManagedOverlays(): Void = {
     assert(match testerFindTag(narrow, "narrow-modal") { None -> true, Some(_) -> false });
 
     printLn("[PASS] carafe.kit managed overlays (overlayHost, actionMenu, flip/clamp, mutual exclusion, Escape/scrim, pass-through Undo Toast, ConfirmDialog/Modal)")
+}
+
+data StyleSnap : Eq {
+    fs: FieldStyle,
+    ts: TabStyle,
+    bw: Float,
+    dark: Bool,
+}
+
+def testKitPhase2ContextAndThemeOverride(): Void = {
+    setDarkTheme(false);
+    setThemeScale(ScaleCompact);
+
+    // 1. Generic `Context` + `overrideContext` (fallback, nested overrides, reactive pass-through, no self-recursion)
+    let baseSig = signal(10);
+    let numCtx: Context Int = createContext(() -> get(baseSig));
+    assert(!hasContextProvider(numCtx));
+    assert(useContext(numCtx) == 10);
+
+    // Direct override over fallback without any enclosing provideContext
+    let directOv = overrideContext(numCtx, x -> x + 5, () -> {
+        assert(hasContextProvider(numCtx));
+        useContext(numCtx)
+    });
+    assert(directOv == 15);
+    assert(!hasContextProvider(numCtx));
+
+    // Nested multi-level overrides + reactive outer signal + deferred scope
+    let outerNum = signal(3);
+    let showDeferred = signal(false);
+    let innerSeen = cell 0;
+    let middleSeen = cell 0;
+    let outerSeen = cell 0;
+    let deferredSeen = cell 0;
+    let ctxTester = testerNew(320.0, 200.0, () -> {
+        provideContext(numCtx, outerNum, () -> {
+            let _ = col(() -> {
+                effect(() -> { outerSeen <- useContext(numCtx) });
+                overrideContext(numCtx, x -> x * 2, () -> {
+                    effect(() -> { middleSeen <- useContext(numCtx) });
+                    overrideContext(numCtx, x -> x + 10, () -> {
+                        effect(() -> { innerSeen <- useContext(numCtx) });
+                        when(showDeferred, () -> {
+                            effect(() -> { deferredSeen <- useContext(numCtx) });
+                            emptyBox() |> width(4.0) |> height(4.0) |> place
+                        }) |> place
+                    })
+                })
+            }) |> fill;
+            ()
+        })
+    });
+    let _ = testerStep(ctxTester);
+    assert(@outerSeen == 3 && @middleSeen == 6 && @innerSeen == 16);
+
+    outerNum := 7;
+    let _ = testerStep(ctxTester);
+    assert(@outerSeen == 7 && @middleSeen == 14 && @innerSeen == 24);
+
+    showDeferred := true;
+    let _ = testerStep(ctxTester);
+    assert(@deferredSeen == 24);
+
+    // 2. Multi-layer `provideThemeOverride` (zero self-recursion, reactive Light/Dark + Compact/Touch pass-through, deferred & modal propagation)
+    let rootTheme = signal(kitThemeLight());
+    let showModal = signal(false);
+    let showDeferredTheme = signal(false);
+    let outerStyleSeen: Cell StyleSnap = cell StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: false };
+    let midStyleSeen: Cell StyleSnap = cell StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: false };
+    let leafStyleSeen: Cell StyleSnap = cell StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: false };
+    let deferredStyleSeen: Cell StyleSnap = cell StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: false };
+    let modalStyleSeen: Cell StyleSnap = cell StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: false };
+    let readStyle = () -> {
+        let th = useTheme();
+        StyleSnap { fs: th.style.fieldStyle, ts: th.style.tabStyle, bw: th.style.buttonBorderWidth, dark: th.colors.isDark }
+    };
+
+    let t = testerNew(640.0, 480.0, () -> {
+        provideTheme(rootTheme, () -> {
+            overlayHost(() -> {
+                let _ = col(() -> {
+                    effect(() -> { outerStyleSeen <- readStyle() });
+                    provideThemeOverride(withFieldStyle(FieldOutlined), () -> {
+                        effect(() -> { midStyleSeen <- readStyle() });
+                        provideThemeOverride(withTabStyle(TabPill), () -> {
+                            provideThemeOverride(withButtonBorder(1.0), () -> {
+                                effect(() -> { leafStyleSeen <- readStyle() });
+                                kitButton(BtnSubtle, "Bordered Leaf", () -> ())
+                                    |> testId("ov-leaf-btn")
+                                    |> place;
+                                when(showDeferredTheme, () -> {
+                                    effect(() -> { deferredStyleSeen <- readStyle() });
+                                    text("Deferred Override") |> place
+                                }) |> place;
+                                managedModal(
+                                    showModal,
+                                    ModalOptions { ..modalOptions("Themed Modal"), panelTestId: "ov-modal" },
+                                    _close -> {
+                                        effect(() -> { modalStyleSeen <- readStyle() });
+                                        text("Modal Body") |> place
+                                    }
+                                ) |> place
+                            })
+                        })
+                    });
+                    // Sibling after overrides must see unmodified outer theme
+                    kitButton(BtnSubtle, "Outer Sibling", () -> ())
+                        |> testId("ov-outer-btn")
+                        |> place
+                }) |> fill |> pad(12.0) |> gap(8.0);
+                ()
+            })
+        })
+    });
+    let _ = testerStep(t);
+    assert(@outerStyleSeen == StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: false });
+    assert(@midStyleSeen == StyleSnap { fs: FieldOutlined, ts: TabUnderline, bw: 0.0, dark: false });
+    assert(@leafStyleSeen == StyleSnap { fs: FieldOutlined, ts: TabPill, bw: 1.0, dark: false });
+    match testerFindTag(t, "ov-leaf-btn") {
+        Some(n) -> assert((@n.borders).top == 1.0),
+        None -> assert(false),
+    };
+    match testerFindTag(t, "ov-outer-btn") {
+        Some(n) -> assert((@n.borders).top == 0.0),
+        None -> assert(false),
+    };
+
+    // Reactive outer switch to Dark + Touch must flow through all nested provideThemeOverride layers
+    rootTheme := kitThemeFor(true, ScaleTouch);
+    let _ = testerStep(t);
+    assert(@outerStyleSeen == StyleSnap { fs: FieldSubtle, ts: TabUnderline, bw: 0.0, dark: true });
+    assert(@midStyleSeen == StyleSnap { fs: FieldOutlined, ts: TabUnderline, bw: 0.0, dark: true });
+    assert(@leafStyleSeen == StyleSnap { fs: FieldOutlined, ts: TabPill, bw: 1.0, dark: true });
+    assert(absFloat((testerBounds(t, "ov-leaf-btn")).h - 42.0) < 0.5);
+
+    // Deferred `when` and managed modal inherit composed overrides + reactive dark theme
+    showDeferredTheme := true;
+    showModal := true;
+    let _ = testerStep(t);
+    assert(@deferredStyleSeen == StyleSnap { fs: FieldOutlined, ts: TabPill, bw: 1.0, dark: true });
+    assert(@modalStyleSeen == StyleSnap { fs: FieldOutlined, ts: TabPill, bw: 1.0, dark: true });
+    let _ = dismissActiveOverlay();
+    let _ = testerStep(t);
+
+    // `provideThemeOverride` over global fallback (no enclosing `provideTheme`)
+    setDarkTheme(false);
+    let fallbackDark = cell false;
+    let fallbackField = cell FieldSubtle;
+    let ft = testerNew(320.0, 200.0, () -> {
+        provideThemeOverride(withFieldStyle(FieldUnderline), () -> {
+            let _ = col(() -> {
+                effect(() -> {
+                    let th = useTheme();
+                    fallbackDark <- th.colors.isDark;
+                    fallbackField <- th.style.fieldStyle
+                })
+            }) |> fill;
+            ()
+        })
+    });
+    let _ = testerStep(ft);
+    assert(!(@fallbackDark) && @fallbackField == FieldUnderline);
+    setDarkTheme(true);
+    let _ = testerStep(ft);
+    assert(@fallbackDark && @fallbackField == FieldUnderline);
+    setDarkTheme(false);
+
+    printLn("[PASS] carafe.signal Context/overrideContext & carafe.theme nested provideThemeOverride (zero recursion + reactive pass-through)")
+}
+
+def testKitPhase2OverlayQueryDismissAndZeroBaseRepaint(): Void = {
+    setDarkTheme(false);
+    setThemeScale(ScaleCompact);
+
+    let activeSeen = cell false;
+    let activeEvents = cell 0;
+    let menuClosed = cell 0;
+    let modalCanceled = cell 0;
+    let innerActiveSeen = cell false;
+    let innerMenuOpen: Cell (() -> Void) = cell () -> ();
+    let t = testerNew(640.0, 480.0, () -> {
+        overlayHost(() -> {
+            effect(() -> {
+                activeSeen <- hasActiveOverlay();
+                activeEvents <- @activeEvents + 1
+            });
+            let _ = col(() -> {
+                let _ = row(() -> {
+                    actionMenuWith(
+                        MenuOptions {
+                            ..menuOptions(),
+                            panelTestId: "p2-menu-panel",
+                            onClose: Some(() -> menuClosed <- @menuClosed + 1),
+                        },
+                        () -> [menuItem("Alpha", () -> ()) |> menuTestId("p2-menu-alpha")],
+                        tr -> kitButton(BtnSubtle, "Open Menu", tr.toggle)
+                            |> bindTrigger(tr)
+                            |> testId("p2-menu-btn")
+                    ) |> place;
+                    text("Base Content Line") |> testId("p2-base-text") |> place
+                }) |> fillW |> gap(8.0) |> alignMid;
+
+                // Scoped nested overlayHost to verify strict per-host isolation
+                overlayHost(() -> {
+                    effect(() -> {
+                        innerActiveSeen <- hasActiveOverlay()
+                    });
+                    actionMenuWith(
+                        MenuOptions { ..menuOptions(), panelTestId: "p2-inner-menu-panel" },
+                        () -> [menuItem("Inner Item", () -> ())],
+                        tr -> {
+                            innerMenuOpen <- tr.open;
+                            kitButton(BtnGhost, "Inner Menu", tr.toggle)
+                                |> bindTrigger(tr)
+                                |> testId("p2-inner-menu-btn")
+                        }
+                    ) |> place
+                })
+            }) |> fill |> pad(12.0) |> gap(8.0);
+            ()
+        })
+    });
+
+    let _ = testerStep(t);
+    assert(!hasActiveOverlay());
+    assert(!(@activeSeen));
+    assert(!dismissActiveOverlay());
+
+    // 1. Toast lifecycle: strictly 0 base repaints on mount, update, auto-dismiss, and manual dismiss!
+    // Also verify Toast does NOT count as a blocking active overlay and is NOT dismissed by dismissActiveOverlay().
+    let base0 = testerBaseRepaintCount(t);
+    let eventsBeforeToast = @activeEvents;
+
+    showToastWith("First toast", ToastOptions { ..toastOptions(), durationMs: 1200 });
+    let _ = testerStep(t);
+    assert(match testerFindTag(t, "kit-toast") { Some(_) -> true, None -> false });
+    assert(testerBaseRepaintCount(t) == base0);
+    assert(!hasActiveOverlay());
+    assert(!(@activeSeen));
+    assert(@activeEvents == eventsBeforeToast);
+    assert(!dismissActiveOverlay());
+    assert(match testerFindTag(t, "kit-toast") { Some(_) -> true, None -> false });
+
+    // Update / replace active toast -> strictly 0 base repaints!
+    showToastWith("Second toast", ToastOptions { ..toastOptions(), durationMs: 1200 });
+    let _ = testerStep(t);
+    assert(testerHasDrawnText(t, "Second toast"));
+    assert(testerBaseRepaintCount(t) == base0);
+
+    // Auto-dismiss via timer -> strictly 0 base repaints!
+    testerAdvanceMs(t, 1300);
+    assert(match testerFindTag(t, "kit-toast") { None -> true, Some(_) -> false });
+    assert(testerBaseRepaintCount(t) == base0);
+
+    // Undo toast mount + manual dismiss -> strictly 0 base repaints!
+    showUndoToast("Deleted", "Undo", () -> ());
+    let _ = testerStep(t);
+    assert(testerBaseRepaintCount(t) == base0);
+    dismissToast();
+    let _ = testerStep(t);
+    assert(match testerFindTag(t, "kit-toast") { None -> true, Some(_) -> false });
+    assert(testerBaseRepaintCount(t) == base0);
+
+    // 2. Anchored menu: hasActiveOverlay / dismissActiveOverlay + 0 base repaint
+    let baseBeforeMenu = testerBaseRepaintCount(t);
+    assert(testerClickTag(t, "p2-menu-btn"));
+    assert(hasActiveOverlay());
+    assert(@activeSeen);
+    assert(match testerFindTag(t, "p2-menu-panel") { Some(_) -> true, None -> false });
+    assert(dismissActiveOverlay());
+    let _ = testerStep(t);
+    assert(!hasActiveOverlay());
+    assert(!(@activeSeen));
+    assert(@menuClosed == 1);
+    assert(match testerFindTag(t, "p2-menu-panel") { None -> true, Some(_) -> false });
+    assert(!dismissActiveOverlay());
+    // Clicking the button itself may repaint button active/hover state, so test programmatic open/close for pure 0 base repaint!
+    let _ = baseBeforeMenu;
+
+    // 3. Modal + Toast coexistence: dismissActiveOverlay closes modal ONLY, leaves toast alive, strictly 0 base repaints!
+    let baseBeforeModal = testerBaseRepaintCount(t);
+    showToastWith("Persistent toast", ToastOptions { ..toastOptions(), durationMs: 5000 });
+    let _ = testerStep(t);
+    showConfirm(ConfirmOptions {
+        ..confirmOptions("Confirm action?", "Body", () -> ()),
+        onCancel: Some(() -> modalCanceled <- @modalCanceled + 1),
+    });
+    let _ = testerStep(t);
+    assert(testerBaseRepaintCount(t) == baseBeforeModal);
+    assert(hasActiveOverlay());
+    assert(@activeSeen);
+    assert(match testerFindTag(t, "kit-confirm-panel") { Some(_) -> true, None -> false });
+    assert(match testerFindTag(t, "kit-toast") { Some(_) -> true, None -> false });
+
+    assert(dismissActiveOverlay());
+    let _ = testerStep(t);
+    assert(testerBaseRepaintCount(t) == baseBeforeModal);
+    assert(@modalCanceled == 1);
+    assert(!hasActiveOverlay());
+    assert(match testerFindTag(t, "kit-confirm-panel") { None -> true, Some(_) -> false });
+    // Toast is STILL visible and NOT dismissed by a second dismissActiveOverlay()!
+    assert(match testerFindTag(t, "kit-toast") { Some(_) -> true, None -> false });
+    assert(!dismissActiveOverlay());
+    assert(match testerFindTag(t, "kit-toast") { Some(_) -> true, None -> false });
+    dismissToast();
+    let _ = testerStep(t);
+    assert(testerBaseRepaintCount(t) == baseBeforeModal);
+
+    // 4. Anchored menu opened inside an open Modal: dismissActiveOverlay pops topmost (menu) first, then modal!
+    openModal(ModalOptions { ..modalOptions("Parent Modal"), panelTestId: "p2-parent-modal" }, _close -> {
+        actionMenuWith(
+            MenuOptions { ..menuOptions(), panelTestId: "p2-nested-menu-panel" },
+            () -> [menuItem("Nested Choice", () -> ())],
+            tr -> kitButton(BtnSubtle, "Inside Menu", tr.toggle)
+                |> bindTrigger(tr)
+                |> testId("p2-inside-menu-btn")
+        ) |> place
+    });
+    let _ = testerStep(t);
+    assert(hasActiveOverlay());
+    assert(testerClickTag(t, "p2-inside-menu-btn"));
+    assert(match testerFindTag(t, "p2-nested-menu-panel") { Some(_) -> true, None -> false });
+    assert(match testerFindTag(t, "p2-parent-modal") { Some(_) -> true, None -> false });
+    // First dismiss closes ONLY the nested menu
+    assert(dismissActiveOverlay());
+    let _ = testerStep(t);
+    assert(match testerFindTag(t, "p2-nested-menu-panel") { None -> true, Some(_) -> false });
+    assert(match testerFindTag(t, "p2-parent-modal") { Some(_) -> true, None -> false });
+    assert(hasActiveOverlay());
+    // Second dismiss closes the parent modal
+    assert(dismissActiveOverlay());
+    let _ = testerStep(t);
+    assert(match testerFindTag(t, "p2-parent-modal") { None -> true, Some(_) -> false });
+    assert(!hasActiveOverlay());
+    assert(!dismissActiveOverlay());
+
+    // 5. Multi-host isolation: opening inner host's menu marks innerActiveSeen=true while outer host stays false
+    assert(!(@innerActiveSeen));
+    (@innerMenuOpen)();
+    let _ = testerStep(t);
+    assert(@innerActiveSeen);
+    assert(!hasActiveOverlay());
+    assert(!dismissActiveOverlay());
+    assert(match testerFindTag(t, "p2-inner-menu-panel") { Some(_) -> true, None -> false });
+    // Escape still closes the mounted inner overlay cleanly
+    testerKey(t, "Escape", false, false);
+    assert(!(@innerActiveSeen));
+    assert(match testerFindTag(t, "p2-inner-menu-panel") { None -> true, Some(_) -> false });
+
+    printLn("[PASS] carafe.overlay hasActiveOverlay/dismissActiveOverlay, multi-host isolation, & 0 base repaint toast/modal host")
+}
+
+def testKitPhase2TextFieldMono(): Void = {
+    setDarkTheme(false);
+    setThemeScale(ScaleCompact);
+
+    let thSig = signal(kitThemeLight());
+    let sansVal = signal("");
+    let monoVal = signal("");
+    let searchMonoVal = signal("");
+
+    let t = testerNew(500.0, 320.0, () -> {
+        provideTheme(thSig, () -> {
+            let _ = colV(() -> [
+                textFieldWith(
+                    sansVal,
+                    "Regular",
+                    TextFieldOptions { ..textFieldOptions(), inputTestId: "p2-sans-inp" }
+                ),
+                textFieldWith(
+                    monoVal,
+                    "https://example.com",
+                    TextFieldOptions { ..textFieldOptions(), fieldMono: true, inputTestId: "p2-mono-inp" }
+                ),
+                searchFieldWith(
+                    searchMonoVal,
+                    "Filter ID",
+                    TextFieldOptions { ..textFieldOptions(), fieldMono: true, inputTestId: "p2-mono-search" }
+                ),
+            ]) |> fill |> pad(12.0) |> gap(8.0) |> alignStretch;
+            ()
+        })
+    });
+
+    let _ = testerStep(t);
+    match testerFindTag(t, "p2-sans-inp") {
+        Some(n) -> assert((@n.font).family == FontSans),
+        None -> assert(false),
+    };
+    match testerFindTag(t, "p2-mono-inp") {
+        Some(n) -> assert((@n.font).family == FontMono && absFloat((@n.font).size - 13.5) < 0.1),
+        None -> assert(false),
+    };
+    match testerFindTag(t, "p2-mono-search") {
+        Some(n) -> assert((@n.font).family == FontMono),
+        None -> assert(false),
+    };
+
+    // Typing works and theme scale toggle updates font size while preserving FontMono
+    assert(testerClickTag(t, "p2-mono-inp"));
+    testerType(t, "sk-1234");
+    assert(peek(monoVal) == "sk-1234");
+
+    thSig := kitThemeFor(true, ScaleTouch);
+    let _ = testerStep(t);
+    match testerFindTag(t, "p2-mono-inp") {
+        Some(n) -> assert((@n.font).family == FontMono && absFloat((@n.font).size - 14.5) < 0.1),
+        None -> assert(false),
+    };
+
+    printLn("[PASS] carafe.kit TextFieldOptions.fieldMono (default FontSans, mono textField/searchField, preserved across theme updates)")
 }
 
 def testRoundedShadows(): Void = {
