@@ -9,21 +9,28 @@
 //      built on top of the headless engine and `carafe.theme.useTheme()`.
 
 use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.control.{(|>)}
-use carafe.geom.{CursorPointer, CursorNotAllowed, minFloat, maxFloat}
+use carafe.geom.{
+    DirStack, SizeGrow, AlignMid, JustifyMid,
+    CursorPointer, CursorNotAllowed, minFloat, maxFloat
+}
 use carafe.color.{Color, transparent, withAlpha}
 use carafe.signal.{
-    Signal, ScopeSnapshot, signal, get, peek, (:=), effect, withOwner, onCleanup,
+    Signal, ScopeSnapshot, signal, get, peek, (:=), effect, untracked, ownerNew, withOwner, onCleanup,
     registerScopeContext, pushScopeDepth, popScopeDepth, captureScope, withScope
 }
 use carafe.anim.{Instant, easeOut, getAnim}
 use carafe.async.{setTimeout, clearTimer}
-use carafe.flex.UiTree
+use carafe.flex.{
+    UiTree, treeGet, treeAddOverlayChild, treeDisposeNode,
+    markNodeLayoutDirty, pushOverlayDismiss, removeOverlayDismiss
+}
 use carafe.view.{
     View, PopoverAnchor, PopoverAlign, PopoverStart, PopoverCenter, PopoverEnd,
-    popoverAnchor, bindAnchor, currentBuildTree, allocNode, withNode,
-    col, row, stack, emptyBox, spacer, text, when, switchView,
-    presentOverlay, presentFloatingOverlay, presentAnchoredOverlayWithThreshold,
+    popoverAnchor, bindAnchor, currentBuildTree, withBuildScope, allocNode, withNode,
+    col, row, stack, emptyBox, spacer, text, when,
+    presentOverlay, presentAnchoredOverlayWithThreshold, buildAnchoredOverlaySurface,
     fill, fillW, grow, width, height, minWidth, minHeight, maxWidth, pad, padXY, padTRBL, gap,
     alignStart, alignMid, alignStretch, justifyMid, justifyEnd,
     bg, hoverBg, activeBg, border, borderTRBL, focusBorder, radius, shadows, clip,
@@ -143,6 +150,7 @@ data ModalEntry {
 
 /// Per-root managed overlay coordinator powering mutual exclusion, anchor portals, modals, and toasts.
 pub opaque data OverlayHost {
+    hostId: Int,
     tree: Option UiTree,
     nextRev: Cell Int,
     nextOwnerKey: Cell Int,
@@ -153,9 +161,16 @@ pub opaque data OverlayHost {
 }
 
 // Scoped + active root OverlayHost context
+def nextOverlayHostId: Cell Int = cell 1
 def ctxOverlayHost: Cell (Option OverlayHost) = cell None
 def activeDefaultHost: Cell (Option OverlayHost) = cell None
 def overlayCtxRegistered: Cell Bool = cell false
+
+def freshOverlayHostId(): Int = {
+    let id = @nextOverlayHostId;
+    nextOverlayHostId <- id + 1;
+    id
+}
 
 def ensureOverlayContextRegistered(): Void = {
     if (!(@overlayCtxRegistered)) {
@@ -283,6 +298,44 @@ def openModalIn(
         scope: scope,
         renderSurface: renderSurface,
     })
+}
+
+/// Whether the current `OverlayHost` currently has an active dismissible overlay
+/// (anchored menu/popover or modal/confirm dialog). Non-blocking floating toasts do not count.
+/// Subscribes reactively when called inside an `effect` or `memo`.
+pub def hasActiveOverlay(): Bool = match resolveOverlayHost() {
+    Some(h) -> {
+        let hasModal = match get(h.activeModal) { Some(_) -> true, None -> false };
+        let hasAnchored = match get(h.activeAnchored) { Some(_) -> true, None -> false };
+        hasModal || hasAnchored
+    },
+    None -> false,
+}
+
+/// Dismiss the topmost active overlay (anchored menu/popover or modal/confirm dialog)
+/// in the current `OverlayHost`. Non-blocking floating toasts are unaffected.
+/// Returns `true` if an active overlay was dismissed, or `false` if none was open.
+pub def dismissActiveOverlay(): Bool = match resolveOverlayHost() {
+    Some(h) -> match (peek(h.activeAnchored), peek(h.activeModal)) {
+        (Some(ae), Some(me)) -> {
+            if (ae.rev >= me.rev) {
+                dismissAnchoredIn(h, ae.rev)
+            } else {
+                dismissModalIn(h, me.rev)
+            };
+            true
+        },
+        (Some(ae), None) -> {
+            dismissAnchoredIn(h, ae.rev);
+            true
+        },
+        (None, Some(me)) -> {
+            dismissModalIn(h, me.rev);
+            true
+        },
+        (None, None) -> false,
+    },
+    None -> false,
 }
 
 /// Close all active anchored overlays (menus/popovers) and modals in the current `OverlayHost`.
@@ -526,14 +579,87 @@ pub def modalPortal(
     slot
 }
 
+/// Mount a keyed overlay slot directly under `t.overlayRootId` (zero base-tree nodes, strictly 0 base repaints).
+def mountKeyedOverlaySlot(
+    t: UiTree,
+    isTop: Bool,
+    passThrough: Bool,
+    keyFn: () -> Int,
+    dismissFor: Int -> Option (() -> Void),
+    renderFor: Int -> Void
+): Void = {
+    let mountedId: Cell Int = cell (-1);
+    let mountedKey: Cell Int = cell 0;
+    let unmount = () -> {
+        let mid = @mountedId;
+        if (mid >= 0) {
+            treeDisposeNode(t, mid);
+            match treeGet(t, t.overlayRootId) {
+                Some(ov) -> {
+                    let old = @ov.children;
+                    let kept: Vec Int = vecNew();
+                    let n = vecLen(old);
+                    let i = cell 0;
+                    while (@i < n) {
+                        match vecGet(old, @i) {
+                            Some(cid) if (cid != mid) -> vecPush(kept, cid),
+                            _ -> (),
+                        };
+                        i <- @i + 1
+                    };
+                    ov.children <- kept
+                },
+                None -> (),
+            };
+            removeOverlayDismiss(t, mid);
+            mountedId <- -1;
+            mountedKey <- 0;
+            markNodeLayoutDirty(t, t.overlayRootId)
+        }
+    };
+    onCleanup(unmount);
+    effect(() -> {
+        let nextKey = keyFn();
+        if (nextKey != @mountedKey) {
+            unmount();
+            if (nextKey > 0) {
+                let ovOwn = ownerNew();
+                let nid = treeAddOverlayChild(t, ovOwn, isTop);
+                match treeGet(t, nid) {
+                    Some(onode) -> {
+                        onode.dir <- DirStack;
+                        onode.width <- SizeGrow(1.0);
+                        onode.height <- SizeGrow(1.0);
+                        onode.align <- AlignMid;
+                        onode.justify <- JustifyMid;
+                        onode.pointerEvents <- true;
+                        onode.pointerEventsSelf <- !passThrough
+                    },
+                    None -> (),
+                };
+                mountedId <- nid;
+                mountedKey <- nextKey;
+                match dismissFor(nextKey) {
+                    Some(cb) -> pushOverlayDismiss(t, nid, cb),
+                    None -> (),
+                };
+                untracked(() -> withBuildScope(t, nid, ovOwn, () -> renderFor(nextKey)));
+                markNodeLayoutDirty(t, t.overlayRootId)
+            }
+        }
+    })
+}
+
 /// Mount the headless `OverlayHost` around your root application view with a custom toast renderer.
 /// Coordinates mutual exclusion, anchored portals, modal portals, and top-level pass-through toasts.
+/// All overlay/toast slots mount directly inside `overlayRootId` with strictly 0 base-tree repaints.
 pub def overlayHostWith(
     renderToast: (ToastItem, () -> Void) -> Void,
     body: () -> a
 ): a = {
     ensureOverlayContextRegistered();
     let h = OverlayHost {
+        hostId: freshOverlayHostId(),
         tree: currentBuildTree(),
         nextRev: cell 1,
         nextOwnerKey: cell 1,
@@ -544,8 +670,11 @@ pub def overlayHostWith(
     };
     let prevCtx = @ctxOverlayHost;
     let prevDefault = @activeDefaultHost;
+    let isRootHost = match prevCtx { Some(_) -> false, None -> true };
     ctxOverlayHost <- Some(h);
-    activeDefaultHost <- Some(h);
+    if (isRootHost) {
+        activeDefaultHost <- Some(h)
+    };
     pushScopeDepth();
 
     // Attach lifecycle anchor node inside the current build tree so timers & overlay slots dispose cleanly.
@@ -557,15 +686,11 @@ pub def overlayHostWith(
             h.activeAnchored := None;
             h.activeModal := None;
             h.activeToast := None;
-            match @activeDefaultHost {
-                Some(cur) -> {
-                    let same = match (cur.tree, h.tree) {
-                        (Some(t1), Some(t2)) -> t1.rootId == t2.rootId && @cur.nextRev == @h.nextRev,
-                        _ -> true,
-                    };
-                    if (same) { activeDefaultHost <- prevDefault }
-                },
-                None -> (),
+            if (isRootHost) {
+                match @activeDefaultHost {
+                    Some(cur) if (cur.hostId == h.hostId) -> activeDefaultHost <- prevDefault,
+                    _ -> (),
+                }
             }
         }))
     });
@@ -573,15 +698,20 @@ pub def overlayHostWith(
     // Run application body with `h` active in scoped context.
     let res = body();
 
-    // 1. Anchored portal slot (menus / popovers): keyed by `rev` for crisp re-anchoring & mutual exclusion.
-    let _ = switchView(
-        () -> match get(h.activeAnchored) { Some(e) -> e.rev, None -> 0 },
-        (rev: Int) -> if (rev > 0) {
-            match peek(h.activeAnchored) {
+    // Mount all three overlay slots directly under `overlayRootId` (never mutating base tree).
+    let t = hostAnchor.tree;
+    let _ = withNode(hostAnchor, n -> withOwner(n.owner, () -> {
+        // 1. Anchored portal slot (menus / popovers): keyed by `rev` for crisp re-anchoring & mutual exclusion.
+        mountKeyedOverlaySlot(
+            t,
+            false,
+            false,
+            () -> match get(h.activeAnchored) { Some(e) -> e.rev, None -> 0 },
+            (rev: Int) -> Some(() -> dismissAnchoredIn(h, rev)),
+            (rev: Int) -> match peek(h.activeAnchored) {
                 Some(entry) if (entry.rev == rev) -> {
                     let closeThis = () -> dismissAnchoredIn(h, rev);
-                    let _ = presentAnchoredOverlayWithThreshold(
-                        true,
+                    buildAnchoredOverlaySurface(
                         entry.anchor,
                         entry.opts.anchorAlign,
                         entry.opts.panelWidth,
@@ -591,91 +721,87 @@ pub def overlayHostWith(
                         entry.opts.scrimColor,
                         entry.opts.scrimTestId,
                         closeThis,
-                        Instant,
-                        Instant,
-                        (_p, availH) -> withScope(entry.scope, () -> (entry.renderSurface)(closeThis, availH))
-                    );
-                    ()
+                        None,
+                        availH -> withScope(entry.scope, () -> (entry.renderSurface)(closeThis, availH))
+                    )
                 },
                 _ -> (),
             }
-        }
-    ) |> width(0.0) |> height(0.0);
+        );
 
-    // 2. Modal / ConfirmDialog portal slot (stacks above anchored portals, steals Escape cleanly).
-    let _ = switchView(
-        () -> match get(h.activeModal) { Some(e) -> e.rev, None -> 0 },
-        (rev: Int) -> if (rev > 0) {
-            match peek(h.activeModal) {
+        // 2. Modal / ConfirmDialog portal slot (stacks above anchored portals, consumes Escape cleanly).
+        mountKeyedOverlaySlot(
+            t,
+            false,
+            false,
+            () -> match get(h.activeModal) { Some(e) -> e.rev, None -> 0 },
+            (rev: Int) -> Some(() -> dismissModalIn(h, rev)),
+            (rev: Int) -> match peek(h.activeModal) {
                 Some(entry) if (entry.rev == rev) -> {
                     let closeThis = () -> dismissModalIn(h, rev);
-                    let _ = presentOverlay(true, closeThis, Instant, Instant, _p -> {
-                        withScope(entry.scope, () -> {
-                            let th = useTheme();
-                            let scrim = match entry.opts.scrimColor {
-                                Some(c) -> c,
-                                None -> th.floating.scrim,
-                            };
-                            let (vpW, vpH) = match currentBuildTree() {
-                                Some(t) -> (maxFloat(1.0, @t.viewportW), maxFloat(1.0, @t.viewportH)),
-                                None -> (800.0, 600.0),
-                            };
-                            let _ = stack(() -> {
-                                let bd0 = emptyBox() |> fill |> bg(scrim);
-                                let bd1 = if (entry.opts.dismissOnBackdrop) bd0 |> onClick(closeThis) else bd0;
-                                let _ = if (strLen(entry.opts.backdropTestId) > 0) bd1 |> testId(entry.opts.backdropTestId) else bd1;
-                                let _ = col(() -> (entry.renderSurface)(closeThis, maxFloat(240.0, vpW - 32.0), maxFloat(160.0, vpH - 48.0)))
-                                    |> onClick(() -> ());
-                                ()
-                            }) |> fill |> alignMid |> justifyMid;
+                    withScope(entry.scope, () -> {
+                        let th = useTheme();
+                        let scrim = match entry.opts.scrimColor {
+                            Some(c) -> c,
+                            None -> th.floating.scrim,
+                        };
+                        let (vpW, vpH) = match currentBuildTree() {
+                            Some(bt) -> (maxFloat(1.0, @bt.viewportW), maxFloat(1.0, @bt.viewportH)),
+                            None -> (800.0, 600.0),
+                        };
+                        let _ = stack(() -> {
+                            let bd0 = emptyBox() |> fill |> bg(scrim);
+                            let bd1 = if (entry.opts.dismissOnBackdrop) bd0 |> onClick(closeThis) else bd0;
+                            let _ = if (strLen(entry.opts.backdropTestId) > 0) bd1 |> testId(entry.opts.backdropTestId) else bd1;
+                            let _ = col(() -> (entry.renderSurface)(closeThis, maxFloat(240.0, vpW - 32.0), maxFloat(160.0, vpH - 48.0)))
+                                |> onClick(() -> ());
                             ()
-                        })
-                    });
-                    ()
+                        }) |> fill |> alignMid |> justifyMid;
+                        ()
+                    })
                 },
                 _ -> (),
             }
-        }
-    ) |> width(0.0) |> height(0.0);
+        );
 
-    // 3. Global pass-through interactive toast slot (always floats above modals; outside clicks pass through!).
-    let _ = switchView(
-        () -> match get(h.activeToast) { Some(item) -> item.toastId, None -> 0 },
-        (tid: Int) -> if (tid > 0) {
-            match peek(h.activeToast) {
+        // 3. Global pass-through interactive toast slot (floats above modals; outside clicks pass through; 0 base repaint!).
+        mountKeyedOverlaySlot(
+            t,
+            true,
+            true,
+            () -> match get(h.activeToast) { Some(item) -> item.toastId, None -> 0 },
+            (_tid: Int) -> None,
+            (tid: Int) -> match peek(h.activeToast) {
                 Some(item) if (item.toastId == tid) -> {
                     let dismissThis = () -> dismissToastIn(h, tid);
-                    let _ = presentFloatingOverlay(true, Instant, Instant, _p -> {
-                        let safeSig = safeAreaInsetsSignal();
-                        let kbdSig = keyboardHeightSignal();
+                    let safeSig = safeAreaInsetsSignal();
+                    let kbdSig = keyboardHeightSignal();
+                    let _ = col(() -> {
                         let _ = col(() -> {
-                            let _ = col(() -> {
-                                renderToast(item, dismissThis)
-                            })
-                                |> fillW
-                                |> grow(1.0)
-                                |> minHeight(0.0)
-                                |> alignMid
-                                |> justifyEnd
-                                |> padTRBL(12.0, 16.0, 24.0, 16.0)
-                                |> pointerPassThrough;
-                            let _ = emptyBox()
-                                |> fillW
-                                |> height(() -> maxFloat(get(safeSig).bottom, get(kbdSig)))
-                                |> pointerEvents(false);
-                            ()
+                            renderToast(item, dismissThis)
                         })
-                            |> fill
-                            |> alignStretch
+                            |> fillW
+                            |> grow(1.0)
+                            |> minHeight(0.0)
+                            |> alignMid
+                            |> justifyEnd
+                            |> padTRBL(12.0, 16.0, 24.0, 16.0)
                             |> pointerPassThrough;
+                        let _ = emptyBox()
+                            |> fillW
+                            |> height(() -> maxFloat(get(safeSig).bottom, get(kbdSig)))
+                            |> pointerEvents(false);
                         ()
-                    });
+                    })
+                        |> fill
+                        |> alignStretch
+                        |> pointerPassThrough;
                     ()
                 },
                 _ -> (),
             }
-        }
-    ) |> width(0.0) |> height(0.0);
+        )
+    }));
 
     popScopeDepth();
     ctxOverlayHost <- prevCtx;
