@@ -10,7 +10,38 @@ extern void carafe_host_clipboard_read(void);
 - (void)focusImeInputId:(int32_t)inputId rect:(CGRect)r enterKeyHint:(NSString *)hint;
 - (void)blurIme;
 - (CGRect)currentEditMenuTargetRect;
+- (BOOL)isInUIKitMutation;
+- (NSInteger)uiKitMutationDepth;
 @end
+
+@interface MockInputDelegate : NSObject <UITextInputDelegate>
+@property (nonatomic) NSInteger textWillChangeCount;
+@property (nonatomic) NSInteger textDidChangeCount;
+@property (nonatomic) NSInteger selectionWillChangeCount;
+@property (nonatomic) NSInteger selectionDidChangeCount;
+- (void)reset;
+@end
+@implementation MockInputDelegate
+- (void)reset {
+    _textWillChangeCount = 0;
+    _textDidChangeCount = 0;
+    _selectionWillChangeCount = 0;
+    _selectionDidChangeCount = 0;
+}
+- (void)textWillChange:(id<UITextInput>)textInput { (void)textInput; _textWillChangeCount++; }
+- (void)textDidChange:(id<UITextInput>)textInput { (void)textInput; _textDidChangeCount++; }
+- (void)selectionWillChange:(id<UITextInput>)textInput { (void)textInput; _selectionWillChangeCount++; }
+- (void)selectionDidChange:(id<UITextInput>)textInput { (void)textInput; _selectionDidChangeCount++; }
+#if defined(__IPHONE_18_4) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_18_4
+- (void)conversationContext:(UIConversationContext *)context didChange:(id<UITextInput>)textInput API_AVAILABLE(ios(18.4)) {
+    (void)context; (void)textInput;
+}
+#endif
+@end
+
+static CarafeIOSView *g_observed_view;
+static NSInteger g_depth_in_set_selection = -1;
+static BOOL g_throw_in_commit = NO;
 
 static NSMutableString *doc;
 static NSRange selection;
@@ -44,11 +75,15 @@ const char *carafe_ime_text(void *fv) { (void)fv; return doc.UTF8String; }
 void carafe_ime_preedit(const char *pre, void *fv) { (void)pre; (void)fv; gen++; }
 void carafe_ime_set_selection(int32_t start, int32_t end, void *fv) {
     (void)fv;
+    if (g_observed_view) g_depth_in_set_selection = [g_observed_view uiKitMutationDepth];
     selection = NSMakeRange(start, end - start);
     gen++;
 }
 void carafe_ime_commit(const char *txt, void *fv) {
     (void)fv;
+    if (g_throw_in_commit) {
+        @throw [NSException exceptionWithName:@"CarafeTestException" reason:@"simulated commit failure" userInfo:nil];
+    }
     NSString *s = @(txt);
     [doc replaceCharactersInRange:selection withString:s];
     selection = NSMakeRange(selection.location + s.length, 0);
@@ -111,7 +146,22 @@ static MockPasteboard *g_test_pb;
 
 void carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv) {
     (void)shift; (void)fv;
-    if (!cmd || !key) return;
+    if (!key) return;
+    if (!cmd) {
+        if (strcmp(key, "Backspace") == 0) {
+            if (selection.length > 0) {
+                [doc deleteCharactersInRange:selection];
+                selection = NSMakeRange(selection.location, 0);
+                gen++;
+            } else if (selection.location > 0 && selection.location <= doc.length) {
+                NSRange prev = [doc rangeOfComposedCharacterSequenceAtIndex:selection.location - 1];
+                [doc deleteCharactersInRange:prev];
+                selection = NSMakeRange(prev.location, 0);
+                gen++;
+            }
+        }
+        return;
+    }
     if (strcmp(key, "a") == 0) {
         selection = NSMakeRange(0, doc.length);
         gen++;
@@ -142,10 +192,21 @@ static void moveCaret(id<UITextInput> input, NSInteger delta) {
 @interface TestableCarafeIOSView : CarafeIOSView
 @property (nonatomic) BOOL mockFirstResponder;
 @property (nonatomic, strong) MockPasteboard *mockPB;
+@property (nonatomic) BOOL probeAfterSetSelectedTextRange;
+@property (nonatomic) NSInteger depthAfterSetSelectedTextRange;
 @end
 @implementation TestableCarafeIOSView
 - (BOOL)isFirstResponder { return self.mockFirstResponder || [super isFirstResponder]; }
 - (UIPasteboard *)activePasteboard { return (UIPasteboard *)self.mockPB; }
+- (void)setSelectedTextRange:(UITextRange *)selectedTextRange {
+    [super setSelectedTextRange:selectedTextRange];
+    if (self.probeAfterSetSelectedTextRange) {
+        self.depthAfterSetSelectedTextRange = [self uiKitMutationDepth];
+        // Simulate a re-entrant Sidra sync arriving while the outer UIKit mutation (e.g. unmarkText) is still active.
+        gen++;
+        [self syncImeFromSidraNotify:YES];
+    }
+}
 @end
 
 extern void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint);
@@ -348,8 +409,176 @@ int main(void) {
             return 17;
         }
 
+        // 10. Nested UIKit mutation depth counter across unmarkText -> setSelectedTextRange:
+        view.mockFirstResponder = YES;
+        MockInputDelegate *delegate = [MockInputDelegate new];
+        view.inputDelegate = delegate;
+        g_observed_view = view;
+        doc = [@"汉字" mutableCopy];
+        selection = NSMakeRange(0, 0);
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        [delegate reset];
+
+        [view setMarkedText:@"abc " selectedRange:NSMakeRange(3, 0)];
+        g_depth_in_set_selection = -1;
+        view.depthAfterSetSelectedTextRange = -1;
+        view.probeAfterSetSelectedTextRange = YES;
+        [view unmarkText];
+        view.probeAfterSetSelectedTextRange = NO;
+        g_observed_view = nil;
+
+        if (g_depth_in_set_selection != 2) {
+            fprintf(stderr, "FAIL: expected nested mutation depth 2 inside setSelectedTextRange from unmarkText, got %ld\n",
+                    (long)g_depth_in_set_selection);
+            return 18;
+        }
+        if (view.depthAfterSetSelectedTextRange != 1) {
+            fprintf(stderr, "FAIL: expected outer mutation depth 1 after nested setSelectedTextRange returned, got %ld\n",
+                    (long)view.depthAfterSetSelectedTextRange);
+            return 19;
+        }
+        if ([view uiKitMutationDepth] != 0 || [view isInUIKitMutation]) {
+            fprintf(stderr, "FAIL: mutation depth leaked after unmarkText (%ld)\n", (long)[view uiKitMutationDepth]);
+            return 20;
+        }
+        if (delegate.textWillChangeCount != 0 || delegate.textDidChangeCount != 0 ||
+            delegate.selectionWillChangeCount != 0 || delegate.selectionDidChangeCount != 0) {
+            fprintf(stderr, "FAIL: nested re-entrant sync during unmarkText spuriously notified inputDelegate\n");
+            return 21;
+        }
+        if (![doc isEqualToString:@"abc 汉字"] || !NSEqualRanges(selection, NSMakeRange(3, 0))) {
+            fprintf(stderr, "FAIL: unmarkText state mismatch (doc=%s sel=(%lu,%lu))\n",
+                    doc.UTF8String, (unsigned long)selection.location, (unsigned long)selection.length);
+            return 22;
+        }
+
+        // Non-UIKit external sync after unmarkText returns MUST still notify inputDelegate normally.
+        [doc setString:@"external"];
+        selection = NSMakeRange(8, 0);
+        gen++;
+        [view syncImeFromSidraNotify:YES];
+        if (delegate.textWillChangeCount != 1 || delegate.textDidChangeCount != 1 ||
+            delegate.selectionWillChangeCount != 1 || delegate.selectionDidChangeCount != 1) {
+            fprintf(stderr, "FAIL: external sync after mutation did not notify inputDelegate\n");
+            return 23;
+        }
+
+        // 11. Exception unwinding inside a UIKit mutation must not leak _uiKitMutationDepth
+        g_throw_in_commit = YES;
+        BOOL caught = NO;
+        @try {
+            [view insertText:@"boom"];
+        } @catch (NSException *ex) {
+            caught = [ex.name isEqualToString:@"CarafeTestException"];
+        }
+        g_throw_in_commit = NO;
+        if (!caught || [view uiKitMutationDepth] != 0 || [view isInUIKitMutation]) {
+            fprintf(stderr, "FAIL: exception unwinding leaked mutation depth (caught=%d depth=%ld)\n",
+                    caught, (long)[view uiKitMutationDepth]);
+            return 24;
+        }
+
+        // Nested replaceRange:withText: keeps outer mutation depth >= 1 across setSelectedTextRange: + delete/insert
+        [delegate reset];
+        g_observed_view = view;
+        doc = [@"abcdef" mutableCopy];
+        selection = NSMakeRange(0, 0);
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        UITextPosition *rStart = [view positionFromPosition:view.beginningOfDocument offset:1];
+        UITextPosition *rEnd = [view positionFromPosition:view.beginningOfDocument offset:4];
+        UITextRange *midRange = [view textRangeFromPosition:rStart toPosition:rEnd];
+        g_depth_in_set_selection = -1;
+        view.depthAfterSetSelectedTextRange = -1;
+        view.probeAfterSetSelectedTextRange = YES;
+        [view replaceRange:midRange withText:@""];
+        view.probeAfterSetSelectedTextRange = NO;
+        g_observed_view = nil;
+        if (g_depth_in_set_selection != 2 || view.depthAfterSetSelectedTextRange != 1 ||
+            [view uiKitMutationDepth] != 0 || ![doc isEqualToString:@"aef"] ||
+            !NSEqualRanges(selection, NSMakeRange(1, 0)) ||
+            delegate.textWillChangeCount != 0 || delegate.selectionWillChangeCount != 0) {
+            fprintf(stderr, "FAIL: nested replaceRange:withText:@\"\" mismatch (depthIn=%ld depthAfter=%ld finalDepth=%ld doc=%s)\n",
+                    (long)g_depth_in_set_selection, (long)view.depthAfterSetSelectedTextRange,
+                    (long)[view uiKitMutationDepth], doc.UTF8String);
+            return 31;
+        }
+
+        // 12. insertText:@"" / nil contract: deletes active selection, safe no-op when collapsed
+        [delegate reset];
+        doc = [@"hello world" mutableCopy];
+        selection = NSMakeRange(0, 5);
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        [view insertText:@""];
+        if (![doc isEqualToString:@" world"] || !NSEqualRanges(selection, NSMakeRange(0, 0))) {
+            fprintf(stderr, "FAIL: insertText:@\"\" with ASCII selection should delete selection (doc=%s sel=(%lu,%lu))\n",
+                    doc.UTF8String, (unsigned long)selection.location, (unsigned long)selection.length);
+            return 25;
+        }
+        UITextRange *fullRange = [view textRangeFromPosition:view.beginningOfDocument toPosition:view.endOfDocument];
+        if (![[view textInRange:fullRange] isEqualToString:@" world"] || !view.selectedTextRange.isEmpty ||
+            [view offsetFromPosition:view.beginningOfDocument toPosition:view.selectedTextRange.start] != 0) {
+            fprintf(stderr, "FAIL: UITextInput mirror out of sync after insertText:@\"\" deletion\n");
+            return 26;
+        }
+
+        // Multi-byte CJK + emoji surrogate pair selection deleted by insertText:@""
+        doc = [@"你😀好世界" mutableCopy];
+        selection = NSMakeRange(1, 3); // "😀好" (2 + 1 UTF-16 code units)
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        [view insertText:@""];
+        if (![doc isEqualToString:@"你世界"] || !NSEqualRanges(selection, NSMakeRange(1, 0))) {
+            fprintf(stderr, "FAIL: insertText:@\"\" with CJK/emoji selection mismatch (doc=%s sel=(%lu,%lu))\n",
+                    doc.UTF8String, (unsigned long)selection.location, (unsigned long)selection.length);
+            return 27;
+        }
+
+        // Collapsed caret (start, middle, end): insertText:@"" and insertText:nil must be safe no-ops
+        doc = [@"keep me" mutableCopy];
+        for (NSNumber *pos in @[@0, @4, @7]) {
+            selection = NSMakeRange(pos.unsignedIntegerValue, 0);
+            gen++;
+            [view syncImeFromSidraNotify:NO];
+            [view insertText:@""];
+            [view insertText:(NSString * _Nonnull)nil];
+            if (![doc isEqualToString:@"keep me"] || !NSEqualRanges(selection, NSMakeRange(pos.unsignedIntegerValue, 0))) {
+                fprintf(stderr, "FAIL: insertText:@\"\" with collapsed caret at %lu mutated text (doc=%s)\n",
+                        (unsigned long)pos.unsignedIntegerValue, doc.UTF8String);
+                return 28;
+            }
+        }
+
+        // Active marked text + insertText:@"" clears marked text without deleting surrounding document text
+        doc = [@"hello" mutableCopy];
+        selection = NSMakeRange(2, 0);
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        [view setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0)];
+        [view insertText:@""];
+        if (view.markedTextRange != nil || ![doc isEqualToString:@"hello"] || !NSEqualRanges(selection, NSMakeRange(2, 0))) {
+            fprintf(stderr, "FAIL: insertText:@\"\" with active markedText corrupted document (doc=%s)\n", doc.UTF8String);
+            return 29;
+        }
+
+        // Stale local selection mirror when Sidra already collapsed selection must not trigger unintended backspace
+        doc = [@"hello" mutableCopy];
+        selection = NSMakeRange(0, 5);
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        selection = NSMakeRange(5, 0); // Sidra collapsed externally before mirror resynced
+        gen++;
+        [view insertText:@""];
+        if (![doc isEqualToString:@"hello"] || !NSEqualRanges(selection, NSMakeRange(5, 0))) {
+            fprintf(stderr, "FAIL: insertText:@\"\" with stale local selection deleted text (doc=%s)\n", doc.UTF8String);
+            return 30;
+        }
+        view.inputDelegate = nil;
+
         pb.items = @[];
-        fprintf(stderr, "[PASS] iOS UITextInput + UIEditMenuInteraction actions, targetRect, markedText & image paste\n");
+        fprintf(stderr, "[PASS] iOS UITextInput + UIEditMenuInteraction actions, targetRect, markedText, nested mutation depth & empty insertText contract\n");
     }
     return 0;
 }

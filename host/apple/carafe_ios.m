@@ -68,7 +68,7 @@
     BOOL _imeFocused;
     int32_t _focusedInputId;
     int32_t _lastImeGen;
-    BOOL _inUIKitMutation;
+    NSInteger _uiKitMutationDepth;
     NSMutableString *_markedText;
     NSUInteger _markedOrigin;
     NSRange _markedSel;
@@ -107,6 +107,9 @@
 - (UIPasteboard *)activePasteboard;
 - (BOOL)deliverPastedImageFromPasteboard:(UIPasteboard *)pb;
 - (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes;
+- (BOOL)isInUIKitMutation;
+- (NSInteger)uiKitMutationDepth;
+- (void)withUIKitMutation:(void (^)(void))block;
 @end
 
 static CarafeIOSView *g_ios_view = nil;
@@ -239,7 +242,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     _imeFocused = NO;
     _focusedInputId = -1;
     _lastImeGen = -1;
-    _inUIKitMutation = NO;
+    _uiKitMutationDepth = 0;
     _markedText = [[NSMutableString alloc] init];
     _markedOrigin = 0;
     _markedSel = NSMakeRange(0, 0);
@@ -335,6 +338,24 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     carafe_platform_schedule_redraw();
 }
 
+- (BOOL)isInUIKitMutation {
+    return _uiKitMutationDepth > 0;
+}
+
+- (NSInteger)uiKitMutationDepth {
+    return _uiKitMutationDepth;
+}
+
+- (void)withUIKitMutation:(void (^)(void))block {
+    if (!block) return;
+    _uiKitMutationDepth++;
+    @try {
+        block();
+    } @finally {
+        if (_uiKitMutationDepth > 0) _uiKitMutationDepth--;
+    }
+}
+
 - (void)focusImeInputId:(int32_t)inputId rect:(CGRect)r enterKeyHint:(NSString *)hint {
     UIReturnKeyType nextKey = UIReturnKeyDefault;
     if ([hint isEqualToString:@"send"]) nextKey = UIReturnKeySend;
@@ -357,7 +378,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         _focusedInputId = inputId;
         [self becomeFirstResponder];
     } else {
-        if (!_inUIKitMutation) [self syncImeFromSidraNotify:YES];
+        if (![self isInUIKitMutation]) [self syncImeFromSidraNotify:YES];
         _focusedInputId = inputId;
         if (keyChanged || idChanged) [self reloadInputViews];
     }
@@ -403,7 +424,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     BOOL selChanged = !NSEqualRanges(newSel, _docSel) || (nowFocused != _imeFocused);
     BOOL dropMarked = (_markedText.length > 0 && notifyDelegate && (textChanged || selChanged || !nowFocused));
 
-    if (notifyDelegate && !_inUIKitMutation && self.inputDelegate && (textChanged || selChanged || dropMarked)) {
+    if (notifyDelegate && ![self isInUIKitMutation] && self.inputDelegate && (textChanged || selChanged || dropMarked)) {
         if (textChanged || dropMarked) [self.inputDelegate textWillChange:self];
         if (selChanged || textChanged || dropMarked) [self.inputDelegate selectionWillChange:self];
         [_docText setString:newText];
@@ -671,7 +692,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
     _presentedScrollThisStep = NO;
     uint8_t changed = carafe_step_frame((double)sz.width, (double)sz.height, NULL);
-    if ([self isFirstResponder] && !_inUIKitMutation) {
+    if ([self isFirstResponder] && ![self isInUIKitMutation]) {
         [self syncImeFromSidraNotify:YES];
     }
     [self syncEditMenuFromSidraAllowPresent:NO];
@@ -754,7 +775,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!t) return;
     CGPoint p = [t locationInView:self];
     carafe_touch_end((double)p.x, (double)p.y, NULL);
-    if ([self isFirstResponder] && !_inUIKitMutation) {
+    if ([self isFirstResponder] && ![self isInUIKitMutation]) {
         [self syncImeFromSidraNotify:YES];
     }
     [self syncEditMenuFromSidraAllowPresent:YES];
@@ -769,7 +790,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         carafe_pinch_touch(3, 0.0, 0.0, 0.0, 0.0, NULL);
     }
     carafe_touch_cancel(NULL);
-    if ([self isFirstResponder] && !_inUIKitMutation) {
+    if ([self isFirstResponder] && ![self isInUIKitMutation]) {
         [self syncImeFromSidraNotify:YES];
     }
     carafe_platform_schedule_redraw();
@@ -783,21 +804,27 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)insertText:(NSString *)text {
     [self dismissEditMenu];
-    _inUIKitMutation = YES;
-    if (_markedText.length > 0) {
-        [_markedText setString:@""];
-        _markedSel = NSMakeRange(0, 0);
-        carafe_ime_preedit("", NULL);
-    }
     BOOL isNewline = [text isEqualToString:@"\n"];
     NSUInteger prevDocLen = _docText.length;
-    if (isNewline) {
-        carafe_key_down("Enter", 0, 0, NULL);
-    } else if (text.length > 0) {
-        carafe_ime_commit(text.UTF8String ?: "", NULL);
-    }
-    [self syncImeFromSidraNotify:NO];
-    _inUIKitMutation = NO;
+    [self withUIKitMutation:^{
+        BOOL hadMarked = (_markedText.length > 0);
+        if (hadMarked) {
+            [_markedText setString:@""];
+            _markedSel = NSMakeRange(0, 0);
+            carafe_ime_preedit("", NULL);
+        }
+        if (isNewline) {
+            carafe_key_down("Enter", 0, 0, NULL);
+        } else if (text.length > 0) {
+            carafe_ime_commit(text.UTF8String ?: "", NULL);
+        } else if (!hadMarked && _docSel.length > 0 && _imeBridgeActive && _imeFocused &&
+                   carafe_ime_info(3, NULL) > carafe_ime_info(2, NULL)) {
+            // Standard UIKeyInput/UITextInput contract: inserting empty text replaces
+            // (deletes) the active selection; when collapsed it remains a safe no-op.
+            carafe_key_down("Backspace", 0, 0, NULL);
+        }
+        [self syncImeFromSidraNotify:NO];
+    }];
     if (isNewline && self.inputDelegate && _docText.length < prevDocLen) {
         [self.inputDelegate textWillChange:self];
         [self.inputDelegate selectionWillChange:self];
@@ -809,18 +836,18 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)deleteBackward {
     [self dismissEditMenu];
-    _inUIKitMutation = YES;
-    if (_markedText.length > 0) {
-        NSRange lastChar = [_markedText rangeOfComposedCharacterSequenceAtIndex:_markedText.length - 1];
-        [_markedText deleteCharactersInRange:lastChar];
-        _markedSel = NSMakeRange(_markedText.length, 0);
-        carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
-        if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
-    } else {
-        carafe_key_down("Backspace", 0, 0, NULL);
-        [self syncImeFromSidraNotify:NO];
-    }
-    _inUIKitMutation = NO;
+    [self withUIKitMutation:^{
+        if (_markedText.length > 0) {
+            NSRange lastChar = [_markedText rangeOfComposedCharacterSequenceAtIndex:_markedText.length - 1];
+            [_markedText deleteCharactersInRange:lastChar];
+            _markedSel = NSMakeRange(_markedText.length, 0);
+            carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+            if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
+        } else {
+            carafe_key_down("Backspace", 0, 0, NULL);
+            [self syncImeFromSidraNotify:NO];
+        }
+    }];
     carafe_platform_schedule_redraw();
 }
 
@@ -832,44 +859,45 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange {
     [self dismissEditMenu];
-    _inUIKitMutation = YES;
-    NSString *mt = markedText ?: @"";
-    if (_markedText.length == 0) {
-        if (mt.length > 0 && _docSel.length > 0 && _imeBridgeActive && _imeFocused) {
-            carafe_key_down("Backspace", 0, 0, NULL);
-            [self syncImeFromSidraNotify:NO];
+    [self withUIKitMutation:^{
+        NSString *mt = markedText ?: @"";
+        if (_markedText.length == 0) {
+            if (mt.length > 0 && _docSel.length > 0 && _imeBridgeActive && _imeFocused &&
+                carafe_ime_info(3, NULL) > carafe_ime_info(2, NULL)) {
+                carafe_key_down("Backspace", 0, 0, NULL);
+                [self syncImeFromSidraNotify:NO];
+            }
+            _markedOrigin = MIN(_docSel.location, _docText.length);
         }
-        _markedOrigin = MIN(_docSel.location, _docText.length);
-    }
-    [_markedText setString:mt];
-    NSUInteger loc = MIN(selectedRange.location, _markedText.length);
-    NSUInteger len = MIN(selectedRange.length, _markedText.length - loc);
-    _markedSel = NSMakeRange(loc, len);
-    carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
-    if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
-    _inUIKitMutation = NO;
+        [_markedText setString:mt];
+        NSUInteger loc = MIN(selectedRange.location, _markedText.length);
+        NSUInteger len = MIN(selectedRange.length, _markedText.length - loc);
+        _markedSel = NSMakeRange(loc, len);
+        carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+        if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
+    }];
     carafe_platform_schedule_redraw();
 }
 
 - (void)unmarkText {
     if (_markedText.length > 0) {
-        _inUIKitMutation = YES;
-        NSString *committed = [_markedText copy];
-        // Unmark removes the marking, preserving UIKit's document selection.
-        // Capture it before clearing the marked overlay. Sidra's normal insert
-        // collapses the selection to the end of the inserted text.
-        NSRange selected = ((CarafeTextRng *)self.selectedTextRange).range;
-        int32_t inputId = _focusedInputId;
-        NSString *expected = _markedSel.location == committed.length ? nil : [self effectiveDocText];
-        [_markedText setString:@""];
-        _markedSel = NSMakeRange(0, 0);
-        carafe_ime_preedit("", NULL);
-        carafe_ime_commit(committed.UTF8String ?: "", NULL);
-        [self syncImeFromSidraNotify:NO];
-        if (expected && _imeFocused && inputId == _focusedInputId && [_docText isEqualToString:expected]) {
-            self.selectedTextRange = [CarafeTextRng rng:selected];
-        }
-        _inUIKitMutation = NO;
+        [self withUIKitMutation:^{
+            NSString *committed = [_markedText copy];
+            // Unmark removes the marking, preserving UIKit's document selection.
+            // Capture it before clearing the marked overlay. Sidra's normal insert
+            // collapses the selection to the end of the inserted text.
+            NSRange selected = ((CarafeTextRng *)self.selectedTextRange).range;
+            int32_t inputId = _focusedInputId;
+            NSString *expected = _markedSel.location == committed.length ? nil : [self effectiveDocText];
+            [_markedText setString:@""];
+            _markedSel = NSMakeRange(0, 0);
+            carafe_ime_preedit("", NULL);
+            carafe_ime_commit(committed.UTF8String ?: "", NULL);
+            [self syncImeFromSidraNotify:NO];
+            if (expected && _imeFocused && inputId == _focusedInputId && [_docText isEqualToString:expected]) {
+                self.selectedTextRange = [CarafeTextRng rng:selected];
+            }
+        }];
         carafe_platform_schedule_redraw();
     }
 }
@@ -884,25 +912,26 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)replaceRange:(UITextRange *)range withText:(NSString *)text {
-    if (range && _imeBridgeActive && _imeFocused) {
-        [self setSelectedTextRange:range];
-    }
-    NSString *t = text ?: @"";
-    if (t.length == 0) {
-        if (_markedText.length > 0 && _markedSel.length > 0 && NSMaxRange(_markedSel) <= _markedText.length) {
-            _inUIKitMutation = YES;
-            [_markedText deleteCharactersInRange:_markedSel];
-            _markedSel = NSMakeRange(_markedSel.location, 0);
-            carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
-            if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
-            _inUIKitMutation = NO;
-            carafe_platform_schedule_redraw();
-        } else if (_docSel.length > 0 || (!_imeBridgeActive && _markedText.length > 0)) {
-            [self deleteBackward];
+    [self withUIKitMutation:^{
+        if (range && _imeBridgeActive && _imeFocused) {
+            [self setSelectedTextRange:range];
         }
-    } else {
-        [self insertText:t];
-    }
+        NSString *t = text ?: @"";
+        if (t.length == 0) {
+            if (_markedText.length > 0 && _markedSel.length > 0 && NSMaxRange(_markedSel) <= _markedText.length) {
+                [_markedText deleteCharactersInRange:_markedSel];
+                _markedSel = NSMakeRange(_markedSel.location, 0);
+                carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+                if (_imeBridgeActive) _lastImeGen = carafe_ime_info(8, NULL);
+                carafe_platform_schedule_redraw();
+            } else if ((_docSel.length > 0 && (!_imeBridgeActive || (_imeFocused && carafe_ime_info(3, NULL) > carafe_ime_info(2, NULL)))) ||
+                       (!_imeBridgeActive && _markedText.length > 0)) {
+                [self deleteBackward];
+            }
+        } else {
+            [self insertText:t];
+        }
+    }];
 }
 
 - (UITextRange *)selectedTextRange {
@@ -939,26 +968,26 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         }
         NSUInteger mappedLo = (lo > mEnd) ? (lo - _markedText.length) : MIN(lo, _docText.length);
         NSUInteger mappedHi = (hi > mEnd) ? (hi - _markedText.length) : MIN(hi, _docText.length);
-        _inUIKitMutation = YES;
-        [_markedText setString:@""];
-        _markedSel = NSMakeRange(0, 0);
-        carafe_ime_preedit("", NULL);
-        _docSel = NSMakeRange(mappedLo, mappedHi - mappedLo);
-        if (_imeBridgeActive && _imeFocused) {
-            carafe_ime_set_selection((int32_t)mappedLo, (int32_t)mappedHi, NULL);
-            _lastImeGen = carafe_ime_info(8, NULL);
-        }
-        _inUIKitMutation = NO;
+        [self withUIKitMutation:^{
+            [_markedText setString:@""];
+            _markedSel = NSMakeRange(0, 0);
+            carafe_ime_preedit("", NULL);
+            _docSel = NSMakeRange(mappedLo, mappedHi - mappedLo);
+            if (_imeBridgeActive && _imeFocused) {
+                carafe_ime_set_selection((int32_t)mappedLo, (int32_t)mappedHi, NULL);
+                _lastImeGen = carafe_ime_info(8, NULL);
+            }
+        }];
         carafe_platform_schedule_redraw();
         return;
     }
 
     _docSel = r;
     if (_imeBridgeActive && _imeFocused) {
-        _inUIKitMutation = YES;
-        carafe_ime_set_selection((int32_t)lo, (int32_t)hi, NULL);
-        _lastImeGen = carafe_ime_info(8, NULL);
-        _inUIKitMutation = NO;
+        [self withUIKitMutation:^{
+            carafe_ime_set_selection((int32_t)lo, (int32_t)hi, NULL);
+            _lastImeGen = carafe_ime_info(8, NULL);
+        }];
         carafe_platform_schedule_redraw();
     }
 }
@@ -1433,7 +1462,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UIPasteboard *pb = [self activePasteboard];
     if (pb.hasStrings) {
         carafe_key_down("v", 0, 1, NULL);
-        if ([self isFirstResponder] && !_inUIKitMutation) [self syncImeFromSidraNotify:YES];
+        if ([self isFirstResponder] && ![self isInUIKitMutation]) [self syncImeFromSidraNotify:YES];
         carafe_platform_schedule_redraw();
     } else if (pb.hasImages) {
         [self deliverPastedImageFromPasteboard:pb];
