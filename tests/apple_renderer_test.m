@@ -196,6 +196,46 @@ static void testOverlaySlideEdgeShadow(void) {
     puts("PASS Metal overlay-slide left outer shadow and progress attenuation");
 }
 
+static void testPromotedOverlaySlideScrim(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal promoted overlay slide scrim (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:64 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    // Base white (layer 0) + promoted overlay drawer layer (layer 17, flags = inOverlay(64)|overlaySlide(8)):
+    // full-screen scrim (mode -2, black alpha 0.5) + drawer sheet (x=0..40, pure red).
+    // Sliding dx = -20, scrimAlpha = 0.5 -> drawer covers x=0..19; scrim MUST remain full-screen x=20..63
+    // (including far right x=60!) and attenuate alpha to 0.5 * 0.5 = 0.25 (~191 on white).
+    int32_t ops[] = {6,1, 6,1,1};
+    int32_t ints[] = {0,1,1,22,0,4, 17,1,2,44,0,72};
+    float floats[] = {
+        0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+        0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+        0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,-1,64,-20,0.5f,
+        0,0,64,64, 0,0,0,0.5f, 0,0,0,0, 0,0,0,0, 0,-2, 0,0,64,64,
+        0,0,40,64, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64
+    };
+    g_ops = ops; g_op_count = 5; g_i32s = ints; g_i32_count = 12; g_f32s = floats; g_f32_count = 106;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:64 dpr:1];
+    uint8_t px[64][64][4];
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    // Drawer sheet shifted to x=0..19 (BGRA: B=0, G=0, R=255)
+    assert(px[32][10][2] == 255 && px[32][10][1] == 0);
+    // Scrim remains pinned full-screen across mid (x=30) AND far right (x=60), attenuated to ~191
+    assert(px[32][30][2] >= 184 && px[32][30][2] <= 198 && px[32][30][1] == px[32][30][2]);
+    assert(px[32][60][2] == px[32][30][2] && px[32][60][1] == px[32][30][1]);
+    // Zero-upload compositor slide replay at dx = -28, scrimAlpha = 0.25 -> drawer x=0..11, scrim ~223 at x=15 & x=60
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:0 clipW:-1 clipH:64 deltaY:-28 thumbY:0.25f inOverlay:YES]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    assert(px[32][8][2] == 255 && px[32][8][1] == 0);
+    assert(px[32][15][2] >= 216 && px[32][15][2] <= 230 && px[32][15][1] == px[32][15][2]);
+    assert(px[32][60][2] == px[32][15][2]);
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal promoted overlay-slide scrim stays full-screen and fades cleanly");
+}
+
 static void testBilingualAutospaceAndChws(void) {
     // 1. System font (SF Pro + PingFang SC): macOS 27 CoreText natively applies ~1/8 em autospace;
     //    verify Carafe does NOT double-space (gap ~2.0px at 16px, never ~4.0px).
@@ -325,5 +365,6 @@ int main(void) {
         testLayerScroll();
         testHorizontalScroll();
         testOverlaySlideEdgeShadow();
+        testPromotedOverlaySlideScrim();
     }
 }

@@ -198,6 +198,31 @@ function testPixels() {
   }
   gl.texSubImage2D = origTexSub;
   renderer.measureCtx.measureText = origC2dMT;
+
+  // Promoted overlay layer (layerId >= 16, flags = inOverlay(64)|overlaySlide(8)) with scrim (mode -2) + sliding drawer:
+  // Scrim must stay anchored full-screen (including far right x=60!) and attenuate by scrimAlpha on both present and presentCompScroll.
+  const psOps = [6, 1, 6, 1, 1];
+  const psInts = [0, 20, 1, 22, 0, 4, 17, 20, 2, 44, 0, 72];
+  const psData = new Float32Array([
+    0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+    0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+    0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,-1,64,-20,0.5,
+    0,0,64,64, 0,0,0,0.5, 0,0,0,0, 0,0,0,0, 0,-2, 0,0,64,64,
+    0,0,40,64, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+  ]);
+  renderer.present(psOps, psOps.length, psData, psData.length, psInts, psInts.length, [], 0, 0xffffffff, 64, 64, 1);
+  const readPx = (x, y) => { const p = new Uint8Array(4); gl.readPixels(x, 63 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p); return p; };
+  const pDrawer = readPx(10, 32), pMid = readPx(30, 32), pFar = readPx(60, 32);
+  if (pDrawer[0] !== 255 || pDrawer[1] !== 0) throw Error("Promoted drawer body not at x=10: " + [...pDrawer]);
+  if (pMid[0] < 184 || pMid[0] > 198 || pFar[0] !== pMid[0]) {
+    throw Error("Promoted overlay-slide scrim shifted or unfaded: mid=" + [...pMid] + " far=" + [...pFar]);
+  }
+  if (!renderer.presentCompScroll(0, 0, -1, 64, -28, 0.25, true)) throw Error("presentCompScroll rejected promoted overlay slide");
+  const pDrawer2 = readPx(8, 32), pMid2 = readPx(15, 32), pFar2 = readPx(60, 32);
+  if (pDrawer2[0] !== 255 || pDrawer2[1] !== 0) throw Error("Promoted compScroll drawer body not at x=8: " + [...pDrawer2]);
+  if (pMid2[0] < 216 || pMid2[0] > 230 || pFar2[0] !== pMid2[0]) {
+    throw Error("Promoted compScroll scrim shifted or unfaded: mid=" + [...pMid2] + " far=" + [...pFar2]);
+  }
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"

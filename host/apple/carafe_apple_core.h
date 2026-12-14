@@ -1073,7 +1073,7 @@ static NSString * const kCarafeMetalShaders = @""
 "    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));\n"
 "    float4 b = q.bounds, c = q.clip, fill = q.fill, borderCol = q.borderColor, borders = q.borders;\n"
 "    float rad = q.extra.x, mode = q.extra.y;\n"
-"    // Classify using retained clips. Scroll is a viewport translation after local scale.\n"
+"    // Classify using retained clips. Scroll and overlay slide run in viewport space after local scale.\n"
 "    bool scrollContent = false;\n"
 "    if (u.scrollClip.z > 0.0) {\n"
 "        float scR = u.scrollClip.x + u.scrollClip.z;\n"
@@ -1085,12 +1085,6 @@ static NSString * const kCarafeMetalShaders = @""
 "            if (mode < -0.5 && mode > -1.5) { b.y = u.scrollShift.y; }\n"
 "            else { scrollContent = true; }\n"
 "        }\n"
-"    } else if (u.scrollClip.z < -0.5) {\n"
-"        if (mode == -2.0) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
-"        else {\n"
-"            b.x += u.scrollShift.x; c.x += u.scrollShift.x;\n"
-"            if (mode < -2.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
-"        }\n"
 "    }\n"
 "    if (u.layerXf.z != 1.0 || u.layerXf.x != 0.0 || u.layerXf.y != 0.0 || u.layerXf.w < 0.999 || u.layerClip.z > 0.0) {\n"
 "        float ls = u.layerXf.z;\n"
@@ -1100,6 +1094,13 @@ static NSString * const kCarafeMetalShaders = @""
 "        if (mode < -2.5) borderCol.x *= ls;\n"
 "        if (mode < 0.5 || (mode > 3.5 && mode < 4.5)) { borders *= ls; fill.a *= u.layerXf.w; borderCol.a *= u.layerXf.w; }\n"
 "        else { borderCol.a *= u.layerXf.w; }\n"
+"    }\n"
+"    if (u.scrollClip.z < -0.5) {\n"
+"        if (mode == -2.0) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
+"        else {\n"
+"            b.x += u.scrollShift.x; c.x += u.scrollShift.x;\n"
+"            if (mode < -2.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
+"        }\n"
 "    }\n"
 "    if (scrollContent) {\n"
 "        b.y += u.scrollShift.x;\n"
@@ -1112,8 +1113,11 @@ static NSString * const kCarafeMetalShaders = @""
 "        } else { c.yw = q.clip.yw; }\n"
 "    }\n"
 "    if (u.layerClip.z > 0.0) {\n"
-"        float2 c0 = max(c.xy, u.layerClip.xy);\n"
-"        float2 c1 = min(c.xy + c.zw, u.layerClip.xy + u.layerClip.zw);\n"
+"        bool shiftLayerClip = (u.scrollClip.z < -0.5) && (mode > -1.5)\n"
+"            && (u.layerClip.x > 0.5 || u.layerClip.z < u.viewport.x - 0.5);\n"
+"        float lcx = u.layerClip.x + (shiftLayerClip ? u.scrollShift.x : 0.0);\n"
+"        float2 c0 = max(c.xy, float2(lcx, u.layerClip.y));\n"
+"        float2 c1 = min(c.xy + c.zw, float2(lcx + u.layerClip.z, u.layerClip.y + u.layerClip.w));\n"
 "        c = float4(c0, max(float2(0.0), c1 - c0));\n"
 "    }\n"
 "    float pad = (mode > -2.5 && mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;\n"
@@ -2388,13 +2392,14 @@ void carafe_host_configure_font_slot(
         CarafeMetalLayer *ent = _layers[@(fl.layerId)];
         if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->lastBuf) continue;
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
-        BOOL isOvSlide = (fl.layerId == 1 && (fl.flags & 8) != 0), isPromSlide = (fl.layerId >= 16 && (fl.flags & 8) != 0), hasSc = ((fl.flags & 2) != 0) || isOvSlide;
+        BOOL isOvSlide = (fl.layerId == 1 || fl.layerId >= 16) && (fl.flags & 8) != 0;
+        if (isOvSlide) { scX = 0.0f; scY = 0.0f; scW = -1.0f; scH = h; }
+        BOOL hasSc = ((fl.flags & 2) != 0) || isOvSlide;
         if (compScroll) {
             BOOL layerInOv = (fl.layerId == 1) || (fl.layerId >= 16 && (fl.flags & 64) != 0);
             if (layerInOv == inOv) {
-                isOvSlide = NO; isPromSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
-                if (isCompSlide && fl.layerId == 1) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
-                else if (isCompSlide && fl.layerId >= 16) { isPromSlide = YES; shX = dy; }
+                isOvSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
+                if (isCompSlide && (fl.layerId == 1 || fl.layerId >= 16)) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
                 else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
                 else if (!isCompSlide && hasPromOwner && fl.layerId >= 16 && (fl.flags & 128) != 0
                     && fl.bx < scR + 0.5f && fl.bx + fl.bw > cx - 0.5f && fl.by < scB + 0.5f && fl.by + fl.bh > cy - 0.5f) {
@@ -2405,19 +2410,17 @@ void carafe_host_configure_font_slot(
                 }
             }
         }
-        float slideDx = isPromSlide ? (roundf(shX * dpr) * invDpr) : 0.0f;
-        float effTx = fl.tx + slideDx, effCx = (fl.cw > 0.0f) ? (fl.cx + slideDx) : fl.cx;
         float snapShX = hasSc ? (roundf(shX * dpr) * invDpr) : 0.0f;
         float snapShY = (hasSc && scW >= 0.0f && shY > -9000.0f) ? (roundf(shY * dpr) * invDpr) : shY;
         float lcw = (fl.layerId >= 16 && fl.cw > 0.0f) ? fl.cw : 0.0f;
-        float snapTx = (fl.sc == 1.0f) ? (roundf(effTx * dpr) * invDpr) : effTx;
+        float snapTx = (fl.sc == 1.0f) ? (roundf(fl.tx * dpr) * invDpr) : fl.tx;
         float snapTy = (fl.sc == 1.0f) ? (roundf(fl.ty * dpr) * invDpr) : fl.ty;
         UniformsCPU uni = {
             { w, h }, dpr, 1.0f,
             { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
             { snapShX, hasSc ? snapShY : 0.0f }, bgLum, (fl.flags & 32) ? 1.0f : 0.0f,
             { snapTx, snapTy, fl.sc, fl.op },
-            { lcw > 0.0f ? effCx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
+            { lcw > 0.0f ? fl.cx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
         };
         [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
         BOOL cullSc = hasSc && scW > 0.0f;
@@ -2451,7 +2454,7 @@ void carafe_host_configure_font_slot(
     for (int32_t i = 0; i < _frameLayerCount; i++) {
         MetalFrameLayer fl = _frameLayers[i];
         BOOL layerInOv = (fl.layerId == 1) || (fl.layerId >= 16 && (fl.flags & 64) != 0);
-        if (fl.layerId >= 16 && layerInOv == inOverlay && (fl.flags & 128) != 0) {
+        if (fl.layerId >= 16 && layerInOv == inOverlay && ((fl.flags & 128) != 0 || (inOverlay && (fl.flags & 8) != 0))) {
             CarafeMetalLayer *pe = _layers[@(fl.layerId)];
             if (pe && pe->count > 0 && pe->lastBuf != nil && pe->batchCount > 0) return YES;
         }
