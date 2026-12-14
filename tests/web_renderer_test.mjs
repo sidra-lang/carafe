@@ -142,6 +142,62 @@ function testPixels() {
   if (!renderer.cssFont(1, 13, 400).includes('"Courier New"')) throw Error("FontMono hot-switch failed");
   renderer.configureFontSlot(16, "", 1.0, 0, 0);
   renderer.configureFontSlot(1, "", 1.0, 0, 0);
+
+  // Vertical 1024px shelf strip + 2D coalesced flushAtlas + zero measureText on revisit
+  const texSubCalls = [];
+  const origTexSub = gl.texSubImage2D.bind(gl);
+  gl.texSubImage2D = (...args) => { texSubCalls.push(args); return origTexSub(...args); };
+  const mtCount = { n: 0 };
+  const origC2dMT = renderer.measureCtx.measureText.bind(renderer.measureCtx);
+  renderer.measureCtx.measureText = (...args) => { mtCount.n++; return origC2dMT(...args); };
+  const strs = [
+    "Alpha row one 111", "Beta bold two 222", "Mono code 333", "Gamma row four 444",
+    "Delta row five 555", "Epsilon bold 666", "Zeta mono 777", "Eta row eight 888",
+    "Theta bold nine 9", "Iota mono ten 10", "Kappa eleven 11", "Lambda twelve 12",
+  ];
+  const makeTextFrame = (ver) => {
+    const ops = [6, 1];
+    const data = [
+      0,0,128,192, 0,0,1,1, 0,0, 0,0,128,192, 0,0,0,0,0,0,
+      0,0,128,192, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,128,192,
+    ];
+    const i32 = [0, ver, 1 + strs.length, 22 + strs.length * 12, strs.length * 3, 4];
+    for (let i = 0; i < strs.length; i++) {
+      ops.push(2);
+      const fid = i % 3 === 2 ? 1 : 0;
+      const wt = i % 3 === 1 ? 700 : 400;
+      data.push(4, 2 + i * 15, 1.0, 12.0, 0, 0, 0, 1, 0, 0, 128, 192);
+      i32.push(i, fid, wt);
+    }
+    return { ops, data: new Float32Array(data), i32 };
+  };
+  const f1 = makeTextFrame(10);
+  renderer.present(f1.ops, f1.ops.length, f1.data, f1.data.length, f1.i32, f1.i32.length, strs, strs.length, 0xffffffff, 128, 192, 1);
+  if (texSubCalls.length === 0 || texSubCalls.length > 2) {
+    throw Error("Expected 2D coalesced atlas upload (1-2 texSubImage2D calls), got " + texSubCalls.length);
+  }
+  const pxAll = new Uint8Array(128 * 192 * 4);
+  gl.readPixels(0, 0, 128, 192, gl.RGBA, gl.UNSIGNED_BYTE, pxAll);
+  for (let i = 0; i < strs.length; i++) {
+    let darkPx = 0;
+    const y0 = 2 + i * 15;
+    for (let y = y0; y < Math.min(192, y0 + 14); y++) {
+      const glY = 191 - y;
+      for (let x = 4; x < 120; x++) {
+        if (pxAll[(glY * 128 + x) * 4] < 200) darkPx++;
+      }
+    }
+    if (darkPx < 20) throw Error("Coalesced atlas text row " + i + " missing ink pixels: " + darkPx);
+  }
+  texSubCalls.length = 0;
+  mtCount.n = 0;
+  const f2 = makeTextFrame(11);
+  renderer.present(f2.ops, f2.ops.length, f2.data, f2.data.length, f2.i32, f2.i32.length, strs, strs.length, 0xffffffff, 128, 192, 1);
+  if (texSubCalls.length !== 0 || mtCount.n !== 0) {
+    throw Error("Expected zero texSubImage2D & measureText on cached text revisit, got texSub=" + texSubCalls.length + " mt=" + mtCount.n);
+  }
+  gl.texSubImage2D = origTexSub;
+  renderer.measureCtx.measureText = origC2dMT;
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"

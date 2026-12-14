@@ -1271,7 +1271,7 @@ pub def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
         let vw = @tree.viewportW;
         let vh = @tree.viewportH;
         let hasVp = vw > 0.0 && vh > 0.0;
-        let vpMarginY = if (inComp) minFloat(2400.0, vh * 3.0) else 0.0;
+        let vpMarginY = if (inComp) minFloat(1200.0, vh * 3.0) else 0.0;
         let clipX0 = cell (if (hasVp) 0.0 else -1000000.0);
         let clipY0 = cell (if (hasVp) (0.0 - vpMarginY) else -1000000.0);
         let clipX1 = cell (if (hasVp) vw else 1000000.0);
@@ -1291,7 +1291,7 @@ pub def nodeInVisibleViewport(tree: UiTree, n: Node): Bool = {
                                 let rawAr = @a.layoutRect;
                                 let ax0 = rawAr.x - @sx;
                                 let ay0 = rawAr.y - @sy;
-                                let marginY = if (inComp && @a.scrollable && !(@a.isVirtualScroll)) minFloat(2400.0, rawAr.h * 3.0) else 0.0;
+                                let marginY = if (inComp && @a.scrollable && !(@a.isVirtualScroll)) minFloat(1200.0, rawAr.h * 3.0) else 0.0;
                                 if (ax0 > @clipX0) { clipX0 <- ax0 };
                                 if (ay0 - marginY > @clipY0) { clipY0 <- ay0 - marginY };
                                 if (ax0 + rawAr.w < @clipX1) { clipX1 <- ax0 + rawAr.w };
@@ -3867,8 +3867,23 @@ def shiftSubtreeRec(tree: UiTree, id: Int, dx: Float, dy: Float): Void = match t
     Some(n) -> if (@n.alive && @n.visible) {
         n.layoutRect <- shiftRect(@n.layoutRect, dx, dy);
         n.innerRect <- shiftRect(@n.innerRect, dx, dy);
-        n.subtreePaintDirty <- true;
-        n.paintCache <- None;
+        if (dx == 0.0 && !(@n.subtreePaintDirty)) {
+            match @n.paintCache {
+                Some(seg) if (seg.segTranslatable) -> {
+                    n.paintCache <- Some(PaintSegment {
+                        ..seg,
+                        segXf: PaintTransform { tx: seg.segXf.tx, ty: seg.segXf.ty - dy, scale: seg.segXf.scale },
+                    })
+                },
+                _ -> {
+                    n.subtreePaintDirty <- true;
+                    n.paintCache <- None
+                },
+            }
+        } else {
+            n.subtreePaintDirty <- true;
+            n.paintCache <- None
+        };
         if (@n.scrollable) {
             n.scrollbarTrackRect <- shiftRect(@n.scrollbarTrackRect, dx, dy)
         };
@@ -4711,8 +4726,10 @@ def horizontalThumb(n: Node): (Rect, Float) = {
 // Separate namespace from node layers (id + 16), with the same lifetime.
 def thumbLayerId(id: Int): Int = 0x40000000 + id
 
-def paintChildren(tree: UiTree, p: Painter, n: Node): Bool = {
+def paintChildren(tree: UiTree, p: Painter, n: Node): (Bool, Int, Int) = {
     let childrenSafe = cell true;
+    let coveredOps = cell 0;
+    let coveredSegs = cell 0;
     let chs = @n.children;
     let len = vecLen(chs);
     let isStack = @n.dir == DirStack;
@@ -4736,9 +4753,12 @@ def paintChildren(tree: UiTree, p: Painter, n: Node): Bool = {
                     Some(dst) -> vecLen(dst),
                     None -> 0,
                 };
-                if (!paintNode(tree, p, cid)) {
+                let (csafe, cops, csegs) = paintNodeEx(tree, p, cid);
+                if (!csafe) {
                     childrenSafe <- false
                 };
+                coveredOps <- @coveredOps + cops;
+                coveredSegs <- @coveredSegs + csegs;
                 if (isStack) {
                     let postLen = match @tree.activeLayerCollect {
                         Some(dst) -> vecLen(dst),
@@ -4751,17 +4771,22 @@ def paintChildren(tree: UiTree, p: Painter, n: Node): Bool = {
         };
         i <- @i + 1
     };
-    @childrenSafe
+    (@childrenSafe, @coveredOps, @coveredSegs)
 }
 
-def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id) {
-    None -> true,
+def paintNode(tree: UiTree, p: Painter, id: Int): Bool = {
+    let (safe, _, _) = paintNodeEx(tree, p, id);
+    safe
+}
+
+def paintNodeEx(tree: UiTree, p: Painter, id: Int): (Bool, Int, Int) = match treeGet(tree, id) {
+    None -> (true, 0, 0),
     Some(n) -> {
         let isRootOrOv = id == tree.rootId || id == tree.overlayRootId;
         let isLayerRoot = id == @tree.layerRootPaintId;
         if (!(@n.alive)) {
             n.subtreePaintDirty <- false;
-            true
+            (true, 0, 0)
         } else if (!isRootOrOv && !isLayerRoot && @n.isLayer && match @tree.activeLayerCollect { Some(_) -> true, None -> false }) {
             // Promoted compositor layer: skip painting into enclosing layer and register in paint order
             // (even if `!visible` right now, so toggling visibility later requires 0 Base repaints!)
@@ -4769,11 +4794,11 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 Some(dst) -> vecPush(dst, id),
                 None -> (),
             };
-            false
+            (false, 0, 0)
         } else if (!(@n.visible)) {
             n.subtreePaintDirty <- false;
             n.paintCache <- None;
-            true
+            (true, 0, 0)
         } else {
         let curC0 = currentClip(p);
         let curXf0 = currentTransform(p);
@@ -4795,7 +4820,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             && @n.richHoveredHit < 0
             && @n.richPressedHit < 0
             && !(@n.selectable && editHasSelection(@n.editState));
-        let cacheHit = if (nodeEligible && !(@n.subtreePaintDirty)) {
+        let hitOps = if (nodeEligible && !(@n.subtreePaintDirty)) {
             match @n.paintCache {
                 Some(seg) if (seg.segGen == @tree.globalPaintGen
                     && seg.segClip == curC0
@@ -4803,32 +4828,34 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                     && seg.segCullMarginY == cMargin0) -> {
                     if (seg.segXf == curXf0) {
                         painterBlitSegment(p, seg);
-                        true
+                        seg.segOpCount
                     } else if (seg.segTranslatable && seg.segXf.scale == 1.0 && curXf0.scale == 1.0 && absFloat(curXf0.tx - seg.segXf.tx) < 0.001) {
                         let rChk = @n.layoutRect;
                         let sy0 = rChk.y + curXf0.ty;
                         let sy1 = sy0 + rChk.h;
                         if (sy0 >= curC0.y - cMargin0 && sy1 <= curC0.y + curC0.h + cMargin0) {
                             painterBlitSegmentDy(p, seg, curXf0.ty - seg.segXf.ty);
-                            true
+                            seg.segOpCount
                         } else {
-                            false
+                            -1
                         }
                     } else {
-                        false
+                        -1
                     }
                 },
-                _ -> false,
+                _ -> -1,
             }
         } else {
-            false
+            -1
         };
-        if (cacheHit) {
-            true
+        if (hitOps >= 0) {
+            (true, hitOps, 1)
         } else {
         let wasDirty = @n.subtreePaintDirty;
         let mark = painterMark(p);
         let childrenSafe = cell true;
+        let childCoveredOps = cell 0;
+        let childCoveredSegs = cell 0;
         let fullyInCullBand = cell false;
         // When painting a promoted layer root, omit its own opacity/offset/scale from local draw ops:
         // the compositor applies them via `OP_LAYER_DEF` for zero-upload 120Hz animation!
@@ -4897,7 +4924,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             if (@n.scrollable) {
                 pushClip(p, r);
                 if (!(@n.scrollXEnabled) && !(@n.isVirtualScroll) && @n.contentH > r.h + 1.0) {
-                    setCullMarginY(p, minFloat(2400.0, r.h * 3.0))
+                    setCullMarginY(p, minFloat(1200.0, r.h * 3.0))
                 } else {
                     setCullMarginY(p, 0.0)
                 }
@@ -5082,7 +5109,10 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             if (pushedScrollXf) {
                 pushTransform(p, 0.0 - scOx, 0.0 - scOy, 1.0, 0.0, 0.0)
             };
-            if (!paintChildren(tree, p, n)) { childrenSafe <- false };
+            let (csafe, cops, csegs) = paintChildren(tree, p, n);
+            if (!csafe) { childrenSafe <- false };
+            childCoveredOps <- cops;
+            childCoveredSegs <- csegs;
             if (pushedScrollXf) {
                 popTransform(p)
             };
@@ -5124,12 +5154,20 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         let canCache = nodeEligible && @childrenSafe;
         let (op0, _, _, _, _, _, _) = mark;
         let (op1, _, _, _, _, _, _) = painterMark(p);
-        if (canCache && nextStreak == 0 && (op1 - op0) >= 6) {
-            n.paintCache <- Some(painterCaptureSegment(p, @tree.globalPaintGen, curC0, curXf0, curOp0, cMargin0, @fullyInCullBand, mark))
+        let opSpan = op1 - op0;
+        let uncOps = opSpan - @childCoveredOps;
+        let inScrollOverscan = cMargin0 > 0.0;
+        // Avoid O(depth * ops) redundant captures on wrapper chains and never capture
+        // partially-culled scroll ancestors whose PaintSegment cannot be translated on scroll.
+        let scrollBandOk = !inScrollOverscan || (@fullyInCullBand && opSpan <= 256);
+        let worthCapture = opSpan >= 6 && scrollBandOk && (uncOps >= 6 || (@childCoveredSegs >= 4 && opSpan <= 256));
+        if (canCache && nextStreak == 0 && worthCapture) {
+            n.paintCache <- Some(painterCaptureSegment(p, @tree.globalPaintGen, curC0, curXf0, curOp0, cMargin0, @fullyInCullBand, mark));
+            (canCache, opSpan, 1)
         } else {
-            n.paintCache <- None
-        };
-        canCache
+            n.paintCache <- None;
+            (canCache, @childCoveredOps, @childCoveredSegs)
+        }
         }
         }
     },
@@ -6720,7 +6758,7 @@ def emitPromotedLayer(
             let opacity = if (rectIsEmpty(clip)) 0.0 else wOp;
             let overscanY = horizontal && scrollOwner >= 0 && @n.contentH <= (@n.innerRect).h + 1.0;
             let band = if (overscanY) scrollClip else r;
-            let marginY = if (overscanY) minFloat(2400.0, band.h * 3.0) else 0.0;
+            let marginY = if (overscanY) minFloat(1200.0, band.h * 3.0) else 0.0;
             let oldWindow = @n.layerTightBounds;
             let refill = horizontal && (r.x + scrollX < oldWindow.x - 0.001
                 || r.x + scrollX + r.w > oldWindow.x + oldWindow.w + 0.001);
@@ -6755,10 +6793,10 @@ def emitPromotedLayer(
                 } else if (xBand.w > 0.0) {
                     let yBand = if (scrollOwner >= 0) scrollClip else vp;
                     painterSetLayerClip(p, rect(xBand.x, yBand.y, xBand.w, yBand.h));
-                    if (scrollOwner >= 0) { setCullMarginY(p, minFloat(2400.0, scrollClip.h * 3.0)) }
+                    if (scrollOwner >= 0) { setCullMarginY(p, minFloat(1200.0, scrollClip.h * 3.0)) }
                 } else if (scrollOwner >= 0 && !rectIsEmpty(scrollClip)) {
                     pushClip(p, scrollClip);
-                    setCullMarginY(p, minFloat(2400.0, scrollClip.h * 3.0))
+                    setCullMarginY(p, minFloat(1200.0, scrollClip.h * 3.0))
                 };
                 let pushedLayerScroll = asx != 0.0 || bakeY != 0.0;
                 if (pushedLayerScroll) {
@@ -6766,7 +6804,13 @@ def emitPromotedLayer(
                 };
                 tree.activeLayerCollect <- Some(n.layerChildLayers);
                 tree.layerRootPaintId <- n.id;
-                let _ = if (horizontal) paintChildren(tree, p, n) else paintNode(tree, p, n.id);
+                if (horizontal) {
+                    let _ = paintChildren(tree, p, n);
+                    ()
+                } else {
+                    let _ = paintNode(tree, p, n.id);
+                    ()
+                };
                 tree.layerRootPaintId <- -1;
                 tree.activeLayerCollect <- None;
                 if (pushedLayerScroll) {
