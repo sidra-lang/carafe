@@ -7246,10 +7246,10 @@ def testWave2LocalScrollSliceCopyAndMeasureCache(): Void = {
     });
     match @(tSlice.rt.lastFrame) {
         Some(fb0) -> {
-            assert(arrayLen(fb0.ops) == fb0.opCount);
-            assert(arrayLen(fb0.f32s) == fb0.f32Count);
-            assert(arrayLen(fb0.i32s) == fb0.i32Count);
-            assert(arrayLen(fb0.strs) == fb0.strCount);
+            assert(arrayLen(fb0.ops) >= fb0.opCount && arrayLen(fb0.ops) <= carafe.geom.maxInt(256, fb0.opCount * 2));
+            assert(arrayLen(fb0.f32s) >= fb0.f32Count && arrayLen(fb0.f32s) <= carafe.geom.maxInt(256, fb0.f32Count * 2));
+            assert(arrayLen(fb0.i32s) >= fb0.i32Count && arrayLen(fb0.i32s) <= carafe.geom.maxInt(256, fb0.i32Count * 2));
+            assert(arrayLen(fb0.strs) >= fb0.strCount && arrayLen(fb0.strs) <= carafe.geom.maxInt(64, fb0.strCount * 2));
             assert(fb0.f32Count > 500)
         },
         None -> assert(false),
@@ -7258,11 +7258,17 @@ def testWave2LocalScrollSliceCopyAndMeasureCache(): Void = {
     let _ = testerStep(tSlice);
     match @(tSlice.rt.lastFrame) {
         Some(fb1) -> {
-            assert(arrayLen(fb1.ops) == fb1.opCount);
-            assert(arrayLen(fb1.f32s) == fb1.f32Count);
-            assert(arrayLen(fb1.i32s) == fb1.i32Count);
-            assert(arrayLen(fb1.strs) == fb1.strCount);
-            assert(fb1.f32Count < 250)
+            assert(arrayLen(fb1.ops) >= fb1.opCount && arrayLen(fb1.ops) <= carafe.geom.maxInt(256, fb1.opCount * 2));
+            assert(arrayLen(fb1.f32s) >= fb1.f32Count && arrayLen(fb1.f32s) <= carafe.geom.maxInt(256, fb1.f32Count * 2));
+            assert(arrayLen(fb1.i32s) >= fb1.i32Count && arrayLen(fb1.i32s) <= carafe.geom.maxInt(256, fb1.i32Count * 2));
+            assert(arrayLen(fb1.strs) >= fb1.strCount && arrayLen(fb1.strs) <= carafe.geom.maxInt(64, fb1.strCount * 2));
+            assert(fb1.f32Count < 250);
+            assert(arrayLen(fb1.f32s) < 500);
+            let si = cell fb1.strCount;
+            while (@si < arrayLen(fb1.strs)) {
+                assert(arrayGet(fb1.strs, @si) == "");
+                si <- @si + 1
+            }
         },
         None -> assert(false),
     };
@@ -9873,6 +9879,7 @@ def main(): Void = {
     testBilingualTypographyWave2();
     testIosNativeInputEditMenuStateMachine();
     testProseFontSlots();
+    testWebFfPerfAndWasmGcChurnFixes();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -11901,4 +11908,139 @@ def testProseFontSlots(): Void = {
     match vecGet(seenSlots, 3) { Some((s, f, _)) -> assert(s == 1 && f == "MonoA"), None -> panic("missing mono slot") };
     runtimeDispose(spyRt);
     printLn("[PASS] Prose font slot decoupling, reactive MdStyle switching & hot configureFontSlot")
+}
+
+def testWebFfPerfAndWasmGcChurnFixes(): Void = {
+    setDarkTheme(false);
+
+    // 1. Wave 2 CjkTrimCaps & richBoundaryAdjust: zero unbounded 2-char FFI pairs on non-CoreText shapers
+    let twoCharPairCalls = cell 0;
+    let spyMeasure = (txt: String, fid: Int, sz: Float, wt: Int) -> {
+        let len = strLen(txt);
+        if (len >= 4 && len <= 6) {
+            let b1 = carafe.text.utf8Next(txt, 0);
+            if (b1 < len && carafe.text.utf8Next(txt, b1) == len) {
+                let c0 = carafe.text.utf8CodepointAt(txt, 0);
+                let c1 = carafe.text.utf8CodepointAt(txt, b1);
+                if (cjkPunctClass(c0) != 0 && cjkPunctClass(c1) == 0 && c1 != 0x56FD) {
+                    twoCharPairCalls <- @twoCharPairCalls + 1
+                }
+            }
+        };
+        carafe.text.fallbackMeasure(txt, fid, sz, wt)
+    };
+    let spyHost = HostBridge { ..headlessHost(), measureText: spyMeasure };
+    let rtCaps = runtimeCreate(360.0, 240.0, spyHost, () -> {
+        let _ = col(() -> {
+            let _ = richText([
+                spanPlain("甲："), spanBold("重"), spanPlain("，"), spanBold("乙"),
+                spanPlain("。"), spanBold("丙"), spanPlain("、"), spanBold("丁"),
+                spanPlain("；"), spanBold("戊"), spanPlain("："), spanBold("己"),
+                spanPlain("，"), spanBold("庚"), spanPlain("。"), spanBold("辛"),
+            ]) |> size(14.0) |> width(180.0) |> wrap;
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = runtimeStepFrame(rtCaps, 360.0, 240.0);
+    assert(@twoCharPairCalls == 0);
+    // Repeated stopCanTrimEnd calls hit cached 5-bit mask with 0 extra FFI calls
+    let preStopCalls = cell 0;
+    let countMeasurer = measurerNew((txt, fid, sz, wt) -> {
+        preStopCalls <- @preStopCalls + 1;
+        carafe.text.fallbackMeasure(txt, fid, sz, wt)
+    });
+    assert(carafe.text.stopCanTrimEnd(countMeasurer, fontSans(14.0), "，"));
+    let afterWarm = @preStopCalls;
+    assert(carafe.text.stopCanTrimEnd(countMeasurer, fontSans(14.0), "。"));
+    assert(carafe.text.stopCanTrimEnd(countMeasurer, fontSans(14.0), "、"));
+    assert(carafe.text.stopCanTrimEnd(countMeasurer, fontSans(14.0), "："));
+    assert(carafe.text.stopCanTrimEnd(countMeasurer, fontSans(14.0), "；"));
+    assert(@preStopCalls == afterWarm);
+    runtimeDispose(rtCaps);
+
+    // 2. Node recycling pool: in-place Cell/Vec reset preserves generation safety & clears all state
+    let mode = signal(true);
+    let tPool = testerNew(320.0, 200.0, () -> {
+        let _ = col(() -> {
+            let _ = when(mode, () -> {
+                let _ = col(() -> {
+                    let _ = text("Branch A") |> bold |> bg(rgba(220, 40, 40, 255)) |> radius(8.0) |> testId("pool-a");
+                    ()
+                }) |> pad(10.0) |> gap(6.0);
+                ()
+            });
+            let _ = when(() -> !get(mode), () -> {
+                let _ = col(() -> {
+                    let _ = text("Branch B") |> testId("pool-b");
+                    ()
+                });
+                ()
+            });
+            ()
+        }) |> fill;
+        ()
+    });
+    let idA = match testerFindTag(tPool, "pool-a") { Some(n) -> n.id, None -> -1 };
+    let genA = match testerFindTag(tPool, "pool-a") { Some(n) -> @n.gen, None -> -1 };
+    assert(idA >= 0 && genA >= 1);
+    let arenaBefore = vecLen(tPool.rt.tree.nodes);
+    mode := false;
+    let _ = testerStep(tPool);
+    // Recycled slot must not grow arena and must reset stale radius/bg/gen cleanly
+    assert(vecLen(tPool.rt.tree.nodes) == arenaBefore);
+    assert(match carafe.flex.treeGetGen(tPool.rt.tree, idA, genA) { None -> true, Some(_) -> false });
+    match testerFindTag(tPool, "pool-b") {
+        Some(nb) -> {
+            assert(@nb.radius == 0.0);
+            assert(carafe.color.colorA(@nb.bg) == 0);
+            assert(@nb.text == "Branch B")
+        },
+        None -> assert(false),
+    };
+
+    // 3. Streaming PaintSegment dirty-streak gate: consecutive dirty frames skip segment capture on mutating subtree
+    //    while clean siblings STILL hit their cached PaintSegment!
+    let streamText = signal("Chunk 0");
+    let tStream = testerNew(420.0, 320.0, () -> {
+        let _ = col(() -> {
+            let _ = col(() -> {
+                let _ = text("Static Header") |> bold;
+                let _ = text("Static Line 1");
+                let _ = text("Static Line 2");
+                let _ = text("Static Line 3");
+                let _ = text("Static Line 4");
+                let _ = text("Static Line 5");
+                ()
+            }) |> fillW |> pad(8.0) |> bg(rgba(240, 240, 240, 255)) |> testId("static-sibling");
+            let _ = col(() -> {
+                let _ = text(streamText);
+                let _ = text("Stream pad 1");
+                let _ = text("Stream pad 2");
+                let _ = text("Stream pad 3");
+                let _ = text("Stream pad 4");
+                let _ = text("Stream pad 5");
+                ()
+            }) |> fillW |> pad(8.0) |> bg(rgba(235, 245, 255, 255)) |> testId("streaming-box");
+            ()
+        }) |> fill |> gap(8.0) |> pad(8.0);
+        ()
+    });
+    let hitsBefore = painterSegCacheHits(tStream.rt.painter);
+    let si = cell 1;
+    while (@si <= 4) {
+        streamText := "Chunk " + intToStr(@si);
+        let _ = testerStep(tStream);
+        si <- @si + 1
+    };
+    let hitsAfter = painterSegCacheHits(tStream.rt.painter);
+    assert(hitsAfter >= hitsBefore + 4);
+    match testerFindTag(tStream, "streaming-box") {
+        Some(sb) -> assert(match @sb.paintCache { None -> true, Some(_) -> false }),
+        None -> assert(false),
+    };
+    assert(testerHasDrawnText(tStream, "Chunk 4"));
+    assert(testerHasDrawnText(tStream, "Static Header"));
+
+    printLn("[PASS] Web/Firefox perf & WasmGC churn fixes (CjkTrimCaps, Node pool, streaming PaintSegment gate, bounded painterFinish)")
 }

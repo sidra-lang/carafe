@@ -74,11 +74,13 @@ function makeMockGl(hooks = {}) {
 function makeMockCanvas2d(ctxOps = [], onFont = null) {
   let _font = "";
   const ctx = {
-    get font() { return _font; }, set font(v) { _font = v; if (onFont) onFont(v); },
+    get font() { return _font; }, set font(v) { _font = v; ctxOps.push({ op: "font", v }); if (onFont) onFont(v); },
     fillStyle: "", textBaseline: "", measureText: (s) => ({ width: (s ? s.length : 0) * 8.13 }),
-    setTransform: () => {}, clearRect: (x, y, w, h) => ctxOps.push({ op: "clearRect", x, y, w, h }),
-    save: () => {}, beginPath: () => {}, rect: (x, y, w, h) => ctxOps.push({ op: "rect", x, y, w, h }),
-    clip: () => {}, translate: () => {}, scale: () => {}, drawImage: (img, x, y, w, h) => ctxOps.push({ op: "drawImage", img, x, y, w, h }), fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }), restore: () => {},
+    setTransform: (a, b, c, d, e, f) => ctxOps.push({ op: "setTransform", a, b, c, d, e, f }),
+    clearRect: (x, y, w, h) => ctxOps.push({ op: "clearRect", x, y, w, h }),
+    save: () => ctxOps.push({ op: "save" }), beginPath: () => {}, rect: (x, y, w, h) => ctxOps.push({ op: "rect", x, y, w, h }),
+    clip: () => ctxOps.push({ op: "clip" }), translate: () => {}, scale: () => {}, drawImage: (img, x, y, w, h) => ctxOps.push({ op: "drawImage", img, x, y, w, h }),
+    fillText: (txt, x, y) => ctxOps.push({ op: "fillText", txt, x, y }), restore: () => ctxOps.push({ op: "restore" }),
   };
   return { width: 0, height: 0, style: { cssText: "" }, setAttribute: () => {}, getContext: () => ctx };
 }
@@ -411,7 +413,7 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(up1.x, Math.round(e1.u0 * r.atlasSize) - 1);
     assert.equal(up1.y, Math.round(e1.v0 * r.atlasSize) - 1);
     assert.deepEqual(ctxOps.findLast((c) => c.op === "clearRect"), { op: "clearRect", x: 0, y: 0, w: up1.w, h: up1.h });
-    assert.deepEqual(ctxOps.findLast((c) => c.op === "rect"), { op: "rect", x: 1, y: 1, w: up1.w - 2, h: up1.h - 2 });
+    assert.deepEqual(ctxOps.findLast((c) => c.op === "setTransform"), { op: "setTransform", a: 3, b: 0, c: 0, d: 3, e: 1, f: 1 });
 
     r.rotatePage(); // lazy alloc page 1
     assert.equal(r.activePage, 1);
@@ -465,15 +467,35 @@ assert(lastStrs.includes("tick 1s"));
       else delete globalThis.navigator;
     }
 
-    // DOM-attached antialiased scratch canvas, non-Windows pass-through gamma (1.0), hybrid CJK single-char + punctuation-cluster shaping,
-    // compact flushAtlas upload bounding, 2048px 4-page atlas >95% hit rate, bindImgTex layer invalidation, tabular-nums & OP_ICON tinting
-    assert.equal(r.textGamma, 1.0, "non-Windows WebGL2 renderer must use 1.0 pass-through gamma with DOM-attached antialiased scratch canvas");
-    assert(r.scratchAttached && r.scratchCanvas.style.cssText.includes("-webkit-font-smoothing:antialiased"), "scratchCanvas must attach with -webkit-font-smoothing:antialiased");
+    // Non-Apple platforms keep scratchCanvas detached (macOS/iOS attach with -webkit-font-smoothing:antialiased),
+    // non-Windows pass-through gamma (1.0), batched setTransform flushBand (0 per-glyph save/clip/restore),
+    // hybrid CJK single-char + punctuation-cluster shaping, compact flushAtlas upload bounding,
+    // 2048px 4-page atlas >95% hit rate, bindImgTex layer invalidation, tabular-nums & OP_ICON tinting
+    assert.equal(r.textGamma, 1.0, "non-Windows WebGL2 renderer must use 1.0 pass-through gamma");
+    {
+      const prevNavPlat = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", { value: { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36" }, configurable: true });
+      const linR = new CarafeWebGLRenderer({ width: 200, height: 200, getContext: () => makeMockGl() }, null, {});
+      assert.equal(linR.scratchAttached, false, "non-Apple Chromium/Gecko renderer must keep scratchCanvas detached");
+      linR.dispose();
+      Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15" }, configurable: true });
+      const wkR = new CarafeWebGLRenderer({ width: 200, height: 200, getContext: () => makeMockGl() }, null, {});
+      assert(wkR.scratchAttached && wkR.scratchCanvas.style.cssText.includes("-webkit-font-smoothing:antialiased"), "macOS/WebKit renderer must attach scratchCanvas with -webkit-font-smoothing:antialiased");
+      wkR.dispose();
+      if (prevNavPlat) Object.defineProperty(globalThis, "navigator", prevNavPlat);
+      else delete globalThis.navigator;
+    }
     ctxOps.length = 0;
     texSubUploads.length = 0;
     const cjkPunctLine = "标点挤压：（https://loom.hcyue.me/）：（强刷一次最稳）已发布上线，访问校验正常。";
     pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600], [0, 0, 400], [cjkPunctLine], 0xFFFFFFFF, 600, 600, 2.0);
     const cjkFillTexts = ctxOps.filter((c) => c.op === "fillText").map((c) => c.txt);
+    const textSaves = ctxOps.filter((c) => c.op === "save").length;
+    const textClips = ctxOps.filter((c) => c.op === "clip").length;
+    const textFontSets = ctxOps.filter((c) => c.op === "font").length;
+    assert.equal(textSaves, 0, "flushBand text path must not call ctx.save() per glyph");
+    assert.equal(textClips, 0, "flushBand text path must not call ctx.clip() per glyph");
+    assert(textFontSets <= 2, `flushBand must deduplicate ctx.font across glyphs, got ${textFontSets} sets for ${cjkFillTexts.length} fillTexts`);
     assert(cjkFillTexts.includes("：（"), "adjacent CJK punctuation `：（` must rasterize in 1 cluster fillText to preserve punctuation compression");
     assert(cjkFillTexts.includes("）：（"), "adjacent CJK punctuation `）：（` must rasterize in 1 cluster fillText to preserve punctuation compression");
     assert(cjkFillTexts.includes("标") && cjkFillTexts.includes("压"), "ordinary CJK Hanzi must cache per-character for high cross-line reuse");
@@ -481,6 +503,52 @@ assert(lastStrs.includes("tick 1s"));
       assert(up.w <= 1024 && up.h <= 128, `flushAtlas upload must stay tightly bounded, got ${up.w}x${up.h}`);
     }
     assert(r.scratchCanvas.width <= 1024 && r.scratchCanvas.height <= 128, "scratchCanvas must remain compact");
+
+    // P0-3 fast path (Gecko/Blink with ink metrics & !hasNativeCjkCtx): 0 O(N^2) prefix measureText calls,
+    // exact 1/8 em autospace & chws compression, plus P0-2 slot-selective invalidation without resetAllPages()
+    {
+      const fastR = new CarafeWebGLRenderer({ width: 600, height: 600, getContext: () => makeMockGl() }, null, {});
+      let mtCalls = 0;
+      const seenPrefixes = [];
+      fastR.measureCtx.measureText = (txt) => {
+        mtCalls += 1;
+        if (txt && txt.length > 20) seenPrefixes.push(txt);
+        const w = (txt ? txt.length : 0) * 16.0;
+        const isStop = txt === "，" || txt === "。" || txt === "、" || txt === "：" || txt === "；";
+        return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: isStop ? 6.0 : w };
+      };
+      fastR.configureFontSlot(3, '"LXGW WenKai Lite"', 1.0, 0, 700);
+      const longMixed = "Hello world from Carafe WebGL2 renderer with 中文123（测试），and more English words here!";
+      const pFast = (fid, txt) => fastR.present(
+        [6, 2], 2,
+        new Float32Array([...mkHdr0(0, 0, 600, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 16, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600]),
+        32, [0, ++pGen, 1, 12, 3, 4, 0, fid, 400], 9, [txt], 1, 0xFFFFFFFF, 600, 600, 2.0
+      );
+      pFast(0, longMixed);
+      assert.equal(seenPrefixes.length, 0, `fastCjkPair emitRun must make 0 prefix measureText calls, saw: ${seenPrefixes.join("|")}`);
+      // Warm atlas second frame should make 0 canvas measureText calls
+      mtCalls = 0;
+      pFast(0, longMixed);
+      assert.equal(mtCalls, 0, `warm atlas emitRun must make 0 measureText calls, got ${mtCalls}`);
+      // Slot-selective invalidation: loading LXGW WenKai Lite (slot 3) preserves slot 0 (Sans) & iconCache without resetAllPages
+      pFast(3, "楷体强调");
+      fastR.getIconAtlasEntry("M0 0L10 10", 16, 1.5, 24, 0, 2.0);
+      const genBefore = fastR.atlasGen;
+      const sansEntriesBefore = fastR.monoStyleCache.get(((0 & 7) << 24) | (0 << 21) | ((400 & 1023) << 11) | (160 & 2047))?.size || 0;
+      assert(sansEntriesBefore > 0 && fastR.iconCache.size === 1);
+      const maskEmpty = fastR.affectedFontSlotsMask([]);
+      assert.equal(maskEmpty, 0, "empty fontfaces must match 0 slots");
+      const maskLxgw = fastR.affectedFontSlotsMask([{ family: '"LXGW WenKai Lite"' }]);
+      assert.equal(maskLxgw, (1 << 3) | (1 << 7), "LXGW WenKai Lite must match only CJK emphasis slots 3 and 7");
+      assert.equal(fastR.invalidateFontSlots(maskLxgw), true);
+      assert.equal(fastR.atlasGen, genBefore, "slot-selective invalidation must NOT call resetAllPages (atlasGen unchanged)");
+      assert.equal(fastR.iconCache.size, 1, "slot-selective invalidation must preserve iconCache");
+      const sansEntriesAfter = fastR.monoStyleCache.get(((0 & 7) << 24) | (0 << 21) | ((400 & 1023) << 11) | (160 & 2047))?.size || 0;
+      assert.equal(sansEntriesAfter, sansEntriesBefore, "slot-selective invalidation of slot 3 must preserve slot 0 Sans glyphs");
+      const cjkEntriesAfter = fastR.monoStyleCache.get(((3 & 7) << 24) | (0 << 21) | ((400 & 1023) << 11) | (160 & 2047))?.size || 0;
+      assert.equal(cjkEntriesAfter, 0, "slot-selective invalidation of slot 3 must clear slot 3 glyphs");
+      fastR.dispose();
+    }
 
     // Contextual CoreText/WebKit CJK punctuation (`。` = 8px trailing vs 16px mid-line) + CJK-Latin (+2px)
     // chunk anchoring: hybrid emitRun must place `v` at exact whole-run measureText position with 0 drift!
@@ -618,6 +686,7 @@ assert(lastStrs.includes("tick 1s"));
   const mockDoc = Object.assign(mkTarget(), {
     activeElement: null,
     documentElement: { style: {} },
+    fonts: Object.assign(mkTarget(), { load: () => Promise.resolve([]) }),
     head: { appendChild(el) { el.parentNode = this; }, removeChild(el) { el.parentNode = null; } },
     getElementById: () => null,
     body: {
@@ -666,7 +735,7 @@ assert(lastStrs.includes("tick 1s"));
     initOrder: [], keyDowns: [], textInputs: [], clipboardReads: 0, setSelEvents: [],
     touchEvents: [], wheelEvents: [], edgePhase: 0, edgeCompleted: 0,
     fileBatches: [], fileItems: [], pastedFiles: [], pasteActive: 1, pasteNodeId: 7, pasteMaxBytes: 1024 * 1024, clipDeliveries: [], pendingCompDelta: 0,
-    lastFrameW: 0, lastFrameH: 0, sendHits: 0, touchAction: null,
+    lastFrameW: 0, lastFrameH: 0, sendHits: 0, touchAction: null, fontsLoadedCalls: 0,
   };
   const glueSrc = `
     let envRef = null;
@@ -765,6 +834,7 @@ assert(lastStrs.includes("tick 1s"));
     }
     export function carafe_on_file_pasted(nid, name, mime, size, b64, err) { st.pastedFiles.push({ nid, name, mime, size, b64, err }); }
     export function carafe_on_clipboard(txt) { st.clipDeliveries.push(txt); }
+    export function carafe_on_fonts_loaded() { st.fontsLoadedCalls += 1; }
     export function carafe_anim_step_ms() { return st.animStepMs || 0; }
     export function carafe_file_picker_info(f) {
       if (!st.lastFrameH) return 0;
@@ -1008,6 +1078,30 @@ assert(lastStrs.includes("tick 1s"));
         if (prevNavRead !== undefined) Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...(globalThis.navigator || {}), clipboard: prevNavRead } });
       }
     } finally { globalThis.FileReader = prevFR; }
+
+    // P0-2: document.fonts `loadingdone` guards empty fontfaces (Firefox cold-start bug), ignores unrelated/unused
+    // slots, coalesces rapid chunk bursts via debounce, and avoids full resetAllPages()
+    {
+      st.fontsLoadedCalls = 0;
+      mounted.renderer.configureFontSlot(3, '"LXGW WenKai Lite"', 1.0, 0, 700);
+      mounted.renderer.measureText("中文楷体", 3, 14, 400);
+      const genBeforeFonts = mounted.renderer.atlasGen;
+      // 1. Empty fontfaces (Gecko media='all' stylesheet flip): 0 invalidations
+      mockDoc.fonts.dispatch("loadingdone", { fontfaces: [] });
+      // 2. Unrelated font family: 0 invalidations
+      mockDoc.fonts.dispatch("loadingdone", { fontfaces: [{ family: '"UnusedDomFont"' }] });
+      await new Promise((res) => setTimeout(res, 130));
+      assert.equal(st.fontsLoadedCalls, 0, "empty or unrelated loadingdone must trigger 0 carafe_on_fonts_loaded calls");
+      assert.equal(mounted.renderer.atlasGen, genBeforeFonts);
+      // 3. Rapid burst of 3 LXGW WenKai Lite chunks coalesces into 1 debounced slot-selective invalidation
+      nowMs += 10; mockDoc.fonts.dispatch("loadingdone", { fontfaces: [{ family: '"LXGW WenKai Lite"' }] });
+      nowMs += 20; mockDoc.fonts.dispatch("loadingdone", { fontfaces: [{ family: 'LXGW WenKai Lite' }] });
+      nowMs += 20; mockDoc.fonts.dispatch("loadingdone", { fontfaces: [{ family: '"LXGW WenKai Lite"' }] });
+      assert.equal(st.fontsLoadedCalls, 0, "rapid loadingdone burst must wait for debounce window");
+      await new Promise((res) => setTimeout(res, 130));
+      assert.equal(st.fontsLoadedCalls, 1, "3 rapid unicode-range chunks must coalesce into 1 carafe_on_fonts_loaded");
+      assert.equal(mounted.renderer.atlasGen, genBeforeFonts, "chunked font load must NOT resetAllPages()");
+    }
 
     // Adaptive vsync pacing: ambient loop (`animStepMs > 1.5*frameMs`) defers rAF via setTimeout,
     // while user input immediately cancels the pace timer and schedules next-vsync rAF.

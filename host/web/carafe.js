@@ -357,6 +357,26 @@ function cjkPunctClass(c) {
 }
 function cjkStopIndex(c) { return c === 0xFF0C ? 0 : c === 0x3002 ? 1 : c === 0x3001 ? 2 : c === 0xFF1A ? 3 : c === 0xFF1B ? 4 : -1; }
 function isAsciiStopCp(c) { return c === 0x2C || c === 0x2E || c === 0x3A || c === 0x3B || c === 0x21 || c === 0x3F; }
+function normFontFamily(name) {
+  return typeof name === "string" ? name.replace(/^["']+|["']+$/g, "").trim().toLowerCase() : "";
+}
+function cjkPairDelta(prevCp, cp, gap, half, caps) {
+  if (!caps.nativeAutospace && isAutospacePair(prevCp, cp)) return gap;
+  const ma = cjkPunctClass(prevCp);
+  if (ma === 1 && isAsciiStopCp(cp)) {
+    return (!caps.nativeAsciiStopClose && caps.closeFull) ? -half : 0;
+  }
+  if (!caps.nativeChws && ma !== 0) {
+    const mb = cjkPunctClass(cp);
+    if (ma === 2 && mb === 2) return caps.openFull ? -half : 0;
+    if (mb !== 0) {
+      const openAfter = ma === 1 ? caps.closeFull : (ma === 3 && caps.stopLeft[cjkStopIndex(prevCp)]);
+      const nextFull = mb === 2 ? caps.openFull : caps.closeFull;
+      if (openAfter && nextFull) return -half;
+    }
+  }
+  return 0;
+}
 function hasCjkOrFullwidth(str) {
   for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) >= 0x2018) return true;
   return false;
@@ -431,13 +451,19 @@ export class CarafeWebGLRenderer {
     this.fboBakes = 0; this.fboSlideBlits = 0; this.fboLayerBlits = 0;
     this.layers = new Map(); this.activeFrameLayers = []; this.fboPool = [];
     const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+    const plat = (typeof navigator !== "undefined" && navigator.platform) || "";
     const isWk = /iPhone|iPad|iPod/i.test(ua) || (/AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Android/i.test(ua));
+    // macOS/iOS CoreGraphics applies stem-dilation font smoothing to detached 2D canvases on WebKit, Gecko, and Blink alike;
+    // attaching scratchCanvas with `-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale` keeps glyphs pixel-identical.
+    this.needsAttachedScratch = isWk || /Mac|iPhone|iPad|iPod/i.test(`${plat} ${ua}`);
     this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1024; this.scratchCanvas.height = 128;
     this.scratchAttached = false;
-    this.ensureScratchAttached();
+    if (this.needsAttachedScratch) this.ensureScratchAttached();
     this.scratchCtx = this.scratchCanvas.getContext("2d", isWk ? { willReadFrequently: true } : undefined);
+    this.lastScratchFont = ""; this.lastScratchFill = ""; this.scratchBaselineSet = false;
     this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
     this.fontSlots = Array.from({ length: 8 }, () => ({ familyName: "", scale: 1.0, weightOffset: 0, boldWeight: 0 }));
+    this.usedFontSlotsMask = 0;
     this.cssFontCache = new Map(); this.requestedFontGlyphs = new Map();
     this.mtHot = new Map(); this.mtWarm = new Map(); this.mtN = 0; this.atlasBatch = []; this.batchingAtlas = false;
     this.fontMetricsCache = new Map(); this.tabDigitCache = new Map(); this.cjkCapsCache = new Map();
@@ -600,9 +626,68 @@ export class CarafeWebGLRenderer {
     this.cssFontCache.clear();
     if (clearRequestedGlyphs) this.requestedFontGlyphs.clear();
     this.lastMeasureFont = "";
+    this.lastScratchFont = "";
     this.mtHot.clear(); this.mtWarm.clear(); this.mtN = 0;
     this.fontMetricsCache.clear(); this.tabDigitCache.clear(); this.cjkCapsCache.clear();
     if (this.cachedDpr > 0) this.resetAllPages(this.cachedDpr);
+  }
+
+  affectedFontSlotsMask(fontfaces) {
+    if (!fontfaces || fontfaces.length === 0) return 0;
+    const loaded = new Set();
+    for (let i = 0; i < fontfaces.length; i++) {
+      const f = fontfaces[i];
+      const name = normFontFamily(f && f.family);
+      if (!name) return 0xFF;
+      loaded.add(name);
+    }
+    let mask = 0;
+    for (let slotIdx = 0; slotIdx < 8; slotIdx++) {
+      const slot = resolveFontSlot(slotIdx, this.fontSlots);
+      const baseStack = FONT_FAMILIES[slotIdx === 1 ? 1 : 0] || FONT_FAMILIES[0];
+      const stack = (slot && slot.familyName) ? `${slot.familyName}, ${baseStack}` : baseStack;
+      const parts = stack.split(",");
+      for (let j = 0; j < parts.length; j++) {
+        const fam = normFontFamily(parts[j]);
+        if (fam && !GENERIC_CSS_FAMILIES.has(fam) && loaded.has(fam)) {
+          mask |= (1 << slotIdx);
+          break;
+        }
+      }
+    }
+    return mask;
+  }
+
+  invalidateFontSlots(slotMask) {
+    const mask = slotMask & 0xFF;
+    if (mask === 0) return false;
+    this.lastMeasureFont = "";
+    this.lastScratchFont = "";
+    const fmMask = mask | ((mask & 1) ? ((1 << 2) | (1 << 3)) : 0) | ((mask & 16) ? ((1 << 6) | (1 << 7)) : 0);
+    for (const k of this.cssFontCache.keys()) if (mask & (1 << ((k >>> 21) & 7))) this.cssFontCache.delete(k);
+    for (const k of this.tabDigitCache.keys()) if (mask & (1 << ((k >>> 21) & 7))) this.tabDigitCache.delete(k);
+    for (const k of this.fontMetricsCache.keys()) if (fmMask & (1 << ((k >>> 21) & 7))) this.fontMetricsCache.delete(k);
+    for (const k of this.cjkCapsCache.keys()) if (mask & (1 << ((k >>> 11) & 7))) this.cjkCapsCache.delete(k);
+    for (const [k, sub] of this.mtHot.entries()) {
+      if (mask & (1 << fontSlotOf((k >>> 21) & 31))) {
+        this.mtN = Math.max(0, this.mtN - sub.size);
+        this.mtHot.delete(k);
+      }
+    }
+    for (const k of this.mtWarm.keys()) {
+      if (mask & (1 << fontSlotOf((k >>> 21) & 31))) this.mtWarm.delete(k);
+    }
+    for (const k of this.monoStyleCache.keys()) {
+      if (mask & (1 << ((k >>> 24) & 7))) this.monoStyleCache.delete(k);
+    }
+    for (const k of this.emojiStyleCache.keys()) {
+      const colon = k.indexOf(":");
+      const sk = colon > 0 ? Number(k.slice(0, colon)) : Number(k);
+      if (mask & (1 << ((sk >>> 24) & 7))) this.emojiStyleCache.delete(k);
+    }
+    this.atlasInvalidationGen += 1;
+    for (const ent of this.layers.values()) { ent.contentGen = -1; ent.atlasGen = -1; ent.vboVer += 1; }
+    return true;
   }
 
   configureFontSlot(familyId, familyName, scale, weightOffset, boldWeight) {
@@ -616,15 +701,16 @@ export class CarafeWebGLRenderer {
     this.invalidateFontCaches(true);
   }
 
-  ensureSlotFontLoaded(familyId, font, text) {
+  ensureSlotFontLoaded(familyId, font, text, weight = 400) {
     const slotIdx = fontSlotOf(familyId);
     const slot = resolveFontSlot(slotIdx, this.fontSlots);
     if (!slot || !slot.familyName || !text) return;
     if (typeof document === "undefined" || !document.fonts || typeof document.fonts.load !== "function") return;
-    let seen = this.requestedFontGlyphs.get(font);
+    const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
+    const reqKey = ((slotIdx & 7) << 11) | (w & 1023);
+    let seen = this.requestedFontGlyphs.get(reqKey);
     if (!seen) {
-      if (this.requestedFontGlyphs.size > 64) this.requestedFontGlyphs.clear();
-      seen = new Set(); this.requestedFontGlyphs.set(font, seen);
+      seen = new Set(); this.requestedFontGlyphs.set(reqKey, seen);
     }
     let missing = "";
     for (let i = 0; i < text.length; i++) {
@@ -658,6 +744,7 @@ export class CarafeWebGLRenderer {
 
   getFontMetrics(fid, sizePx, weight) {
     const slotIdx = fontSlotOf(fid);
+    this.usedFontSlotsMask |= (1 << slotIdx);
     const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
     const key = ((slotIdx & 7) << 21) | ((w & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
     let m = this.fontMetricsCache.get(key);
@@ -719,6 +806,7 @@ export class CarafeWebGLRenderer {
 
   getCjkShaperCaps(fid, weight) {
     const slotIdx = fontSlotOf(fid);
+    this.usedFontSlotsMask |= (1 << slotIdx);
     const w = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
     const key = ((slotIdx & 7) << 11) | (w & 1023);
     let caps = this.cjkCapsCache.get(key);
@@ -736,6 +824,8 @@ export class CarafeWebGLRenderer {
     const nativeChws = ctx.measureText("），").width < (wClose + wComma - wHan * 0.25);
     const wAsciiComma = ctx.measureText(",").width;
     const nativeAsciiStopClose = ctx.measureText("）,").width < (wClose + wAsciiComma - wHan * 0.25);
+    const wPeriod = ctx.measureText("。").width;
+    const nativeStopTrim = ctx.measureText("。国").width > (wPeriod + wHan + wHan * 0.15);
     const stops = ["，", "。", "、", "：", "；"];
     const stopLeft = [false, false, false, false, false];
     let hasInkMetrics = false;
@@ -751,7 +841,9 @@ export class CarafeWebGLRenderer {
       }
     }
     caps = {
-      nativeAutospace, nativeChws, nativeAsciiStopClose, hasInkMetrics, stopLeft,
+      nativeAutospace, nativeChws, nativeAsciiStopClose, nativeStopTrim,
+      hasNativeBoundaryCtx: nativeAutospace || nativeAsciiStopClose || nativeStopTrim,
+      hasInkMetrics, stopLeft,
       emRatio: wHan / probeSz,
       closeFull: wClose >= wHan * 0.85,
       openFull: wOpen >= wHan * 0.85,
@@ -769,26 +861,7 @@ export class CarafeWebGLRenderer {
     for (let i = 0; i < text.length; i++) {
       const cp = text.codePointAt(i);
       if (cp > 0xFFFF) i++;
-      if (prevCp !== 0) {
-        if (!caps.nativeAutospace && isAutospacePair(prevCp, cp)) {
-          delta += gap;
-        } else {
-          const ma = cjkPunctClass(prevCp);
-          if (ma === 1 && isAsciiStopCp(cp)) {
-            if (!caps.nativeAsciiStopClose && caps.closeFull) delta -= half;
-          } else if (!caps.nativeChws && ma !== 0) {
-            const mb = cjkPunctClass(cp);
-            if (ma === 2 && mb === 2) {
-              if (caps.openFull) delta -= half;
-            } else if (mb !== 0) {
-              const openAfter = ma === 1 ? caps.closeFull
-                : (ma === 3 && caps.stopLeft[cjkStopIndex(prevCp)]);
-              const nextFull = mb === 2 ? caps.openFull : caps.closeFull;
-              if (openAfter && nextFull) delta -= half;
-            }
-          }
-        }
-      }
+      if (prevCp !== 0) delta += cjkPairDelta(prevCp, cp, gap, half, caps);
       prevCp = cp;
     }
     return delta;
@@ -803,6 +876,7 @@ export class CarafeWebGLRenderer {
     const wb = this.mtWarm.get(sk); hit = wb && wb.get(text);
     if (hit !== undefined) { if (!b) { b = new Map(); this.mtHot.set(sk, b); } b.set(text, hit); this.mtN++; return hit; }
     const baseFid = familyId & 19, slotIdx = fontSlotOf(familyId), noAsp = (familyId & 8) !== 0, isTab = (familyId & 4) !== 0 && slotIdx !== 1;
+    this.usedFontSlotsMask |= (1 << slotIdx);
     let adv = 0;
     if (isTab && hasAsciiDigit(text)) {
       const td = this.getTabularDigitMetrics(baseFid, sizePx, w);
@@ -830,7 +904,7 @@ export class CarafeWebGLRenderer {
       }
     } else {
       const font = this.cssFont(baseFid, sizePx, w);
-      this.ensureSlotFontLoaded(baseFid, font, text);
+      this.ensureSlotFontLoaded(baseFid, font, text, w);
       if (this.lastMeasureFont !== font) { this.measureCtx.font = font; this.lastMeasureFont = font; }
       adv = this.measureCtx.measureText(text).width;
       if (slotIdx !== 1 && !noAsp && text.length > 1 && hasCjkOrFullwidth(text)) {
@@ -927,18 +1001,21 @@ export class CarafeWebGLRenderer {
 
   flushAtlas() {
     const batch = this.atlasBatch; if (batch.length === 0) return;
-    this.ensureScratchAttached();
+    if (this.needsAttachedScratch) this.ensureScratchAttached();
     const gl = this.gl, sc = this.scratchCanvas, ctx = this.scratchCtx;
     const maxBandW = Math.min(1024, this.atlasSize);
     const flushBand = (start, end, pageIdx, bx, by, bw, bh) => {
       const p = this.pages[pageIdx]; if (!p) return;
-      if (sc.width < bw) sc.width = Math.min(this.atlasSize, bw);
-      if (sc.height < bh) sc.height = Math.min(this.atlasSize, bh);
+      let resized = false;
+      if (sc.width < bw) { sc.width = Math.min(this.atlasSize, bw); resized = true; }
+      if (sc.height < bh) { sc.height = Math.min(this.atlasSize, bh); resized = true; }
+      if (resized) { this.lastScratchFont = ""; this.lastScratchFill = ""; this.scratchBaselineSet = false; }
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, bw, bh);
       for (let i = start; i < end; i++) {
         const it = batch[i], lx = it.x - bx, ly = it.y - by;
-        ctx.save(); ctx.beginPath(); ctx.rect(lx, ly, it.pxW, it.pxH); ctx.clip();
         if (it.kind === 1) {
+          ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.beginPath(); ctx.rect(lx, ly, it.pxW, it.pxH); ctx.clip();
           ctx.translate(lx + it.padPx, ly + it.padPx);
           const scI = it.iconPx / it.viewBox;
           ctx.scale(scI, scI);
@@ -953,12 +1030,15 @@ export class CarafeWebGLRenderer {
             if (it.flags === 1 || it.flags === 2) { if (typeof ctx.fill === "function") ctx.fill(); }
             if (it.flags !== 1 && it.strokePx > 0.001) { if (typeof ctx.stroke === "function") ctx.stroke(); }
           }
+          ctx.restore();
+          this.lastScratchFill = "";
         } else {
-          ctx.translate(lx, ly); ctx.scale(it.dpr, it.dpr); ctx.font = it.font; ctx.textBaseline = "alphabetic";
-          ctx.fillStyle = it.colorStr;
+          ctx.setTransform(it.dpr, 0, 0, it.dpr, lx, ly);
+          if (this.lastScratchFont !== it.font) { ctx.font = it.font; this.lastScratchFont = it.font; }
+          if (!this.scratchBaselineSet) { ctx.textBaseline = "alphabetic"; this.scratchBaselineSet = true; }
+          if (this.lastScratchFill !== it.colorStr) { ctx.fillStyle = it.colorStr; this.lastScratchFill = it.colorStr; }
           ctx.fillText(it.str, (it.padLPx + it.subOff) * it.invDpr, it.pxTop * it.invDpr);
         }
-        ctx.restore();
       }
       gl.activeTexture(atlasPageTexUnit(gl, pageIdx)); gl.bindTexture(gl.TEXTURE_2D, p.tex);
       this.boundAtlas[pageIdx] = p.tex;
@@ -988,6 +1068,7 @@ export class CarafeWebGLRenderer {
     if (this.cachedDpr === 0) this.cachedDpr = dpr;
     else if (Math.abs(dpr - this.cachedDpr) > 0.01) this.resetAllPages(dpr);
     const baseFid = fid & 19, slotIdx = fontSlotOf(fid), isColorEmoji = hasSurrogatePair(str);
+    this.usedFontSlotsMask |= (1 << slotIdx);
     const ph = (subSteps > 1 && subPhase > 0) ? (subPhase & 3) : 0;
     const styleKey = ((slotIdx & 7) << 24) | (ph << 21) | ((weight & 1023) << 11) | (Math.round(sizePx * 10) & 2047);
     const outer = isColorEmoji ? this.emojiStyleCache : this.monoStyleCache;
@@ -996,7 +1077,7 @@ export class CarafeWebGLRenderer {
     const hit = sub.get(str); if (hit) { this.atlasHits += 1; return hit; }
 
     const font = this.cssFont(baseFid, sizePx, weight), invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
-    this.ensureSlotFontLoaded(baseFid, font, str);
+    this.ensureSlotFontLoaded(baseFid, font, str, weight);
     const fm = this.getFontMetrics(baseFid, sizePx, weight);
     const adv = this.measureText(str, baseFid, sizePx, weight), padExtra = (slotIdx === 2 || slotIdx === 6) ? Math.ceil(sizePx * 0.25) : 0;
     const padLPx = Math.max(2, Math.ceil(1.0 * dpr)), subOff = ph > 0 ? (ph / subSteps) : 0;
@@ -1106,8 +1187,12 @@ export class CarafeWebGLRenderer {
         if (sid >= 0 && sid < strCount && a > 0.001) {
           const fullStr = strs[sid];
           const baseFid = fid & 19, slotIdx = fontSlotOf(fid), noAspFlag = fid & 8, runFid = baseFid | noAspFlag, isTab = (fid & 4) !== 0 && slotIdx !== 1;
-          const runCaps = (slotIdx !== 1 && noAspFlag === 0) ? this.getCjkShaperCaps(baseFid, wt) : null;
+          const runHasCjk = slotIdx !== 1 && noAspFlag === 0 && hasCjkOrFullwidth(fullStr);
+          const runCaps = runHasCjk ? this.getCjkShaperCaps(baseFid, wt) : null;
           const splitPunct = !!(runCaps && runCaps.hasInkMetrics && !runCaps.nativeChws);
+          const fastCjkPair = !!(runCaps && runCaps.hasInkMetrics && !runCaps.hasNativeBoundaryCtx);
+          const cjkGap = sz * 0.125;
+          const cjkHalf = runCaps ? sz * runCaps.emRatio * 0.5 : 0;
           const invDpr = dpr > 0 ? (1.0 / dpr) : 1.0;
           const subSteps = tScale === 1.0 ? (dpr < 1.99 ? 2 : 1) : 1;
           const emitChunk = (chunk, drawX) => {
@@ -1183,35 +1268,49 @@ export class CarafeWebGLRenderer {
             return curX;
           };
           // Hybrid atlas segmentation: CJK single-char reuse + CJK punctuation-compression clusters
-          // + Latin/code word tokens. Re-anchors non-ideograph/script/punctuation boundaries against
-          // whole-run `measureText` so Safari/CoreText & Web autospace/`chws` stay pixel-exact.
-          const emitRun = (seg, startX) => {
+          // + Latin/code word tokens. Uses O(1) `cjkPairDelta` on non-native shapers (Gecko/Blink)
+          // and anchors only genuine CJK script/punctuation boundaries on native shapers (CoreText/WebKit).
+          const emitRun = (seg, startX, needEndX = false) => {
             if (!seg) return startX;
             if (hasComplexShaping(seg)) return emitWholeRun(seg, startX);
-            let pos = 0, curX = startX, prevKind = 0; // 0=start, 1=cjkIdeograph, 2=other
+            const segHasCjk = runHasCjk && hasCjkOrFullwidth(seg);
+            let pos = 0, curX = startX, prevKind = 0, prevLastCp = 0; // 0=start, 1=cjkIdeograph, 2=other, 3=cjkPunct
+            let spaceW = -1;
             const flen = seg.length;
-            const emitAnchored = (tok, end, kind) => {
+            const emitTok = (tok, end, kind, firstCp, lastCp) => {
               let drawX = curX;
-              if (pos > 0 && !(prevKind === 1 && kind === 1)) {
-                const prefW = this.measureText(seg.slice(0, end), runFid, sz, wt);
-                const tokW = this.measureText(tok, runFid, sz, wt);
-                drawX = startX + (prefW - tokW) * tScale;
+              if (pos > 0 && segHasCjk && !(prevKind === 1 && kind === 1)) {
+                if (fastCjkPair && !(runCaps.nativeChws && prevKind === 3 && kind === 3)) {
+                  const d = cjkPairDelta(prevLastCp, firstCp, cjkGap, cjkHalf, runCaps);
+                  if (d !== 0) drawX += d * tScale;
+                } else if (prevKind === 3 || kind === 3 || isAutospacePair(prevLastCp, firstCp)) {
+                  const prefW = this.measureText(seg.slice(0, end), runFid, sz, wt);
+                  const tokW = this.measureText(tok, runFid, sz, wt);
+                  drawX = startX + (prefW - tokW) * tScale;
+                }
               }
-              const adv = emitChunk(tok, drawX);
+              let adv = emitChunk(tok, drawX);
+              if (noAspFlag !== 0 && tok.length > 1 && hasCjkOrFullwidth(tok)) {
+                adv = this.measureText(tok, runFid, sz, wt);
+              }
               curX = drawX + adv * tScale;
               prevKind = kind;
+              prevLastCp = lastCp;
             };
             while (pos < flen) {
               const c = seg.charCodeAt(pos);
               if (c === 32) {
                 let end = pos + 1;
                 while (end < flen && seg.charCodeAt(end) === 32) end++;
-                curX += this.measureText(seg.slice(pos, end), runFid, sz, wt) * tScale;
+                if (spaceW < 0) spaceW = this.measureText(" ", baseFid, sz, wt);
+                curX += spaceW * (end - pos) * tScale;
                 prevKind = 2;
+                prevLastCp = 32;
                 pos = end;
               } else if (c >= 0xD800 && c <= 0xDBFF && pos + 1 < flen) {
                 const end = pos + 2;
-                emitAnchored(seg.slice(pos, end), end, 2);
+                const cp = seg.codePointAt(pos);
+                emitTok(seg.slice(pos, end), end, 2, cp, cp);
                 pos = end;
               } else if (isCjkPunct(c)) {
                 let end = pos + 1;
@@ -1219,11 +1318,11 @@ export class CarafeWebGLRenderer {
                   const lim = Math.min(flen, pos + 8);
                   while (end < lim && isCjkPunct(seg.charCodeAt(end))) end++;
                 }
-                emitAnchored(seg.slice(pos, end), end, 2);
+                emitTok(end === pos + 1 ? seg[pos] : seg.slice(pos, end), end, 3, c, seg.charCodeAt(end - 1));
                 pos = end;
               } else if (isCjkSingleChar(c)) {
                 const end = pos + 1;
-                emitAnchored(seg[pos], end, 1);
+                emitTok(seg[pos], end, 1, c, c);
                 pos = end;
               } else {
                 let end = pos + 1;
@@ -1238,17 +1337,21 @@ export class CarafeWebGLRenderer {
                   }
                 }
                 const tok = seg.slice(pos, end);
-                if (this.measureText(tok, runFid, sz, wt) > maxChunkW) {
-                  if (pos > 0) curX = startX + this.measureText(seg.slice(0, pos), runFid, sz, wt) * tScale;
+                if ((end - pos) * sz * 1.25 > maxChunkW && this.measureText(tok, baseFid, sz, wt) > maxChunkW) {
+                  if (pos > 0 && segHasCjk && !fastCjkPair) curX = startX + this.measureText(seg.slice(0, pos), runFid, sz, wt) * tScale;
+                  else if (pos > 0 && fastCjkPair) curX += cjkPairDelta(prevLastCp, c, cjkGap, cjkHalf, runCaps) * tScale;
                   curX = emitWholeRun(tok, curX);
                   prevKind = 2;
+                  prevLastCp = seg.charCodeAt(end - 1);
                 } else {
-                  emitAnchored(tok, end, 2);
+                  emitTok(tok, end, 2, c, seg.charCodeAt(end - 1));
                 }
                 pos = end;
               }
             }
-            return prevKind === 2 ? (startX + this.measureText(seg, runFid, sz, wt) * tScale) : curX;
+            return (needEndX && segHasCjk && !fastCjkPair && prevKind !== 1)
+              ? (startX + this.measureText(seg, runFid, sz, wt) * tScale)
+              : curX;
           };
           if (fullStr && isTab && hasAsciiDigit(fullStr)) {
             const td = this.getTabularDigitMetrics(baseFid, sz, wt);
@@ -1266,7 +1369,7 @@ export class CarafeWebGLRenderer {
                 let end = pos + 1;
                 while (end < flen) { const cc = fullStr.charCodeAt(end); if (cc >= 48 && cc <= 57) break; end++; }
                 if (addTabGap && prevIsDigit && isAutospaceWideCp(fullStr.codePointAt(pos))) curX += sz * 0.125 * tScale;
-                curX = emitRun(fullStr.slice(pos, end), curX);
+                curX = emitRun(fullStr.slice(pos, end), curX, end < flen);
                 prevIsDigit = false;
                 const lc = fullStr.charCodeAt(end - 1);
                 prevLastCp = (lc >= 0xDC00 && lc <= 0xDFFF && end - 2 >= pos) ? fullStr.codePointAt(end - 2) : lc;
@@ -1274,7 +1377,7 @@ export class CarafeWebGLRenderer {
               }
             }
           } else if (fullStr) {
-            emitRun(fullStr, tx);
+            emitRun(fullStr, tx, false);
           }
         }
       } else if (op === 3 && fi + 13 <= f32Count) {
@@ -2532,20 +2635,48 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   }
   const onLangChange = () => { if (api && typeof api.carafe_set_system_locale === "function") { api.carafe_set_system_locale((typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || ""); scheduleRedraw(); } };
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("languagechange", onLangChange); cleanups.push(() => window.removeEventListener("languagechange", onLangChange)); }
+  let fontReloadTimer = null, fontReloadFirstTs = 0, pendingFontSlotMask = 0;
+  const clearFontReloadTimer = () => {
+    if (fontReloadTimer !== null) { clearTimeout(fontReloadTimer); fontReloadTimer = null; }
+    fontReloadFirstTs = 0;
+    pendingFontSlotMask = 0;
+  };
+  const flushPendingFontReload = () => {
+    if (fontReloadTimer !== null) { clearTimeout(fontReloadTimer); fontReloadTimer = null; }
+    const mask = pendingFontSlotMask;
+    pendingFontSlotMask = 0;
+    fontReloadFirstTs = 0;
+    if (disposed || mask === 0) return;
+    if (renderer.invalidateFontSlots(mask)) {
+      if (api && typeof api.carafe_on_fonts_loaded === "function") api.carafe_on_fonts_loaded();
+      scheduleRedraw();
+    }
+  };
   const invalidateFonts = () => {
     if (disposed) return;
+    clearFontReloadTimer();
     renderer.invalidateFontCaches(true);
     if (api && typeof api.carafe_on_fonts_loaded === "function") api.carafe_on_fonts_loaded();
     scheduleRedraw();
   };
   if (typeof document !== "undefined" && document.fonts && typeof document.fonts.addEventListener === "function") {
-    const onFontsLoaded = () => {
-      renderer.invalidateFontCaches(false);
-      if (api && typeof api.carafe_on_fonts_loaded === "function") api.carafe_on_fonts_loaded();
-      scheduleRedraw();
+    const onFontsLoaded = (ev) => {
+      if (disposed) return;
+      const faces = ev && ev.fontfaces;
+      if (!faces || faces.length === 0) return;
+      const mask = renderer.affectedFontSlotsMask(faces) & renderer.usedFontSlotsMask;
+      if (mask === 0) return;
+      pendingFontSlotMask |= mask;
+      const now = performance.now();
+      if (fontReloadFirstTs === 0) fontReloadFirstTs = now;
+      const elapsed = now - fontReloadFirstTs;
+      const delay = elapsed >= 250 ? 0 : Math.min(100, 250 - elapsed);
+      if (fontReloadTimer !== null) clearTimeout(fontReloadTimer);
+      if (delay <= 0) flushPendingFontReload();
+      else fontReloadTimer = setTimeout(flushPendingFontReload, delay);
     };
     document.fonts.addEventListener("loadingdone", onFontsLoaded);
-    cleanups.push(() => { try { document.fonts.removeEventListener("loadingdone", onFontsLoaded); } catch (_) {} });
+    cleanups.push(() => { clearFontReloadTimer(); try { document.fonts.removeEventListener("loadingdone", onFontsLoaded); } catch (_) {} });
   }
 
   await glue.instantiate(null, { env: makeEnv(instanceGen) });
