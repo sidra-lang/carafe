@@ -14,8 +14,47 @@ pub data FontFamily : Eq {
     FontSans,
     FontMono,
     FontSansItalic,
+    FontCjkEmphasis,
     FontSansTabular,
     FontSansItalicTabular,
+    FontCjkEmphasisTabular,
+}
+
+/// Platform-agnostic configuration for a host font family slot (family stack, optical scale & weight mapping).
+/// Carafe keeps zero hardcoded typeface names; applications supply their desired font stack via `configureFontSlot`.
+pub data FontSlotConfig : Eq {
+    familyName: String,
+    scale: Float,
+    weightOffset: Int,
+    boldWeight: Int,
+}
+
+/// Neutral platform-default `FontSlotConfig` (restores system font stack with 1.0x scale).
+pub def defaultFontSlotConfig(): FontSlotConfig = FontSlotConfig {
+    familyName: "",
+    scale: 1.0,
+    weightOffset: 0,
+    boldWeight: 0,
+}
+
+/// Construct a `FontSlotConfig` with an explicit family stack, optical scale, weight offset, and optional bold weight override.
+pub def fontSlotConfig(familyName: String, scale: Float, weightOffset: Int, boldWeight: Int): FontSlotConfig = FontSlotConfig {
+    familyName: familyName,
+    scale: scale,
+    weightOffset: weightOffset,
+    boldWeight: boldWeight,
+}
+
+/// Rendering policy for emphasized inline spans (`SpanItalic` / `SpanBoldItalic`).
+/// - `EmphItalic`: standard italic font slot for all scripts.
+/// - `EmphUprightMuted`: upright font with context-aware muted/inverted ink (no slant).
+/// - `EmphScriptSplit`: split by script — Latin/ASCII uses italic (`FontSansItalic`),
+///   CJK (Han/Kana/Hangul + CJK/fullwidth punctuation) uses the configurable upright
+///   `FontCjkEmphasis` slot (never fake-slanted).
+pub data EmphasisMode : Eq {
+    EmphItalic,
+    EmphUprightMuted,
+    EmphScriptSplit,
 }
 
 /// Complete font specification.
@@ -120,10 +159,18 @@ pub def fontSansTabular(size: Float): FontSpec = FontSpec {
     weight: 400,
 }
 
-/// Enable tabular (monospaced) digits on `f` while preserving its size, weight, and italic style.
+/// Construct a CJK emphasis upright `FontSpec` (normal weight 400).
+pub def fontCjkEmphasis(size: Float): FontSpec = FontSpec {
+    family: FontCjkEmphasis,
+    size: size,
+    weight: 400,
+}
+
+/// Enable tabular (monospaced) digits on `f` while preserving its size, weight, and style.
 pub def fontWithTabular(f: FontSpec): FontSpec = match f.family {
     FontSans -> FontSpec { family: FontSansTabular, size: f.size, weight: f.weight },
     FontSansItalic -> FontSpec { family: FontSansItalicTabular, size: f.size, weight: f.weight },
+    FontCjkEmphasis -> FontSpec { family: FontCjkEmphasisTabular, size: f.size, weight: f.weight },
     _ -> f,
 }
 
@@ -131,17 +178,20 @@ pub def fontWithTabular(f: FontSpec): FontSpec = match f.family {
 pub verified def fontIsTabular(f: FontSpec): Bool = match f.family {
     FontSansTabular -> true,
     FontSansItalicTabular -> true,
+    FontCjkEmphasisTabular -> true,
     FontMono -> true,
     _ -> false,
 }
 
-/// Wire ID for `FontFamily` (bits 0..1 = base family `0=Sans, 1=Mono, 2=SansItalic`; bit 2 = `4` tabular-nums).
+/// Wire ID for `FontFamily` (bits 0..1 = base family `0=Sans, 1=Mono, 2=SansItalic, 3=CjkEmphasis`; bit 2 = `4` tabular-nums).
 pub verified def fontFamilyId(f: FontFamily): Int = match f {
     FontSans -> 0,
     FontMono -> 1,
     FontSansItalic -> 2,
+    FontCjkEmphasis -> 3,
     FontSansTabular -> 4,
     FontSansItalicTabular -> 6,
+    FontCjkEmphasisTabular -> 7,
 }
 
 /// Host measurement callback: `(text, fontFamilyId, sizePx, weight) -> widthPx`.
@@ -416,6 +466,70 @@ def isCjkNoLineEndCp(cp: Int): Bool =
 /// Single authoritative CJK / fullwidth punctuation predicate (shared by Kinsoku line breaking & word boundaries).
 pub def isCjkPunct(cp: Int): Bool =
     isCjkNoLineStartCp(cp) || isCjkNoLineEndCp(cp) || cp == 0x3000 || cp == 0x2013
+
+/// Whether Unicode scalar `cp` belongs to a CJK script (Han, Kana, Hangul, Bopomofo, or CJK/fullwidth punctuation).
+pub verified def isCjkScriptCp(cp: Int): Bool =
+    (cp >= 0x2E80 && cp <= 0x2FDF)
+    || (cp >= 0x3000 && cp <= 0x312F)
+    || (cp >= 0x31F0 && cp <= 0x31FF)
+    || (cp >= 0x3400 && cp <= 0x4DBF)
+    || (cp >= 0x4E00 && cp <= 0x9FFF)
+    || (cp >= 0xAC00 && cp <= 0xD7AF)
+    || (cp >= 0xF900 && cp <= 0xFAFF)
+    || (cp >= 0xFE30 && cp <= 0xFE4F)
+    || (cp >= 0xFF00 && cp <= 0xFFEF)
+    || (cp >= 0x20000 && cp <= 0x323AF)
+
+/// Whitespace and East Asian ambiguous punctuation that inherit surrounding script inside `EmphScriptSplit`.
+def isNeutralScriptCp(cp: Int): Bool =
+    cp == 32 || cp == 9 || cp == 10 || cp == 13
+    || cp == 0x2013 || cp == 0x2014 || cp == 0x2018 || cp == 0x2019
+    || cp == 0x201C || cp == 0x201D || cp == 0x2026 || cp == 0x00B7
+
+/// Split an emphasized string into contiguous `(segment, isCjk)` script runs for `EmphScriptSplit`.
+/// Neutral whitespace and ambiguous quotes/dashes attach to their surrounding strong script so
+/// `"Hello world"` stays one Latin italic run and `"“中文”测试"` stays one CJK upright run.
+pub def splitEmphasisByScript(text: String): List (String, Bool) = {
+    let n = strLen(text);
+    if (n <= 0) Nil
+    else {
+        // Find the first strong (non-neutral) script to seed leading neutrals cleanly.
+        let initCjk = cell false;
+        let scan = cell 0;
+        let foundStrong = cell false;
+        while (@scan < n && !(@foundStrong)) {
+            let cp = utf8CodepointAt(text, @scan);
+            if (!isNeutralScriptCp(cp)) {
+                initCjk <- isCjkScriptCp(cp);
+                foundStrong <- true
+            };
+            scan <- utf8Next(text, @scan)
+        };
+        let out: Vec (String, Bool) = vecNew();
+        let curCjk = cell @initCjk;
+        let segStart = cell 0;
+        let i = cell 0;
+        while (@i < n) {
+            let cp = utf8CodepointAt(text, @i);
+            if (!isNeutralScriptCp(cp)) {
+                let isCjk = isCjkScriptCp(cp);
+                if (isCjk != @curCjk) {
+                    if (@i > @segStart) {
+                        vecPush(out, (strSlice(text, @segStart, @i), @curCjk))
+                    };
+                    segStart <- @i;
+                    curCjk <- isCjk
+                }
+            };
+            i <- utf8Next(text, @i)
+        };
+        if (@segStart < n) {
+            let seg = if (@segStart == 0) text else strSlice(text, @segStart, n);
+            vecPush(out, (seg, @curCjk))
+        };
+        vecToList(out)
+    }
+}
 
 /// Closing/terminating punctuation that must not begin a wrapped line (CJK Kinsoku 避头 + ASCII closers).
 pub def isNoLineStart(cp: Int): Bool =

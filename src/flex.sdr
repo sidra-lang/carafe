@@ -22,8 +22,10 @@ use carafe.color.{Color, colorR, colorG, colorB, colorA, colorFromRaw, transpare
 use carafe.signal.{Owner, ownerNew, disposeOwner, notifyDirty}
 use carafe.locale.peekUiLabels
 use carafe.text.{
-    FontSpec, FontSans, FontMono, FontSansItalic, FontSansItalicTabular, fontSans, fontMono, fontIsTabular, TextMeasurer, measureText, lineHeightOf, lineHeightWith,
-    utf8LeadLen, utf8Next, utf8Prev, utf8CodepointAt, isNoLineStart, isNoLineEnd,
+    FontSpec, FontSans, FontMono, FontSansItalic, FontCjkEmphasis, FontSansItalicTabular, FontCjkEmphasisTabular,
+    EmphasisMode, EmphItalic, EmphUprightMuted, EmphScriptSplit,
+    fontSans, fontMono, fontIsTabular, TextMeasurer, measurerClear, measureText, lineHeightOf, lineHeightWith,
+    utf8LeadLen, utf8Next, utf8Prev, utf8CodepointAt, isNoLineStart, isNoLineEnd, splitEmphasisByScript,
     VisualLine, layoutVisualLines, layoutVisualLinesClamped, layoutNextVisualLine, layoutNextVisualLineInRangeMeasured, ellipsizeLine, caretVisualPos, hitTestTextX, measureLineOffset, measureLineSpanStart,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editSelected, editDisplayText, editSnippetAround,
     ChipIcon, ChipIconNone, ChipIconTask, ChipIconTrigger, ChipIconFile, ChipIconLink, ChipSpec,
@@ -63,6 +65,7 @@ pub data OvSlideSpec {
 pub data RichRun {
     text: String,
     style: SpanStyle,
+    cjkEmph: Bool,
     dx: Float,
     dy: Float,
     w: Float,
@@ -231,6 +234,10 @@ pub data Node {
     richSpans: Cell (List TextSpan),
     richCodeBg: Cell Color,
     richCodeFg: Cell Color,
+    richCodeBare: Cell Bool,
+    richCodeScale: Cell Float,
+    richEmphasisMode: Cell EmphasisMode,
+    richEmphasisColor: Cell Color,
     richLinkColor: Cell Color,
     richMutedColor: Cell Color,
     richAccentColor: Cell Color,
@@ -551,6 +558,10 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     richSpans: cell Nil,
     richCodeBg: cell colorFromRaw(0xF4F4F6FF),
     richCodeFg: cell transparent(),
+    richCodeBare: cell false,
+    richCodeScale: cell 0.89,
+    richEmphasisMode: cell EmphItalic,
+    richEmphasisColor: cell transparent(),
     richLinkColor: cell colorFromRaw(0x1D4ED8FF),
     richMutedColor: cell colorFromRaw(0x52525BFF),
     richAccentColor: cell colorFromRaw(0x1D4ED8FF),
@@ -1572,31 +1583,95 @@ pub def treeSetChildren(tree: UiTree, parentId: Int, nextChildren: Vec Int): Voi
     None -> (),
 }
 
+/// Clear cached text measurements and invalidate all text/rich-text layout & wrap caches in `tree`
+/// (called when host font slots are configured or web fonts finish loading asynchronously).
+pub def treeInvalidateTextMetrics(tree: UiTree): Void = {
+    measurerClear(tree.measurer);
+    let nCount = vecLen(tree.nodes);
+    let i = cell 0;
+    while (@i < nCount) {
+        match vecGet(tree.nodes, @i) {
+            Some(n) if (@n.alive) -> {
+                n.wrapCacheValid <- false;
+                n.richCacheValid <- false;
+                n.intrinsicValid <- false;
+                n.fitCached <- false;
+                n.layoutValid <- false;
+                n.subtreeLayoutDirty <- true;
+                n.subtreePaintDirty <- true;
+                n.layerContentDirty <- true
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    tree.layoutDirty <- true;
+    tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
+    tree.globalPaintGen <- @tree.globalPaintGen + 1
+}
+
 // ============================================================================
 // Rich Span Measurement Helper
 // ============================================================================
 
-def fontForSpan(base: FontSpec, st: SpanStyle): FontSpec = match st {
+def fontForRun(base: FontSpec, st: SpanStyle, cjkEmph: Bool, emphMode: EmphasisMode, codeScale: Float): FontSpec = match st {
     SpanBold -> FontSpec { family: base.family, size: base.size, weight: 600 },
-    SpanItalic -> FontSpec {
-        family: if (fontIsTabular(base)) FontSansItalicTabular else FontSansItalic,
-        size: base.size,
-        weight: base.weight,
+    SpanItalic -> match emphMode {
+        EmphUprightMuted -> base,
+        EmphScriptSplit -> if (cjkEmph) {
+            FontSpec {
+                family: if (fontIsTabular(base)) FontCjkEmphasisTabular else FontCjkEmphasis,
+                size: base.size,
+                weight: base.weight,
+            }
+        } else {
+            FontSpec {
+                family: if (fontIsTabular(base)) FontSansItalicTabular else FontSansItalic,
+                size: base.size,
+                weight: base.weight,
+            }
+        },
+        EmphItalic -> FontSpec {
+            family: if (fontIsTabular(base)) FontSansItalicTabular else FontSansItalic,
+            size: base.size,
+            weight: base.weight,
+        },
     },
-    SpanBoldItalic -> FontSpec {
-        family: if (fontIsTabular(base)) FontSansItalicTabular else FontSansItalic,
-        size: base.size,
-        weight: 600,
+    SpanBoldItalic -> match emphMode {
+        EmphUprightMuted -> FontSpec { family: base.family, size: base.size, weight: 600 },
+        EmphScriptSplit -> if (cjkEmph) {
+            FontSpec {
+                family: if (fontIsTabular(base)) FontCjkEmphasisTabular else FontCjkEmphasis,
+                size: base.size,
+                weight: 600,
+            }
+        } else {
+            FontSpec {
+                family: if (fontIsTabular(base)) FontSansItalicTabular else FontSansItalic,
+                size: base.size,
+                weight: 600,
+            }
+        },
+        EmphItalic -> FontSpec {
+            family: if (fontIsTabular(base)) FontSansItalicTabular else FontSansItalic,
+            size: base.size,
+            weight: 600,
+        },
     },
-    SpanCode -> FontSpec { family: FontMono, size: maxFloat(10.0, base.size * 0.89), weight: 400 },
+    SpanCode -> {
+        let sc = if (codeScale > 0.0) codeScale else 0.89;
+        FontSpec { family: FontMono, size: maxFloat(10.0, base.size * sc), weight: 400 }
+    },
     SpanChip(_) -> FontSpec { family: base.family, size: maxFloat(10.5, base.size * 0.86), weight: 500 },
     _ -> base,
 }
 
-def codePadX(): Float = 4.0
-def codePadTotal(): Float = 8.0
-def codePillH(base: FontSpec, lh: Float): Float = {
-    let cf = fontForSpan(base, SpanCode);
+def codePadXFor(bare: Bool): Float = if (bare) 0.0 else 4.0
+def codePadTotalFor(bare: Bool): Float = if (bare) 0.0 else 8.0
+def codePillH(base: FontSpec, lh: Float, codeScale: Float): Float = {
+    let cf = fontForRun(base, SpanCode, false, EmphItalic, codeScale);
     minFloat(lh - 2.5, maxFloat(13.5, cf.size * 1.34))
 }
 
@@ -1630,8 +1705,8 @@ def chipPillH(base: FontSpec, lh: Float): Float =
     minFloat(lh - 1.6, maxFloat(18.0, base.size * 1.54))
 def inlineBaselineShift(base: FontSpec, f: FontSpec): Float =
     maxFloat(0.0, (base.size - f.size) * 0.34)
-def runTextPadL(st: SpanStyle, runDx: Float): Float = match st {
-    SpanCode -> codePadX(),
+def runTextPadL(st: SpanStyle, runDx: Float, bareCode: Bool): Float = match st {
+    SpanCode -> codePadXFor(bareCode),
     SpanChip(spec) -> chipTextOffsetX(spec, runDx),
     _ -> 0.0,
 }
@@ -1671,10 +1746,56 @@ def drawChipChevron(p: Painter, cx: Float, cy: Float, col: Color): Void = {
     drawLine(p, cx + 3.0, cy, cx, cy + 3.0, 1.15, col)
 }
 
-def measureRichSpanWidth(m: TextMeasurer, base: FontSpec, sp: TextSpan): Float = {
-    let f = fontForSpan(base, sp.style);
+def expandRichSpansForMode(spans: List TextSpan, emphMode: EmphasisMode): Vec (TextSpan, Bool) = {
+    let out: Vec (TextSpan, Bool) = vecNew();
+    let cur = cell spans;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(sp, rest) -> {
+                cur <- rest;
+                let shouldSplit = match emphMode {
+                    EmphScriptSplit -> match sp.style {
+                        SpanItalic -> true,
+                        SpanBoldItalic -> true,
+                        _ -> false,
+                    },
+                    _ -> false,
+                };
+                if (shouldSplit) {
+                    let parts = cell splitEmphasisByScript(sp.text);
+                    while (match @parts { Nil -> false, _ -> true }) {
+                        match @parts {
+                            Cons((seg, isCjk), pr) -> {
+                                parts <- pr;
+                                if (strLen(seg) > 0) {
+                                    vecPush(out, (TextSpan { text: seg, style: sp.style }, isCjk))
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                } else {
+                    vecPush(out, (sp, false))
+                }
+            },
+            Nil -> (),
+        }
+    };
+    out
+}
+
+def measureRichSpanWidth(
+    m: TextMeasurer,
+    base: FontSpec,
+    sp: TextSpan,
+    cjkEmph: Bool,
+    emphMode: EmphasisMode,
+    bareCode: Bool,
+    codeScale: Float
+): Float = {
+    let f = fontForRun(base, sp.style, cjkEmph, emphMode, codeScale);
     match sp.style {
-        SpanCode -> measureText(m, f, sp.text) + codePadTotal(),
+        SpanCode -> measureText(m, f, sp.text) + codePadTotalFor(bareCode),
         SpanChip(spec) -> {
             let chrome = chipChromeW(spec);
             let maxTextW = if (spec.maxWidth > 0.0) maxFloat(f.size * 1.5, spec.maxWidth - chrome) else 0.0;
@@ -1831,7 +1952,10 @@ def layoutRichSpans(
     lh: Float,
     spans: List TextSpan,
     maxW: Float,
-    buildText: Bool
+    buildText: Bool,
+    emphMode: EmphasisMode,
+    bareCode: Bool,
+    codeScale: Float
 ): (Vec RichRun, Vec VisualLine, String, Float, Float) = {
     let runs: Vec RichRun = vecNew();
     let vlines: Vec VisualLine = vecNew();
@@ -1844,10 +1968,11 @@ def layoutRichSpans(
     let lineStartByte = cell 0;
     let fullBuf = bytesNew();
 
-    let pushRun = (txt: String, st: SpanStyle, w: Float) -> {
+    let pushRun = (txt: String, st: SpanStyle, cjkE: Bool, w: Float) -> {
         vecPush(runs, RichRun {
             text: txt,
             style: st,
+            cjkEmph: cjkE,
             dx: @curX,
             dy: @curY,
             w: w,
@@ -1877,6 +2002,7 @@ def layoutRichSpans(
                         vecSet(runs, @ri, RichRun {
                             text: rr.text,
                             style: rr.style,
+                            cjkEmph: rr.cjkEmph,
                             dx: rr.dx,
                             dy: @curY,
                             w: rr.w,
@@ -1919,6 +2045,7 @@ def layoutRichSpans(
                             vecSet(runs, @ri, RichRun {
                                 text: rr.text,
                                 style: rr.style,
+                                cjkEmph: rr.cjkEmph,
                                 dx: rr.dx,
                                 dy: @curY,
                                 w: rr.w,
@@ -1978,7 +2105,7 @@ def layoutRichSpans(
                 } else {
                     let cut = findRichKinsokuPullCut(last.text);
                     if (cut > 0) {
-                        let lf = fontForSpan(base, last.style);
+                        let lf = fontForRun(base, last.style, last.cjkEmph, emphMode, codeScale);
                         let preTxt = strSlice(last.text, 0, cut);
                         let sufTxt = strSlice(last.text, cut, strLen(last.text));
                         let preW = measureText(m, lf, preTxt);
@@ -1986,6 +2113,7 @@ def layoutRichSpans(
                         vecSet(runs, lastIdx, RichRun {
                             text: preTxt,
                             style: last.style,
+                            cjkEmph: last.cjkEmph,
                             dx: last.dx,
                             dy: last.dy,
                             w: preW,
@@ -1996,6 +2124,7 @@ def layoutRichSpans(
                         vecPush(carried, RichRun {
                             text: sufTxt,
                             style: last.style,
+                            cjkEmph: last.cjkEmph,
                             dx: 0.0,
                             dy: 0.0,
                             w: sufW,
@@ -2027,7 +2156,7 @@ def layoutRichSpans(
                     if (cut >= tlen) {
                         cleanEnd <- false
                     } else if (cut > 0) {
-                        let tf = fontForSpan(base, tail.style);
+                        let tf = fontForRun(base, tail.style, tail.cjkEmph, emphMode, codeScale);
                         let preTxt = strSlice(tail.text, 0, cut);
                         let sufTxt = strSlice(tail.text, cut, tlen);
                         let preW = measureText(m, tf, preTxt);
@@ -2035,6 +2164,7 @@ def layoutRichSpans(
                         vecSet(runs, tailIdx, RichRun {
                             text: preTxt,
                             style: tail.style,
+                            cjkEmph: tail.cjkEmph,
                             dx: tail.dx,
                             dy: tail.dy,
                             w: preW,
@@ -2045,6 +2175,7 @@ def layoutRichSpans(
                         vecPush(carried, RichRun {
                             text: sufTxt,
                             style: tail.style,
+                            cjkEmph: tail.cjkEmph,
                             dx: 0.0,
                             dy: 0.0,
                             w: sufW,
@@ -2073,13 +2204,13 @@ def layoutRichSpans(
                 Some(cr) -> {
                     let rw = match cr.style {
                         SpanChip(spec) -> {
-                            let cf = fontForSpan(base, cr.style);
+                            let cf = fontForRun(base, cr.style, cr.cjkEmph, emphMode, codeScale);
                             let pillW = chipChromeW(spec) + measureText(m, cf, cr.text);
                             chipMarginL(@curX) + pillW + chipMarginR()
                         },
                         _ -> cr.w,
                     };
-                    pushRun(cr.text, cr.style, rw)
+                    pushRun(cr.text, cr.style, cr.cjkEmph, rw)
                 },
                 None -> (),
             };
@@ -2087,7 +2218,7 @@ def layoutRichSpans(
         }
     };
 
-    let pushUnwrapped = (s: String, st: SpanStyle, f: FontSpec, extraPad: Float) -> {
+    let pushUnwrapped = (s: String, st: SpanStyle, cjkE: Bool, f: FontSpec, extraPad: Float) -> {
         let totalLen = strLen(s);
         if (totalLen > 0) {
             let segStart = cell 0;
@@ -2097,7 +2228,7 @@ def layoutRichSpans(
                     if (@idx > @segStart) {
                         let seg = strSlice(s, @segStart, @idx);
                         let w = measureText(m, f, seg) + extraPad;
-                        pushRun(seg, st, w)
+                        pushRun(seg, st, cjkE, w)
                     };
                     finishLine(true);
                     idx <- @idx + 1;
@@ -2109,17 +2240,18 @@ def layoutRichSpans(
             if (@segStart < totalLen) {
                 let seg = if (@segStart == 0) s else strSlice(s, @segStart, totalLen);
                 let w = measureText(m, f, seg) + extraPad;
-                pushRun(seg, st, w)
+                pushRun(seg, st, cjkE, w)
             }
         }
     };
 
-    let cur = cell spans;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(sp, rest) -> {
-                cur <- rest;
-                let f = fontForSpan(base, sp.style);
+    let expanded = expandRichSpansForMode(spans, emphMode);
+    let expLen = vecLen(expanded);
+    let ei = cell 0;
+    while (@ei < expLen) {
+        match vecGet(expanded, @ei) {
+            Some((sp, cjkE)) -> {
+                let f = fontForRun(base, sp.style, cjkE, emphMode, codeScale);
                 let chipOpt = match sp.style { SpanChip(spec) -> Some(spec), _ -> None };
                 let isCode = match sp.style { SpanCode -> true, _ -> false };
                 match chipOpt {
@@ -2139,27 +2271,27 @@ def layoutRichSpans(
                             softBreakWithKinsoku(false)
                         };
                         let mL = chipMarginL(@curX);
-                        pushRun(dispText, sp.style, mL + pillW + chipMarginR())
+                        pushRun(dispText, sp.style, false, mL + pillW + chipMarginR())
                     },
                     None -> if (isCode) {
                     let s = sp.text;
                     let totalLen = strLen(s);
-                    let codePad = codePadTotal();
+                    let codePad = codePadTotalFor(bareCode);
                     if (totalLen == 0) {
                         ()
                     } else if (maxW <= 0.0) {
-                        pushUnwrapped(s, sp.style, f, codePad)
+                        pushUnwrapped(s, sp.style, false, f, codePad)
                     } else {
                         let hasNl = richStrHasNewline(s);
                         let fullW = measureText(m, f, s) + codePad;
                         if (!hasNl && @curX + fullW <= maxW) {
-                            pushRun(s, sp.style, fullW)
+                            pushRun(s, sp.style, false, fullW)
                         } else if (!hasNl && fullW <= maxW && (!richStrHasSpace(s) || fullW <= maxW * 0.45)) {
                             // Short or single-token inline code pill fits whole on one line: keep unbroken.
                             if (@curX > 0.0) {
                                 softBreakWithKinsoku(false)
                             };
-                            pushRun(s, sp.style, fullW)
+                            pushRun(s, sp.style, false, fullW)
                         } else {
                             // Long (or multi-line) inline code: wrap naturally across lines with cached `@paraEnd` (O(N)).
                             let pos = cell 0;
@@ -2191,7 +2323,7 @@ def layoutRichSpans(
                                         softBreakWithKinsoku(false)
                                     } else {
                                         if (strLen(take) > 0) {
-                                            pushRun(take, sp.style, takeW + codePad)
+                                            pushRun(take, sp.style, false, takeW + codePad)
                                         };
                                         if (hitNl || nextPos > @paraEnd) {
                                             paraEnd <- -1
@@ -2208,7 +2340,7 @@ def layoutRichSpans(
                         }
                     }
                 } else if (maxW <= 0.0) {
-                    pushUnwrapped(sp.text, sp.style, f, 0.0)
+                    pushUnwrapped(sp.text, sp.style, cjkE, f, 0.0)
                 } else {
                     let s = sp.text;
                     let totalLen = strLen(s);
@@ -2261,7 +2393,7 @@ def layoutRichSpans(
                                 }
                             } else {
                                 if (strLen(take) > 0) {
-                                    pushRun(take, sp.style, takeW)
+                                    pushRun(take, sp.style, cjkE, takeW)
                                 };
                                 if (hitNl || nextPos > @paraEnd) {
                                     paraEnd <- -1
@@ -2278,8 +2410,9 @@ def layoutRichSpans(
                 }
                 }
             },
-            Nil -> (),
-        }
+            None -> (),
+        };
+        ei <- @ei + 1
     };
 
     if (vecLen(runs) > @lineRunStart || @endedWithNl || @curLineIdx == 0) {
@@ -2291,21 +2424,30 @@ def layoutRichSpans(
 }
 
 /// Fast unconstrained intrinsic width/height for rich spans without materializing runs or lines.
-def measureRichIntrinsic(m: TextMeasurer, base: FontSpec, lh: Float, spans: List TextSpan): (Float, Float) = {
+def measureRichIntrinsic(
+    m: TextMeasurer,
+    base: FontSpec,
+    lh: Float,
+    spans: List TextSpan,
+    emphMode: EmphasisMode,
+    bareCode: Bool,
+    codeScale: Float
+): (Float, Float) = {
     let curW = cell 0.0;
     let maxW = cell 0.0;
     let lineCount = cell 1;
-    let cur = cell spans;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(sp, rest) -> {
-                cur <- rest;
+    let expanded = expandRichSpansForMode(spans, emphMode);
+    let expLen = vecLen(expanded);
+    let ei = cell 0;
+    while (@ei < expLen) {
+        match vecGet(expanded, @ei) {
+            Some((sp, cjkE)) -> {
                 let isChip = match sp.style { SpanChip(_) -> true, _ -> false };
                 if (isChip || !richStrHasNewline(sp.text)) {
-                    curW <- @curW + measureRichSpanWidth(m, base, sp)
+                    curW <- @curW + measureRichSpanWidth(m, base, sp, cjkE, emphMode, bareCode, codeScale)
                 } else {
-                    let f = fontForSpan(base, sp.style);
-                    let extraPad = match sp.style { SpanCode -> codePadTotal(), _ -> 0.0 };
+                    let f = fontForRun(base, sp.style, cjkE, emphMode, codeScale);
+                    let extraPad = match sp.style { SpanCode -> codePadTotalFor(bareCode), _ -> 0.0 };
                     let s = sp.text;
                     let n = strLen(s);
                     let segStart = cell 0;
@@ -2331,8 +2473,9 @@ def measureRichIntrinsic(m: TextMeasurer, base: FontSpec, lh: Float, spans: List
                     }
                 }
             },
-            Nil -> (),
-        }
+            None -> (),
+        };
+        ei <- @ei + 1
     };
     maxW <- maxFloat(@maxW, @curW);
     (@maxW, intToFloat(@lineCount) * lh)
@@ -2387,7 +2530,10 @@ def ensureRichLayout(tree: UiTree, n: Node, maxW: Float): Float = {
     if (@n.richCacheValid && @n.richCacheFont == f && absFloat(@n.richCacheLineHeight - lh) < 0.01 && absFloat(@n.richCacheW - effMaxW) < 0.5) {
         @n.richCacheH
     } else {
-        let (runs, vlines, plainTxt, _, rh) = layoutRichSpans(tree.measurer, f, lh, @n.richSpans, effMaxW, @n.selectable);
+        let (runs, vlines, plainTxt, _, rh) = layoutRichSpans(
+            tree.measurer, f, lh, @n.richSpans, effMaxW, @n.selectable,
+            @n.richEmphasisMode, @n.richCodeBare, @n.richCodeScale
+        );
         n.richRuns <- runs;
         n.visualLines <- vlines;
         n.richCacheValid <- true;
@@ -2471,7 +2617,10 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
                 contentH <- @n.intrinsicH;
                 computedNeedW <- true
             } else {
-                let (rw, rh) = measureRichIntrinsic(tree.measurer, f, lh, @n.richSpans);
+                let (rw, rh) = measureRichIntrinsic(
+                    tree.measurer, f, lh, @n.richSpans,
+                    @n.richEmphasisMode, @n.richCodeBare, @n.richCodeScale
+                );
                 n.intrinsicValid <- true;
                 n.intrinsicFont <- f;
                 n.intrinsicLineHeight <- lh;
@@ -3643,8 +3792,8 @@ pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int,
                         bytePos >= run.startByte && bytePos < run.endByte
                     };
                     if (hit) {
-                        let f = fontForSpan(base, run.style);
-                        let padL = runTextPadL(run.style, run.dx);
+                        let f = fontForRun(base, run.style, run.cjkEmph, @n.richEmphasisMode, @n.richCodeScale);
+                        let padL = runTextPadL(run.style, run.dx, @n.richCodeBare);
                         let rel = bytePos - run.startByte;
                         let x = if (rel <= 0) run.dx
                                 else if (rel >= strLen(run.text)) run.dx + run.w
@@ -3717,8 +3866,8 @@ pub def richHitTestPoint(tree: UiTree, n: Node, localX: Float, localY: Float): I
                             result <- run.startByte;
                             found <- true
                         } else if (localX <= run.dx + run.w) {
-                            let f = fontForSpan(base, run.style);
-                            let padL = runTextPadL(run.style, run.dx);
+                            let f = fontForRun(base, run.style, run.cjkEmph, @n.richEmphasisMode, @n.richCodeScale);
+                            let padL = runTextPadL(run.style, run.dx, @n.richCodeBare);
                             let rel = hitTestTextX(tree.measurer, f, run.text, maxFloat(0.0, localX - run.dx - padL));
                             result <- run.startByte + rel;
                             found <- true
@@ -3766,8 +3915,8 @@ def paintRichSelectionRects(
     while (@i < nr) {
         match vecGet(runs, @i) {
             Some(run) if (hi > run.startByte && lo < run.endByte) -> {
-                let f = fontForSpan(base, run.style);
-                let padL = runTextPadL(run.style, run.dx);
+                let f = fontForRun(base, run.style, run.cjkEmph, @n.richEmphasisMode, @n.richCodeScale);
+                let padL = runTextPadL(run.style, run.dx, @n.richCodeBare);
                 let s0 = if (lo > run.startByte) lo - run.startByte else 0;
                 let s1 = if (hi < run.endByte) hi - run.startByte else strLen(run.text);
                 let rx0 = if (s0 <= 0) run.dx
@@ -3832,8 +3981,8 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                 let inBand = ry + lh >= visTop && ry <= visBot;
                 match run.style {
                     SpanCode -> {
-                        if (inBand) {
-                            let pillH = codePillH(base, lh);
+                        if (inBand && !(@n.richCodeBare) && colorA(@n.richCodeBg) > 0) {
+                            let pillH = codePillH(base, lh, @n.richCodeScale);
                             let pillY = ry + (lh - pillH) * 0.5;
                             drawQuad(p, rect(rx, pillY, run.w, pillH), @n.richCodeBg, transparent(), edgesZero(), 4.0)
                         }
@@ -3879,6 +4028,13 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
     // Pass 3: text runs, link underlines, and inline chip leading dot/icon, labels, & trailing chevrons
     // (culled vertically with conservative ±lh margin)
     let codeTextColor = if (colorA(@n.richCodeFg) > 0) @n.richCodeFg else @n.textColor;
+    let emphMode = @n.richEmphasisMode;
+    let bareCode = @n.richCodeBare;
+    let codeScale = @n.richCodeScale;
+    let emphInk = match emphMode {
+        EmphUprightMuted -> if (colorA(@n.richEmphasisColor) > 0) @n.richEmphasisColor else @n.richMutedColor,
+        _ -> @n.textColor,
+    };
     let hitCursor = cell 0;
     let i = cell 0;
     while (@i < nr) {
@@ -3901,7 +4057,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                     _ -> -1,
                 };
                 if (inBand) {
-                    let f = fontForSpan(base, run.style);
+                    let f = fontForRun(base, run.style, run.cjkEmph, emphMode, codeScale);
                     match run.style {
                         SpanLink(_) -> {
                             let isHot = @n.richHoveredHit == curHitIdx || @n.richPressedHit == curHitIdx;
@@ -3939,10 +4095,10 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                         _ -> {
                             let textY = lineTextY(ry, lh, f);
                             match run.style {
-                                SpanCode -> drawTextRun(p, rx + codePadX(), textY + inlineBaselineShift(base, f) * 0.55, run.w, f, codeTextColor, run.text),
+                                SpanCode -> drawTextRun(p, rx + codePadXFor(bareCode), textY + inlineBaselineShift(base, f) * 0.55, run.w, f, codeTextColor, run.text),
                                 SpanBold -> drawTextRun(p, rx, textY, run.w, f, @n.textColor, run.text),
-                                SpanItalic -> drawTextRun(p, rx, textY, run.w, f, @n.textColor, run.text),
-                                SpanBoldItalic -> drawTextRun(p, rx, textY, run.w, f, @n.textColor, run.text),
+                                SpanItalic -> drawTextRun(p, rx, textY, run.w, f, emphInk, run.text),
+                                SpanBoldItalic -> drawTextRun(p, rx, textY, run.w, f, emphInk, run.text),
                                 SpanStrike -> {
                                     let sc = @n.richMutedColor;
                                     let strikeY = ry + lh * 0.5 + f.size * 0.03;
