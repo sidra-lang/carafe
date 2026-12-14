@@ -1348,7 +1348,21 @@ typedef struct {
     CTFontRef font;
     CGAffineTransform tm;
     BOOL hasTm;
+    uint8_t synthBold;
 } CarafeFontEntry;
+
+// Synthesize weight when a bold/semibold run resolves to a single-weight Regular face
+// (matching browser `font-synthesis: weight` on Web Canvas for single-weight CJK fonts).
+// Returns 0 (none), 1 (semibold ~0.032em stroke), or 2 (bold ~0.040em stroke).
+static inline uint8_t carafe_synth_bold_level(CTFontRef runFont, int32_t effW) {
+    if (!runFont || effW < 600) return 0;
+    CTFontSymbolicTraits sym = CTFontGetSymbolicTraits(runFont);
+    if ((sym & (kCTFontTraitBold | kCTFontTraitColorGlyphs)) != 0) return 0;
+    NSDictionary *traits = CFBridgingRelease(CTFontCopyTraits(runFont));
+    double runWt = [traits[(id)kCTFontWeightTrait] doubleValue];
+    if (runWt >= 0.15) return 0;
+    return (effW >= 700) ? 2 : 1;
+}
 
 typedef struct {
     int32_t layerId, flags;
@@ -1780,16 +1794,16 @@ void carafe_host_configure_font_slot(
     return e;
 }
 
-- (uint32_t)fontIdForFont:(CTFontRef)runFont textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm dpr:(float)dpr {
+- (uint32_t)fontIdForFont:(CTFontRef)runFont textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm synthBold:(uint8_t)synthBold dpr:(float)dpr {
     // CFEqual runs may have distinct, short-lived CTFont objects. Only compare
     // addresses against the retained entry, never the previous line's borrowed font.
-    if (!nonIdTm && _lastFontId && _fonts[_lastFontId - 1].font == runFont) return _lastFontId;
+    if (!nonIdTm && synthBold == 0 && _lastFontId && _fonts[_lastFontId - 1].font == runFont && _fonts[_lastFontId - 1].synthBold == 0) return _lastFontId;
     for (int32_t i = 0; i < _fontCount; i++) {
-        if (_fonts[i].hasTm != nonIdTm) continue;
+        if (_fonts[i].hasTm != nonIdTm || _fonts[i].synthBold != synthBold) continue;
         if (nonIdTm && !CGAffineTransformEqualToTransform(_fonts[i].tm, tm)) continue;
         if (_fonts[i].font == runFont || CFEqual(_fonts[i].font, runFont)) {
             uint32_t fid = (uint32_t)(i + 1);
-            if (!nonIdTm) _lastFontId = fid;
+            if (!nonIdTm && synthBold == 0) _lastFontId = fid;
             return fid;
         }
     }
@@ -1803,14 +1817,15 @@ void carafe_host_configure_font_slot(
     _fonts[idx].font = (CTFontRef)CFRetain(runFont);
     _fonts[idx].tm = tm;
     _fonts[idx].hasTm = nonIdTm;
+    _fonts[idx].synthBold = synthBold;
     uint32_t fid = (uint32_t)(idx + 1);
-    if (!nonIdTm) _lastFontId = fid;
+    if (!nonIdTm && synthBold == 0) _lastFontId = fid;
     return fid;
 }
 
 - (const CarafeGlyphSlot *)glyphSlotForFont:(CTFontRef)runFont fontId:(uint32_t)fontId glyph:(CGGlyph)glyph
                                  textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm
-                                    isColor:(BOOL)isColor dpr:(float)dpr {
+                                    isColor:(BOOL)isColor synthBold:(uint8_t)synthBold dpr:(float)dpr {
     if (fabsf(dpr - _cachedDpr) > 0.01f) [self resetAtlasWithDpr:dpr];
     uint64_t key = ((uint64_t)fontId << 16) | (uint64_t)glyph;
     uint32_t startIdx = (uint32_t)((key * 11400714819323198485ULL) >> 48) & CARAFE_GLYPH_MASK;
@@ -1846,7 +1861,9 @@ void carafe_host_configure_font_slot(
     }
 
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
-    int padPx = (int)fmaxf(2.0f, ceilf(1.5f * dpr));
+    float synthStroke = (synthBold == 2) ? ((float)CTFontGetSize(runFont) * 0.040f)
+        : (synthBold == 1 ? ((float)CTFontGetSize(runFont) * 0.032f) : 0.0f);
+    int padPx = (int)fmaxf(2.0f, ceilf((1.5f + synthStroke) * dpr));
     int minXPx = (int)floorf((float)bb.origin.x * dpr) - padPx;
     int maxXPx = (int)ceilf((float)(bb.origin.x + bb.size.width) * dpr) + padPx;
     int minYPx = (int)floorf((float)bb.origin.y * dpr) - padPx;
@@ -1885,6 +1902,12 @@ void carafe_host_configure_font_slot(
         CGContextTranslateCTM(cg, 1.0, 1.0);
         CGContextScaleCTM(cg, dpr, dpr);
         CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+        if (synthStroke > 0.0f) {
+            CGContextSetRGBStrokeColor(cg, 1.0, 1.0, 1.0, 1.0);
+            CGContextSetLineWidth(cg, (CGFloat)synthStroke);
+            CGContextSetLineJoin(cg, kCGLineJoinRound);
+            CGContextSetTextDrawingMode(cg, kCGTextFillStroke);
+        }
         CGPoint origin = CGPointMake((CGFloat)(-minXPx) * invDpr, (CGFloat)(-minYPx) * invDpr);
         if (nonIdTm) {
             CGContextTranslateCTM(cg, origin.x, origin.y);
@@ -2036,6 +2059,10 @@ void carafe_host_configure_font_slot(
     if (!primaryFont) return;
     // Lock italic & CJK-emphasis companion baselines to their primary upright slot (Sans=0, Prose=16) so mixed runs never jitter vertically.
     int32_t slotIdx = carafe_font_slot(fid);
+    CarafeFontSlotCfg slot = carafe_effective_font_slot(slotIdx);
+    int32_t effW = (wt >= 600 && slot.boldWeight > 0) ? slot.boldWeight : (wt + slot.weightOffset);
+    if (effW < 100) effW = 100;
+    if (effW > 900) effW = 900;
     CTFontRef metricFont = (slotIdx == 2 || slotIdx == 3) ? carafe_ctfont(0, sz, wt)
         : (slotIdx == 6 || slotIdx == 7) ? carafe_ctfont(16, sz, wt)
         : primaryFont;
@@ -2072,7 +2099,8 @@ void carafe_host_configure_font_slot(
         CGAffineTransform tm = CTRunGetTextMatrix(run);
         BOOL nonIdTm = !CGAffineTransformIsIdentity(tm);
         BOOL isColor = (CTFontGetSymbolicTraits(runFont) & kCTFontTraitColorGlyphs) != 0;
-        uint32_t fontId = [self fontIdForFont:runFont textMatrix:tm hasNonIdTm:nonIdTm dpr:dpr];
+        uint8_t synthBold = isColor ? 0 : carafe_synth_bold_level(runFont, effW);
+        uint32_t fontId = [self fontIdForFont:runFont textMatrix:tm hasNonIdTm:nonIdTm synthBold:synthBold dpr:dpr];
 
         const CGGlyph *glyphs = CTRunGetGlyphsPtr(run);
         CGGlyph *gHeap = NULL;
@@ -2089,7 +2117,7 @@ void carafe_host_configure_font_slot(
         if (glyphs && positions) {
             for (CFIndex giIdx = 0; giIdx < gc; giIdx++) {
                 const CarafeGlyphSlot *sl = [self glyphSlotForFont:runFont fontId:fontId glyph:glyphs[giIdx]
-                                                        textMatrix:tm hasNonIdTm:nonIdTm isColor:isColor dpr:dpr];
+                                                        textMatrix:tm hasNonIdTm:nonIdTm isColor:isColor synthBold:synthBold dpr:dpr];
                 if (!sl || sl->empty) continue;
                 float drawX = tx + (float)positions[giIdx].x * tScale;
                 float drawBaseY = ty + (baselineOff - (float)positions[giIdx].y) * tScale;
