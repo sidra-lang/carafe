@@ -306,7 +306,12 @@ static void testSyntheticBold(void) {
     uint32_t idBd  = [renderer fontIdForFont:regFont textMatrix:CGAffineTransformIdentity hasNonIdTm:NO synthBold:2 dpr:3];
     assert(idReg != idSb && idSb != idBd && idReg != idBd);
     assert([renderer fontIdForFont:regFont textMatrix:CGAffineTransformIdentity hasNonIdTm:NO synthBold:1 dpr:3] == idSb);
-    puts("PASS Apple synthetic bold level gating and distinct atlas font IDs");
+    // carafe_host_invalidate_fonts flushes CTFont & measureText caches cleanly for hot font registration.
+    (void)carafe_host_measure_text("probe", 0, 15.0f, 400);
+    assert(g_ctfont_cache.count > 0 && g_mt_hot_n > 0);
+    carafe_host_invalidate_fonts();
+    assert(g_ctfont_cache.count == 0 && g_mt_hot_n == 0);
+    puts("PASS Apple synthetic bold level gating, distinct atlas font IDs & host font cache invalidation");
 }
 
 int main(void) {
