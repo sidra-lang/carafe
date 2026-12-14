@@ -332,13 +332,26 @@ pub verified def isAsciiStopCp(cp: Int): Bool =
 /// Host measurement callback: `(text, fontFamilyId, sizePx, weight) -> widthPx`.
 pub type MeasureFn = (String, Int, Float, Int) -> Float
 
+/// Per-font cached CJK punctuation trim/compression/context capabilities (probed once per font key).
+pub data CjkTrimCaps {
+    em: Float,
+    halfEm: Float,
+    stopTrimMask: Int,
+    stopFullMask: Int,
+    cjkCloseFull: Bool,
+    cjkOpenFull: Bool,
+    quoteMask: Int,
+    hasNativeCtxExpand: Bool,
+}
+
 /// Cached text measurer wrapping the active host shaper (CoreText / Web Canvas / headless fallback).
-/// Uses a two-generation hot/warm cache (no 100% cliff wipe) and a reusable scratch bounds buffer.
+/// Uses a two-generation hot/warm cache (no 100% cliff wipe), per-font CJK trim caps, and a reusable scratch bounds buffer.
 pub opaque data TextMeasurer {
     measureFn: MeasureFn,
     buckets: Cell (Map Int (Map String Float)),
     warmBuckets: Cell (Map Int (Map String Float)),
     entryCount: Cell Int,
+    cjkCaps: Map Int CjkTrimCaps,
     scratchBounds: Vec Int,
 }
 
@@ -479,6 +492,7 @@ pub def measurerNew(fn: MeasureFn): TextMeasurer = TextMeasurer {
     buckets: cell mapNew(),
     warmBuckets: cell mapNew(),
     entryCount: cell 0,
+    cjkCaps: mapNew(),
     scratchBounds: vecNew(),
 }
 
@@ -489,6 +503,7 @@ pub def headlessMeasurer(): TextMeasurer = measurerNew(fallbackMeasure)
 pub def measurerClear(m: TextMeasurer): Void = {
     mapClear(@m.buckets);
     mapClear(@m.warmBuckets);
+    mapClear(m.cjkCaps);
     m.entryCount <- 0
 }
 
@@ -584,64 +599,140 @@ pub def measureCjkEm(m: TextMeasurer, font: FontSpec): Float = {
     if (w > 0.0) w else font.size
 }
 
+/// Index `0..4` for full-width clause stops `，。、：；` (`-1` otherwise).
+pub verified def cjkStopIndex(cp: Int): Int =
+    if (cp == 0xFF0C) 0
+    else if (cp == 0x3002) 1
+    else if (cp == 0x3001) 2
+    else if (cp == 0xFF1A) 3
+    else if (cp == 0xFF1B) 4
+    else -1
+
+def probeStopPair(m: TextMeasurer, font: FontSpec, em: Float, wClose: Float, stopStr: String, bit: Int): (Int, Int) = {
+    let wStop = measureTextWith(m, font, stopStr, true);
+    if (wStop < em * 0.85) (0, 0)
+    else {
+        let wPair = measureTextWith(m, font, stopStr + "）", true);
+        let trimBit = if (wPair < wStop + wClose - em * 0.25) bit else 0;
+        (trimBit, bit)
+    }
+}
+
+/// Fetch (or compute once per font key) cached CJK punctuation trim/context capabilities for `font`.
+pub def getCjkTrimCaps(m: TextMeasurer, font: FontSpec): CjkTrimCaps = {
+    let fontKey = makeFontKeyWith(font, true);
+    match mapGet(m.cjkCaps, fontKey) {
+        Some(c) -> c,
+        None -> {
+            let em = measureCjkEm(m, font);
+            let halfEm = em * 0.5;
+            let wClose = measureTextWith(m, font, "）", true);
+            let wOpen = measureTextWith(m, font, "（", true);
+            let cjkCloseFull = wClose >= em * 0.85;
+            let cjkOpenFull = wOpen >= em * 0.85;
+            let (t0, f0) = probeStopPair(m, font, em, wClose, "，", 1);
+            let (t1, f1) = probeStopPair(m, font, em, wClose, "。", 2);
+            let (t2, f2) = probeStopPair(m, font, em, wClose, "、", 4);
+            let (t3, f3) = probeStopPair(m, font, em, wClose, "：", 8);
+            let (t4, f4) = probeStopPair(m, font, em, wClose, "；", 16);
+            let stopTrimMask = t0 | t1 | t2 | t3 | t4;
+            let stopFullMask = f0 | f1 | f2 | f3 | f4;
+            let q0 = if (measureTextWith(m, font, "“", true) >= em * 0.85) 1 else 0;
+            let q1 = if (measureTextWith(m, font, "‘", true) >= em * 0.85) 2 else 0;
+            let q2 = if (measureTextWith(m, font, "”", true) >= em * 0.85) 4 else 0;
+            let q3 = if (measureTextWith(m, font, "’", true) >= em * 0.85) 8 else 0;
+            let quoteMask = q0 | q1 | q2 | q3;
+            let wPer = measureTextWith(m, font, "。", true);
+            let dPer = measureTextWith(m, font, "。国", true) - wPer - em;
+            let dOpen = measureTextWith(m, font, "国（", true) - em - wOpen;
+            let dClose = measureTextWith(m, font, "）国", true) - wClose - em;
+            let hasNativeCtxExpand = dPer > em * 0.15 || dOpen > em * 0.15 || dClose > em * 0.15;
+            let caps = CjkTrimCaps {
+                em: em,
+                halfEm: halfEm,
+                stopTrimMask: stopTrimMask,
+                stopFullMask: stopFullMask,
+                cjkCloseFull: cjkCloseFull,
+                cjkOpenFull: cjkOpenFull,
+                quoteMask: quoteMask,
+                hasNativeCtxExpand: hasNativeCtxExpand,
+            };
+            mapInsert(m.cjkCaps, fontKey, caps);
+            caps
+        },
+    }
+}
+
+/// O(1) bitmask check whether clause stop `cp` (`，。、：；`) can trim its trailing half-em in `caps`.
+pub def cjkCapsStopCanTrim(caps: CjkTrimCaps, cp: Int): Bool = {
+    let idx = cjkStopIndex(cp);
+    idx >= 0 && (caps.stopTrimMask & (1 << idx)) != 0
+}
+
+/// O(1) cached check whether CJK punctuation codepoint `cp` (of class `cls`) has full-width advance (`>= 0.85 em`).
+pub def cjkCapsPunctIsFull(caps: CjkTrimCaps, cp: Int, cls: Int): Bool =
+    if (cp == 0x201C) (caps.quoteMask & 1) != 0
+    else if (cp == 0x2018) (caps.quoteMask & 2) != 0
+    else if (cp == 0x201D) (caps.quoteMask & 4) != 0
+    else if (cp == 0x2019) (caps.quoteMask & 8) != 0
+    else if (cls == 1) caps.cjkCloseFull
+    else if (cls == 2) caps.cjkOpenFull
+    else if (cls == 3) {
+        let idx = cjkStopIndex(cp);
+        idx >= 0 && (caps.stopFullMask & (1 << idx)) != 0
+    } else false
+
 /// Whether full-width clause stop `stopStr` (`，。、：；`) is drawn left-aligned in `font` (so its right half is
 /// empty for `allow-end` and `chws`) AND has not already been pre-trimmed by the host shaper (e.g. CoreText).
-/// Probed via cached `measureTextWith(stopStr + "）")` so centered TC/JP stops automatically return `false`.
+/// Uses O(1) cached per-font 5-bit `CjkTrimCaps` mask so centered TC/JP stops automatically return `false`.
 pub def stopCanTrimEnd(m: TextMeasurer, font: FontSpec, stopStr: String): Bool =
-    if (font.family == FontMono) false
+    if (font.family == FontMono || strLen(stopStr) == 0) false
+    else cjkCapsStopCanTrim(getCjkTrimCaps(m, font), utf8CodepointAt(stopStr, 0))
+
+/// Zero-slice `allow-end` trailing half-em trim check at byte boundary `endByte` in `text`.
+pub def trailingTrimPxAt(m: TextMeasurer, font: FontSpec, text: String, endByte: Int, autospace: Bool): Float =
+    if (!autospace || font.family == FontMono || endByte <= 0) 0.0
     else {
-        let em = measureCjkEm(m, font);
-        let wStop = measureTextWith(m, font, stopStr, true);
-        if (wStop < em * 0.85) false
+        let lastB = utf8Prev(text, endByte);
+        let cp = utf8CodepointAt(text, lastB);
+        if (cp < 0x2018) 0.0
         else {
-            let wClose = measureTextWith(m, font, "）", true);
-            let wPair = measureTextWith(m, font, stopStr + "）", true);
-            wPair < wStop + wClose - em * 0.25
+            let cls = cjkPunctClass(cp);
+            if (cls == 1) {
+                let caps = getCjkTrimCaps(m, font);
+                if (cjkCapsPunctIsFull(caps, cp, 1)) caps.halfEm else 0.0
+            } else if (cls == 3) {
+                let caps = getCjkTrimCaps(m, font);
+                if (cjkCapsStopCanTrim(caps, cp)) caps.halfEm else 0.0
+            } else {
+                0.0
+            }
         }
     }
 
 /// Half-em trailing empty space (`allow-end`) that can be left out at the end of a line ending with `text`.
 /// Returns `0.0` when `autospace` is disabled, `font` is monospaced, the mark is centered (TC/JP), or the host
 /// shaper (CoreText) already trimmed the trailing mark.
-pub def trailingTrimPx(m: TextMeasurer, font: FontSpec, text: String, autospace: Bool): Float = {
-    let n = strLen(text);
-    if (!autospace || font.family == FontMono || n == 0) 0.0
+pub def trailingTrimPx(m: TextMeasurer, font: FontSpec, text: String, autospace: Bool): Float =
+    trailingTrimPxAt(m, font, text, strLen(text), autospace)
+
+/// Zero-slice `space-first` leading half-em trim check at byte offset `startByte` in `text`.
+pub def leadingTrimPxAt(m: TextMeasurer, font: FontSpec, text: String, startByte: Int, softWrapped: Bool, autospace: Bool): Float =
+    if (!softWrapped || !autospace || font.family == FontMono || startByte >= strLen(text)) 0.0
     else {
-        let lastB = utf8Prev(text, n);
-        let cp = utf8CodepointAt(text, lastB);
-        let cls = cjkPunctClass(cp);
-        if (cls == 1) {
-            let em = measureCjkEm(m, font);
-            let lastStr = strSlice(text, lastB, n);
-            let wLast = measureTextWith(m, font, lastStr, true);
-            if (wLast >= em * 0.85) em * 0.5 else 0.0
-        } else if (cls == 3) {
-            let lastStr = strSlice(text, lastB, n);
-            if (stopCanTrimEnd(m, font, lastStr)) measureCjkEm(m, font) * 0.5 else 0.0
-        } else {
-            0.0
+        let cp = utf8CodepointAt(text, startByte);
+        if (cp < 0x2018 || cjkPunctClass(cp) != 2) 0.0
+        else {
+            let caps = getCjkTrimCaps(m, font);
+            if (cjkCapsPunctIsFull(caps, cp, 2)) caps.halfEm else 0.0
         }
     }
-}
 
 /// Half-em leading empty space (`space-first`) trimmed from the start of a **soft-wrapped** line beginning with
 /// an opening full-width bracket or quote (`（`, `「`, `“`, etc.). Paragraph first lines and lines after hard `\n`
 /// keep their full-width advance (`softWrapped == false -> 0.0`).
-pub def leadingTrimPx(m: TextMeasurer, font: FontSpec, text: String, softWrapped: Bool, autospace: Bool): Float = {
-    let n = strLen(text);
-    if (!softWrapped || !autospace || font.family == FontMono || n == 0) 0.0
-    else {
-        let cp = utf8CodepointAt(text, 0);
-        if (cjkPunctClass(cp) == 2) {
-            let em = measureCjkEm(m, font);
-            let firstStr = strSlice(text, 0, utf8Next(text, 0));
-            let wFirst = measureTextWith(m, font, firstStr, true);
-            if (wFirst >= em * 0.85) em * 0.5 else 0.0
-        } else {
-            0.0
-        }
-    }
-}
+pub def leadingTrimPx(m: TextMeasurer, font: FontSpec, text: String, softWrapped: Bool, autospace: Bool): Float =
+    leadingTrimPxAt(m, font, text, 0, softWrapped, autospace)
 
 /// Visual ink width of a laid-out `VisualLine` accounting for `space-first` (`leadPx`) and `allow-end` (`trailPx`).
 pub def visualLineWidthWith(m: TextMeasurer, font: FontSpec, vl: VisualLine, autospace: Bool): Float =
@@ -804,12 +895,7 @@ pub def layoutNextVisualLineInRangeMeasuredEx(
         let w = measureTextWith(m, font, seg, autospace);
         (VisualLine { text: seg, startByte: startPos, endByte: paraEnd, leadPx: 0.0, trailPx: 0.0 }, nextPos, hasNl, w)
     } else {
-        let leadPx = if (softWrapped) {
-            let firstEnd = utf8Next(text, startPos);
-            leadingTrimPx(m, font, strSlice(text, startPos, firstEnd), true, autospace)
-        } else {
-            0.0
-        };
+        let leadPx = leadingTrimPxAt(m, font, text, startPos, softWrapped, autospace);
         // Reuse scratch codepoint-bounds buffer and exponentially grow only as far as needed to exceed `maxWidth`
         let bounds = m.scratchBounds;
         vecClear(bounds);
@@ -837,7 +923,7 @@ pub def layoutNextVisualLineInRangeMeasuredEx(
             let seg = strSlice(text, startPos, eByte);
             let rawW = if (@cursor >= paraEnd) measureTextWith(m, font, seg, autospace)
                        else measureTextProbeWith(m, font, seg, autospace);
-            let trim = trailingTrimPx(m, font, seg, autospace);
+            let trim = trailingTrimPxAt(m, font, text, eByte, autospace);
             let fitW = maxFloat(0.0, rawW - leadPx - trim);
             if (fitW <= maxWidth + 0.01) {
                 best <- curCps;
@@ -871,7 +957,7 @@ pub def layoutNextVisualLineInRangeMeasuredEx(
                 let eByte = vecGetOr(bounds, mid, paraEnd);
                 let cand = strSlice(text, startPos, eByte);
                 let rawW = measureTextProbeWith(m, font, cand, autospace);
-                let trim = trailingTrimPx(m, font, cand, autospace);
+                let trim = trailingTrimPxAt(m, font, text, eByte, autospace);
                 let fitW = maxFloat(0.0, rawW - leadPx - trim);
                 if (fitW <= maxWidth + 0.01) {
                     best <- mid;
