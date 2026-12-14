@@ -96,6 +96,32 @@ function testPixels() {
   if (!(readR(30, 32) === 255 && readR(40, 32) === 255)) throw Error("WebGL2 slide shadow did not fade to 0");
   if (!renderer.presentCompScroll(0, 0, -1, 64, 0, 1.0, true)) throw Error("WebGL2 slide replay dx=0 failed");
   if (!(readR(0, 32) === 255 && readR(1, 32) === 255)) throw Error("WebGL2 slide shadow leaked at dx=0");
+
+  // Wave 2 bilingual typography: 1/8 em autospace, chws punctuation compression, left-ink probe & OP_TEXT parity
+  const wHan = renderer.measureText("国", 0, 16, 400);
+  const wLat = renderer.measureText("a", 0, 16, 400);
+  const wPair = renderer.measureText("国a", 0, 16, 400);
+  const wPairRev = renderer.measureText("a国", 0, 16, 400);
+  const wPairNoAsp = renderer.measureText("国a", 8, 16, 400);
+  const wPairMono = renderer.measureText("国a", 1, 16, 400);
+  const wMonoSep = renderer.measureText("国", 1, 16, 400) + renderer.measureText("a", 1, 16, 400);
+  const wSpace = renderer.measureText("国 a", 0, 16, 400);
+  const wSpaceSep = wHan + renderer.measureText(" ", 0, 16, 400) + wLat;
+  if (!(Math.abs((wPair - wHan - wLat) - 2.0) < 0.25)) throw Error("Web autospace Han+Lat expected +2px, got " + (wPair - wHan - wLat));
+  if (!(Math.abs((wPairRev - wHan - wLat) - 2.0) < 0.25)) throw Error("Web autospace Lat+Han expected +2px, got " + (wPairRev - wHan - wLat));
+  if (!(Math.abs(wPairNoAsp - (wHan + wLat)) < 0.25)) throw Error("Web noAutospace expected 0 gap, got " + (wPairNoAsp - wHan - wLat));
+  if (!(Math.abs(wPairMono - wMonoSep) < 0.25)) throw Error("Web mono expected 0 autospace, got " + (wPairMono - wMonoSep));
+  if (!(Math.abs(wSpace - wSpaceSep) < 0.25)) throw Error("Web explicit space expected 0 extra gap, got " + (wSpace - wSpaceSep));
+  // Closing bracket before ASCII comma compresses by 0.5 em
+  const wClose = renderer.measureText("）", 0, 16, 400);
+  const wAsciiComma = renderer.measureText(",", 0, 16, 400);
+  const wCloseAscii = renderer.measureText("）,", 0, 16, 400);
+  if (wClose >= wHan * 0.85 && !(wCloseAscii < wClose + wAsciiComma - wHan * 0.35)) {
+    throw Error("Web closing bracket before ASCII comma not compressed: " + [wClose, wAsciiComma, wCloseAscii]);
+  }
+  // Left-ink probe for clause stops (，。、：；) succeeds cleanly on system SC font
+  const caps = renderer.getCjkShaperCaps(0, 400);
+  if (!caps || !Array.isArray(caps.stopLeft) || caps.stopLeft.length !== 5) throw Error("Missing cjk shaper caps");
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"

@@ -24,9 +24,14 @@ use carafe.locale.peekUiLabels
 use carafe.text.{
     FontSpec, FontSans, FontMono, FontSansItalic, FontCjkEmphasis, FontSansItalicTabular, FontCjkEmphasisTabular,
     EmphasisMode, EmphItalic, EmphUprightMuted, EmphScriptSplit,
-    fontSans, fontMono, fontIsTabular, TextMeasurer, measurerClear, measureText, lineHeightOf, lineHeightWith,
+    fontSans, fontMono, fontIsTabular, TextMeasurer, measurerClear, measureText, measureTextWith, measureCjkEm,
+    stopCanTrimEnd, trailingTrimPx, leadingTrimPx, visualLineWidthWith, lineHeightOf, lineHeightWith,
     utf8LeadLen, utf8Next, utf8Prev, utf8CodepointAt, isNoLineStart, isNoLineEnd, splitEmphasisByScript,
-    VisualLine, layoutVisualLines, layoutVisualLinesClamped, layoutNextVisualLine, layoutNextVisualLineInRangeMeasured, ellipsizeLine, caretVisualPos, hitTestTextX, measureLineOffset, measureLineSpanStart,
+    isAutospacePair, cjkPunctClass, isAsciiStopCp,
+    VisualLine, layoutVisualLines, layoutVisualLinesWith, layoutVisualLinesClamped, layoutVisualLinesClampedWith,
+    layoutNextVisualLine, layoutNextVisualLineInRangeMeasured, layoutNextVisualLineInRangeMeasuredEx, ellipsizeLine,
+    caretVisualPos, caretVisualPosWith, hitTestTextX, hitTestTextXWithLead,
+    measureLineOffset, measureLineOffsetWith, measureLineSpanStart, measureLineSpanStartWith, visualLineOffsetXWith,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editSelected, editDisplayText, editSnippetAround,
     ChipIcon, ChipIconNone, ChipIconTask, ChipIconTrigger, ChipIconFile, ChipIconLink, ChipSpec,
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanColor, SpanLink, SpanChip
@@ -34,7 +39,7 @@ use carafe.text.{
 use carafe.elevation.drawFloatingSurface
 use carafe.paint.{
     Painter, PaintSegment, PaintTransform, paintTransformIdentity,
-    drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawLine, drawImage, drawIcon,
+    drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawTextRunEx, drawLine, drawImage, drawIcon,
     quadFlagScrim, Shadow, drawShadow,
     pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
     currentOpacity, pushOpacity, popOpacity,
@@ -69,6 +74,8 @@ pub data RichRun {
     dx: Float,
     dy: Float,
     w: Float,
+    leadPx: Float,
+    trailGap: Float,
     lineIdx: Int,
     startByte: Int,
     endByte: Int,
@@ -228,6 +235,7 @@ pub data Node {
     textColor: Cell Color,
     wrap: Cell Bool,
     maxLines: Cell Int,
+    autospace: Cell Bool,
     selectable: Cell Bool,
     blockRole: Cell TextBlockRole,
     hasRichText: Cell Bool,
@@ -318,6 +326,7 @@ pub data Node {
     wrapCacheText: Cell String,
     wrapCacheFont: Cell FontSpec,
     wrapCacheMaxLines: Cell Int,
+    wrapCacheAutospace: Cell Bool,
     phWrapCache: Cell (Option (String, FontSpec, Float, Vec VisualLine)),
     richRuns: Cell (Vec RichRun),
     richCacheValid: Cell Bool,
@@ -325,6 +334,7 @@ pub data Node {
     richCacheH: Cell Float,
     richCacheFont: Cell FontSpec,
     richCacheLineHeight: Cell Float,
+    richCacheAutospace: Cell Bool,
     fitHGen: Cell Int,
     fitHCacheW: Cell Float,
     fitHCacheVal: Cell Float,
@@ -332,6 +342,7 @@ pub data Node {
     intrinsicText: Cell String,
     intrinsicFont: Cell FontSpec,
     intrinsicLineHeight: Cell Float,
+    intrinsicAutospace: Cell Bool,
     intrinsicW: Cell Float,
     intrinsicH: Cell Float,
 }
@@ -552,6 +563,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     textColor: cell colorFromRaw(0x18181BFF),
     wrap: cell false,
     maxLines: cell 0,
+    autospace: cell true,
     selectable: cell false,
     blockRole: cell RolePlain,
     hasRichText: cell false,
@@ -640,6 +652,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     wrapCacheText: cell "",
     wrapCacheFont: cell fontSans(14.0),
     wrapCacheMaxLines: cell 0,
+    wrapCacheAutospace: cell true,
     phWrapCache: cell None,
     richRuns: cell vecNew(),
     richCacheValid: cell false,
@@ -647,6 +660,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     richCacheH: cell 0.0,
     richCacheFont: cell fontSans(14.0),
     richCacheLineHeight: cell 0.0,
+    richCacheAutospace: cell true,
     fitHGen: cell 0,
     fitHCacheW: cell (-1.0),
     fitHCacheVal: cell 0.0,
@@ -654,6 +668,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     intrinsicText: cell "",
     intrinsicFont: cell fontSans(14.0),
     intrinsicLineHeight: cell 0.0,
+    intrinsicAutospace: cell true,
     intrinsicW: cell 0.0,
     intrinsicH: cell 0.0,
 }
@@ -1943,9 +1958,119 @@ def glyphBoxH(f: FontSpec): Float = f.size * 1.44 + 2.0
 /// Vertical draw coordinate that centers `f`'s glyph atlas box inside a line box `[rowY, rowY + lh]`.
 def lineTextY(rowY: Float, lh: Float, f: FontSpec): Float = rowY + (lh - glyphBoxH(f)) * 0.5
 
+def isRichProseFont(st: SpanStyle, f: FontSpec): Bool = match st {
+    SpanCode -> false,
+    SpanChip(_) -> false,
+    _ -> f.family != FontMono,
+}
+
+def isRichCodeStyle(st: SpanStyle): Bool = match st {
+    SpanCode -> true,
+    _ -> false,
+}
+
+/// Cross-span boundary adjustment between two adjacent runs on the same line:
+/// returns `(prevDelta, nextLead, isGap)` where:
+/// - `prevDelta > 0` (`isGap = true`): `0.125 em` CJK↔Latin autospace or CoreText pre-trimmed punctuation restoration
+///   (stored in `trailGap` and stripped automatically if the next run wraps onto a new line).
+/// - `prevDelta < 0` (`isGap = false`): `0.5 em` cross-span `chws` closing/stop mark compression.
+/// - `nextLead > 0` (`isGap = false`): `0.5 em` cross-span `chws` opening+opening left-shift on the second mark.
+def richBoundaryAdjust(
+    m: TextMeasurer,
+    base: FontSpec,
+    prevText: String,
+    prevStyle: SpanStyle,
+    prevCjkE: Bool,
+    nextText: String,
+    nextStyle: SpanStyle,
+    nextCjkE: Bool,
+    emphMode: EmphasisMode,
+    bareCode: Bool,
+    codeScale: Float,
+    autospace: Bool
+): (Float, Float, Bool) = {
+    let pn = strLen(prevText);
+    let nn = strLen(nextText);
+    if (!autospace || pn == 0 || nn == 0) (0.0, 0.0, false)
+    else {
+        let fPrev = fontForRun(base, prevStyle, prevCjkE, emphMode, codeScale);
+        let fNext = fontForRun(base, nextStyle, nextCjkE, emphMode, codeScale);
+        let prevProse = isRichProseFont(prevStyle, fPrev);
+        let nextProse = isRichProseFont(nextStyle, fNext);
+        let prevBareCode = isRichCodeStyle(prevStyle) && bareCode;
+        let nextBareCode = isRichCodeStyle(nextStyle) && bareCode;
+        if (!(prevProse || prevBareCode) || !(nextProse || nextBareCode) || (prevBareCode && nextBareCode)) {
+            (0.0, 0.0, false)
+        } else {
+            let prevLastB = utf8Prev(prevText, pn);
+            let ca = utf8CodepointAt(prevText, prevLastB);
+            let cb = utf8CodepointAt(nextText, 0);
+            if (ca == 10 || ca == 13 || cb == 10 || cb == 13) (0.0, 0.0, false)
+            else if (isAutospacePair(ca, cb)) {
+                let gap = (if (prevBareCode) fNext.size else fPrev.size) * 0.125;
+                (gap, 0.0, true)
+            } else if (prevProse && (nextProse || nextBareCode)) {
+                let ma = cjkPunctClass(ca);
+                let mb = cjkPunctClass(cb);
+                if (ma == 0 && mb == 0) (0.0, 0.0, false)
+                else {
+                    let aStr = strSlice(prevText, prevLastB, pn);
+                    let bStr = strSlice(nextText, 0, utf8Next(nextText, 0));
+                    let skipCtxRestore = ma == 1 && isAsciiStopCp(cb);
+                    let checkCtx = !skipCtxRestore && (ma != 0 || (mb == 2 && nextProse));
+                    let ctxDelta = if (checkCtx) {
+                        let fCtx = if (ma != 0) fPrev else fNext;
+                        let emCtx = measureCjkEm(m, fCtx);
+                        let wa = measureTextWith(m, fCtx, aStr, true);
+                        let wb = measureTextWith(m, fCtx, bStr, true);
+                        let wab = measureTextWith(m, fCtx, aStr + bStr, true);
+                        let d = wab - wa - wb;
+                        if (d > emCtx * 0.15) d else 0.0
+                    } else {
+                        0.0
+                    };
+                    if (ctxDelta > 0.0) {
+                        (ctxDelta, 0.0, true)
+                    } else if (prevProse && nextProse) {
+                        let emPrev = measureCjkEm(m, fPrev);
+                        let emNext = measureCjkEm(m, fNext);
+                        if (ma == 2 && mb == 2) {
+                            if (measureTextWith(m, fPrev, aStr, true) >= emPrev * 0.85
+                                && measureTextWith(m, fNext, bStr, true) >= emNext * 0.85) {
+                                (0.0, emNext * 0.5, false)
+                            } else {
+                                (0.0, 0.0, false)
+                            }
+                        } else if (ma == 1 && isAsciiStopCp(cb)) {
+                            if (measureTextWith(m, fPrev, aStr, true) >= emPrev * 0.85) {
+                                (0.0 - emPrev * 0.5, 0.0, false)
+                            } else {
+                                (0.0, 0.0, false)
+                            }
+                        } else if ((ma == 1 || (ma == 3 && stopCanTrimEnd(m, fPrev, aStr))) && mb != 0) {
+                            if (measureTextWith(m, fPrev, aStr, true) >= emPrev * 0.85
+                                && measureTextWith(m, fNext, bStr, true) >= emNext * 0.85) {
+                                (0.0 - emPrev * 0.5, 0.0, false)
+                            } else {
+                                (0.0, 0.0, false)
+                            }
+                        } else {
+                            (0.0, 0.0, false)
+                        }
+                    } else {
+                        (0.0, 0.0, false)
+                    }
+                }
+            } else {
+                (0.0, 0.0, false)
+            }
+        }
+    }
+}
+
 /// Lay out inline `TextSpan`s with automatic CJK/word line-wrapping + cross-span Kinsoku
-/// (避头/避尾禁则 across `SpanPlain`/`SpanBold`/`SpanCode`/`SpanChip`/etc.), plus parallel
-/// `VisualLine`s for text selection & hit-testing.
+/// (避头/避尾禁则), cross-span `1/8 em` CJK↔Latin autospace, cross-span `chws` punctuation
+/// compression, line-end `allow-end`, soft-wrapped `space-first`, and CoreText period context preservation.
 def layoutRichSpans(
     m: TextMeasurer,
     base: FontSpec,
@@ -1955,7 +2080,8 @@ def layoutRichSpans(
     buildText: Bool,
     emphMode: EmphasisMode,
     bareCode: Bool,
-    codeScale: Float
+    codeScale: Float,
+    autospace: Bool
 ): (Vec RichRun, Vec VisualLine, String, Float, Float) = {
     let runs: Vec RichRun = vecNew();
     let vlines: Vec VisualLine = vecNew();
@@ -1963,12 +2089,13 @@ def layoutRichSpans(
     let curY = cell 0.0;
     let curLineIdx = cell 0;
     let lineRunStart = cell 0;
+    let lineSoftWrapped = cell false;
     let maxLineW = cell 0.0;
     let endedWithNl = cell false;
     let lineStartByte = cell 0;
     let fullBuf = bytesNew();
 
-    let pushRun = (txt: String, st: SpanStyle, cjkE: Bool, w: Float) -> {
+    let pushRunEx = (txt: String, st: SpanStyle, cjkE: Bool, w: Float, leadPx: Float, trailGap: Float) -> {
         vecPush(runs, RichRun {
             text: txt,
             style: st,
@@ -1976,6 +2103,8 @@ def layoutRichSpans(
             dx: @curX,
             dy: @curY,
             w: w,
+            leadPx: leadPx,
+            trailGap: trailGap,
             lineIdx: @curLineIdx,
             startByte: 0,
             endByte: 0,
@@ -1984,10 +2113,91 @@ def layoutRichSpans(
         endedWithNl <- false
     };
 
+    let peekPrevBoundary = (nextTxt: String, nextSt: SpanStyle, nextCjkE: Bool) -> {
+        let rStart = @lineRunStart;
+        let nr = vecLen(runs);
+        if (nr > rStart) {
+            match vecGet(runs, nr - 1) {
+                Some(prev) -> richBoundaryAdjust(
+                    m, base, prev.text, prev.style, prev.cjkEmph,
+                    nextTxt, nextSt, nextCjkE, emphMode, bareCode, codeScale, autospace
+                ),
+                None -> (0.0, 0.0, false),
+            }
+        } else {
+            (0.0, 0.0, false)
+        }
+    };
+
+    let commitPrevDelta = (prevDelta: Float, isGap: Bool) -> {
+        let rStart = @lineRunStart;
+        let nr = vecLen(runs);
+        if (nr > rStart && prevDelta != 0.0) {
+            let pIdx = nr - 1;
+            match vecGet(runs, pIdx) {
+                Some(prev) -> {
+                    let nextW = maxFloat(0.0, prev.w + prevDelta);
+                    let nextGap = if (isGap) prev.trailGap + prevDelta else prev.trailGap;
+                    vecSet(runs, pIdx, RichRun {
+                        text: prev.text,
+                        style: prev.style,
+                        cjkEmph: prev.cjkEmph,
+                        dx: prev.dx,
+                        dy: prev.dy,
+                        w: nextW,
+                        leadPx: prev.leadPx,
+                        trailGap: nextGap,
+                        lineIdx: prev.lineIdx,
+                        startByte: prev.startByte,
+                        endByte: prev.endByte,
+                    });
+                    curX <- prev.dx + nextW
+                },
+                None -> (),
+            }
+        }
+    };
+
+    let stripLastTrailGap = () -> {
+        let rStart = @lineRunStart;
+        let nr = vecLen(runs);
+        if (nr > rStart) {
+            let pIdx = nr - 1;
+            match vecGet(runs, pIdx) {
+                Some(prev) if (prev.trailGap != 0.0) -> {
+                    let cleanW = maxFloat(0.0, prev.w - prev.trailGap);
+                    vecSet(runs, pIdx, RichRun {
+                        text: prev.text,
+                        style: prev.style,
+                        cjkEmph: prev.cjkEmph,
+                        dx: prev.dx,
+                        dy: prev.dy,
+                        w: cleanW,
+                        leadPx: prev.leadPx,
+                        trailGap: 0.0,
+                        lineIdx: prev.lineIdx,
+                        startByte: prev.startByte,
+                        endByte: prev.endByte,
+                    });
+                    curX <- prev.dx + cleanW
+                },
+                _ -> (),
+            }
+        }
+    };
+
     let finishLine = (appendNl: Bool) -> {
         let rStart = @lineRunStart;
         let rEnd = vecLen(runs);
         let xEnd = cell 0.0;
+        let firstLead = if (rEnd > rStart) {
+            match vecGet(runs, rStart) {
+                Some(r0) -> r0.leadPx,
+                None -> 0.0,
+            }
+        } else {
+            0.0
+        };
         if (buildText) {
             let lineBuf = bytesNew();
             let lineHasBytes = cell false;
@@ -2006,6 +2216,8 @@ def layoutRichSpans(
                             dx: rr.dx,
                             dy: @curY,
                             w: rr.w,
+                            leadPx: rr.leadPx,
+                            trailGap: rr.trailGap,
                             lineIdx: @curLineIdx,
                             startByte: sb,
                             endByte: eb,
@@ -2024,7 +2236,7 @@ def layoutRichSpans(
             let lt = if (@lineHasBytes) bytesToString(lineBuf) else "";
             let sb = @lineStartByte;
             let eb = sb + strLen(lt);
-            vecPush(vlines, VisualLine { text: lt, startByte: sb, endByte: eb });
+            vecPush(vlines, VisualLine { text: lt, startByte: sb, endByte: eb, leadPx: firstLead, trailPx: 0.0 });
             if (strLen(lt) > 0) {
                 bytesPushStr(fullBuf, lt)
             };
@@ -2049,6 +2261,8 @@ def layoutRichSpans(
                                 dx: rr.dx,
                                 dy: @curY,
                                 w: rr.w,
+                                leadPx: rr.leadPx,
+                                trailGap: rr.trailGap,
                                 lineIdx: @curLineIdx,
                                 startByte: 0,
                                 endByte: 0,
@@ -2066,7 +2280,8 @@ def layoutRichSpans(
         curX <- 0.0;
         curY <- @curY + lh;
         curLineIdx <- @curLineIdx + 1;
-        lineRunStart <- rEnd
+        lineRunStart <- rEnd;
+        lineSoftWrapped <- !appendNl
     };
 
     let hasBreakablePrefix = (rStart: Int, endIdx: Int) -> {
@@ -2084,12 +2299,8 @@ def layoutRichSpans(
         @ok
     };
 
-    // Soft-break the current visual line while enforcing cross-span Kinsoku:
-    //  1. When `pullForNoLineStart` is true (next span begins with `，` / `。` / `）` / etc.),
-    //     pull the last breakable unit (or atomic `SpanCode`/`SpanChip`) down to the new line
-    //     so closing punctuation never starts a line alone (provided Line 1 retains real non-opener content).
-    //  2. Always move trailing `isNoLineEnd` opening punctuation (`（` / `「` / `(`) off the end
-    //     of Line 1 onto the start of Line 2 (provided Line 1 retains real non-opener content).
+    // Soft-break the current visual line while enforcing cross-span Kinsoku,
+    // stripping any trailing cross-span gap on Line 1 and applying `space-first` on Line 2.
     let softBreakWithKinsoku = (pullForNoLineStart: Bool) -> {
         let carried: Vec RichRun = vecNew();
         let rStart = @lineRunStart;
@@ -2100,7 +2311,8 @@ def layoutRichSpans(
                     if (hasBreakablePrefix(rStart, lastIdx)) {
                         let _ = vecPop(runs);
                         vecPush(carried, last);
-                        curX <- last.dx
+                        curX <- last.dx;
+                        stripLastTrailGap()
                     }
                 } else {
                     let cut = findRichKinsokuPullCut(last.text);
@@ -2108,8 +2320,8 @@ def layoutRichSpans(
                         let lf = fontForRun(base, last.style, last.cjkEmph, emphMode, codeScale);
                         let preTxt = strSlice(last.text, 0, cut);
                         let sufTxt = strSlice(last.text, cut, strLen(last.text));
-                        let preW = measureText(m, lf, preTxt);
-                        let sufW = measureText(m, lf, sufTxt);
+                        let preW = maxFloat(0.0, measureTextWith(m, lf, preTxt, autospace) - last.leadPx);
+                        let sufW = measureTextWith(m, lf, sufTxt, autospace);
                         vecSet(runs, lastIdx, RichRun {
                             text: preTxt,
                             style: last.style,
@@ -2117,6 +2329,8 @@ def layoutRichSpans(
                             dx: last.dx,
                             dy: last.dy,
                             w: preW,
+                            leadPx: last.leadPx,
+                            trailGap: 0.0,
                             lineIdx: last.lineIdx,
                             startByte: 0,
                             endByte: 0,
@@ -2128,6 +2342,8 @@ def layoutRichSpans(
                             dx: 0.0,
                             dy: 0.0,
                             w: sufW,
+                            leadPx: 0.0,
+                            trailGap: 0.0,
                             lineIdx: 0,
                             startByte: 0,
                             endByte: 0,
@@ -2136,7 +2352,8 @@ def layoutRichSpans(
                     } else if (hasBreakablePrefix(rStart, lastIdx)) {
                         let _ = vecPop(runs);
                         vecPush(carried, last);
-                        curX <- last.dx
+                        curX <- last.dx;
+                        stripLastTrailGap()
                     }
                 },
                 None -> (),
@@ -2146,7 +2363,6 @@ def layoutRichSpans(
         let cleanEnd = cell true;
         while (@cleanEnd && vecLen(runs) > rStart) {
             let tailIdx = vecLen(runs) - 1;
-            let lineRuns = vecLen(runs) - rStart;
             match vecGet(runs, tailIdx) {
                 Some(tail) -> if (isAtomicRichStyle(tail.style)) {
                     cleanEnd <- false
@@ -2159,8 +2375,8 @@ def layoutRichSpans(
                         let tf = fontForRun(base, tail.style, tail.cjkEmph, emphMode, codeScale);
                         let preTxt = strSlice(tail.text, 0, cut);
                         let sufTxt = strSlice(tail.text, cut, tlen);
-                        let preW = measureText(m, tf, preTxt);
-                        let sufW = measureText(m, tf, sufTxt);
+                        let preW = maxFloat(0.0, measureTextWith(m, tf, preTxt, autospace) - tail.leadPx);
+                        let sufW = measureTextWith(m, tf, sufTxt, autospace);
                         vecSet(runs, tailIdx, RichRun {
                             text: preTxt,
                             style: tail.style,
@@ -2168,6 +2384,8 @@ def layoutRichSpans(
                             dx: tail.dx,
                             dy: tail.dy,
                             w: preW,
+                            leadPx: tail.leadPx,
+                            trailGap: 0.0,
                             lineIdx: tail.lineIdx,
                             startByte: 0,
                             endByte: 0,
@@ -2179,6 +2397,8 @@ def layoutRichSpans(
                             dx: 0.0,
                             dy: 0.0,
                             w: sufW,
+                            leadPx: 0.0,
+                            trailGap: 0.0,
                             lineIdx: 0,
                             startByte: 0,
                             endByte: 0,
@@ -2188,7 +2408,8 @@ def layoutRichSpans(
                     } else if (hasBreakablePrefix(rStart, tailIdx)) {
                         let _ = vecPop(runs);
                         vecPush(carried, tail);
-                        curX <- tail.dx
+                        curX <- tail.dx;
+                        stripLastTrailGap()
                     } else {
                         cleanEnd <- false
                     }
@@ -2197,20 +2418,37 @@ def layoutRichSpans(
             }
         };
         finishLine(false);
-        // Re-push carried runs in forward order onto the fresh line
+        // Re-push carried runs in forward order onto the fresh soft-wrapped line
         let ci = cell (vecLen(carried) - 1);
         while (@ci >= 0) {
             match vecGet(carried, @ci) {
                 Some(cr) -> {
-                    let rw = match cr.style {
+                    let cf = fontForRun(base, cr.style, cr.cjkEmph, emphMode, codeScale);
+                    match cr.style {
                         SpanChip(spec) -> {
-                            let cf = fontForRun(base, cr.style, cr.cjkEmph, emphMode, codeScale);
-                            let pillW = chipChromeW(spec) + measureText(m, cf, cr.text);
-                            chipMarginL(@curX) + pillW + chipMarginR()
+                            let pillW = chipChromeW(spec) + measureTextWith(m, cf, cr.text, autospace);
+                            let rw = chipMarginL(@curX) + pillW + chipMarginR();
+                            pushRunEx(cr.text, cr.style, cr.cjkEmph, rw, 0.0, 0.0)
                         },
-                        _ -> cr.w,
-                    };
-                    pushRun(cr.text, cr.style, cr.cjkEmph, rw)
+                        SpanCode -> {
+                            let (pDelta, _, isGap) = peekPrevBoundary(cr.text, cr.style, false);
+                            commitPrevDelta(pDelta, isGap);
+                            let rw = measureTextWith(m, cf, cr.text, autospace) + codePadTotalFor(bareCode);
+                            pushRunEx(cr.text, cr.style, false, rw, 0.0, 0.0)
+                        },
+                        _ -> {
+                            let isFirstOnSoft = vecLen(runs) == @lineRunStart;
+                            let rawW = measureTextWith(m, cf, cr.text, autospace);
+                            if (isFirstOnSoft) {
+                                let ld = leadingTrimPx(m, cf, cr.text, true, autospace);
+                                pushRunEx(cr.text, cr.style, cr.cjkEmph, maxFloat(0.0, rawW - ld), ld, 0.0)
+                            } else {
+                                let (pDelta, nLead, isGap) = peekPrevBoundary(cr.text, cr.style, cr.cjkEmph);
+                                commitPrevDelta(pDelta, isGap);
+                                pushRunEx(cr.text, cr.style, cr.cjkEmph, maxFloat(0.0, rawW - nLead), nLead, 0.0)
+                            }
+                        },
+                    }
                 },
                 None -> (),
             };
@@ -2227,8 +2465,10 @@ def layoutRichSpans(
                 if (strByteAt(s, @idx) == 10) {
                     if (@idx > @segStart) {
                         let seg = strSlice(s, @segStart, @idx);
-                        let w = measureText(m, f, seg) + extraPad;
-                        pushRun(seg, st, cjkE, w)
+                        let (pDelta, nLead, isGap) = peekPrevBoundary(seg, st, cjkE);
+                        commitPrevDelta(pDelta, isGap);
+                        let w = maxFloat(0.0, measureTextWith(m, f, seg, autospace) - nLead) + extraPad;
+                        pushRunEx(seg, st, cjkE, w, nLead, 0.0)
                     };
                     finishLine(true);
                     idx <- @idx + 1;
@@ -2239,8 +2479,10 @@ def layoutRichSpans(
             };
             if (@segStart < totalLen) {
                 let seg = if (@segStart == 0) s else strSlice(s, @segStart, totalLen);
-                let w = measureText(m, f, seg) + extraPad;
-                pushRun(seg, st, cjkE, w)
+                let (pDelta, nLead, isGap) = peekPrevBoundary(seg, st, cjkE);
+                commitPrevDelta(pDelta, isGap);
+                let w = maxFloat(0.0, measureTextWith(m, f, seg, autospace) - nLead) + extraPad;
+                pushRunEx(seg, st, cjkE, w, nLead, 0.0)
             }
         }
     };
@@ -2271,7 +2513,7 @@ def layoutRichSpans(
                             softBreakWithKinsoku(false)
                         };
                         let mL = chipMarginL(@curX);
-                        pushRun(dispText, sp.style, false, mL + pillW + chipMarginR())
+                        pushRunEx(dispText, sp.style, false, mL + pillW + chipMarginR(), 0.0, 0.0)
                     },
                     None -> if (isCode) {
                     let s = sp.text;
@@ -2283,15 +2525,19 @@ def layoutRichSpans(
                         pushUnwrapped(s, sp.style, false, f, codePad)
                     } else {
                         let hasNl = richStrHasNewline(s);
-                        let fullW = measureText(m, f, s) + codePad;
-                        if (!hasNl && @curX + fullW <= maxW) {
-                            pushRun(s, sp.style, false, fullW)
-                        } else if (!hasNl && fullW <= maxW && (!richStrHasSpace(s) || fullW <= maxW * 0.45)) {
+                        let fullW = measureTextWith(m, f, s, autospace) + codePad;
+                        let (bDelta0, _, bGap0) = peekPrevBoundary(s, sp.style, false);
+                        if (!hasNl && @curX + bDelta0 + fullW <= maxW + 0.01) {
+                            commitPrevDelta(bDelta0, bGap0);
+                            pushRunEx(s, sp.style, false, fullW, 0.0, 0.0)
+                        } else if (!hasNl && fullW <= maxW + 0.01 && (!richStrHasSpace(s) || fullW <= maxW * 0.45)) {
                             // Short or single-token inline code pill fits whole on one line: keep unbroken.
                             if (@curX > 0.0) {
                                 softBreakWithKinsoku(false)
                             };
-                            pushRun(s, sp.style, false, fullW)
+                            let (bDelta1, _, bGap1) = peekPrevBoundary(s, sp.style, false);
+                            commitPrevDelta(bDelta1, bGap1);
+                            pushRunEx(s, sp.style, false, fullW, 0.0, 0.0)
                         } else {
                             // Long (or multi-line) inline code: wrap naturally across lines with cached `@paraEnd` (O(N)).
                             let pos = cell 0;
@@ -2299,7 +2545,9 @@ def layoutRichSpans(
                             let paraHasNl = cell false;
                             let lineTextW = maxFloat(f.size, maxW - codePad);
                             while (@pos < totalLen) {
-                                let availTextW = maxW - @curX - codePad;
+                                let remStart = strSlice(s, @pos, utf8Next(s, @pos));
+                                let (pDelta, _, isGap) = peekPrevBoundary(remStart, sp.style, false);
+                                let availTextW = maxW - (@curX + pDelta) - codePad;
                                 if (@curX > 0.0 && availTextW < f.size * 2.5) {
                                     softBreakWithKinsoku(false)
                                 } else {
@@ -2312,8 +2560,8 @@ def layoutRichSpans(
                                         paraHasNl <- @nl < totalLen
                                     };
                                     let segW = if (@curX > 0.0) availTextW else lineTextW;
-                                    let (first, nextPos, hitNl, takeW) = layoutNextVisualLineInRangeMeasured(
-                                        m, f, s, @pos, @paraEnd, @paraHasNl, segW
+                                    let (first, nextPos, hitNl, takeW) = layoutNextVisualLineInRangeMeasuredEx(
+                                        m, f, s, @pos, @paraEnd, @paraHasNl, segW, false, false
                                     );
                                     let take = first.text;
                                     if (@curX > 0.0 && !hitNl && nextPos < totalLen
@@ -2323,7 +2571,8 @@ def layoutRichSpans(
                                         softBreakWithKinsoku(false)
                                     } else {
                                         if (strLen(take) > 0) {
-                                            pushRun(take, sp.style, false, takeW + codePad)
+                                            commitPrevDelta(pDelta, isGap);
+                                            pushRunEx(take, sp.style, false, takeW + codePad, 0.0, 0.0)
                                         };
                                         if (hitNl || nextPos > @paraEnd) {
                                             paraEnd <- -1
@@ -2349,18 +2598,31 @@ def layoutRichSpans(
                     let paraHasNl = cell false;
                     let pulledPos = cell (-1);
                     while (@pos < totalLen) {
-                        let avail = maxW - @curX;
+                        let firstChar = strSlice(s, @pos, utf8Next(s, @pos));
+                        let (pDelta, nLead, isGap) = peekPrevBoundary(firstChar, sp.style, cjkE);
+                        let avail = maxW - (@curX + pDelta);
                         let leadEnd = leadingNoLineStartEnd(s, @pos);
                         let startsNoStart = leadEnd > @pos;
                         let canPull = startsNoStart && @pulledPos != @pos;
-                        if (@curX > 0.0 && startsNoStart && measureText(m, f, strSlice(s, @pos, leadEnd)) > avail) {
+                        let leadNeed = if (startsNoStart) {
+                            let lSeg = strSlice(s, @pos, leadEnd);
+                            let lRaw = measureTextWith(m, f, lSeg, autospace);
+                            let lTrim = trailingTrimPx(m, f, lSeg, autospace);
+                            maxFloat(0.0, lRaw - nLead - lTrim)
+                        } else {
+                            0.0
+                        };
+                        if (@curX > 0.0 && startsNoStart && leadNeed > avail + 0.01) {
                             if (canPull) {
                                 pulledPos <- @pos;
                                 softBreakWithKinsoku(true)
                             } else {
                                 finishLine(false)
                             }
-                        } else if (@curX > 0.0 && !startsNoStart && avail < base.size * 1.1) {
+                        } else if (@curX > 0.0 && !startsNoStart && {
+                            let firstNeed = maxFloat(0.0, measureTextWith(m, f, firstChar, autospace) - trailingTrimPx(m, f, firstChar, autospace));
+                            avail + nLead + 0.01 < firstNeed || avail + nLead <= 0.01
+                        }) {
                             softBreakWithKinsoku(false)
                         } else {
                             if (@paraEnd < @pos) {
@@ -2371,9 +2633,11 @@ def layoutRichSpans(
                                 paraEnd <- @nl;
                                 paraHasNl <- @nl < totalLen
                             };
-                            let segW = if (@curX > 0.0) avail else maxW;
-                            let (first, nextPos, hitNl, takeW) = layoutNextVisualLineInRangeMeasured(
-                                m, f, s, @pos, @paraEnd, @paraHasNl, segW
+                            let onFreshLine = vecLen(runs) == @lineRunStart;
+                            let softFirst = onFreshLine && @lineSoftWrapped;
+                            let segW = if (onFreshLine) maxW else (avail + nLead);
+                            let (first, nextPos, hitNl, takeW) = layoutNextVisualLineInRangeMeasuredEx(
+                                m, f, s, @pos, @paraEnd, @paraHasNl, segW, softFirst, autospace
                             );
                             let take = first.text;
                             if (@curX > 0.0 && !hitNl && nextPos < totalLen
@@ -2393,7 +2657,12 @@ def layoutRichSpans(
                                 }
                             } else {
                                 if (strLen(take) > 0) {
-                                    pushRun(take, sp.style, cjkE, takeW)
+                                    let runLead = if (onFreshLine) first.leadPx else nLead;
+                                    let runW = if (onFreshLine) takeW else maxFloat(0.0, takeW - nLead);
+                                    if (!onFreshLine) {
+                                        commitPrevDelta(pDelta, isGap)
+                                    };
+                                    pushRunEx(take, sp.style, cjkE, runW, runLead, 0.0)
                                 };
                                 if (hitNl || nextPos > @paraEnd) {
                                     paraEnd <- -1
@@ -2431,11 +2700,31 @@ def measureRichIntrinsic(
     spans: List TextSpan,
     emphMode: EmphasisMode,
     bareCode: Bool,
-    codeScale: Float
+    codeScale: Float,
+    autospace: Bool
 ): (Float, Float) = {
     let curW = cell 0.0;
     let maxW = cell 0.0;
     let lineCount = cell 1;
+    let hasPrev = cell false;
+    let prevText = cell "";
+    let prevStyle = cell SpanPlain;
+    let prevCjkE = cell false;
+    let applyPrevAdj = (seg: String, st: SpanStyle, cjkE: Bool) -> {
+        if (@hasPrev && strLen(seg) > 0) {
+            let (pDelta, nLead, _) = richBoundaryAdjust(
+                m, base, @prevText, @prevStyle, @prevCjkE,
+                seg, st, cjkE, emphMode, bareCode, codeScale, autospace
+            );
+            curW <- maxFloat(0.0, @curW + pDelta - nLead)
+        };
+        if (strLen(seg) > 0) {
+            hasPrev <- true;
+            prevText <- seg;
+            prevStyle <- st;
+            prevCjkE <- cjkE
+        }
+    };
     let expanded = expandRichSpansForMode(spans, emphMode);
     let expLen = vecLen(expanded);
     let ei = cell 0;
@@ -2443,8 +2732,14 @@ def measureRichIntrinsic(
         match vecGet(expanded, @ei) {
             Some((sp, cjkE)) -> {
                 let isChip = match sp.style { SpanChip(_) -> true, _ -> false };
-                if (isChip || !richStrHasNewline(sp.text)) {
-                    curW <- @curW + measureRichSpanWidth(m, base, sp, cjkE, emphMode, bareCode, codeScale)
+                if (isChip) {
+                    curW <- @curW + measureRichSpanWidth(m, base, sp, cjkE, emphMode, bareCode, codeScale);
+                    hasPrev <- false
+                } else if (!richStrHasNewline(sp.text)) {
+                    let f = fontForRun(base, sp.style, cjkE, emphMode, codeScale);
+                    let extraPad = match sp.style { SpanCode -> codePadTotalFor(bareCode), _ -> 0.0 };
+                    applyPrevAdj(sp.text, sp.style, cjkE);
+                    curW <- @curW + measureTextWith(m, f, sp.text, autospace) + extraPad
                 } else {
                     let f = fontForRun(base, sp.style, cjkE, emphMode, codeScale);
                     let extraPad = match sp.style { SpanCode -> codePadTotalFor(bareCode), _ -> 0.0 };
@@ -2456,10 +2751,12 @@ def measureRichIntrinsic(
                         if (strByteAt(s, @idx) == 10) {
                             if (@idx > @segStart) {
                                 let seg = strSlice(s, @segStart, @idx);
-                                curW <- @curW + measureText(m, f, seg) + extraPad
+                                applyPrevAdj(seg, sp.style, cjkE);
+                                curW <- @curW + measureTextWith(m, f, seg, autospace) + extraPad
                             };
                             maxW <- maxFloat(@maxW, @curW);
                             curW <- 0.0;
+                            hasPrev <- false;
                             lineCount <- @lineCount + 1;
                             idx <- @idx + 1;
                             segStart <- @idx
@@ -2469,7 +2766,8 @@ def measureRichIntrinsic(
                     };
                     if (@segStart < n) {
                         let seg = strSlice(s, @segStart, n);
-                        curW <- @curW + measureText(m, f, seg) + extraPad
+                        applyPrevAdj(seg, sp.style, cjkE);
+                        curW <- @curW + measureTextWith(m, f, seg, autospace) + extraPad
                     }
                 }
             },
@@ -2481,20 +2779,22 @@ def measureRichIntrinsic(
     (@maxW, intToFloat(@lineCount) * lh)
 }
 
-/// Cached wrapped `VisualLine`s for a text string on `n` (O(1) hit when text, font, maxLines, and width are unchanged).
+/// Cached wrapped `VisualLine`s for a text string on `n` (O(1) hit when text, font, maxLines, autospace, and width are unchanged).
 def cachedVisualLinesFor(tree: UiTree, n: Node, txt: String, maxW: Float, ml: Int): Vec VisualLine = {
     let f = @n.font;
-    if (@n.wrapCacheValid && @n.wrapCacheText == txt && @n.wrapCacheFont == f && @n.wrapCacheMaxLines == ml && absFloat(@n.wrapCacheW - maxW) < 0.5) {
+    let asp = @n.autospace;
+    if (@n.wrapCacheValid && @n.wrapCacheText == txt && @n.wrapCacheFont == f && @n.wrapCacheMaxLines == ml && @n.wrapCacheAutospace == asp && absFloat(@n.wrapCacheW - maxW) < 0.5) {
         @n.visualLines
     } else {
-        let lines = if (ml > 0) layoutVisualLinesClamped(tree.measurer, f, txt, maxW, ml)
-                    else layoutVisualLines(tree.measurer, f, txt, maxW);
+        let lines = if (ml > 0) layoutVisualLinesClampedWith(tree.measurer, f, txt, maxW, ml, asp)
+                    else layoutVisualLinesWith(tree.measurer, f, txt, maxW, asp);
         n.visualLines <- lines;
         n.wrapCacheValid <- true;
         n.wrapCacheW <- maxW;
         n.wrapCacheText <- txt;
         n.wrapCacheFont <- f;
         n.wrapCacheMaxLines <- ml;
+        n.wrapCacheAutospace <- asp;
         lines
     }
 }
@@ -2526,13 +2826,14 @@ def cachedVisualLines(tree: UiTree, n: Node, maxW: Float): Vec VisualLine =
 def ensureRichLayout(tree: UiTree, n: Node, maxW: Float): Float = {
     let f = @n.font;
     let lh = nodeLineHeight(n);
+    let asp = @n.autospace;
     let effMaxW = if (@n.wrap) maxW else 0.0;
-    if (@n.richCacheValid && @n.richCacheFont == f && absFloat(@n.richCacheLineHeight - lh) < 0.01 && absFloat(@n.richCacheW - effMaxW) < 0.5) {
+    if (@n.richCacheValid && @n.richCacheFont == f && @n.richCacheAutospace == asp && absFloat(@n.richCacheLineHeight - lh) < 0.01 && absFloat(@n.richCacheW - effMaxW) < 0.5) {
         @n.richCacheH
     } else {
         let (runs, vlines, plainTxt, _, rh) = layoutRichSpans(
             tree.measurer, f, lh, @n.richSpans, effMaxW, @n.selectable,
-            @n.richEmphasisMode, @n.richCodeBare, @n.richCodeScale
+            @n.richEmphasisMode, @n.richCodeBare, @n.richCodeScale, asp
         );
         n.richRuns <- runs;
         n.visualLines <- vlines;
@@ -2541,6 +2842,7 @@ def ensureRichLayout(tree: UiTree, n: Node, maxW: Float): Float = {
         n.richCacheH <- rh;
         n.richCacheFont <- f;
         n.richCacheLineHeight <- lh;
+        n.richCacheAutospace <- asp;
         if (@n.selectable) {
             let curEdit = @n.editState;
             if (curEdit.text != plainTxt) {
@@ -2589,17 +2891,19 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
             } else {
                 let txt = editDisplayText(@n.editState);
                 let shown = if (strLen(txt) > 0) txt else @n.placeholder;
-                if (@n.intrinsicValid && @n.intrinsicText == shown && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
+                let asp = @n.autospace;
+                if (@n.intrinsicValid && @n.intrinsicText == shown && @n.intrinsicFont == f && @n.intrinsicAutospace == asp && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
                     contentW <- @n.intrinsicW;
                     contentH <- @n.intrinsicH
                 } else {
-                    let tw = measureText(tree.measurer, f, shown);
+                    let tw = measureTextWith(tree.measurer, f, shown, asp);
                     let cw = maxFloat(120.0, tw + 8.0);
                     let ch = if (@n.multiline) lh * 4.0 else lh;
                     n.intrinsicValid <- true;
                     n.intrinsicText <- shown;
                     n.intrinsicFont <- f;
                     n.intrinsicLineHeight <- lh;
+                    n.intrinsicAutospace <- asp;
                     n.intrinsicW <- cw;
                     n.intrinsicH <- ch;
                     contentW <- cw;
@@ -2609,21 +2913,23 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
         } else if (@n.hasRichText) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
+            let asp = @n.autospace;
             if (!needW && @n.wrap) {
                 contentW <- 0.0;
                 contentH <- lh
-            } else if (@n.intrinsicValid && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
+            } else if (@n.intrinsicValid && @n.intrinsicFont == f && @n.intrinsicAutospace == asp && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
                 contentW <- @n.intrinsicW;
                 contentH <- @n.intrinsicH;
                 computedNeedW <- true
             } else {
                 let (rw, rh) = measureRichIntrinsic(
                     tree.measurer, f, lh, @n.richSpans,
-                    @n.richEmphasisMode, @n.richCodeBare, @n.richCodeScale
+                    @n.richEmphasisMode, @n.richCodeBare, @n.richCodeScale, asp
                 );
                 n.intrinsicValid <- true;
                 n.intrinsicFont <- f;
                 n.intrinsicLineHeight <- lh;
+                n.intrinsicAutospace <- asp;
                 n.intrinsicW <- rw;
                 n.intrinsicH <- rh;
                 contentW <- rw;
@@ -2633,22 +2939,23 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
         } else if (@n.hasText) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
+            let asp = @n.autospace;
             if (!needW && (@n.wrap || @n.maxLines > 0)) {
                 contentW <- 0.0;
                 contentH <- lh
             } else {
                 let txt = @n.text;
-                if (@n.intrinsicValid && @n.intrinsicText == txt && @n.intrinsicFont == f && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
+                if (@n.intrinsicValid && @n.intrinsicText == txt && @n.intrinsicFont == f && @n.intrinsicAutospace == asp && absFloat(@n.intrinsicLineHeight - lh) < 0.01) {
                     contentW <- @n.intrinsicW;
                     contentH <- @n.intrinsicH
                 } else {
-                    let lines = layoutVisualLines(tree.measurer, f, txt, 0.0);
+                    let lines = layoutVisualLinesWith(tree.measurer, f, txt, 0.0, asp);
                     let nl = vecLen(lines);
                     let maxW = cell 0.0;
                     let li = cell 0;
                     while (@li < nl) {
                         match vecGet(lines, @li) {
-                            Some(vl) -> maxW <- maxFloat(@maxW, measureText(tree.measurer, f, vl.text)),
+                            Some(vl) -> maxW <- maxFloat(@maxW, visualLineWidthWith(tree.measurer, f, vl, asp)),
                             None -> (),
                         };
                         li <- @li + 1
@@ -2662,6 +2969,7 @@ def intrinsicMeasure(tree: UiTree, id: Int, full: Bool, needW: Bool): (Float, Fl
                     n.intrinsicText <- txt;
                     n.intrinsicFont <- f;
                     n.intrinsicLineHeight <- lh;
+                    n.intrinsicAutospace <- asp;
                     n.intrinsicW <- cw;
                     n.intrinsicH <- ch;
                     contentW <- cw;
@@ -3733,7 +4041,8 @@ def paintSelectionRects(
     baseY: Float,
     lo: Int,
     hi: Int,
-    selCol: Color
+    selCol: Color,
+    autospace: Bool
 ): Void = {
     let nl = vecLen(lines);
     let firstHit = cell (-1);
@@ -3757,8 +4066,8 @@ def paintSelectionRects(
                 Some(vl) if (hi > vl.startByte && lo < vl.endByte) -> {
                     let s0 = if (lo > vl.startByte) lo - vl.startByte else 0;
                     let s1 = if (hi < vl.endByte) hi - vl.startByte else strLen(vl.text);
-                    let sx = baseX + measureLineOffset(tree.measurer, f, vl.text, s0);
-                    let ex = baseX + measureLineOffset(tree.measurer, f, vl.text, s1);
+                    let sx = baseX + visualLineOffsetXWith(tree.measurer, f, vl, s0, autospace);
+                    let ex = baseX + visualLineOffsetXWith(tree.measurer, f, vl, s1, autospace);
                     let rowY = baseY + intToFloat(@i) * lh;
                     paintSelectionBand(p, sx, ex, rowY, lh, vInset, @i == @firstHit, @i == @lastHit, selCol)
                 },
@@ -3769,9 +4078,10 @@ def paintSelectionRects(
     }
 }
 
-/// Compute exact `(lineIdx, localX)` of `bytePos` across styled `RichRun`s (accounting for `SpanCode` pill padding & `SpanBold` width).
+/// Compute exact `(lineIdx, localX)` of `bytePos` across styled `RichRun`s (accounting for `SpanCode` pill padding, `leadPx`, & `SpanBold` width).
 pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int, Float) = {
     let base = @n.font;
+    let asp = @n.autospace;
     let runs = @n.richRuns;
     let nr = vecLen(runs);
     if (nr <= 0 || bytePos <= 0) (0, 0.0)
@@ -3797,7 +4107,7 @@ pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int,
                         let rel = bytePos - run.startByte;
                         let x = if (rel <= 0) run.dx
                                 else if (rel >= strLen(run.text)) run.dx + run.w
-                                else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, rel));
+                                else run.dx + padL + maxFloat(0.0, measureLineOffsetWith(tree.measurer, f, run.text, rel, asp) - run.leadPx);
                         outLine <- run.lineIdx;
                         outX <- x;
                         found <- true
@@ -3835,10 +4145,11 @@ pub def richBytePos(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Int,
     }
 }
 
-/// Hit-test `(localX, localY)` directly against laid-out `RichRun`s (pixel-accurate with `SpanCode` pills & `SpanBold`).
+/// Hit-test `(localX, localY)` directly against laid-out `RichRun`s (pixel-accurate with `SpanCode` pills, `leadPx`, & `SpanBold`).
 pub def richHitTestPoint(tree: UiTree, n: Node, localX: Float, localY: Float): Int = {
     let base = @n.font;
     let lh = nodeLineHeight(n);
+    let asp = @n.autospace;
     let runs = @n.richRuns;
     let nr = vecLen(runs);
     if (nr <= 0) 0
@@ -3868,7 +4179,7 @@ pub def richHitTestPoint(tree: UiTree, n: Node, localX: Float, localY: Float): I
                         } else if (localX <= run.dx + run.w) {
                             let f = fontForRun(base, run.style, run.cjkEmph, @n.richEmphasisMode, @n.richCodeScale);
                             let padL = runTextPadL(run.style, run.dx, @n.richCodeBare);
-                            let rel = hitTestTextX(tree.measurer, f, run.text, maxFloat(0.0, localX - run.dx - padL));
+                            let rel = hitTestTextXWithLead(tree.measurer, f, run.text, run.leadPx, maxFloat(0.0, localX - run.dx - padL), asp);
                             result <- run.startByte + rel;
                             found <- true
                         };
@@ -3904,6 +4215,7 @@ def paintRichSelectionRects(
 ): Void = {
     let base = @n.font;
     let lh = nodeLineHeight(n);
+    let asp = @n.autospace;
     let vInset = selectionLineInset(base.size, lh);
     let runs = @n.richRuns;
     let nr = vecLen(runs);
@@ -3920,9 +4232,9 @@ def paintRichSelectionRects(
                 let s0 = if (lo > run.startByte) lo - run.startByte else 0;
                 let s1 = if (hi < run.endByte) hi - run.startByte else strLen(run.text);
                 let rx0 = if (s0 <= 0) run.dx
-                          else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, s0));
+                          else run.dx + padL + maxFloat(0.0, measureLineOffsetWith(tree.measurer, f, run.text, s0, asp) - run.leadPx);
                 let rx1 = if (s1 >= strLen(run.text)) run.dx + run.w
-                          else run.dx + padL + measureText(tree.measurer, f, strSlice(run.text, 0, s1));
+                          else run.dx + padL + maxFloat(0.0, measureLineOffsetWith(tree.measurer, f, run.text, s1, asp) - run.leadPx);
                 if (@activeRow != run.lineIdx) {
                     if (@activeRow >= 0) {
                         vecPush(rowBands, (@activeRow, @minX, @maxX))
@@ -3988,7 +4300,8 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                         }
                     },
                     SpanLink(url) -> {
-                        vecPush(hits, (rect(rx, ry, run.w, lh), url))
+                        let inkW = maxFloat(0.0, run.w - run.trailGap);
+                        vecPush(hits, (rect(rx, ry, inkW, lh), url))
                     },
                     SpanChip(spec) -> {
                         let mL = chipMarginL(run.dx);
@@ -4031,6 +4344,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
     let emphMode = @n.richEmphasisMode;
     let bareCode = @n.richCodeBare;
     let codeScale = @n.richCodeScale;
+    let asp = @n.autospace;
     let emphInk = match emphMode {
         EmphUprightMuted -> if (colorA(@n.richEmphasisColor) > 0) @n.richEmphasisColor else @n.richMutedColor,
         _ -> @n.textColor,
@@ -4042,6 +4356,9 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
             Some(run) -> {
                 let rx = inner.x + run.dx;
                 let ry = inner.y + run.dy;
+                let drawX = rx - run.leadPx;
+                let drawMaxW = run.w + run.leadPx;
+                let inkW = maxFloat(0.0, run.w - run.trailGap);
                 let inBand = ry + lh >= visTop && ry <= visBot;
                 let curHitIdx = match run.style {
                     SpanLink(_) -> {
@@ -4063,8 +4380,8 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                             let isHot = @n.richHoveredHit == curHitIdx || @n.richPressedHit == curHitIdx;
                             let ulCol = if (isHot) @n.richLinkColor else scaleAlpha(@n.richLinkColor, 0.42);
                             let ulY = ry + minFloat(lh - 1.5, lh * 0.5 + f.size * 0.50);
-                            drawTextRun(p, rx, lineTextY(ry, lh, f), run.w, f, @n.richLinkColor, run.text);
-                            drawLine(p, rx, ulY, rx + run.w, ulY, 1.0, ulCol)
+                            drawTextRunEx(p, drawX, lineTextY(ry, lh, f), drawMaxW, f, @n.richLinkColor, run.text, asp);
+                            drawLine(p, rx, ulY, rx + inkW, ulY, 1.0, ulCol)
                         },
                         SpanChip(spec) -> {
                             let mL = chipMarginL(run.dx);
@@ -4082,7 +4399,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                                 drawChipIcon(p, spec.icon, pillX + chipLeadPadL(spec), pillY + (pillH - isz) * 0.5, spec.iconColor)
                             };
                             let textX = rx + chipTextOffsetX(spec, run.dx);
-                            drawTextRun(p, textX, lineTextY(pillY, pillH, f) + 0.25, pillW, f, spec.fg, run.text);
+                            drawTextRunEx(p, textX, lineTextY(pillY, pillH, f) + 0.25, pillW, f, spec.fg, run.text, asp);
                             if (chipHasChevron(spec)) {
                                 let isPressed = @n.richPressedHit == curHitIdx;
                                 let isHovered = !isPressed && @n.richHoveredHit == curHitIdx;
@@ -4095,20 +4412,20 @@ def paintRichSpans(tree: UiTree, p: Painter, n: Node, inner: Rect): Void = {
                         _ -> {
                             let textY = lineTextY(ry, lh, f);
                             match run.style {
-                                SpanCode -> drawTextRun(p, rx + codePadXFor(bareCode), textY + inlineBaselineShift(base, f) * 0.55, run.w, f, codeTextColor, run.text),
-                                SpanBold -> drawTextRun(p, rx, textY, run.w, f, @n.textColor, run.text),
-                                SpanItalic -> drawTextRun(p, rx, textY, run.w, f, emphInk, run.text),
-                                SpanBoldItalic -> drawTextRun(p, rx, textY, run.w, f, emphInk, run.text),
+                                SpanCode -> drawTextRunEx(p, rx + codePadXFor(bareCode), textY + inlineBaselineShift(base, f) * 0.55, drawMaxW, f, codeTextColor, run.text, false),
+                                SpanBold -> drawTextRunEx(p, drawX, textY, drawMaxW, f, @n.textColor, run.text, asp),
+                                SpanItalic -> drawTextRunEx(p, drawX, textY, drawMaxW, f, emphInk, run.text, asp),
+                                SpanBoldItalic -> drawTextRunEx(p, drawX, textY, drawMaxW, f, emphInk, run.text, asp),
                                 SpanStrike -> {
                                     let sc = @n.richMutedColor;
                                     let strikeY = ry + lh * 0.5 + f.size * 0.03;
-                                    drawTextRun(p, rx, textY, run.w, f, sc, run.text);
-                                    drawLine(p, rx, strikeY, rx + run.w, strikeY, 1.0, sc)
+                                    drawTextRunEx(p, drawX, textY, drawMaxW, f, sc, run.text, asp);
+                                    drawLine(p, rx, strikeY, rx + inkW, strikeY, 1.0, sc)
                                 },
-                                SpanMuted -> drawTextRun(p, rx, textY, run.w, f, @n.richMutedColor, run.text),
-                                SpanAccent -> drawTextRun(p, rx, textY, run.w, f, @n.richAccentColor, run.text),
-                                SpanColor(col) -> drawTextRun(p, rx, textY, run.w, f, col, run.text),
-                                _ -> drawTextRun(p, rx, textY, run.w, f, @n.textColor, run.text),
+                                SpanMuted -> drawTextRunEx(p, drawX, textY, drawMaxW, f, @n.richMutedColor, run.text, asp),
+                                SpanAccent -> drawTextRunEx(p, drawX, textY, drawMaxW, f, @n.richAccentColor, run.text, asp),
+                                SpanColor(col) -> drawTextRunEx(p, drawX, textY, drawMaxW, f, col, run.text, asp),
+                                _ -> drawTextRunEx(p, drawX, textY, drawMaxW, f, @n.textColor, run.text, asp),
                             }
                         },
                     }
@@ -4371,6 +4688,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         if (@n.isTextInput) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
+            let asp = @n.autospace;
             let preeditUlOff = minFloat(lh - 1.5, lh * 0.5 + f.size * 0.50);
             let e = editClamp(@n.editState);
             let disp = editDisplayText(e);
@@ -4386,7 +4704,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                         let phLines = match @n.phWrapCache {
                             Some((cTxt, cFont, cW, cLines)) if (cTxt == ph && cFont == f && absFloat(cW - phW) < 0.5) -> cLines,
                             _ -> {
-                                let nl = layoutVisualLines(tree.measurer, f, ph, phW);
+                                let nl = layoutVisualLinesWith(tree.measurer, f, ph, phW, asp);
                                 n.phWrapCache <- Some((ph, f, phW, nl));
                                 nl
                             },
@@ -4395,7 +4713,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                         let pi = cell 0;
                         while (@pi < pnl) {
                             match vecGet(phLines, @pi) {
-                                Some(vl) -> drawTextRun(p, inner.x, lineTextY(baseY + intToFloat(@pi) * lh, lh, f), inner.w, f, @n.placeholderColor, vl.text),
+                                Some(vl) -> drawTextRunEx(p, inner.x - vl.leadPx, lineTextY(baseY + intToFloat(@pi) * lh, lh, f), inner.w + vl.leadPx, f, @n.placeholderColor, vl.text, asp),
                                 None -> (),
                             };
                             pi <- @pi + 1
@@ -4404,7 +4722,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 } else {
                     if (isFocus && editHasSelection(e)) {
                         let (lo, hi) = editSelRange(e);
-                        paintSelectionRects(tree, p, f, lh, lines, inner.x, baseY, lo, hi, effectiveSelectionColor(tree, n))
+                        paintSelectionRects(tree, p, f, lh, lines, inner.x, baseY, lo, hi, effectiveSelectionColor(tree, n), asp)
                     };
                     let nl = vecLen(lines);
                     let inClip = currentClip(p);
@@ -4416,7 +4734,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                     let li = cell firstLi;
                     while (@li < lastLi) {
                         match vecGet(lines, @li) {
-                            Some(vl) -> drawTextRun(p, inner.x, lineTextY(baseY + intToFloat(@li) * lh, lh, f), inner.w, f, @n.textColor, vl.text),
+                            Some(vl) -> drawTextRunEx(p, inner.x - vl.leadPx, lineTextY(baseY + intToFloat(@li) * lh, lh, f), inner.w + vl.leadPx, f, @n.textColor, vl.text, asp),
                             None -> (),
                         };
                         li <- @li + 1
@@ -4431,8 +4749,8 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                                     let s0 = if (pLo > vl.startByte) pLo - vl.startByte else 0;
                                     let s1 = if (pHi < vl.endByte) pHi - vl.startByte else strLen(vl.text);
                                     if (s1 > s0) {
-                                        let px1 = inner.x + measureLineSpanStart(tree.measurer, f, vl.text, s0, s1);
-                                        let px2 = inner.x + measureLineOffset(tree.measurer, f, vl.text, s1);
+                                        let px1 = inner.x + maxFloat(0.0, measureLineSpanStartWith(tree.measurer, f, vl.text, s0, s1, asp) - (if (s0 > 0) vl.leadPx else 0.0));
+                                        let px2 = inner.x + visualLineOffsetXWith(tree.measurer, f, vl, s1, asp);
                                         let uy = baseY + intToFloat(@pli) * lh + preeditUlOff;
                                         if (px2 > px1) {
                                             drawLine(p, px1, uy, px2, uy, 1.5, @n.caretColor)
@@ -4449,21 +4767,21 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 let ty = inner.y + (inner.h - lh) * 0.5;
                 let textY = lineTextY(ty, lh, f);
                 if (strLen(disp) == 0) {
-                    drawTextRun(p, inner.x, textY, inner.w, f, @n.placeholderColor, @n.placeholder)
+                    drawTextRunEx(p, inner.x, textY, inner.w, f, @n.placeholderColor, @n.placeholder, asp)
                 } else {
                     if (isFocus && editHasSelection(e)) {
                         let (lo, hi) = editSelRange(e);
-                        let sx = inner.x + measureLineOffset(tree.measurer, f, e.text, lo);
-                        let ex = inner.x + measureLineOffset(tree.measurer, f, e.text, hi);
+                        let sx = inner.x + measureLineOffsetWith(tree.measurer, f, e.text, lo, asp);
+                        let ex = inner.x + measureLineOffsetWith(tree.measurer, f, e.text, hi, asp);
                         let vInset = selectionLineInset(f.size, lh);
                         paintSelectionBand(p, sx, ex, ty, lh, vInset, true, true, effectiveSelectionColor(tree, n))
                     };
-                    drawTextRun(p, inner.x, textY, inner.w, f, @n.textColor, disp);
+                    drawTextRunEx(p, inner.x, textY, inner.w, f, @n.textColor, disp, asp);
                     if (isFocus && strLen(e.preedit) > 0) {
                         let pLo = e.cursor;
                         let pHi = e.cursor + strLen(e.preedit);
-                        let px1 = inner.x + measureLineSpanStart(tree.measurer, f, disp, pLo, pHi);
-                        let px2 = inner.x + measureLineOffset(tree.measurer, f, disp, pHi);
+                        let px1 = inner.x + measureLineSpanStartWith(tree.measurer, f, disp, pLo, pHi, asp);
+                        let px2 = inner.x + measureLineOffsetWith(tree.measurer, f, disp, pHi, asp);
                         let uy = ty + preeditUlOff;
                         if (px2 > px1) {
                             drawLine(p, px1, uy, px2, uy, 1.5, @n.caretColor)
@@ -4476,6 +4794,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
         } else if (@n.hasText) {
             let f = @n.font;
             let lh = nodeLineHeight(n);
+            let asp = @n.autospace;
             let lines = @n.visualLines;
             let nl = vecLen(lines);
             let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
@@ -4484,7 +4803,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
                 let e = editClamp(@n.editState);
                 if (editHasSelection(e)) {
                     let (lo, hi) = editSelRange(e);
-                    paintSelectionRects(tree, p, f, lh, lines, inner.x, startY, lo, hi, effectiveSelectionColor(tree, n))
+                    paintSelectionRects(tree, p, f, lh, lines, inner.x, startY, lo, hi, effectiveSelectionColor(tree, n), asp)
                 }
             };
             let xf = currentTransform(p);
@@ -4498,7 +4817,7 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
             let li = cell firstLi;
             while (@li < lastLi) {
                 match vecGet(lines, @li) {
-                    Some(vl) -> drawTextRun(p, inner.x, lineTextY(startY + intToFloat(@li) * lh, lh, f), inner.w, f, @n.textColor, vl.text),
+                    Some(vl) -> drawTextRunEx(p, inner.x - vl.leadPx, lineTextY(startY + intToFloat(@li) * lh, lh, f), inner.w + vl.leadPx, f, @n.textColor, vl.text, asp),
                     None -> (),
                 };
                 li <- @li + 1
@@ -4563,16 +4882,17 @@ def paintNode(tree: UiTree, p: Painter, id: Int): Bool = match treeGet(tree, id)
 pub def textByteScreenPosAt(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool): (Float, Float, Float) = {
     let f = @n.font;
     let lh = nodeLineHeight(n);
+    let asp = @n.autospace;
     let inner = nodeScreenInnerRect(tree, n);
     if (@n.isTextInput) {
         if (@n.multiline) {
-            let (rowIdx, cx) = caretVisualPos(tree.measurer, f, @n.visualLines, bytePos);
+            let (rowIdx, cx) = caretVisualPosWith(tree.measurer, f, @n.visualLines, bytePos, asp);
             (inner.x + cx, inner.y - @n.inputScrollY + intToFloat(rowIdx) * lh, lh)
         } else {
             let e = editClamp(@n.editState);
             let disp = editDisplayText(e);
             let clamped = clampInt(0, strLen(disp), bytePos);
-            let cx = measureLineOffset(tree.measurer, f, disp, clamped);
+            let cx = measureLineOffsetWith(tree.measurer, f, disp, clamped, asp);
             let ty = inner.y + (inner.h - lh) * 0.5;
             (inner.x + cx, ty, lh)
         }
@@ -4584,7 +4904,7 @@ pub def textByteScreenPosAt(tree: UiTree, n: Node, bytePos: Int, preferEnd: Bool
         let nl = vecLen(lines);
         let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
         let startY = inner.y + (if (nl <= 1) (inner.h - totalH) * 0.5 else maxFloat(0.0, (inner.h - totalH) * 0.5));
-        let (rowIdx, cx) = caretVisualPos(tree.measurer, f, lines, bytePos);
+        let (rowIdx, cx) = caretVisualPosWith(tree.measurer, f, lines, bytePos, asp);
         (inner.x + cx, startY + intToFloat(rowIdx) * lh, lh)
     }
 }
