@@ -1794,6 +1794,10 @@ void carafe_host_configure_font_slot(
     return e;
 }
 
+- (uint32_t)fontIdForFont:(CTFontRef)runFont textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm dpr:(float)dpr {
+    return [self fontIdForFont:runFont textMatrix:tm hasNonIdTm:nonIdTm synthBold:0 dpr:dpr];
+}
+
 - (uint32_t)fontIdForFont:(CTFontRef)runFont textMatrix:(CGAffineTransform)tm hasNonIdTm:(BOOL)nonIdTm synthBold:(uint8_t)synthBold dpr:(float)dpr {
     // CFEqual runs may have distinct, short-lived CTFont objects. Only compare
     // addresses against the retained entry, never the previous line's borrowed font.
