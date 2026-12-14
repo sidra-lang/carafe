@@ -1751,9 +1751,11 @@ export class CarafeWebGLRenderer {
           this.fboLayerBlits += 1;
         }
       } else {
+        const scX = isSlide ? 0 : fl.scX, scY = isSlide ? 0 : fl.scY;
+        const scW = isSlide ? -1 : fl.scW, scH = isSlide ? vpH : fl.scH;
         const snapShX = (isScroll || isSlide) ? Math.round(fl.shX * dpr) * invDpr : 0;
-        const snapShY = (isScroll && fl.scW >= 0 && fl.shY > -9000) ? Math.round(fl.shY * dpr) * invDpr : fl.shY;
-        this.setScrollUniform(isScroll || isSlide, fl.scX, fl.scY, fl.scW, fl.scH, snapShX, snapShY, (fl.flags & 32) !== 0);
+        const snapShY = (isScroll && scW >= 0 && fl.shY > -9000) ? Math.round(fl.shY * dpr) * invDpr : fl.shY;
+        this.setScrollUniform(isScroll || isSlide, scX, scY, scW, scH, snapShX, snapShY, (fl.flags & 32) !== 0);
         const snapTx = fl.sc === 1.0 ? Math.round(fl.tx * dpr) * invDpr : fl.tx;
         const snapTy = fl.sc === 1.0 ? Math.round(fl.ty * dpr) * invDpr : fl.ty;
         const hasXf = snapTx !== 0 || snapTy !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);

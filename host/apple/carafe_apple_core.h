@@ -2393,6 +2393,7 @@ void carafe_host_configure_font_slot(
         if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->lastBuf) continue;
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
         BOOL isOvSlide = (fl.layerId == 1 || fl.layerId >= 16) && (fl.flags & 8) != 0;
+        if (isOvSlide) { scX = 0.0f; scY = 0.0f; scW = -1.0f; scH = h; }
         BOOL hasSc = ((fl.flags & 2) != 0) || isOvSlide;
         if (compScroll) {
             BOOL layerInOv = (fl.layerId == 1) || (fl.layerId >= 16 && (fl.flags & 64) != 0);
