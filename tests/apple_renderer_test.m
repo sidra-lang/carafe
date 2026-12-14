@@ -236,12 +236,63 @@ static void testBilingualAutospaceAndChws(void) {
     puts("PASS Apple CoreText autospace (zero double-space), noAutospace flag, mono exemption & custom font chws");
 }
 
+static NSString *firstRunPostScriptName(CTFontRef font, NSString *text) {
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:text attributes:@{
+        (id)kCTFontAttributeName: (__bridge id)font,
+    }];
+    CTLineRef ln = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    assert(ln != NULL);
+    CFArrayRef runs = CTLineGetGlyphRuns(ln);
+    assert(runs && CFArrayGetCount(runs) > 0);
+    CTRunRef r0 = (CTRunRef)CFArrayGetValueAtIndex(runs, 0);
+    CFDictionaryRef attrs = CTRunGetAttributes(r0);
+    CTFontRef rf = attrs ? (CTFontRef)CFDictionaryGetValue(attrs, kCTFontAttributeName) : font;
+    NSString *ps = rf ? CFBridgingRelease(CTFontCopyPostScriptName(rf)) : @"";
+    CFRelease(ln);
+    return ps ?: @"";
+}
+
+static void testProseAndMonoSlots(void) {
+    // 1. Configure FontProse (wire 16) with ui-serif + Songti SC cascade; FontSans (0) must stay untouched.
+    carafe_host_configure_font_slot(16, "ui-serif, Songti SC", 1.0f, 0, 600);
+    CTFontRef sansFont = carafe_ctfont(0, 14.5f, 400);
+    CTFontRef proseFont = carafe_ctfont(16, 14.5f, 400);
+    CTFontRef proseItFont = carafe_ctfont(18, 14.5f, 400);
+    assert(sansFont != NULL && proseFont != NULL && proseItFont != NULL);
+
+    NSString *sansLat = firstRunPostScriptName(sansFont, @"Hello");
+    NSString *proseLat = firstRunPostScriptName(proseFont, @"Hello");
+    NSString *proseCjk = firstRunPostScriptName(proseFont, @"世界");
+    NSString *proseItLat = firstRunPostScriptName(proseItFont, @"Hello");
+    assert(![sansLat isEqualToString:proseLat]);
+    assert([proseLat containsString:@"NewYork"]);
+    assert([proseCjk containsString:@"Songti"]);
+    assert((CTFontGetSymbolicTraits(proseItFont) & kCTFontTraitItalic) != 0);
+    assert([proseItLat containsString:@"Italic"]);
+
+    // 2. Hot-switch FontMono (1) to Menlo and verify measurement & font resolution update cleanly, then restore.
+    carafe_host_configure_font_slot(1, "Menlo, ui-monospace", 1.0f, 0, 0);
+    CTFontRef monoMenlo = carafe_ctfont(1, 13.0f, 400);
+    assert(monoMenlo != NULL);
+    NSString *monoPs = firstRunPostScriptName(monoMenlo, @"fn()");
+    assert([monoPs containsString:@"Menlo"]);
+
+    // 3. Restore defaults and verify FontProse falls back cleanly to system Sans
+    carafe_host_configure_font_slot(16, "", 1.0f, 0, 0);
+    carafe_host_configure_font_slot(1, "", 1.0f, 0, 0);
+    CTFontRef proseReset = carafe_ctfont(16, 14.5f, 400);
+    NSString *proseResetLat = firstRunPostScriptName(proseReset, @"Hello");
+    assert([proseResetLat isEqualToString:sansLat]);
+    puts("PASS Apple CoreText FontProse cascade (ui-serif + Songti SC), FontProseItalic inheritance & FontMono hot-switch");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
         testFileHandle();
         testFallbackFonts();
         testBilingualAutospaceAndChws();
+        testProseAndMonoSlots();
         testLayerScroll();
         testHorizontalScroll();
         testOverlaySlideEdgeShadow();

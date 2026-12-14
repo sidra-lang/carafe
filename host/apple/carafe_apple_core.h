@@ -113,19 +113,55 @@ static CGColorSpaceRef carafe_srgb_colorspace(void) {
 // ============================================================================
 
 typedef struct {
-    char    familyName[256];
+    char    familyName[512];
     float   scale;
     int32_t weightOffset;
     int32_t boldWeight;
 } CarafeFontSlotCfg;
 
-static CarafeFontSlotCfg g_font_slots[4] = {
+static CarafeFontSlotCfg g_font_slots[8] = {
+    { "", 1.0f, 0, 0 },
+    { "", 1.0f, 0, 0 },
+    { "", 1.0f, 0, 0 },
+    { "", 1.0f, 0, 0 },
     { "", 1.0f, 0, 0 },
     { "", 1.0f, 0, 0 },
     { "", 1.0f, 0, 0 },
     { "", 1.0f, 0, 0 },
 };
 static NSMutableDictionary<NSNumber *, id> *g_ctfont_cache = nil;
+
+static inline int32_t carafe_font_slot(int32_t fid) {
+    return (fid & 3) | ((fid & 16) >> 2);
+}
+
+static inline BOOL carafe_slot_is_default(const CarafeFontSlotCfg *s) {
+    return s->familyName[0] == '\0' && s->scale == 1.0f && s->weightOffset == 0 && s->boldWeight == 0;
+}
+
+static CarafeFontSlotCfg carafe_effective_font_slot(int32_t slotIdx) {
+    CarafeFontSlotCfg s = g_font_slots[slotIdx & 7];
+    if (s.familyName[0] != '\0') return s;
+    const CarafeFontSlotCfg *fallback = NULL;
+    if (slotIdx == 6) {
+        if (g_font_slots[4].familyName[0] != '\0') fallback = &g_font_slots[4];
+        else if (g_font_slots[2].familyName[0] != '\0') fallback = &g_font_slots[2];
+        else if (g_font_slots[0].familyName[0] != '\0') fallback = &g_font_slots[0];
+    } else if (slotIdx == 4 || slotIdx == 2) {
+        if (g_font_slots[0].familyName[0] != '\0') fallback = &g_font_slots[0];
+    } else if (slotIdx == 7) {
+        if (g_font_slots[3].familyName[0] != '\0') fallback = &g_font_slots[3];
+    }
+    if (fallback) {
+        if (carafe_slot_is_default(&s)) return *fallback;
+        CarafeFontSlotCfg merged = *fallback;
+        merged.scale = s.scale;
+        merged.weightOffset = s.weightOffset;
+        merged.boldWeight = s.boldWeight;
+        return merged;
+    }
+    return s;
+}
 
 static inline double carafe_ct_weight_trait(int32_t w) {
     if (w <= 200) return -0.60;
@@ -137,14 +173,60 @@ static inline double carafe_ct_weight_trait(int32_t w) {
     return 0.56;
 }
 
-static inline BOOL carafe_is_generic_css_family(NSString *s) {
+static inline BOOL carafe_is_pure_generic_css_family(NSString *s) {
     NSString *lo = s.lowercaseString;
     return [lo isEqualToString:@"sans-serif"] || [lo isEqualToString:@"serif"]
         || [lo isEqualToString:@"monospace"] || [lo isEqualToString:@"cursive"]
-        || [lo isEqualToString:@"fantasy"] || [lo isEqualToString:@"system-ui"]
-        || [lo isEqualToString:@"-apple-system"] || [lo isEqualToString:@"blinkmacsystemfont"]
-        || [lo isEqualToString:@"ui-sans-serif"] || [lo isEqualToString:@"ui-serif"]
-        || [lo isEqualToString:@"ui-monospace"];
+        || [lo isEqualToString:@"fantasy"];
+}
+
+static CTFontDescriptorRef carafe_resolve_system_ui_descriptor(NSString *cand, float effSize, int32_t effW, BOOL wantItalic) {
+    NSString *lo = cand.lowercaseString;
+    int kind = 0; // 1=sans, 2=serif, 3=mono, 4=rounded
+    if ([lo isEqualToString:@"ui-serif"]) kind = 2;
+    else if ([lo isEqualToString:@"ui-monospace"]) kind = 3;
+    else if ([lo isEqualToString:@"ui-rounded"]) kind = 4;
+    else if ([lo isEqualToString:@"ui-sans-serif"] || [lo isEqualToString:@"system-ui"]
+          || [lo isEqualToString:@"-apple-system"] || [lo isEqualToString:@"blinkmacsystemfont"]) kind = 1;
+    else return NULL;
+
+#if CARAFE_IOS
+    UIFontWeight w = effW >= 700 ? UIFontWeightBold : effW >= 600 ? UIFontWeightSemibold : effW >= 500 ? UIFontWeightMedium : UIFontWeightRegular;
+    UIFont *base = (kind == 3)
+        ? [UIFont monospacedSystemFontOfSize:(CGFloat)effSize weight:w]
+        : [UIFont systemFontOfSize:(CGFloat)effSize weight:w];
+    UIFontDescriptor *d = base.fontDescriptor;
+    if (kind == 2 && d) {
+        UIFontDescriptor *sd = [d fontDescriptorWithDesign:UIFontDescriptorSystemDesignSerif];
+        if (sd) d = sd;
+    } else if (kind == 4 && d) {
+        UIFontDescriptor *rd = [d fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded];
+        if (rd) d = rd;
+    }
+    if (wantItalic && d) {
+        UIFontDescriptor *idsc = [d fontDescriptorWithSymbolicTraits:(d.symbolicTraits | UIFontDescriptorTraitItalic)];
+        if (idsc) d = idsc;
+    }
+    return d ? (CTFontDescriptorRef)CFRetain((__bridge CTFontDescriptorRef)d) : NULL;
+#else
+    NSFontWeight w = effW >= 700 ? NSFontWeightBold : effW >= 600 ? NSFontWeightSemibold : effW >= 500 ? NSFontWeightMedium : NSFontWeightRegular;
+    NSFont *base = (kind == 3)
+        ? [NSFont monospacedSystemFontOfSize:(CGFloat)effSize weight:w]
+        : [NSFont systemFontOfSize:(CGFloat)effSize weight:w];
+    NSFontDescriptor *d = base.fontDescriptor;
+    if (kind == 2 && d) {
+        NSFontDescriptor *sd = [d fontDescriptorWithDesign:NSFontDescriptorSystemDesignSerif];
+        if (sd) d = sd;
+    } else if (kind == 4 && d) {
+        NSFontDescriptor *rd = [d fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+        if (rd) d = rd;
+    }
+    if (wantItalic && d) {
+        NSFontDescriptor *idsc = [d fontDescriptorWithSymbolicTraits:(d.symbolicTraits | NSFontDescriptorTraitItalic)];
+        if (idsc) d = idsc;
+    }
+    return d ? (CTFontDescriptorRef)CFRetain((__bridge CTFontDescriptorRef)d) : NULL;
+#endif
 }
 
 static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSize, int32_t effW, BOOL wantItalic, BOOL isTab) {
@@ -156,37 +238,44 @@ static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSi
     NSSet *famMand = [NSSet setWithObject:(id)kCTFontFamilyNameAttribute];
     NSSet *psMand = [NSSet setWithObject:(id)kCTFontNameAttribute];
 
+    CTFontDescriptorRef primaryDesc = NULL;
+    NSMutableArray *cascadeDescs = nil;
+    NSMutableSet<NSString *> *seenPs = nil;
+
     for (NSString *rawPart in [csv componentsSeparatedByString:@","]) {
         NSString *cand = [rawPart stringByTrimmingCharactersInSet:trimSet];
-        if (cand.length == 0 || carafe_is_generic_css_family(cand)) continue;
+        if (cand.length == 0 || carafe_is_pure_generic_css_family(cand)) continue;
 
-        CTFontDescriptorRef bestDesc = NULL;
-        CTFontDescriptorRef query = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{
-            (id)kCTFontFamilyNameAttribute: cand,
-        });
-        if (query) {
-            CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(query, (__bridge CFSetRef)famMand);
-            CFRelease(query);
-            if (matches) {
-                CFIndex cnt = CFArrayGetCount(matches);
-                double bestScore = 1e9;
-                for (CFIndex i = 0; i < cnt; i++) {
-                    CTFontDescriptorRef md = (CTFontDescriptorRef)CFArrayGetValueAtIndex(matches, i);
-                    // Skip non-local MobileAsset downloadable stubs so headless/offline hosts never stall on fontd.
-                    NSURL *fontUrl = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontURLAttribute));
-                    if (!fontUrl) continue;
-                    NSDictionary *traits = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontTraitsAttribute));
-                    double wt = [traits[(id)kCTFontWeightTrait] doubleValue];
-                    uint32_t sym = (uint32_t)[traits[(id)kCTFontSymbolicTrait] unsignedIntValue];
-                    BOOL isIt = (sym & kCTFontTraitItalic) != 0;
-                    double score = fabs(wt - targetWeight) + ((isIt == wantItalic) ? 0.0 : 4.0);
-                    if (score < bestScore) {
-                        bestScore = score;
-                        if (bestDesc) CFRelease(bestDesc);
-                        bestDesc = (CTFontDescriptorRef)CFRetain(md);
+        CTFontDescriptorRef bestDesc = carafe_resolve_system_ui_descriptor(cand, effSize, effW, wantItalic);
+
+        if (!bestDesc) {
+            CTFontDescriptorRef query = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{
+                (id)kCTFontFamilyNameAttribute: cand,
+            });
+            if (query) {
+                CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(query, (__bridge CFSetRef)famMand);
+                CFRelease(query);
+                if (matches) {
+                    CFIndex cnt = CFArrayGetCount(matches);
+                    double bestScore = 1e9;
+                    for (CFIndex i = 0; i < cnt; i++) {
+                        CTFontDescriptorRef md = (CTFontDescriptorRef)CFArrayGetValueAtIndex(matches, i);
+                        // Skip non-local MobileAsset downloadable stubs so headless/offline hosts never stall on fontd.
+                        NSURL *fontUrl = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontURLAttribute));
+                        if (!fontUrl) continue;
+                        NSDictionary *traits = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontTraitsAttribute));
+                        double wt = [traits[(id)kCTFontWeightTrait] doubleValue];
+                        uint32_t sym = (uint32_t)[traits[(id)kCTFontSymbolicTrait] unsignedIntValue];
+                        BOOL isIt = (sym & kCTFontTraitItalic) != 0;
+                        double score = fabs(wt - targetWeight) + ((isIt == wantItalic) ? 0.0 : 4.0);
+                        if (score < bestScore) {
+                            bestScore = score;
+                            if (bestDesc) CFRelease(bestDesc);
+                            bestDesc = (CTFontDescriptorRef)CFRetain(md);
+                        }
                     }
+                    CFRelease(matches);
                 }
-                CFRelease(matches);
             }
         }
 
@@ -201,42 +290,66 @@ static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSi
         }
 
         if (bestDesc) {
-            CTFontDescriptorRef finalDesc = bestDesc;
-            if (isTab) {
-                CTFontDescriptorRef tabDesc = CTFontDescriptorCreateCopyWithAttributes(bestDesc, (__bridge CFDictionaryRef)@{
-                    (id)kCTFontFeatureSettingsAttribute: @[@{
-                        (id)kCTFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
-                        (id)kCTFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
-                    }],
-                });
-                if (tabDesc) {
+            NSString *psName = CFBridgingRelease(CTFontDescriptorCopyAttribute(bestDesc, kCTFontNameAttribute));
+            if (psName.length > 0) {
+                if (!seenPs) seenPs = [NSMutableSet set];
+                if ([seenPs containsObject:psName]) {
                     CFRelease(bestDesc);
-                    finalDesc = tabDesc;
+                    continue;
                 }
+                [seenPs addObject:psName];
             }
-            CTFontRef ct = CTFontCreateWithFontDescriptor(finalDesc, (CGFloat)effSize, NULL);
-            CFRelease(finalDesc);
-            if (ct) return ct;
+            if (!primaryDesc) {
+                primaryDesc = bestDesc;
+            } else {
+                if (!cascadeDescs) cascadeDescs = [NSMutableArray array];
+                [cascadeDescs addObject:CFBridgingRelease(bestDesc)];
+            }
         }
     }
-    return NULL;
+
+    if (!primaryDesc) return NULL;
+
+    CTFontDescriptorRef finalDesc = primaryDesc;
+    if (isTab || cascadeDescs.count > 0) {
+        NSMutableDictionary *extra = [NSMutableDictionary dictionary];
+        if (isTab) {
+            extra[(id)kCTFontFeatureSettingsAttribute] = @[@{
+                (id)kCTFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
+                (id)kCTFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
+            }];
+        }
+        if (cascadeDescs.count > 0) {
+            extra[(id)kCTFontCascadeListAttribute] = cascadeDescs;
+        }
+        CTFontDescriptorRef modDesc = CTFontDescriptorCreateCopyWithAttributes(primaryDesc, (__bridge CFDictionaryRef)extra);
+        if (modDesc) {
+            CFRelease(primaryDesc);
+            finalDesc = modDesc;
+        }
+    }
+    CTFontRef ct = CTFontCreateWithFontDescriptor(finalDesc, (CGFloat)effSize, NULL);
+    CFRelease(finalDesc);
+    return ct;
 }
 
 static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     if (!g_ctfont_cache) g_ctfont_cache = [[NSMutableDictionary alloc] init];
-    uint64_t key = (((uint64_t)(familyId & 0x7)) << 44) | (((uint64_t)(weight & 0xFFF)) << 32) | (uint64_t)(uint32_t)llroundf(sizePx * 4.0f);
+    uint64_t key = (((uint64_t)(familyId & 0x17)) << 44) | (((uint64_t)(weight & 0xFFF)) << 32) | (uint64_t)(uint32_t)llroundf(sizePx * 4.0f);
     NSNumber *keyObj = @(key); id cached = g_ctfont_cache[keyObj];
     if (cached) return (__bridge CTFontRef)cached;
-    int32_t baseFam = familyId & 3;
-    BOOL isTab = ((familyId & 4) != 0 && baseFam != 1);
-    CarafeFontSlotCfg *slot = &g_font_slots[baseFam];
-    float effSize = sizePx * (slot->scale > 0.0f ? slot->scale : 1.0f);
-    int32_t effW = (weight >= 600 && slot->boldWeight > 0) ? slot->boldWeight : (weight + slot->weightOffset);
+    int32_t slotIdx = carafe_font_slot(familyId);
+    BOOL isMono = (slotIdx == 1);
+    BOOL isItalic = (slotIdx == 2 || slotIdx == 6);
+    BOOL isTab = ((familyId & 4) != 0 && !isMono);
+    CarafeFontSlotCfg slot = carafe_effective_font_slot(slotIdx);
+    float effSize = sizePx * (slot.scale > 0.0f ? slot.scale : 1.0f);
+    int32_t effW = (weight >= 600 && slot.boldWeight > 0) ? slot.boldWeight : (weight + slot.weightOffset);
     if (effW < 100) effW = 100;
     if (effW > 900) effW = 900;
 
-    if (slot->familyName[0] != '\0') {
-        CTFontRef custom = carafe_resolve_custom_ctfont(slot->familyName, effSize, effW, baseFam == 2, isTab);
+    if (slot.familyName[0] != '\0') {
+        CTFontRef custom = carafe_resolve_custom_ctfont(slot.familyName, effSize, effW, isItalic, isTab);
         if (custom) {
             id obj = CFBridgingRelease(custom);
             if (g_ctfont_cache.count < 256) g_ctfont_cache[keyObj] = obj;
@@ -245,11 +358,11 @@ static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     }
 #if CARAFE_IOS
     UIFontWeight w = effW >= 700 ? UIFontWeightBold : effW >= 600 ? UIFontWeightSemibold : effW >= 500 ? UIFontWeightMedium : UIFontWeightRegular;
-    UIFont *f = (baseFam == 1)
+    UIFont *f = isMono
         ? [UIFont monospacedSystemFontOfSize:(CGFloat)effSize weight:w]
         : (isTab ? [UIFont monospacedDigitSystemFontOfSize:(CGFloat)effSize weight:w]
                  : [UIFont systemFontOfSize:(CGFloat)effSize weight:w]);
-    if (baseFam == 2 && f) {
+    if (isItalic && f) {
         UIFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic)];
         if (isTab && d) {
             d = [d fontDescriptorByAddingAttributes:@{
@@ -263,11 +376,11 @@ static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     }
 #else
     NSFontWeight w = effW >= 700 ? NSFontWeightBold : effW >= 600 ? NSFontWeightSemibold : effW >= 500 ? NSFontWeightMedium : NSFontWeightRegular;
-    NSFont *f = (baseFam == 1)
+    NSFont *f = isMono
         ? [NSFont monospacedSystemFontOfSize:(CGFloat)effSize weight:w]
         : (isTab ? [NSFont monospacedDigitSystemFontOfSize:(CGFloat)effSize weight:w]
                  : [NSFont systemFontOfSize:(CGFloat)effSize weight:w]);
-    if (baseFam == 2 && f) {
+    if (isItalic && f) {
         NSFontDescriptor *d = [f.fontDescriptor fontDescriptorWithSymbolicTraits:(f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic)];
         if (isTab && d) {
             d = [d fontDescriptorByAddingAttributes:@{
@@ -358,7 +471,7 @@ typedef struct {
     float emRatio;
 } CarafeCtCjkCaps;
 
-static CarafeCtCjkCaps g_ct_cjk_caps[32];
+static CarafeCtCjkCaps g_ct_cjk_caps[64];
 
 static inline BOOL carafe_is_autospace_wide(uint32_t c) {
     return (c >= 0x3400u && c <= 0x4DBFu) || (c >= 0x4E00u && c <= 0x9FFFu) || (c >= 0xF900u && c <= 0xFAFFu)
@@ -417,13 +530,13 @@ static BOOL carafe_ct_stop_ink_left(CTFontRef font, NSString *s, double probeSz)
     CFRelease(ln);
     return isLeft;
 }
-static CarafeCtCjkCaps carafe_ct_caps_for(int32_t fid7, int32_t wNorm) {
-    int32_t key = ((fid7 & 7) << 11) | (wNorm & 1023);
-    for (int i = 0; i < 32; i++) {
+static CarafeCtCjkCaps carafe_ct_caps_for(int32_t fidMasked, int32_t wNorm) {
+    int32_t key = ((fidMasked & 31) << 11) | (wNorm & 1023);
+    for (int i = 0; i < 64; i++) {
         if (g_ct_cjk_caps[i].used && g_ct_cjk_caps[i].key == key) return g_ct_cjk_caps[i];
     }
     const float probeSz = 16.0f;
-    CTFontRef pf = carafe_ctfont(fid7, probeSz, wNorm);
+    CTFontRef pf = carafe_ctfont(fidMasked, probeSz, wNorm);
     CarafeCtCjkCaps c; memset(&c, 0, sizeof(c));
     c.used = YES; c.key = key; c.emRatio = 1.0f;
     if (pf) {
@@ -444,15 +557,15 @@ static CarafeCtCjkCaps carafe_ct_caps_for(int32_t fid7, int32_t wNorm) {
         NSString *stops[5] = { @"，", @"。", @"、", @"：", @"；" };
         for (int k = 0; k < 5; k++) c.stopLeft[k] = carafe_ct_stop_ink_left(pf, stops[k], probeSz);
     }
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 64; i++) {
         if (!g_ct_cjk_caps[i].used) { g_ct_cjk_caps[i] = c; break; }
     }
     return c;
 }
 static CTLineRef carafe_create_ctline(NSString *ns, CTFontRef primaryFont, int32_t fid, float sz, int32_t wNorm) {
     NSUInteger n = ns.length;
-    int32_t baseFam = fid & 3;
-    BOOL noAsp = (baseFam == 1) || ((fid & 8) != 0);
+    int32_t slotIdx = carafe_font_slot(fid);
+    BOOL noAsp = (slotIdx == 1) || ((fid & 8) != 0);
     BOOL hasCjk = NO;
     if (n > 1) {
         for (NSUInteger i = 0; i < n; i++) {
@@ -464,7 +577,7 @@ static CTLineRef carafe_create_ctline(NSString *ns, CTFontRef primaryFont, int32
         NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
         return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
     }
-    CarafeCtCjkCaps caps = carafe_ct_caps_for(fid & 7, wNorm);
+    CarafeCtCjkCaps caps = carafe_ct_caps_for(fid & 0x17, wNorm);
     if ((!noAsp && caps.nativeAutospace && caps.nativeChws && caps.nativeAsciiStopClose)
         || (noAsp && !caps.nativeAutospace)) {
         NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
@@ -532,7 +645,7 @@ float carafe_host_measure_text(const char *text, int32_t fontFamilyId, float siz
     if (!text || text[0] == '\0') return 0.0f;
     size_t len = strlen(text);
     int32_t wNorm = (weight >= 700) ? 700 : (weight >= 600) ? 600 : (weight >= 500) ? 500 : 400;
-    uint32_t sk = ((uint32_t)(fontFamilyId & 15) << 21) | ((uint32_t)(wNorm & 1023) << 11) | ((uint32_t)lrintf(sizePx * 10.0f) & 2047u);
+    uint32_t sk = ((uint32_t)(fontFamilyId & 31) << 21) | ((uint32_t)(wNorm & 1023) << 11) | ((uint32_t)lrintf(sizePx * 10.0f) & 2047u);
     uint64_t h = 0;
     if (len <= CARAFE_MT_MAXB) {
         h = carafe_mt_hash(sk, text, len);
@@ -1343,7 +1456,7 @@ void carafe_host_configure_font_slot(
     int32_t weightOffset,
     int32_t boldWeight
 ) {
-    int32_t slot = familyId & 3;
+    int32_t slot = carafe_font_slot(familyId);
     CarafeFontSlotCfg *cfg = &g_font_slots[slot];
     if (familyName && familyName[0] != '\0') {
         size_t n = strlen(familyName);
@@ -1915,8 +2028,11 @@ void carafe_host_configure_font_slot(
     if (!fullStr || fullStr.length == 0) return;
     CTFontRef primaryFont = carafe_ctfont(fid, sz, wt);
     if (!primaryFont) return;
-    // Align CJK emphasis slot (baseFam == 3) to primary Sans baseline so mixed runs never jitter vertically.
-    CTFontRef metricFont = ((fid & 3) == 3) ? carafe_ctfont(0, sz, wt) : primaryFont;
+    // Lock italic & CJK-emphasis companion baselines to their primary upright slot (Sans=0, Prose=16) so mixed runs never jitter vertically.
+    int32_t slotIdx = carafe_font_slot(fid);
+    CTFontRef metricFont = (slotIdx == 2 || slotIdx == 3) ? carafe_ctfont(0, sz, wt)
+        : (slotIdx == 6 || slotIdx == 7) ? carafe_ctfont(16, sz, wt)
+        : primaryFont;
     if (!metricFont) metricFont = primaryFont;
     CGFloat fontAsc = CTFontGetAscent(metricFont);
     CGFloat fontDesc = CTFontGetDescent(metricFont);

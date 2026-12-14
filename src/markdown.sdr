@@ -9,11 +9,13 @@ use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
 use std.list.{listLen, listRev}
 use std.str.{strTrim, strStartsWith, intToStr}
 use std.control.{(|>)}
-use carafe.geom.{Rect, maxFloat, clampInt}
+use carafe.geom.{Rect, maxFloat, absFloat, clampInt}
 use carafe.color.{Color, hex, transparent}
 use carafe.signal.{signal, get, effect, bindLive, withOwner, (:=)}
 use carafe.text.{
-    FontSpec, FontSans, FontMono, FontSansItalic, FontCjkEmphasis, FontSansTabular, FontSansItalicTabular, FontCjkEmphasisTabular,
+    FontFamily, FontSpec, FontSans, FontMono, FontSansItalic, FontCjkEmphasis, FontSansTabular, FontSansItalicTabular, FontCjkEmphasisTabular,
+    FontProse, FontProseItalic, FontProseCjkEmphasis, FontProseTabular, FontProseItalicTabular, FontProseCjkEmphasisTabular,
+    fontFamilyWithTabular, fontItalicCompanion, fontCjkEmphasisCompanion,
     EmphasisMode, EmphItalic, EmphUprightMuted, EmphScriptSplit,
     TextMeasurer, measureText, splitEmphasisByScript,
     TextSpan, SpanStyle, SpanPlain, SpanBold, SpanItalic, SpanBoldItalic, SpanStrike, SpanCode, SpanMuted, SpanAccent, SpanColor, SpanLink, SpanChip,
@@ -24,7 +26,7 @@ use carafe.paint.{Painter, drawLine}
 use carafe.flex.{
     Node, TextBlockRole, RolePlain, RoleParagraph, RoleHeading, RoleListItem, RoleQuote,
     RoleCalloutTitle, RoleCodeBlock, RoleTableCell,
-    escapeHtmlText, escapeHtmlBr, markNodePaintDirty
+    escapeHtmlText, escapeHtmlBr, markNodeLayoutDirty, markNodePaintDirty
 }
 use carafe.async.{copyText, setTimeout}
 use carafe.view.{
@@ -32,7 +34,7 @@ use carafe.view.{
     fillW, width, height, maxWidth, padXY, padTRBL, gap,
     alignStart, alignMid, alignStretch, justifyStart, justifyMid, justifyEnd, clip,
     bg, hoverBg, activeBg, border, borderTRBL, radius,
-    size, lineHeight, weight, mono, tabularNums, emphasisMode, inlineCodeBare, inlineCodeScale, autospace,
+    size, lineHeight, weight, fontFamily, mono, tabularNums, emphasisMode, inlineCodeBare, inlineCodeScale, autospace,
     wrap, selectable, textBlockRole, ink, onClick, onPaint, onPaintCacheable, testId
 }
 use carafe.theme.{Theme, theme}
@@ -211,6 +213,7 @@ pub data MdStyle {
     listItemGap: Float,
     compact: Bool,
     emphasisMode: EmphasisMode,
+    fontFamily: FontFamily,
     inlineCodeBare: Bool,
     inlineCodeScale: Float,
     autospace: Bool,
@@ -267,6 +270,7 @@ def buildDefaultMdStyle(th: Theme): MdStyle =
         listItemGap: 8.0,
         compact: false,
         emphasisMode: EmphItalic,
+        fontFamily: FontSans,
         inlineCodeBare: false,
         inlineCodeScale: 0.89,
         autospace: true,
@@ -317,6 +321,7 @@ def buildDefaultMdStyle(th: Theme): MdStyle =
         listItemGap: 8.0,
         compact: false,
         emphasisMode: EmphItalic,
+        fontFamily: FontSans,
         inlineCodeBare: false,
         inlineCodeScale: 0.89,
         autospace: true,
@@ -543,28 +548,42 @@ def applyMdRichStyle(
     tabular: Bool
 ): View = {
     let initS = styleFn();
-    let baseStyled = v
+    let initFam = if (tabular) fontFamilyWithTabular(initS.fontFamily) else initS.fontFamily;
+    let styled = v
         |> fillW
         |> size(fontSize)
         |> lineHeight(() -> styleFn().lineHeight)
         |> weight(fontWeight)
+        |> fontFamily(initFam)
         |> emphasisMode(initS.emphasisMode)
         |> inlineCodeBare(initS.inlineCodeBare)
         |> inlineCodeScale(initS.inlineCodeScale)
         |> autospace(initS.autospace)
         |> selectable
         |> textBlockRole(role);
-    let styled = if (tabular) baseStyled |> tabularNums else baseStyled;
     withNode(styled, (n: Node) -> {
         n.onLinkClick <- linkClick;
-        withOwner(n.owner, () -> bindLive(() -> theme(), (_: Theme) -> {
-            let s = styleFn();
+        withOwner(n.owner, () -> bindLive(() -> {
+            let _ = theme();
+            styleFn()
+        }, (s: MdStyle) -> {
+            let nextFam = if (tabular) fontFamilyWithTabular(s.fontFamily) else s.fontFamily;
+            let curF = @n.font;
+            let effCodeScale = if (s.inlineCodeScale > 0.0) s.inlineCodeScale else 0.89;
+            let layoutChanged = curF.family != nextFam
+                || @n.richEmphasisMode != s.emphasisMode
+                || @n.richCodeBare != s.inlineCodeBare
+                || absFloat(@n.richCodeScale - effCodeScale) > 0.001
+                || @n.autospace != s.autospace;
+            if (curF.family != nextFam) {
+                n.font <- FontSpec { family: nextFam, size: curF.size, weight: curF.weight }
+            };
             n.textColor <- if (muted) s.mutedColor else s.textColor;
             n.richEmphasisMode <- s.emphasisMode;
             n.richEmphasisColor <- if (muted) s.textColor else s.mutedColor;
             n.richCodeBg <- s.inlineCodeBg;
             n.richCodeBare <- s.inlineCodeBare;
-            n.richCodeScale <- s.inlineCodeScale;
+            n.richCodeScale <- effCodeScale;
             n.autospace <- s.autospace;
             n.richCodeFg <- match inlineCodeFg {
                 Some(fn) -> fn(),
@@ -574,7 +593,14 @@ def applyMdRichStyle(
             n.richMutedColor <- s.mutedColor;
             n.richAccentColor <- s.accentColor;
             n.selectionColor <- s.selectionColor;
-            markNodePaintDirty(styled.tree, styled.id)
+            if (layoutChanged) {
+                n.wrapCacheValid <- false;
+                n.richCacheValid <- false;
+                n.intrinsicValid <- false;
+                markNodeLayoutDirty(styled.tree, styled.id)
+            } else {
+                markNodePaintDirty(styled.tree, styled.id)
+            }
         }))
     })
 }
@@ -617,15 +643,27 @@ def mdInlinesBlockEx(
 ): Void = match inlines {
     Cons(Text(txt), Nil) -> {
         let initS = styleFn();
+        let initFam = if (tabular) fontFamilyWithTabular(initS.fontFamily) else initS.fontFamily;
         let tv = selectableText(txt)
             |> fillW
             |> size(fontSize)
             |> lineHeight(() -> styleFn().lineHeight)
             |> weight(fontWeight)
+            |> fontFamily(initFam)
             |> autospace(initS.autospace)
             |> textBlockRole(role)
             |> ink(() -> if (muted) styleFn().mutedColor else styleFn().textColor);
-        let _ = if (tabular) tv |> tabularNums else tv;
+        let _ = withNode(tv, (n: Node) -> withOwner(n.owner, () -> bindLive(() -> styleFn(), (s: MdStyle) -> {
+            let nextFam = if (tabular) fontFamilyWithTabular(s.fontFamily) else s.fontFamily;
+            let curF = @n.font;
+            if (curF.family != nextFam || @n.autospace != s.autospace) {
+                n.font <- FontSpec { family: nextFam, size: curF.size, weight: curF.weight };
+                n.autospace <- s.autospace;
+                n.wrapCacheValid <- false;
+                n.intrinsicValid <- false;
+                markNodeLayoutDirty(tv.tree, tv.id)
+            }
+        })));
         ()
     },
     _ -> {
@@ -743,8 +781,9 @@ def measureMdSpanForTable(
         EmphScriptSplit -> {
             let parts = cell splitEmphasisByScript(sp.text);
             let sum = cell 0.0;
-            let latFam = if (tabular) FontSansItalicTabular else FontSansItalic;
-            let cjkFam = if (tabular) FontCjkEmphasisTabular else FontCjkEmphasis;
+            let baseT = if (tabular) FontSpec { family: fontFamilyWithTabular(base.family), size: base.size, weight: base.weight } else base;
+            let latFam = fontItalicCompanion(baseT);
+            let cjkFam = fontCjkEmphasisCompanion(baseT);
             while (match @parts { Nil -> false, _ -> true }) {
                 match @parts {
                     Cons((seg, isCjk), pr) -> {
@@ -758,7 +797,8 @@ def measureMdSpanForTable(
             @sum
         },
         EmphItalic -> {
-            let fam = if (tabular) FontSansItalicTabular else FontSansItalic;
+            let baseT = if (tabular) FontSpec { family: fontFamilyWithTabular(base.family), size: base.size, weight: base.weight } else base;
+            let fam = fontItalicCompanion(baseT);
             measureText(m, FontSpec { family: fam, size: base.size, weight: base.weight }, sp.text)
         },
     },
@@ -767,8 +807,9 @@ def measureMdSpanForTable(
         EmphScriptSplit -> {
             let parts = cell splitEmphasisByScript(sp.text);
             let sum = cell 0.0;
-            let latFam = if (tabular) FontSansItalicTabular else FontSansItalic;
-            let cjkFam = if (tabular) FontCjkEmphasisTabular else FontCjkEmphasis;
+            let baseT = if (tabular) FontSpec { family: fontFamilyWithTabular(base.family), size: base.size, weight: base.weight } else base;
+            let latFam = fontItalicCompanion(baseT);
+            let cjkFam = fontCjkEmphasisCompanion(baseT);
             while (match @parts { Nil -> false, _ -> true }) {
                 match @parts {
                     Cons((seg, isCjk), pr) -> {
@@ -782,7 +823,8 @@ def measureMdSpanForTable(
             @sum
         },
         EmphItalic -> {
-            let fam = if (tabular) FontSansItalicTabular else FontSansItalic;
+            let baseT = if (tabular) FontSpec { family: fontFamilyWithTabular(base.family), size: base.size, weight: base.weight } else base;
+            let fam = fontItalicCompanion(baseT);
             measureText(m, FontSpec { family: fam, size: base.size, weight: 600 }, sp.text)
         },
     },
@@ -878,7 +920,7 @@ def renderMdTable(
         let s = styleFn();
         let ts = s.tableStyle;
         let measurer = activeTextMeasurer();
-        let tabFam = if (ts.tabularNums) FontSansTabular else FontSans;
+        let tabFam = if (ts.tabularNums) fontFamilyWithTabular(s.fontFamily) else s.fontFamily;
         let hdrFont = FontSpec { family: tabFam, size: ts.headerSize, weight: ts.headerWeight };
         let cellFont = FontSpec { family: tabFam, size: ts.cellSize, weight: 400 };
         let cellChromeW = ts.cellPadX * 2.0 + 4.0;
@@ -1119,6 +1161,7 @@ def renderMdList(
                                         |> size(bodySz - 0.5)
                                         |> lineHeight(() -> styleFn().lineHeight)
                                         |> weight(500)
+                                        |> fontFamily(fontFamilyWithTabular(st.fontFamily))
                                         |> ink(() -> styleFn().markerColor);
                                     ()
                                 })
@@ -1289,6 +1332,7 @@ def renderMdBlockList(
                                 |> fillW
                                 |> size(12.5)
                                 |> weight(600)
+                                |> fontFamily(initS.fontFamily)
                                 |> textBlockRole(RoleCalloutTitle(calloutTag(kind)))
                                 |> ink(() -> {
                                     let (_, _, fg) = calloutColors(kind, styleFn());

@@ -122,6 +122,26 @@ function testPixels() {
   // Left-ink probe for clause stops (，。、：；) succeeds cleanly on system SC font
   const caps = renderer.getCjkShaperCaps(0, 400);
   if (!caps || !Array.isArray(caps.stopLeft) || caps.stopLeft.length !== 5) throw Error("Missing cjk shaper caps");
+
+  // Independent FontProse(16) / FontProseItalic(18) / FontProseCjkEmphasis(19) & FontMono(1) hot-switching
+  const sansBefore = renderer.cssFont(0, 14.5, 400);
+  renderer.configureFontSlot(16, '"Georgia", "Songti SC", serif', 1.05, 0, 700);
+  const sansAfter = renderer.cssFont(0, 14.5, 400);
+  const proseCss = renderer.cssFont(16, 14.5, 400);
+  const proseItCss = renderer.cssFont(18, 14.5, 400);
+  if (sansBefore !== sansAfter) throw Error("FontProse mutated UI Chrome FontSans");
+  if (!proseCss.includes('"Georgia"') || !proseCss.includes("15.225")) throw Error("Unexpected FontProse cssFont: " + proseCss);
+  if (!proseItCss.startsWith("italic ") || !proseItCss.includes('"Georgia"')) throw Error("FontProseItalic did not inherit FontProse: " + proseItCss);
+  if (renderer.cjkCapsCache.size !== 0) throw Error("configureFontSlot did not clear cjkCapsCache");
+  const proseCaps = renderer.getCjkShaperCaps(16, 400);
+  if (!proseCaps || renderer.cjkCapsCache.size === 0) throw Error("FontProse cjkCaps probe failed");
+  const mProse = renderer.getFontMetrics(16, 14.5, 400);
+  const mProseCjk = renderer.getFontMetrics(19, 14.5, 400);
+  if (Math.abs(mProse.baselineOff - mProseCjk.baselineOff) > 0.001) throw Error("FontProseCjkEmphasis baseline not locked to FontProse");
+  renderer.configureFontSlot(1, '"Courier New", monospace', 1.0, 0, 0);
+  if (!renderer.cssFont(1, 13, 400).includes('"Courier New"')) throw Error("FontMono hot-switch failed");
+  renderer.configureFontSlot(16, "", 1.0, 0, 0);
+  renderer.configureFontSlot(1, "", 1.0, 0, 0);
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"
