@@ -1044,15 +1044,20 @@ assert(lastStrs.includes("tick 1s"));
       const evFinder = mockWin.dispatch("paste", {
         clipboardData: {
           files: [{ name: "report.pdf", type: "application/pdf", size: 512 }, { name: "notes.txt", type: "text/plain", size: 80 }],
-          items: [{ kind: "string", type: "text/plain" }, { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "report.pdf", type: "application/pdf", size: 512 }) }],
-          getData: (t) => t === "text/plain" ? "report.pdf\nnotes.txt" : "",
+          items: [
+            { kind: "string", type: "text/plain" },
+            { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "report.pdf", type: "application/pdf", size: 512 }) },
+            { kind: "file", type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", getAsFile: () => ({ name: "brief.docx", type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", size: 256 }) },
+          ],
+          getData: (t) => t === "text/plain" ? "report.pdf\nnotes.txt\nbrief.docx" : "",
         },
       });
-      assert.equal(evFinder.defaultPrevented, true); assert.equal(st.fileBatches.length, 3); assert.equal(st.fileBatches[2].count, 2);
+      assert.equal(evFinder.defaultPrevented, true); assert.equal(st.fileBatches.length, 3); assert.equal(st.fileBatches[2].count, 3);
       assert.deepEqual(st.textInputs, [], "Finder file paste must suppress filename text insertion");
       pendingFR[3].r.result = "data:application/pdf;base64,JVBERi0="; pendingFR[3].r.onload(); await Promise.resolve(); await Promise.resolve();
       pendingFR[4].r.result = "data:text/plain;base64,aGk="; pendingFR[4].r.onload(); await Promise.resolve(); await Promise.resolve();
-      assert.equal(st.fileItems[3].name, "report.pdf"); assert.equal(st.fileItems[4].name, "notes.txt");
+      pendingFR[5].r.result = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,UEs="; pendingFR[5].r.onload(); await Promise.resolve(); await Promise.resolve();
+      assert.equal(st.fileItems[3].name, "report.pdf"); assert.equal(st.fileItems[4].name, "notes.txt"); assert.equal(st.fileItems[5].name, "brief.docx");
 
       // When `onFilePaste` is inactive (e.g. focused in search input), Finder copy falls back to text/plain
       st.pasteActive = 0;
@@ -1072,8 +1077,8 @@ assert(lastStrs.includes("tick 1s"));
         st.env.carafe_host_clipboard_read();
         await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
         assert.deepEqual(st.clipDeliveries, [""]); assert.equal(st.fileBatches.length, 4); assert.equal(st.fileBatches[3].count, 1);
-        pendingFR[5].r.result = "data:image/png;base64,AAAA"; pendingFR[5].r.onload(); await Promise.resolve(); await Promise.resolve();
-        assert.equal(st.fileItems[5].name, "pasted-image.png");
+        pendingFR[6].r.result = "data:image/png;base64,AAAA"; pendingFR[6].r.onload(); await Promise.resolve(); await Promise.resolve();
+        assert.equal(st.fileItems[6].name, "pasted-image.png");
       } finally {
         if (prevNavRead !== undefined) Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...(globalThis.navigator || {}), clipboard: prevNavRead } });
       }
@@ -1277,6 +1282,78 @@ assert(lastStrs.includes("tick 1s"));
       kbdMounted.dispose();
       mockWin.visualViewport = prevVv; mockWin.getComputedStyle = prevGcs; mockWin.scrollTo = prevScrollTo;
       mockWin.innerWidth = prevIW; mockWin.innerHeight = prevIH;
+    }
+
+    // Zero-copy `carafe_on_file_handle` path: multi-file paste & drop share `extractTransferFiles`,
+    // delivering all mixed files synchronously with distinct handles and zero duplicates.
+    {
+      globalThis.__carafeHandleTest = { batches: [], handles: [], texts: [] };
+      const handleGlueSrc = `
+        let envRef = null;
+        const h = globalThis.__carafeHandleTest;
+        export async function instantiate(_m, imports) { envRef = imports.env; }
+        export function carafe_init() { envRef.carafe_host_set_file_drop(1, 1024 * 1024); }
+        export function carafe_step_frame() { return false; }
+        export function carafe_file_paste_info(f) { return f === 0 ? 1 : (f === 1 ? 11 : 1024 * 1024); }
+        export function carafe_on_file_batch_start(batchId, count) { h.batches.push({ batchId, count }); }
+        export function carafe_on_file_handle(kind, tid, hid, name, mime, size, err) {
+          h.handles.push({ kind, tid, hid, name, mime, size, err });
+          return true;
+        }
+        export function carafe_text_input(t) { h.texts.push(t); }
+      `;
+      const handleGlueUrl = "data:text/javascript;base64," + Buffer.from(handleGlueSrc).toString("base64");
+      const hMounted = await mountCarafe(mockCanvas, handleGlueUrl, { wasmBytes: new Uint8Array(0) });
+      try {
+        const h = globalThis.__carafeHandleTest;
+        const evMultiPaste = mockWin.dispatch("paste", {
+          clipboardData: {
+            files: [
+              { name: "", type: "image/png", size: 180 },
+              { name: "spec.pdf", type: "application/pdf", size: 613753 },
+            ],
+            items: [
+              { kind: "file", type: "image/png", getAsFile: () => ({ name: "", type: "image/png", size: 180 }) },
+              { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "spec.pdf", type: "application/pdf", size: 613753 }) },
+              { kind: "file", type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", getAsFile: () => ({ name: "notes.docx", type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", size: 12576 }) },
+            ],
+            getData: (t) => t === "text/plain" ? "spec.pdf\nnotes.docx" : "",
+          },
+        });
+        assert.equal(evMultiPaste.defaultPrevented, true);
+        assert.deepEqual(h.texts, []);
+        assert.equal(h.batches.length, 1);
+        assert.equal(h.batches[0].count, 3);
+        assert.equal(h.handles.length, 3);
+        assert.deepEqual(h.handles.map((x) => x.name), ["pasted-image-1.png", "spec.pdf", "notes.docx"]);
+        assert.equal(new Set(h.handles.map((x) => x.hid)).size, 3, "each pasted file must receive a distinct handleId");
+        assert(h.handles.every((x) => x.kind === "batch" && x.tid === h.batches[0].batchId && x.err === ""));
+
+        // Drop shares the same `extractTransferFiles` primitive (merges `files` + `items`-only extras without duplicates)
+        mockWin.dispatch("drop", {
+          dataTransfer: {
+            types: ["Files"],
+            files: [{ name: "a.pdf", type: "application/pdf", size: 100 }],
+            items: [
+              { kind: "file", type: "application/pdf", getAsFile: () => ({ name: "a.pdf", type: "application/pdf", size: 100 }) },
+              { kind: "file", type: "text/markdown", getAsFile: () => ({ name: "b.md", type: "text/markdown", size: 42 }) },
+            ],
+          },
+        });
+        assert.equal(h.batches.length, 2);
+        assert.equal(h.batches[1].count, 2);
+        assert.deepEqual(h.handles.slice(3).map((x) => x.name), ["a.pdf", "b.md"]);
+
+        // Plain-text paste still inserts text with zero regression
+        const evText = mockWin.dispatch("paste", {
+          clipboardData: { files: [], items: [{ kind: "string", type: "text/plain" }], getData: (t) => t === "text/plain" ? "hello" : "" },
+        });
+        assert.equal(evText.defaultPrevented, true);
+        assert.deepEqual(h.texts, ["hello"]);
+      } finally {
+        hMounted.dispose();
+        delete globalThis.__carafeHandleTest;
+      }
     }
   } finally {
     delete globalThis.__carafeHostTest; performance.now = origPerfNow;

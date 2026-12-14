@@ -2212,12 +2212,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const ext = MIME_EXT[mime] || (mime.startsWith("image/") ? (mime.slice(6).replace(/[^a-z0-9]/g, "") || "png") : "bin");
     return `${mime.startsWith("image/") ? "pasted-image" : "pasted-file"}${total > 1 ? `-${idx + 1}` : ""}.${ext}`;
   };
-  const extractClipboardFiles = (cd) => {
-    if (!cd) return [];
-    const out = Array.from(cd.files || []).filter(Boolean), counts = new Map();
+  const extractTransferFiles = (dt) => {
+    if (!dt) return [];
+    const out = Array.from(dt.files || []).filter(Boolean), counts = new Map();
     const keyOf = (f) => `${f.name || ""}\0${f.type || ""}\0${Number.isFinite(f.size) ? f.size : 0}`;
     for (const f of out) counts.set(keyOf(f), (counts.get(keyOf(f)) || 0) + 1);
-    for (const it of Array.from(cd.items || [])) {
+    for (const it of Array.from(dt.items || [])) {
       if (!it || it.kind !== "file" || typeof it.getAsFile !== "function") continue;
       const f = it.getAsFile();
       if (!f) continue;
@@ -2358,8 +2358,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     ev.preventDefault();
     const wasActive = fileDragDepth > 0; fileDragDepth = 0;
     if (wasActive && api && typeof api.carafe_on_file_drop_state === "function") { api.carafe_on_file_drop_state(false); scheduleRedraw(); }
-    const files = ev && ev.dataTransfer && ev.dataTransfer.files, gen = instanceGen;
-    if (files && files.length > 0 && api && (typeof api.carafe_on_file_dropped === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
+    const files = extractTransferFiles(ev && ev.dataTransfer), gen = instanceGen;
+    if (files.length > 0 && api && (typeof api.carafe_on_file_dropped === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
       deliverBrowserFiles(files, fileDropMaxBytes, gen, (n, m, s, b, e) => api.carafe_on_file_dropped(n, m, s, b, e), "drop", 0);
     }
   });
@@ -3008,7 +3008,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(imeInput, "selectionchange", onSelectionChange);
 
   addEvt(window, "paste", (ev) => {
-    const cd = ev && ev.clipboardData, files = extractClipboardFiles(cd);
+    const cd = ev && ev.clipboardData, files = extractTransferFiles(cd);
     const target = files.length > 0 ? getFilePasteTarget() : null;
     if (target && (typeof api.carafe_on_file_pasted === "function" || typeof api.carafe_on_file_batch_item === "function" || typeof api.carafe_on_file_handle === "function")) {
       ev.preventDefault();
