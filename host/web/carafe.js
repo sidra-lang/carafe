@@ -77,7 +77,10 @@ void main() {
     }
   } else if (u_scrollClip.z < -0.5) {
     if (mode == -2.0) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
-    else { b.x += u_scrollShift.x; c.x += u_scrollShift.x; }
+    else {
+      b.x += u_scrollShift.x; c.x += u_scrollShift.x;
+      if (mode < -2.5) { fill.a *= clamp(u_scrollShift.y, 0.0, 1.0); }
+    }
   }
   if (u_layerXf.z != 1.0 || u_layerXf.x != 0.0 || u_layerXf.y != 0.0 || u_layerXf.w < 0.999 || u_layerClip.z > 0.0) {
     float ls = u_layerXf.z;
@@ -1128,7 +1131,7 @@ export class CarafeWebGLRenderer {
     const gl = this.gl;
     const ring = layerId === 0 ? this.baseRing : layerId === 1 ? this.ovRing
       : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
-    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], hasPendingImages: false };
+    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
     this.layers.set(layerId, ent);
     return ent;
   }
@@ -1148,12 +1151,27 @@ export class CarafeWebGLRenderer {
     } else if (ent.id === 1) {
       this.lastOvSlot = res.len > 0 ? ent.slot : null; this.ovBatches = ent.batches; this.ovCount = ent.count;
       if (res.len > 0) this.ovUploads += 1;
-      let sr = 0, sg = 0, sb = 0, sa = 0;
-      for (let i = 0, n = Math.min(8, ent.count); i < n; i++) {
-        const o = i * 22;
-        if (srcBuf[o + 17] === -2) { sr = srcBuf[o + 4]; sg = srcBuf[o + 5]; sb = srcBuf[o + 6]; sa = srcBuf[o + 7]; break; }
+      let sr = 0, sg = 0, sb = 0, sa = 0, seenBody = false;
+      const preSh = [], postSh = [];
+      for (let i = 0; i < ent.count; i++) {
+        const o = i * 22, m = srcBuf[o + 17];
+        if (m === -2) {
+          if (sa === 0) { sr = srcBuf[o + 4]; sg = srcBuf[o + 5]; sb = srcBuf[o + 6]; sa = srcBuf[o + 7]; }
+        } else if (m < -2.5) {
+          (seenBody ? postSh : preSh).push(o);
+        } else {
+          seenBody = true;
+        }
       }
       ent.scrim = [sr, sg, sb, sa];
+      const packSh = (offs) => {
+        if (offs.length === 0) return null;
+        const out = new Float32Array(offs.length * 22);
+        for (let k = 0; k < offs.length; k++) out.set(srcBuf.subarray(offs[k], offs[k] + 22), k * 22);
+        return out;
+      };
+      ent.preShadows = packSh(preSh);
+      ent.postShadows = packSh(postSh);
     } else { this.layerUploads += 1; }
   }
 
@@ -1201,6 +1219,15 @@ export class CarafeWebGLRenderer {
     if (tex && tex !== this.boundImg) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, tex); this.boundImg = tex; }
     this.setSlotAttrBase(this.quadSlot, 0);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP !== undefined ? gl.TRIANGLE_STRIP : gl.TRIANGLES, 0, gl.TRIANGLE_STRIP !== undefined ? 4 : 6, 1);
+  }
+
+  blitQuads(data) {
+    if (!data || data.length === 0) return;
+    const gl = this.gl;
+    this.uploadSlot(this.quadSlot, data, data.length, gl.STREAM_DRAW);
+    gl.bindVertexArray(this.quadSlot.vao); gl.bindBuffer(gl.ARRAY_BUFFER, this.quadSlot.vbo);
+    this.setSlotAttrBase(this.quadSlot, 0);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP !== undefined ? gl.TRIANGLE_STRIP : gl.TRIANGLES, 0, gl.TRIANGLE_STRIP !== undefined ? 4 : 6, data.length / 22);
   }
 
   compositeUnifiedFrame(frameLayers, bgColor, w, h, dpr) {
@@ -1276,7 +1303,9 @@ export class CarafeWebGLRenderer {
           const [sr, sg, sb, sa] = ent.scrim, snapDx = Math.round(fl.shX * dpr) * invDpr;
           this.setScrollUniform(true, 0, 0, -1, vpH, snapDx, fl.shY);
           if (sa * fl.shY > 0.001) this.blitQuad(null, 0, 0, vpW, vpH, sr, sg, sb, sa, 0, -2.0, 0, 0, vpW, vpH);
+          if (ent.preShadows && fl.shY > 0.001) this.blitQuads(ent.preShadows);
           this.blitQuad(s.tex, 0, 0, vpW, vpH, 0, 1, 1, 0, 1.0, 3.0, 0, 0, vpW, vpH);
+          if (ent.postShadows && fl.shY > 0.001) this.blitQuads(ent.postShadows);
           this.fboSlideBlits += 1;
         } else {
           this.setScrollUniform(false);

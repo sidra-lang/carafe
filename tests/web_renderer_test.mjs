@@ -68,6 +68,34 @@ function testPixels() {
       }
     }
   }
+
+  // Overlay-slide full-width page with left outer shadow through FBO composite + attenuation.
+  const ovData = new Float32Array([
+    0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+    0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+    0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,-1,64,32,1,
+    -13,-13,90,90, 0,0,0,0.8, 13,0,0,0, 0,0,0,4, 0,-3, -64,0,192,64,
+    0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+  ]);
+  const readR = (x, y) => {
+    const px = new Uint8Array(4);
+    gl.readPixels(x, 63 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px[0];
+  };
+  renderer.present([6,1,6,1,1], 5, ovData, ovData.length, [0,3,1,22,0,4, 1,3,2,44,0,8], 12, [], 0, 0xffffffff, 64, 64, 1);
+  const fullNear = readR(30, 32), fullMid = readR(24, 32), fullFar = readR(4, 32), insidePage = readR(40, 32);
+  if (!(fullNear < 210 && fullNear < fullMid && fullMid < fullFar && fullFar === 255 && insidePage === 255)) {
+    throw Error("WebGL2 slide shadow mismatch: " + [fullNear, fullMid, fullFar, insidePage]);
+  }
+  if (!renderer.presentCompScroll(0, 0, -1, 64, 32, 0.5, true)) throw Error("WebGL2 slide replay 0.5 failed");
+  const halfNear = readR(30, 32);
+  if (!(halfNear > fullNear + 20 && halfNear < 245 && readR(40, 32) === 255)) {
+    throw Error("WebGL2 slide shadow half attenuation mismatch: " + halfNear + " vs " + fullNear);
+  }
+  if (!renderer.presentCompScroll(0, 0, -1, 64, 32, 0.0, true)) throw Error("WebGL2 slide replay 0.0 failed");
+  if (!(readR(30, 32) === 255 && readR(40, 32) === 255)) throw Error("WebGL2 slide shadow did not fade to 0");
+  if (!renderer.presentCompScroll(0, 0, -1, 64, 0, 1.0, true)) throw Error("WebGL2 slide replay dx=0 failed");
+  if (!(readR(0, 32) === 255 && readR(1, 32) === 255)) throw Error("WebGL2 slide shadow leaked at dx=0");
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"

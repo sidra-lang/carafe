@@ -154,11 +154,54 @@ static void testFileHandle(void) {
     puts("PASS bounded file handle owns only its temporary copy");
 }
 
+static void testOverlaySlideEdgeShadow(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal overlay slide edge shadow (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:64 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    // Base white + overlay (layer 1) containing a full-width white page at x=0..64 with a left-extending outer shadow.
+    // sigma = 4 (blur = 8), pad = 13 -> shadow bounds (-13, -13, 90, 90), overlay overhang clip (-64, 0, 192, 64).
+    int32_t ops[] = {6,1, 6,1,1};
+    int32_t ints[] = {0,1,1,22,0,4, 1,1,2,44,0,8};
+    float floats[] = {
+        0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+        0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+        0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,-1,64,32,1,
+        -13,-13,90,90, 0,0,0,0.8f, 13,0,0,0, 0,0,0,4, 0,-3, -64,0,192,64,
+        0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64
+    };
+    g_ops = ops; g_op_count = 5; g_i32s = ints; g_i32_count = 12; g_f32s = floats; g_f32_count = 106;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:64 dpr:1];
+    uint8_t px[64][64][4];
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    uint8_t fullNear = px[32][30][2], fullMid = px[32][24][2], fullFar = px[32][4][2], insidePage = px[32][40][2];
+    assert(fullNear < 210 && fullNear < fullMid && fullMid < fullFar && fullFar == 255 && insidePage == 255);
+    // Replay at scrimAlpha = 0.5 -> shadow attenuates roughly halfway toward white.
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:0 clipW:-1 clipH:64 deltaY:32 thumbY:0.5f inOverlay:YES]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    uint8_t halfNear = px[32][30][2];
+    assert(halfNear > fullNear + 20 && halfNear < 245 && px[32][40][2] == 255);
+    // Replay at scrimAlpha = 0.0 -> shadow fully attenuated, no stray edge.
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:0 clipW:-1 clipH:64 deltaY:32 thumbY:0.0f inOverlay:YES]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    assert(px[32][30][2] == 255 && px[32][40][2] == 255);
+    // Replay at dx = 0, scrimAlpha = 1.0 -> shadow sits offscreen left, zero stray pixels on page.
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:0 clipW:-1 clipH:64 deltaY:0 thumbY:1.0f inOverlay:YES]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    assert(px[32][0][2] == 255 && px[32][1][2] == 255);
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal overlay-slide left outer shadow and progress attenuation");
+}
+
 int main(void) {
     @autoreleasepool {
         testFileHandle();
         testFallbackFonts();
         testLayerScroll();
         testHorizontalScroll();
+        testOverlaySlideEdgeShadow();
     }
 }
