@@ -2697,6 +2697,11 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       renderer.configureFontSlot(familyId | 0, familyName || "", scale, weightOffset | 0, boldWeight | 0);
       scheduleRedraw(inStepFrame);
     },
+    carafe_host_invalidate_fonts: () => {
+      if (gen !== instanceGen) return;
+      renderer.invalidateFontCaches(true);
+      scheduleRedraw(inStepFrame);
+    },
   });
 
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {

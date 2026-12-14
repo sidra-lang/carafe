@@ -1463,6 +1463,21 @@ void carafe_host_upload_image(const char *url, const char *dataBase64) {
     }
 }
 
+void carafe_host_invalidate_fonts(void) {
+    void (^work)(void) = ^{
+        [g_ctfont_cache removeAllObjects];
+        memset(g_ct_cjk_caps, 0, sizeof(g_ct_cjk_caps));
+        memset(g_mt_a, 0, sizeof(g_mt_a));
+        memset(g_mt_b, 0, sizeof(g_mt_b));
+        g_mt_hot_n = 0;
+        CarafeMetalRenderer *r = g_active_metal_renderer;
+        if (r) [r invalidateFontCaches];
+        carafe_platform_schedule_redraw();
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
 void carafe_host_configure_font_slot(
     int32_t familyId,
     const char *familyName,
@@ -1483,23 +1498,7 @@ void carafe_host_configure_font_slot(
     cfg->scale = (scale > 0.0f && isfinite(scale)) ? scale : 1.0f;
     cfg->weightOffset = weightOffset;
     cfg->boldWeight = boldWeight;
-    [g_ctfont_cache removeAllObjects];
-    memset(g_ct_cjk_caps, 0, sizeof(g_ct_cjk_caps));
-    memset(g_mt_a, 0, sizeof(g_mt_a));
-    memset(g_mt_b, 0, sizeof(g_mt_b));
-    g_mt_hot_n = 0;
-    CarafeMetalRenderer *r = g_active_metal_renderer;
-    if (r) {
-        if ([NSThread isMainThread]) {
-            [r invalidateFontCaches];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                CarafeMetalRenderer *rr = g_active_metal_renderer;
-                if (rr) [rr invalidateFontCaches];
-            });
-        }
-    }
-    carafe_platform_schedule_redraw();
+    carafe_host_invalidate_fonts();
 }
 
 @implementation CarafeMetalRenderer
