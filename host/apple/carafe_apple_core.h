@@ -55,6 +55,8 @@ __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)f
 __attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) { (void)url; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_file_handle(const char *kind, int32_t targetId, int32_t handleId, const char *name, const char *mime, int32_t sz, const char *err, void *fv) { (void)kind; (void)targetId; (void)handleId; (void)name; (void)mime; (void)sz; (void)err; (void)fv; return 0; }
+__attribute__((weak)) int32_t carafe_file_paste_info(int32_t field, void *fv) { (void)field; (void)fv; return 0; }
+__attribute__((weak)) void    carafe_on_file_pasted(int32_t nodeId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)nodeId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
 __attribute__((weak)) void   carafe_on_sse_chunk(int32_t subId, const char *chunk, void *fv) { (void)subId; (void)chunk; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
 extern void    carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv);
@@ -82,6 +84,7 @@ static int32_t carafe_platform_present_scroll(
     float deltaY, float thumbY, int32_t inOverlay
 );
 int32_t carafe_host_reduced_motion(void);
+int32_t carafe_host_native_input_edit_menu(void);
 const char *carafe_host_system_locale(void) {
     static char buf[64];
     @autoreleasepool { NSString *l = NSLocale.preferredLanguages.firstObject ?: NSLocale.currentLocale.localeIdentifier ?: @""; strlcpy(buf, l.UTF8String ?: "", sizeof(buf)); }

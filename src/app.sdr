@@ -28,7 +28,7 @@ use carafe.flex.{
     treeNew, treeGet, treeGetGen, treeClearChildren, treeInvalidateTextMetrics, nodeLineHeight, textByteScreenPos,
     layoutTree, paintTreeUnified, hasVisibleOverlay, hasInteractiveOverlay,
     markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty,
-    nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, findScrollAncestor, findScrollAncestorY, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection
+    nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorY, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection
 }
 use carafe.view.{mountView, setScrollRequestHook}
 use carafe.async.{
@@ -133,7 +133,22 @@ pub data SafeAreaInsets : Eq {
 def safeAreaCell: Signal SafeAreaInsets = signal(SafeAreaInsets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 })
 def keyboardHeightCell: Signal Float = signal(0.0)
 def systemDarkCell: Signal Bool = signal(false)
+def defaultNativeInputEditMenu: Cell Bool = cell false
 def lifecycleCallbacks: Cell (List (Bool -> Void)) = cell Nil
+
+/// Configure whether newly created runtimes delegate focused `TextInput` edit menus
+/// (Cut/Copy/Paste/Select/Select All) to a native platform interaction such as iOS `UIEditMenuInteraction`.
+pub def setNativeInputEditMenu(enabled: Bool): Void =
+    defaultNativeInputEditMenu <- enabled
+
+/// Toggle native focused `TextInput` edit menu delegation on an existing `Runtime`.
+pub def runtimeSetNativeInputEditMenu(rt: Runtime, enabled: Bool): Void = {
+    if (@rt.tree.nativeInputEditMenu != enabled) {
+        rt.tree.nativeInputEditMenu <- enabled;
+        markSelectionPaintDirty(rt.tree);
+        rt.dirty <- true
+    }
+}
 
 /// Reactive signal of current platform safe-area insets.
 pub def safeAreaInsetsSignal(): Signal SafeAreaInsets = safeAreaCell
@@ -284,6 +299,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     let meas = measurerNew(host.measureText);
     let initBg = (peek(themeSignal())).canvas;
     let tree = treeNew(meas, w, h, initBg);
+    tree.nativeInputEditMenu <- @defaultNativeInputEditMenu;
     let dirty = cell false;
     lifecycleCallbacks <- Nil;
     hmrClearEntries();
@@ -665,7 +681,7 @@ def stepCaretAnim(rt: Runtime, now: Float): Bool = {
 
 def hasActiveOverlaySelection(t: UiTree): Bool =
     treeHasSelection(t) || match treeGet(t, @t.focusedId) {
-        Some(fn) if (@fn.alive && @fn.visible && @fn.isTextInput && @t.caretToolbarVisible) -> true,
+        Some(fn) if (@fn.alive && @fn.visible && @fn.isTextInput && @t.caretToolbarVisible && !(@t.nativeInputEditMenu)) -> true,
         _ -> false,
     }
 
@@ -1971,6 +1987,10 @@ pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
     if (!(@se.touchPanned) && (absFloat(x - @se.touchStartX) > 4.0 || absFloat(y - @se.touchStartY) > 4.0)) {
         se.touchPanned <- true;
         cancelLongPressTimer(se);
+        if (@rt.tree.caretToolbarVisible) {
+            rt.tree.caretToolbarVisible <- false;
+            markSelectionPaintDirty(rt.tree)
+        };
         let dx0 = x - @se.touchStartX;
         let dy0 = y - @se.touchStartY;
         match @se.comp {
@@ -2296,7 +2316,7 @@ pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
     let t = rt.tree;
     let hasActiveOverlaySel = match treeGet(t, @t.focusedId) {
         Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
-            editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.caretToolbarVisible),
+            editHasSelection(editClamp(@fn.editState)) || (@fn.isTextInput && @t.caretToolbarVisible && !(@t.nativeInputEditMenu)),
         _ -> false,
     };
     if (hasActiveOverlaySel) 0.0
@@ -2543,13 +2563,15 @@ pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
     applyHostEffect(rt, eff)
 }
 
-/// Query focused `TextInput` / `TextArea` metadata for hidden DOM `<textarea>` mirroring.
+/// Query focused `TextInput` / `TextArea` metadata for hidden DOM `<textarea>` mirroring and native iOS `UITextInput`.
 /// Fields: 0=focused(1/0), 1=inputId(-1 if none), 2=selStartU16, 3=selEndU16,
 ///         4=multiline(1/0), 5=anchorU16, 6=cursorU16, 7=lineHeightTenthsPx, 8=imeStateGen,
 ///         9..12=`layoutRect` (x,y,w,h), 13=`inputScrollY`,
-///         14..17=`innerRect` (x,y[centered for single-line],w,h), 18=`fontSizeTenthsPx`, 19=`familyId + weight*4`.
+///         14..17=`innerRect` (x,y[centered for single-line],w,h), 18=`fontSizeTenthsPx`, 19=`familyId + weight*4`,
+///         20=`editMenuState` (0=hidden, 1=caret menu, 2=selection menu), 21=`editMenuGen`.
 pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
     if (field == 8) @(rt.tree.imeStateGen)
+    else if (field == 21) @(rt.tree.editMenuGen)
     else match treeGet(rt.tree, @rt.tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
             let roundPx = (v: Float) -> if (v >= 0.0) floatToInt(v + 0.5) else floatToInt(v - 0.5);
@@ -2574,6 +2596,18 @@ pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
                 let f = @n.font;
                 let famId = match f.family { FontMono -> 1, _ -> 0 };
                 famId + f.weight * 4
+            } else if (field == 20) {
+                let t = rt.tree;
+                let dm = @t.dragMode;
+                let e = editClamp(@n.editState);
+                if (isNodeOccludedByOverlay(t, n.id)
+                    || @t.touchScrolling
+                    || @t.caretTrackpadActive
+                    || dm == 5 || dm == 6 || dm == 7
+                    || strLen(e.preedit) > 0) 0
+                else if (editHasSelection(e) && @t.touchInputMode) 2
+                else if (@t.caretToolbarVisible) 1
+                else 0
             } else {
                 let e = editClamp(@n.editState);
                 if (field == 2) {
@@ -2977,7 +3011,12 @@ pub def runtimeSetSystemDark(rt: Runtime, dark: Bool): Void = {
 
 /// Dispatch an app lifecycle transition (`foreground = true` on resume, `false` on background).
 pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = {
-    if (foreground) { runtimeResetAnimClock(rt) } else { runtimeTouchCancel(rt) };
+    if (foreground) {
+        runtimeResetAnimClock(rt)
+    } else {
+        rt.tree.caretToolbarVisible <- false;
+        runtimeTouchCancel(rt)
+    };
     let cur = cell @lifecycleCallbacks;
     while (match @cur { Nil -> false, _ -> true }) {
         match @cur {

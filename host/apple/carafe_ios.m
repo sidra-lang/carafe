@@ -54,7 +54,7 @@
 - (BOOL)isVertical { return NO; }
 @end
 
-@interface CarafeIOSView : UIView <UITextInput, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
+@interface CarafeIOSView : UIView <UITextInput, UIEditMenuInteractionDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
@@ -80,6 +80,14 @@
     int32_t _pickReqId;
     int32_t _pickMaxBytes;
     BOOL _pinchActive;
+    UIEditMenuInteraction *_editMenuInteraction API_AVAILABLE(ios(16.0));
+    BOOL _editMenuVisible;
+    BOOL _editMenuDismissing;
+    BOOL _pendingReopenEditMenu;
+    int32_t _lastPresentedEditMenuGen;
+    int32_t _lastEditMenuState;
+    CGRect _editMenuTargetRect;
+    CGPoint _touchStartPt;
 }
 @property (nonatomic, weak) id<UITextInputDelegate> inputDelegate;
 @property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
@@ -94,6 +102,10 @@
 - (void)focusImeInputId:(int32_t)inputId rect:(CGRect)r enterKeyHint:(NSString *)hint;
 - (void)blurIme;
 - (void)syncImeFromSidraNotify:(BOOL)notifyDelegate;
+- (void)syncEditMenuFromSidraAllowPresent:(BOOL)allowPresent;
+- (void)dismissEditMenu;
+- (UIPasteboard *)activePasteboard;
+- (BOOL)deliverPastedImageFromPasteboard:(UIPasteboard *)pb;
 - (void)presentFilePickerReqId:(int32_t)reqId accept:(NSString *)accept multiple:(BOOL)multiple maxBytes:(int32_t)maxBytes;
 @end
 
@@ -127,6 +139,11 @@ int32_t carafe_host_reduced_motion(void) {
     return UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
 }
 
+int32_t carafe_host_native_input_edit_menu(void) {
+    if (@available(iOS 16.0, *)) return 1;
+    return 0;
+}
+
 void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
@@ -140,16 +157,24 @@ void carafe_host_blur_ime(void) {
     if (g_ios_view) [g_ios_view blurIme];
 }
 
+static UIPasteboard *carafe_ios_pasteboard(void) {
+    return g_ios_view ? [g_ios_view activePasteboard] : UIPasteboard.generalPasteboard;
+}
+
 void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     d[@"public.utf8-plain-text"] = plain ? [NSString stringWithUTF8String:plain] : @"";
     if (html && html[0]) d[@"public.html"] = [NSString stringWithUTF8String:html];
-    UIPasteboard.generalPasteboard.items = @[d];
+    carafe_ios_pasteboard().items = @[d];
 }
-void carafe_host_clipboard_write(const char *text) { UIPasteboard.generalPasteboard.string = text ? [NSString stringWithUTF8String:text] : @""; }
+void carafe_host_clipboard_write(const char *text) { carafe_ios_pasteboard().string = text ? [NSString stringWithUTF8String:text] : @""; }
 
 void carafe_host_clipboard_read(void) {
-    NSString *s = UIPasteboard.generalPasteboard.string ?: @"";
+    UIPasteboard *pb = carafe_ios_pasteboard();
+    NSString *s = pb.string ?: @"";
+    if (s.length == 0 && pb.hasImages && g_ios_view && [g_ios_view deliverPastedImageFromPasteboard:pb]) {
+        return;
+    }
     carafe_on_clipboard(s.UTF8String ?: "", NULL);
     if (g_ios_view && [g_ios_view isFirstResponder]) {
         [g_ios_view syncImeFromSidraNotify:YES];
@@ -223,6 +248,17 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     _floatingCursorActive = NO;
     _selectionAffinity = UITextStorageDirectionForward;
     _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
+    _editMenuVisible = NO;
+    _editMenuDismissing = NO;
+    _pendingReopenEditMenu = NO;
+    _lastPresentedEditMenuGen = -1;
+    _lastEditMenuState = 0;
+    _editMenuTargetRect = CGRectZero;
+    _touchStartPt = CGPointZero;
+    if (@available(iOS 16.0, *)) {
+        _editMenuInteraction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+        [self addInteraction:_editMenuInteraction];
+    }
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(onKeyboardFrameChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -294,6 +330,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 - (void)onKeyboardWillHide:(NSNotification *)note {
     (void)note;
     if (!_inited) return;
+    [self dismissEditMenu];
     carafe_set_keyboard_height(0.0, NULL);
     carafe_platform_schedule_redraw();
 }
@@ -308,6 +345,10 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
     BOOL keyChanged = (nextKey != _returnKeyType);
     BOOL idChanged = (inputId != _focusedInputId);
+    if (idChanged) {
+        [self dismissEditMenu];
+        _lastEditMenuState = 0;
+    }
     _imeCaretRect = r;
     _returnKeyType = nextKey;
 
@@ -323,6 +364,8 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)blurIme {
+    [self dismissEditMenu];
+    _lastEditMenuState = 0;
     _floatingCursorActive = NO;
     [_markedText setString:@""];
     _markedOrigin = 0;
@@ -631,6 +674,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if ([self isFirstResponder] && !_inUIKitMutation) {
         [self syncImeFromSidraNotify:YES];
     }
+    [self syncEditMenuFromSidraAllowPresent:NO];
     if (_presentedScrollThisStep) return;
     if (!changed && !force && !dprChanged) return;
     if (!_renderer) return;
@@ -655,6 +699,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     CGPoint pts[2];
     NSUInteger active = [self collectActiveTouchesFromEvent:event excluding:nil pts:pts];
     if (active >= 2) {
+        [self dismissEditMenu];
         int32_t phase = _pinchActive ? 1 : 0;
         _pinchActive = YES;
         carafe_pinch_touch(phase, (double)pts[0].x, (double)pts[0].y, (double)pts[1].x, (double)pts[1].y, NULL);
@@ -665,7 +710,9 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
+    _touchStartPt = p;
     carafe_touch_start((double)p.x, (double)p.y, NULL);
+    [self syncEditMenuFromSidraAllowPresent:NO];
     carafe_platform_schedule_redraw();
 }
 
@@ -673,6 +720,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     CGPoint pts[2];
     NSUInteger active = [self collectActiveTouchesFromEvent:event excluding:nil pts:pts];
     if (active >= 2) {
+        [self dismissEditMenu];
         int32_t phase = _pinchActive ? 1 : 0;
         _pinchActive = YES;
         carafe_pinch_touch(phase, (double)pts[0].x, (double)pts[0].y, (double)pts[1].x, (double)pts[1].y, NULL);
@@ -683,7 +731,11 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     UITouch *t = [touches anyObject];
     if (!t) return;
     CGPoint p = [t locationInView:self];
+    if (_editMenuVisible && (fabs(p.x - _touchStartPt.x) > 4.0 || fabs(p.y - _touchStartPt.y) > 4.0)) {
+        [self dismissEditMenu];
+    }
     carafe_touch_move((double)p.x, (double)p.y, NULL);
+    if (_editMenuVisible) [self syncEditMenuFromSidraAllowPresent:NO];
     carafe_platform_schedule_redraw();
 }
 
@@ -705,11 +757,13 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if ([self isFirstResponder] && !_inUIKitMutation) {
         [self syncImeFromSidraNotify:YES];
     }
+    [self syncEditMenuFromSidraAllowPresent:YES];
     carafe_platform_schedule_redraw();
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
+    [self dismissEditMenu];
     if (_pinchActive) {
         _pinchActive = NO;
         carafe_pinch_touch(3, 0.0, 0.0, 0.0, 0.0, NULL);
@@ -728,6 +782,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)insertText:(NSString *)text {
+    [self dismissEditMenu];
     _inUIKitMutation = YES;
     if (_markedText.length > 0) {
         [_markedText setString:@""];
@@ -753,6 +808,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)deleteBackward {
+    [self dismissEditMenu];
     _inUIKitMutation = YES;
     if (_markedText.length > 0) {
         NSRange lastChar = [_markedText rangeOfComposedCharacterSequenceAtIndex:_markedText.length - 1];
@@ -775,6 +831,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange {
+    [self dismissEditMenu];
     _inUIKitMutation = YES;
     NSString *mt = markedText ?: @"";
     if (_markedText.length == 0) {
@@ -1047,6 +1104,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)beginFloatingCursorAtPoint:(CGPoint)point {
+    [self dismissEditMenu];
     _floatingCursorActive = YES;
     _floatingStartPt = point;
     UITextPosition *curPos = self.selectedTextRange ? self.selectedTextRange.start : self.endOfDocument;
@@ -1075,6 +1133,346 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)endFloatingCursor {
     _floatingCursorActive = NO;
+}
+
+// Native iOS 16+ UIEditMenuInteraction & UIResponderStandardEditActions for focused TextInput/TextArea
+- (UIPasteboard *)activePasteboard { return UIPasteboard.generalPasteboard; }
+
+- (BOOL)canPasteFromPasteboard {
+    UIPasteboard *pb = [self activePasteboard];
+    if (pb.hasStrings) return YES;
+    if (pb.hasImages && carafe_file_paste_info(0, NULL) > 0) return YES;
+    return NO;
+}
+
+- (BOOL)hasAvailableEditMenuActions {
+    if (![self isFirstResponder] || !_imeFocused || _markedText.length > 0) return NO;
+    if (_docSel.length > 0 || _docText.length > 0) return YES;
+    return [self canPasteFromPasteboard];
+}
+
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    (void)sender;
+    if (![self isFirstResponder] || !_imeFocused || _markedText.length > 0) return NO;
+    if (action == @selector(cut:) || action == @selector(copy:)) {
+        return _docSel.length > 0;
+    }
+    if (action == @selector(paste:)) {
+        return [self canPasteFromPasteboard];
+    }
+    if (action == @selector(select:)) {
+        return _docText.length > 0 && _docSel.length == 0;
+    }
+    if (action == @selector(selectAll:)) {
+        return _docText.length > 0 && _docSel.length < _docText.length;
+    }
+    return NO;
+}
+
+- (BOOL)deliverPastedImageFromPasteboard:(UIPasteboard *)pb {
+    if (!pb || !pb.hasImages) return NO;
+    if (carafe_file_paste_info(0, NULL) <= 0) return NO;
+    int32_t nid = carafe_file_paste_info(1, NULL);
+    int32_t maxBytes = carafe_file_paste_info(2, NULL);
+    if (maxBytes <= 0) maxBytes = 16 * 1024 * 1024;
+
+    NSData *data = nil;
+    NSString *ext = @"png";
+    NSString *mime = @"image/png";
+    if ((data = [pb dataForPasteboardType:UTTypePNG.identifier]) && data.length > 0) {
+        ext = @"png"; mime = @"image/png";
+    } else if ((data = [pb dataForPasteboardType:UTTypeJPEG.identifier]) && data.length > 0) {
+        ext = @"jpg"; mime = @"image/jpeg";
+    } else if ((data = [pb dataForPasteboardType:UTTypeGIF.identifier]) && data.length > 0) {
+        ext = @"gif"; mime = @"image/gif";
+    } else if ((data = [pb dataForPasteboardType:UTTypeWebP.identifier]) && data.length > 0) {
+        ext = @"webp"; mime = @"image/webp";
+    } else {
+        UIImage *img = pb.image;
+        if (img) data = UIImagePNGRepresentation(img);
+    }
+    if (!data || data.length == 0) return NO;
+
+    NSString *name = [NSString stringWithFormat:@"pasted-image.%@", ext];
+    unsigned long long fsize = (unsigned long long)data.length;
+    int32_t sz = (fsize > (unsigned long long)INT32_MAX) ? INT32_MAX : (int32_t)fsize;
+    NSString *err = (fsize > (unsigned long long)maxBytes) ? @"file exceeds size limit" : @"";
+    int32_t hid = 0;
+    if (err.length == 0) {
+        NSString *tmpName = [NSString stringWithFormat:@"carafe_paste_%@.%@", [[NSUUID UUID] UUIDString], ext];
+        NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:tmpName];
+        if ([data writeToFile:tmpPath atomically:YES]) {
+            hid = carafe_register_file_handle_path(tmpPath);
+        }
+    }
+    if ((err.length > 0 || hid > 0) &&
+        carafe_on_file_handle("paste", nid, hid, name.UTF8String ?: "", mime.UTF8String ?: "", sz, err.UTF8String ?: "", NULL)) {
+        carafe_platform_schedule_redraw();
+        return YES;
+    }
+    if (hid > 0) carafe_host_file_close(hid);
+    NSString *b64 = (err.length == 0) ? [data base64EncodedStringWithOptions:0] : @"";
+    carafe_on_file_pasted(nid, name.UTF8String ?: "", mime.UTF8String ?: "", sz, b64.UTF8String ?: "", err.UTF8String ?: "", NULL);
+    carafe_platform_schedule_redraw();
+    return YES;
+}
+
+- (CGRect)currentEditMenuTargetRect {
+    CGRect inner = CGRectZero;
+    if (_imeBridgeActive && _imeFocused) {
+        int32_t ix = carafe_ime_info(14, NULL);
+        int32_t iy = carafe_ime_info(15, NULL);
+        int32_t iw = carafe_ime_info(16, NULL);
+        int32_t ih = carafe_ime_info(17, NULL);
+        if (iw > 0 && ih > 0) inner = CGRectMake((CGFloat)ix, (CGFloat)iy, (CGFloat)iw, (CGFloat)ih);
+    }
+    if (CGRectIsEmpty(inner)) inner = _imeCaretRect;
+
+    CGRect r;
+    UITextRange *sel = self.selectedTextRange;
+    if (sel && !sel.isEmpty) {
+        CGRect a = [self caretRectForPosition:sel.start];
+        CGRect b = [self caretRectForPosition:sel.end];
+        if (fabs(a.origin.y - b.origin.y) < 1.0) {
+            CGFloat minX = MIN(a.origin.x, b.origin.x);
+            CGFloat maxX = MAX(a.origin.x, b.origin.x);
+            r = CGRectMake(minX, a.origin.y, MAX(2.0, maxX - minX), MAX(16.0, a.size.height));
+        } else {
+            CGFloat minY = MIN(a.origin.y, b.origin.y);
+            CGFloat maxY = MAX(CGRectGetMaxY(a), CGRectGetMaxY(b));
+            CGFloat rx = !CGRectIsEmpty(inner) ? inner.origin.x : MIN(a.origin.x, b.origin.x);
+            CGFloat rw = !CGRectIsEmpty(inner) ? inner.size.width : MAX(2.0, fabs(b.origin.x - a.origin.x));
+            r = CGRectMake(rx, minY, MAX(2.0, rw), MAX(16.0, maxY - minY));
+        }
+        if (!CGRectIsEmpty(inner)) {
+            CGRect clipped = CGRectIntersection(r, CGRectInset(inner, -4.0, -4.0));
+            if (!CGRectIsNull(clipped) && clipped.size.height >= 4.0) r = clipped;
+        }
+        // Leave vertical clearance for the top lollipop selection handle.
+        r = CGRectInset(r, 0.0, -6.0);
+    } else {
+        UITextPosition *pos = sel ? sel.start : self.endOfDocument;
+        r = [self caretRectForPosition:pos];
+        if (r.size.height < 12.0) r.size.height = 18.0;
+        if (r.size.width < 2.0) r.size.width = 2.0;
+        r = CGRectInset(r, 0.0, -2.0);
+    }
+    if (!CGRectIsEmpty(self.bounds)) {
+        CGFloat x = MAX(self.bounds.origin.x, MIN(CGRectGetMaxX(self.bounds) - 2.0, r.origin.x));
+        CGFloat y = MAX(self.bounds.origin.y, MIN(CGRectGetMaxY(self.bounds) - 2.0, r.origin.y));
+        CGFloat w = MAX(2.0, MIN(CGRectGetMaxX(self.bounds) - x, r.size.width));
+        CGFloat h = MAX(2.0, MIN(CGRectGetMaxY(self.bounds) - y, r.size.height));
+        r = CGRectMake(x, y, w, h);
+    }
+    return r;
+}
+
+- (void)dismissEditMenu {
+    _pendingReopenEditMenu = NO;
+    if (@available(iOS 16.0, *)) {
+        if (_editMenuInteraction && (_editMenuVisible || _editMenuDismissing)) {
+            [_editMenuInteraction dismissMenu];
+        }
+    }
+    _editMenuVisible = NO;
+}
+
+- (void)presentEditMenuNow {
+    if (@available(iOS 16.0, *)) {
+        if (!_editMenuInteraction || !self.window) return;
+        if (![self hasAvailableEditMenuActions]) return;
+        CGRect target = [self currentEditMenuTargetRect];
+        _editMenuTargetRect = target;
+        CGPoint pt = CGPointMake(CGRectGetMidX(target), CGRectGetMinY(target));
+        UIEditMenuConfiguration *cfg = [UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:pt];
+        cfg.preferredArrowDirection = UIEditMenuArrowDirectionAutomatic;
+        [_editMenuInteraction presentEditMenuWithConfiguration:cfg];
+    }
+}
+
+- (void)scheduleReopenEditMenu {
+    _pendingReopenEditMenu = YES;
+    BOOL waitForDismiss = (_editMenuVisible || _editMenuDismissing);
+    if (@available(iOS 16.0, *)) {
+        if (_editMenuInteraction && _editMenuVisible && !_editMenuDismissing) {
+            [_editMenuInteraction dismissMenu];
+        }
+    }
+    __weak typeof(self) weakSelf = self;
+    void (^tryPresent)(void) = ^{
+        CarafeIOSView *s = weakSelf;
+        if (!s || !s->_pendingReopenEditMenu || s->_editMenuDismissing) return;
+        s->_pendingReopenEditMenu = NO;
+        if (s->_imeFocused && s->_markedText.length == 0 && s->_docSel.length > 0 && [s hasAvailableEditMenuActions]) {
+            s->_lastEditMenuState = 2;
+            if (s->_imeBridgeActive) s->_lastPresentedEditMenuGen = carafe_ime_info(21, NULL);
+            [s presentEditMenuNow];
+        }
+    };
+    if (waitForDismiss) {
+        // Primary path is willDismissMenuForConfiguration's animator completion;
+        // fallback fires only if UIKit dismissed without invoking the delegate.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), tryPresent);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), tryPresent);
+    }
+}
+
+- (void)syncEditMenuFromSidraAllowPresent:(BOOL)allowPresent {
+    if (!_imeBridgeActive) return;
+    int32_t state = carafe_ime_info(20, NULL);
+    int32_t gen = carafe_ime_info(21, NULL);
+    if (state <= 0 || ![self isFirstResponder] || !_imeFocused || _markedText.length > 0) {
+        _lastEditMenuState = 0;
+        if (_editMenuVisible) [self dismissEditMenu];
+        return;
+    }
+    if (allowPresent && (gen != _lastPresentedEditMenuGen || state != _lastEditMenuState)) {
+        _lastPresentedEditMenuGen = gen;
+        _lastEditMenuState = state;
+        if (![self hasAvailableEditMenuActions]) {
+            if (_editMenuVisible) [self dismissEditMenu];
+            return;
+        }
+        if (_editMenuVisible || _editMenuDismissing) {
+            _pendingReopenEditMenu = YES;
+            if (@available(iOS 16.0, *)) {
+                if (_editMenuVisible && !_editMenuDismissing) [_editMenuInteraction dismissMenu];
+            }
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                CarafeIOSView *s = weakSelf;
+                if (!s || !s->_pendingReopenEditMenu || s->_editMenuDismissing) return;
+                s->_pendingReopenEditMenu = NO;
+                if (carafe_ime_info(20, NULL) > 0 && [s hasAvailableEditMenuActions]) {
+                    [s presentEditMenuNow];
+                }
+            });
+        } else {
+            [self presentEditMenuNow];
+        }
+    } else if (_editMenuVisible) {
+        CGRect cur = [self currentEditMenuTargetRect];
+        if (fabs(cur.origin.x - _editMenuTargetRect.origin.x) > 2.0 ||
+            fabs(cur.origin.y - _editMenuTargetRect.origin.y) > 2.0 ||
+            fabs(cur.size.width - _editMenuTargetRect.size.width) > 2.0 ||
+            fabs(cur.size.height - _editMenuTargetRect.size.height) > 2.0) {
+            _editMenuTargetRect = cur;
+            if (@available(iOS 16.0, *)) {
+                [_editMenuInteraction updateVisibleMenuPositionAnimated:NO];
+            }
+        }
+    }
+}
+
+- (CGRect)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    targetRectForConfiguration:(UIEditMenuConfiguration *)configuration API_AVAILABLE(ios(16.0)) {
+    (void)interaction; (void)configuration;
+    _editMenuTargetRect = [self currentEditMenuTargetRect];
+    return _editMenuTargetRect;
+}
+
+- (void)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    willPresentMenuForConfiguration:(UIEditMenuConfiguration *)configuration
+    animator:(id<UIEditMenuInteractionAnimating>)animator API_AVAILABLE(ios(16.0)) {
+    (void)interaction; (void)configuration; (void)animator;
+    _editMenuVisible = YES;
+    _editMenuDismissing = NO;
+}
+
+- (void)editMenuInteraction:(UIEditMenuInteraction *)interaction
+    willDismissMenuForConfiguration:(UIEditMenuConfiguration *)configuration
+    animator:(id<UIEditMenuInteractionAnimating>)animator API_AVAILABLE(ios(16.0)) {
+    (void)interaction; (void)configuration;
+    _editMenuVisible = NO;
+    _editMenuDismissing = YES;
+    __weak typeof(self) weakSelf = self;
+    [animator addCompletion:^{
+        CarafeIOSView *s = weakSelf;
+        if (!s) return;
+        s->_editMenuDismissing = NO;
+        if (s->_pendingReopenEditMenu) {
+            s->_pendingReopenEditMenu = NO;
+            if (s->_imeFocused && s->_markedText.length == 0 && [s hasAvailableEditMenuActions]) {
+                int32_t st = s->_imeBridgeActive ? carafe_ime_info(20, NULL) : (s->_docSel.length > 0 ? 2 : 0);
+                if (st > 0) {
+                    s->_lastEditMenuState = st;
+                    if (s->_imeBridgeActive) s->_lastPresentedEditMenuGen = carafe_ime_info(21, NULL);
+                    [s presentEditMenuNow];
+                }
+            }
+        }
+    }];
+}
+
+- (void)cut:(id)sender {
+    (void)sender;
+    if (!_imeFocused || _docSel.length == 0) return;
+    [self dismissEditMenu];
+    if (_markedText.length > 0) [self unmarkText];
+    carafe_key_down("x", 0, 1, NULL);
+    [self syncImeFromSidraNotify:YES];
+    carafe_platform_schedule_redraw();
+}
+
+- (void)copy:(id)sender {
+    (void)sender;
+    if (!_imeFocused || _docSel.length == 0) return;
+    [self dismissEditMenu];
+    if (_markedText.length > 0) [self unmarkText];
+    carafe_key_down("c", 0, 1, NULL);
+    if (_imeBridgeActive) _lastPresentedEditMenuGen = carafe_ime_info(21, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)paste:(id)sender {
+    (void)sender;
+    if (!_imeFocused) return;
+    [self dismissEditMenu];
+    if (_markedText.length > 0) [self unmarkText];
+    UIPasteboard *pb = [self activePasteboard];
+    if (pb.hasStrings) {
+        carafe_key_down("v", 0, 1, NULL);
+        if ([self isFirstResponder] && !_inUIKitMutation) [self syncImeFromSidraNotify:YES];
+        carafe_platform_schedule_redraw();
+    } else if (pb.hasImages) {
+        [self deliverPastedImageFromPasteboard:pb];
+    }
+}
+
+- (void)select:(id)sender {
+    (void)sender;
+    if (!_imeFocused || _docText.length == 0 || _markedText.length > 0) return;
+    NSUInteger caret = MIN(_docSel.location, _docText.length);
+    UITextPosition *pos = [CarafeTextPos pos:(NSInteger)caret];
+    UITextRange *wordRange = [self.tokenizer rangeEnclosingPosition:pos
+                                                    withGranularity:UITextGranularityWord
+                                                        inDirection:UITextStorageDirectionForward];
+    if (!wordRange || wordRange.isEmpty) {
+        wordRange = [self.tokenizer rangeEnclosingPosition:pos
+                                           withGranularity:UITextGranularityWord
+                                               inDirection:UITextStorageDirectionBackward];
+    }
+    if (!wordRange || wordRange.isEmpty) {
+        NSUInteger idx = (caret < _docText.length) ? caret : (_docText.length - 1);
+        NSRange cr = [_docText rangeOfComposedCharacterSequenceAtIndex:idx];
+        wordRange = [CarafeTextRng rng:cr];
+    }
+    if (self.inputDelegate) [self.inputDelegate selectionWillChange:self];
+    [self setSelectedTextRange:wordRange];
+    if (self.inputDelegate) [self.inputDelegate selectionDidChange:self];
+    carafe_platform_schedule_redraw();
+    [self scheduleReopenEditMenu];
+}
+
+- (void)selectAll:(id)sender {
+    (void)sender;
+    if (!_imeFocused || _docText.length == 0) return;
+    if (_markedText.length > 0) [self unmarkText];
+    carafe_key_down("a", 0, 1, NULL);
+    [self syncImeFromSidraNotify:YES];
+    carafe_platform_schedule_redraw();
+    [self scheduleReopenEditMenu];
 }
 
 @end
@@ -1110,6 +1508,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
+    if (g_ios_view) [g_ios_view dismissEditMenu];
     carafe_on_lifecycle(0, NULL);
 }
 
