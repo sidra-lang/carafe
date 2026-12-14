@@ -216,9 +216,9 @@ static void testBilingualAutospaceAndChws(void) {
     float wMonoPair = carafe_host_measure_text("国a", 1, 16.0f, 400);
     assert(fabsf(wMonoPair - (wMonoHan + wMonoLat)) < 0.25f);
 
-    // 2. Custom CJK slot without native CoreText autospace/chws (e.g. Kaiti SC):
+    // 2. Pre-installed local CJK font without native CoreText autospace/chws (Heiti SC):
     //    Carafe supplements exact 1/8 em autospace and 0.5 em chws compression via kCTKernAttributeName.
-    carafe_host_configure_font_slot(3, "Kaiti SC", 1.0f, 0, 0);
+    carafe_host_configure_font_slot(3, "Heiti SC", 1.0f, 0, 0);
     float wkHan = carafe_host_measure_text("国", 3, 16.0f, 400);
     float wkLat = carafe_host_measure_text("a", 3, 16.0f, 400);
     float wkPair = carafe_host_measure_text("国a", 3, 16.0f, 400);
@@ -237,6 +237,7 @@ static void testBilingualAutospaceAndChws(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
         testFileHandle();
         testFallbackFonts();

@@ -169,6 +169,9 @@ static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSi
                 double bestScore = 1e9;
                 for (CFIndex i = 0; i < cnt; i++) {
                     CTFontDescriptorRef md = (CTFontDescriptorRef)CFArrayGetValueAtIndex(matches, i);
+                    // Skip non-local MobileAsset downloadable stubs so headless/offline hosts never stall on fontd.
+                    NSURL *fontUrl = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontURLAttribute));
+                    if (!fontUrl) continue;
                     NSDictionary *traits = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontTraitsAttribute));
                     double wt = [traits[(id)kCTFontWeightTrait] doubleValue];
                     uint32_t sym = (uint32_t)[traits[(id)kCTFontSymbolicTrait] unsignedIntValue];
