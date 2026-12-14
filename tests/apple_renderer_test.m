@@ -196,10 +196,51 @@ static void testOverlaySlideEdgeShadow(void) {
     puts("PASS Metal overlay-slide left outer shadow and progress attenuation");
 }
 
+static void testBilingualAutospaceAndChws(void) {
+    // 1. System font (SF Pro + PingFang SC): macOS 27 CoreText natively applies ~1/8 em autospace;
+    //    verify Carafe does NOT double-space (gap ~2.0px at 16px, never ~4.0px).
+    float wHan = carafe_host_measure_text("国", 0, 16.0f, 400);
+    float wLat = carafe_host_measure_text("a", 0, 16.0f, 400);
+    float wPair = carafe_host_measure_text("国a", 0, 16.0f, 400);
+    float wPairRev = carafe_host_measure_text("a国", 0, 16.0f, 400);
+    float gap = wPair - wHan - wLat;
+    float gapRev = wPairRev - wHan - wLat;
+    assert(gap > 1.5f && gap < 2.5f);
+    assert(gapRev > 1.5f && gapRev < 2.5f);
+    // Explicit noAutospace flag (bit 3 = 8) suppresses autospace cleanly
+    float wNoAsp = carafe_host_measure_text("国a", 8, 16.0f, 400);
+    assert(fabsf(wNoAsp - (wHan + wLat)) < 0.35f);
+    // Monospace font never autospaces
+    float wMonoHan = carafe_host_measure_text("国", 1, 16.0f, 400);
+    float wMonoLat = carafe_host_measure_text("a", 1, 16.0f, 400);
+    float wMonoPair = carafe_host_measure_text("国a", 1, 16.0f, 400);
+    assert(fabsf(wMonoPair - (wMonoHan + wMonoLat)) < 0.25f);
+
+    // 2. Custom CJK slot without native CoreText autospace/chws (e.g. Kaiti SC):
+    //    Carafe supplements exact 1/8 em autospace and 0.5 em chws compression via kCTKernAttributeName.
+    carafe_host_configure_font_slot(3, "Kaiti SC", 1.0f, 0, 0);
+    float wkHan = carafe_host_measure_text("国", 3, 16.0f, 400);
+    float wkLat = carafe_host_measure_text("a", 3, 16.0f, 400);
+    float wkPair = carafe_host_measure_text("国a", 3, 16.0f, 400);
+    float wkNoAsp = carafe_host_measure_text("国a", 3 | 8, 16.0f, 400);
+    float wkGap = wkPair - wkHan - wkLat;
+    assert(wkGap > 1.5f && wkGap < 2.5f);
+    assert(fabsf(wkNoAsp - (wkHan + wkLat)) < 0.35f);
+    float wkClose = carafe_host_measure_text("）", 3, 16.0f, 400);
+    float wkComma = carafe_host_measure_text("，", 3, 16.0f, 400);
+    float wkCloseComma = carafe_host_measure_text("），", 3, 16.0f, 400);
+    if (wkClose >= wkHan * 0.85f && wkComma >= wkHan * 0.85f) {
+        assert(wkCloseComma < wkClose + wkComma - wkHan * 0.35f);
+    }
+    carafe_host_configure_font_slot(3, "", 1.0f, 0, 0);
+    puts("PASS Apple CoreText autospace (zero double-space), noAutospace flag, mono exemption & custom font chws");
+}
+
 int main(void) {
     @autoreleasepool {
         testFileHandle();
         testFallbackFonts();
+        testBilingualAutospaceAndChws();
         testLayerScroll();
         testHorizontalScroll();
         testOverlaySlideEdgeShadow();

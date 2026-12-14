@@ -124,11 +124,14 @@ pub def spanColor(s: String, c: Color): TextSpan = TextSpan { text: s, style: Sp
 pub def spanLink(s: String, url: String): TextSpan = TextSpan { text: s, style: SpanLink(url) }
 pub def spanChip(label: String, spec: ChipSpec): TextSpan = TextSpan { text: label, style: SpanChip(spec) }
 
-/// Visual wrapped line with exact source byte offsets `[startByte, endByte]` for multi-line hit-testing & selection.
+/// Visual wrapped line with exact source byte offsets `[startByte, endByte]` for multi-line hit-testing & selection,
+/// plus `leadPx` (`space-first` left trim on soft-wrapped opening CJK punctuation) and `trailPx` (`allow-end` right trim).
 pub data VisualLine : Eq {
     text: String,
     startByte: Int,
     endByte: Int,
+    leadPx: Float,
+    trailPx: Float,
 }
 
 /// Construct a sans-serif `FontSpec` (normal weight 400).
@@ -183,6 +186,9 @@ pub verified def fontIsTabular(f: FontSpec): Bool = match f.family {
     _ -> false,
 }
 
+/// Wire flag bit (`8`) in `familyId` instructing host shapers to disable CJK↔Latin autospace and `chws` compression.
+pub verified def fontNoAutospaceFlag(): Int = 8
+
 /// Wire ID for `FontFamily` (bits 0..1 = base family `0=Sans, 1=Mono, 2=SansItalic, 3=CjkEmphasis`; bit 2 = `4` tabular-nums).
 pub verified def fontFamilyId(f: FontFamily): Int = match f {
     FontSans -> 0,
@@ -193,6 +199,48 @@ pub verified def fontFamilyId(f: FontFamily): Int = match f {
     FontSansItalicTabular -> 6,
     FontCjkEmphasisTabular -> 7,
 }
+
+/// Wire ID for `FontFamily` combined with the per-run `autospace` toggle (monospaced `FontMono` always stays `1`).
+pub verified def fontWireId(f: FontFamily, autospace: Bool): Int = {
+    let base = fontFamilyId(f);
+    if (!autospace && (base & 3) != 1) (base | 8) else base
+}
+
+/// Whether Unicode scalar `cp` is a Han ideograph or Kana (never punctuation) eligible for `1/8 em` CJK↔Latin autospace.
+pub verified def isAutospaceWideCp(cp: Int): Bool =
+    (cp >= 0x3400 && cp <= 0x4DBF)
+    || (cp >= 0x4E00 && cp <= 0x9FFF)
+    || (cp >= 0xF900 && cp <= 0xFAFF)
+    || (cp >= 0x20000 && cp <= 0x323AF)
+    || (cp >= 0x3041 && cp <= 0x3096)
+    || (cp >= 0x30A1 && cp <= 0x30FA)
+    || cp == 0x30FC
+
+/// Whether Unicode scalar `cp` is an ASCII Latin letter or ASCII digit eligible for `1/8 em` CJK↔Latin autospace.
+pub verified def isAutospaceNarrowCp(cp: Int): Bool =
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+
+/// Whether adjacent scalars `(a, b)` form a Han/Kana ↔ ASCII Latin/Digit autospace boundary (either order).
+pub verified def isAutospacePair(a: Int, b: Int): Bool =
+    (isAutospaceWideCp(a) && isAutospaceNarrowCp(b))
+    || (isAutospaceNarrowCp(a) && isAutospaceWideCp(b))
+
+/// Full-width punctuation class for `chws` compression, `allow-end`, and `space-first`:
+/// - `1`: full-width closing bracket or right quote (ink in left half of em in SC/TC/JP alike -> right half empty)
+/// - `2`: full-width opening bracket or left quote (ink in right half of em -> left half empty)
+/// - `3`: full-width clause/sentence stop (`，。、：；`, right half empty only in left-aligned fonts such as SC)
+/// - `0`: all other characters (note `！` and `？` intentionally stay `0` as in OpenType `chws`).
+pub verified def cjkPunctClass(cp: Int): Int =
+    if (cp == 0xFF09 || cp == 0x300D || cp == 0x300F || cp == 0x3011 || cp == 0x300B || cp == 0x3009
+        || cp == 0x3015 || cp == 0x3017 || cp == 0xFF3D || cp == 0xFF5D || cp == 0x201D || cp == 0x2019) 1
+    else if (cp == 0xFF08 || cp == 0x300C || cp == 0x300E || cp == 0x3010 || cp == 0x300A || cp == 0x3008
+        || cp == 0x3014 || cp == 0x3016 || cp == 0xFF3B || cp == 0xFF5B || cp == 0x201C || cp == 0x2018) 2
+    else if (cp == 0xFF0C || cp == 0x3002 || cp == 0x3001 || cp == 0xFF1A || cp == 0xFF1B) 3
+    else 0
+
+/// Whether `cp` is an ASCII clause/sentence stop (`, . : ; ! ?`) that compresses a preceding full-width closing bracket.
+pub verified def isAsciiStopCp(cp: Int): Bool =
+    cp == 0x2C || cp == 0x2E || cp == 0x3A || cp == 0x3B || cp == 0x21 || cp == 0x3F
 
 /// Host measurement callback: `(text, fontFamilyId, sizePx, weight) -> widthPx`.
 pub type MeasureFn = (String, Int, Float, Int) -> Float
@@ -282,16 +330,22 @@ pub def utf16ToUtf8Byte(s: String, u16Off: Int): Int = {
 }
 
 /// Deterministic fallback measurer used in headless unit tests without a platform font engine.
+/// Applies `1/8 em` CJK↔Latin autospace and `0.5 em` `chws` adjacent full-width punctuation compression
+/// on non-monospace fonts unless disabled via wire flag bit 3 (`fontNoAutospaceFlag`).
 pub def fallbackMeasure(text: String, familyId: Int, sizePx: Float, weight: Int): Float = {
     let n = strLen(text);
     let i = cell 0;
     let w = cell 0.0;
     let baseFam = familyId & 3;
     let isTabular = (familyId & 4) != 0;
+    let doSpace = baseFam != 1 && (familyId & 8) == 0;
     let boldScale = if (weight >= 600) 1.04 else 1.0;
+    let cjkEm = sizePx * boldScale;
+    let prevCp = cell 0;
     while (@i < n) {
         let b = strByteAt(text, @i);
         let step = utf8LeadLen(b);
+        let cp = utf8CodepointAt(text, @i);
         let cw = if (baseFam == 1) {
             if (step >= 3) sizePx * 1.0 else sizePx * 0.60
         } else if (step >= 3) {
@@ -309,7 +363,24 @@ pub def fallbackMeasure(text: String, familyId: Int, sizePx: Float, weight: Int)
         } else {
             sizePx * 0.55
         };
+        if (doSpace && @prevCp != 0) {
+            let p = @prevCp;
+            if (isAutospacePair(p, cp)) {
+                w <- @w + sizePx * 0.125
+            } else {
+                let ma = cjkPunctClass(p);
+                let mb = cjkPunctClass(cp);
+                if (ma == 1 && isAsciiStopCp(cp)) {
+                    w <- @w - cjkEm * 0.5
+                } else if (ma == 2 && mb == 2) {
+                    w <- @w - cjkEm * 0.5
+                } else if ((ma == 1 || ma == 3) && mb != 0) {
+                    w <- @w - cjkEm * 0.5
+                }
+            }
+        };
         w <- @w + cw * boldScale;
+        prevCp <- cp;
         i <- minInt(n, @i + step)
     };
     @w
@@ -334,18 +405,18 @@ pub def measurerClear(m: TextMeasurer): Void = {
     m.entryCount <- 0
 }
 
-def makeFontKey(font: FontSpec): Int = {
-    let fid = fontFamilyId(font.family);
+def makeFontKeyWith(font: FontSpec, autospace: Bool): Int = {
+    let fid = fontWireId(font.family, autospace);
     let szKey = floatToInt(font.size * 10.0 + 0.5);
     (fid << 28) | ((szKey & 0xFFFF) << 12) | (font.weight & 0xFFF)
 }
 
-def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: Bool): Float = {
+def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: Bool, autospace: Bool): Float = {
     let n = strLen(text);
     if (n == 0) 0.0
     else {
-        let fid = fontFamilyId(font.family);
-        let fontKey = makeFontKey(font);
+        let fid = fontWireId(font.family, autospace);
+        let fontKey = makeFontKeyWith(font, autospace);
         let hot = @m.buckets;
         let hitHot = match mapGet(hot, fontKey) {
             Some(b) -> mapGet(b, text),
@@ -404,13 +475,94 @@ def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: 
     }
 }
 
+/// Measure exact width of `text` under `font` with explicit `autospace` toggle (two-level hot/warm cached).
+pub def measureTextWith(m: TextMeasurer, font: FontSpec, text: String, autospace: Bool): Float =
+    measureTextImpl(m, font, text, true, autospace)
+
+/// Probe width of transient substrings with explicit `autospace` toggle without polluting the cache on miss.
+pub def measureTextProbeWith(m: TextMeasurer, font: FontSpec, text: String, autospace: Bool): Float =
+    measureTextImpl(m, font, text, false, autospace)
+
 /// Measure exact width of `text` under `font` (two-level hot/warm cached; zero key string allocation on hit).
 pub def measureText(m: TextMeasurer, font: FontSpec, text: String): Float =
-    measureTextImpl(m, font, text, true)
+    measureTextImpl(m, font, text, true, true)
 
 /// Probe width of transient substrings (e.g. binary-search wrap/hitTest prefixes) without polluting the cache on miss.
 pub def measureTextProbe(m: TextMeasurer, font: FontSpec, text: String): Float =
-    measureTextImpl(m, font, text, false)
+    measureTextImpl(m, font, text, false, true)
+
+/// Measure the nominal full-width CJK em advance (`"国"`) for `font` (O(1) cached).
+pub def measureCjkEm(m: TextMeasurer, font: FontSpec): Float = {
+    let w = measureTextWith(m, font, "国", true);
+    if (w > 0.0) w else font.size
+}
+
+/// Whether full-width clause stop `stopStr` (`，。、：；`) is drawn left-aligned in `font` (so its right half is
+/// empty for `allow-end` and `chws`) AND has not already been pre-trimmed by the host shaper (e.g. CoreText).
+/// Probed via cached `measureTextWith(stopStr + "）")` so centered TC/JP stops automatically return `false`.
+pub def stopCanTrimEnd(m: TextMeasurer, font: FontSpec, stopStr: String): Bool =
+    if (font.family == FontMono) false
+    else {
+        let em = measureCjkEm(m, font);
+        let wStop = measureTextWith(m, font, stopStr, true);
+        if (wStop < em * 0.85) false
+        else {
+            let wClose = measureTextWith(m, font, "）", true);
+            let wPair = measureTextWith(m, font, stopStr + "）", true);
+            wPair < wStop + wClose - em * 0.25
+        }
+    }
+
+/// Half-em trailing empty space (`allow-end`) that can be left out at the end of a line ending with `text`.
+/// Returns `0.0` when `autospace` is disabled, `font` is monospaced, the mark is centered (TC/JP), or the host
+/// shaper (CoreText) already trimmed the trailing mark.
+pub def trailingTrimPx(m: TextMeasurer, font: FontSpec, text: String, autospace: Bool): Float = {
+    let n = strLen(text);
+    if (!autospace || font.family == FontMono || n == 0) 0.0
+    else {
+        let lastB = utf8Prev(text, n);
+        let cp = utf8CodepointAt(text, lastB);
+        let cls = cjkPunctClass(cp);
+        if (cls == 1) {
+            let em = measureCjkEm(m, font);
+            let lastStr = strSlice(text, lastB, n);
+            let wLast = measureTextWith(m, font, lastStr, true);
+            if (wLast >= em * 0.85) em * 0.5 else 0.0
+        } else if (cls == 3) {
+            let lastStr = strSlice(text, lastB, n);
+            if (stopCanTrimEnd(m, font, lastStr)) measureCjkEm(m, font) * 0.5 else 0.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Half-em leading empty space (`space-first`) trimmed from the start of a **soft-wrapped** line beginning with
+/// an opening full-width bracket or quote (`（`, `「`, `“`, etc.). Paragraph first lines and lines after hard `\n`
+/// keep their full-width advance (`softWrapped == false -> 0.0`).
+pub def leadingTrimPx(m: TextMeasurer, font: FontSpec, text: String, softWrapped: Bool, autospace: Bool): Float = {
+    let n = strLen(text);
+    if (!softWrapped || !autospace || font.family == FontMono || n == 0) 0.0
+    else {
+        let cp = utf8CodepointAt(text, 0);
+        if (cjkPunctClass(cp) == 2) {
+            let em = measureCjkEm(m, font);
+            let firstStr = strSlice(text, 0, utf8Next(text, 0));
+            let wFirst = measureTextWith(m, font, firstStr, true);
+            if (wFirst >= em * 0.85) em * 0.5 else 0.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Visual ink width of a laid-out `VisualLine` accounting for `space-first` (`leadPx`) and `allow-end` (`trailPx`).
+pub def visualLineWidthWith(m: TextMeasurer, font: FontSpec, vl: VisualLine, autospace: Bool): Float =
+    maxFloat(0.0, measureTextWith(m, font, vl.text, autospace) - vl.leadPx - vl.trailPx)
+
+/// Visual ink width of a laid-out `VisualLine` with default `autospace = true`.
+pub def visualLineWidth(m: TextMeasurer, font: FontSpec, vl: VisualLine): Float =
+    visualLineWidthWith(m, font, vl, true)
 
 /// Default line-height ratio relative to font size (compact UI controls default; prose/Markdown override via `lineHeight(ratio)`).
 pub verified def defaultLineHeightRatio(): Float = 1.45
@@ -542,39 +694,49 @@ pub def isNoLineEnd(cp: Int): Bool =
     || cp == 40 || cp == 91 || cp == 123
 
 /// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)),
-/// returning `(VisualLine, nextPos, hitNewline, measuredWidth)` so callers avoid redundant `measureText` calls.
-pub def layoutNextVisualLineInRangeMeasured(
+/// applying CSS Text 4 `allow-end` (trailing closing/stop trim) and `space-first` (soft-wrapped opening mark trim).
+/// Returns `(VisualLine, nextPos, hitNewline, visualWidth)` so callers avoid redundant `measureText` calls.
+pub def layoutNextVisualLineInRangeMeasuredEx(
     m: TextMeasurer,
     font: FontSpec,
     text: String,
     startPos: Int,
     paraEnd: Int,
     hasNl: Bool,
-    maxWidth: Float
+    maxWidth: Float,
+    softWrapped: Bool,
+    autospace: Bool
 ): (VisualLine, Int, Bool, Float) = {
     let n = strLen(text);
     if (paraEnd <= startPos) {
         let nextPos = if (hasNl) paraEnd + 1 else n;
-        (VisualLine { text: "", startByte: startPos, endByte: startPos }, nextPos, hasNl, 0.0)
+        (VisualLine { text: "", startByte: startPos, endByte: startPos, leadPx: 0.0, trailPx: 0.0 }, nextPos, hasNl, 0.0)
     } else if (maxWidth <= 0.0) {
         let seg = strSlice(text, startPos, paraEnd);
         let nextPos = if (hasNl) paraEnd + 1 else n;
-        (VisualLine { text: seg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl, measureText(m, font, seg))
+        let w = measureTextWith(m, font, seg, autospace);
+        (VisualLine { text: seg, startByte: startPos, endByte: paraEnd, leadPx: 0.0, trailPx: 0.0 }, nextPos, hasNl, w)
     } else {
+        let leadPx = if (softWrapped) {
+            let firstEnd = utf8Next(text, startPos);
+            leadingTrimPx(m, font, strSlice(text, startPos, firstEnd), true, autospace)
+        } else {
+            0.0
+        };
         // Reuse scratch codepoint-bounds buffer and exponentially grow only as far as needed to exceed `maxWidth`
         let bounds = m.scratchBounds;
         vecClear(bounds);
         vecPush(bounds, startPos);
-        let est = clampInt(4, 128, floatToInt(maxWidth / maxFloat(4.0, font.size * 0.62)));
+        let est = clampInt(4, 128, floatToInt((maxWidth + leadPx) / maxFloat(4.0, font.size * 0.62)));
         let step = cell est;
         let cursor = cell startPos;
         let lo = cell 1;
         let best = cell 1;
-        let bestW = cell (-1.0);
+        let bestRawW = cell (-1.0);
         let exceeded = cell false;
         let fitsAll = cell false;
         let fitAllSeg = cell "";
-        let fitAllW = cell 0.0;
+        let fitAllRawW = cell 0.0;
         let hi = cell 1;
 
         while (!(@exceeded) && !(@fitsAll)) {
@@ -586,15 +748,18 @@ pub def layoutNextVisualLineInRangeMeasured(
             let curCps = vecLen(bounds) - 1;
             let eByte = vecGetOr(bounds, curCps, paraEnd);
             let seg = strSlice(text, startPos, eByte);
-            let w = if (@cursor >= paraEnd) measureText(m, font, seg) else measureTextProbe(m, font, seg);
-            if (w <= maxWidth) {
+            let rawW = if (@cursor >= paraEnd) measureTextWith(m, font, seg, autospace)
+                       else measureTextProbeWith(m, font, seg, autospace);
+            let trim = trailingTrimPx(m, font, seg, autospace);
+            let fitW = maxFloat(0.0, rawW - leadPx - trim);
+            if (fitW <= maxWidth + 0.01) {
                 best <- curCps;
-                bestW <- w;
+                bestRawW <- rawW;
                 lo <- curCps + 1;
                 if (@cursor >= paraEnd) {
                     fitsAll <- true;
                     fitAllSeg <- seg;
-                    fitAllW <- w
+                    fitAllRawW <- rawW
                 } else {
                     step <- @step * 2
                 }
@@ -607,16 +772,23 @@ pub def layoutNextVisualLineInRangeMeasured(
         let totalCollected = vecLen(bounds) - 1;
         if (@fitsAll) {
             let nextPos = if (hasNl) paraEnd + 1 else n;
-            (VisualLine { text: @fitAllSeg, startByte: startPos, endByte: paraEnd }, nextPos, hasNl, @fitAllW)
+            let seg = @fitAllSeg;
+            let rawW = @fitAllRawW;
+            let trailPx = if (rawW - leadPx > maxWidth + 0.01) trailingTrimPx(m, font, seg, autospace) else 0.0;
+            let visW = maxFloat(0.0, rawW - leadPx - trailPx);
+            (VisualLine { text: seg, startByte: startPos, endByte: paraEnd, leadPx: leadPx, trailPx: trailPx }, nextPos, hasNl, visW)
         } else {
-            // Binary search largest cpEnd in [lo, hi] that fits maxWidth (transient probes skip cache insert)
+            // Binary search largest cpEnd in [lo, hi] that fits maxWidth (including allow-end trim; probes skip cache)
             while (@lo <= @hi) {
                 let mid = (@lo + @hi) / 2;
                 let eByte = vecGetOr(bounds, mid, paraEnd);
-                let mw = measureTextProbe(m, font, strSlice(text, startPos, eByte));
-                if (mw <= maxWidth) {
+                let cand = strSlice(text, startPos, eByte);
+                let rawW = measureTextProbeWith(m, font, cand, autospace);
+                let trim = trailingTrimPx(m, font, cand, autospace);
+                let fitW = maxFloat(0.0, rawW - leadPx - trim);
+                if (fitW <= maxWidth + 0.01) {
                     best <- mid;
-                    bestW <- mw;
+                    bestRawW <- rawW;
                     lo <- mid + 1
                 } else {
                     hi <- mid - 1
@@ -667,7 +839,10 @@ pub def layoutNextVisualLineInRangeMeasured(
             };
             let endByte = vecGetOr(bounds, @chosen, paraEnd);
             let take = strSlice(text, startPos, endByte);
-            let takeW = if (@chosen == fitEnd && @bestW >= 0.0) @bestW else measureText(m, font, take);
+            let rawTakeW = if (@chosen == fitEnd && @bestRawW >= 0.0) @bestRawW else measureTextWith(m, font, take, autospace);
+            let wraps = endByte < paraEnd;
+            let trailPx = if (wraps || rawTakeW - leadPx > maxWidth + 0.01) trailingTrimPx(m, font, take, autospace) else 0.0;
+            let takeW = maxFloat(0.0, rawTakeW - leadPx - trailPx);
             let nextPos = if (endByte >= paraEnd) {
                 if (hasNl) paraEnd + 1 else n
             } else if (strByteAt(text, endByte) == 32) {
@@ -675,13 +850,14 @@ pub def layoutNextVisualLineInRangeMeasured(
             } else {
                 endByte
             };
-            (VisualLine { text: take, startByte: startPos, endByte: endByte }, nextPos, endByte >= paraEnd && hasNl, takeW)
+            (VisualLine { text: take, startByte: startPos, endByte: endByte, leadPx: leadPx, trailPx: trailPx }, nextPos, endByte >= paraEnd && hasNl, takeW)
         }
     }
 }
 
-/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)).
-def layoutNextVisualLineInRange(
+/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)),
+/// returning `(VisualLine, nextPos, hitNewline, measuredWidth)` so callers avoid redundant `measureText` calls.
+pub def layoutNextVisualLineInRangeMeasured(
     m: TextMeasurer,
     font: FontSpec,
     text: String,
@@ -689,8 +865,22 @@ def layoutNextVisualLineInRange(
     paraEnd: Int,
     hasNl: Bool,
     maxWidth: Float
+): (VisualLine, Int, Bool, Float) =
+    layoutNextVisualLineInRangeMeasuredEx(m, font, text, startPos, paraEnd, hasNl, maxWidth, false, true)
+
+/// Fit a single visual line inside pre-located paragraph bounds `[startPos, paraEnd)` (strictly O(lineLen)).
+def layoutNextVisualLineInRangeEx(
+    m: TextMeasurer,
+    font: FontSpec,
+    text: String,
+    startPos: Int,
+    paraEnd: Int,
+    hasNl: Bool,
+    maxWidth: Float,
+    softWrapped: Bool,
+    autospace: Bool
 ): (VisualLine, Int, Bool) = {
-    let (vl, nextPos, hitNl, _) = layoutNextVisualLineInRangeMeasured(m, font, text, startPos, paraEnd, hasNl, maxWidth);
+    let (vl, nextPos, hitNl, _) = layoutNextVisualLineInRangeMeasuredEx(m, font, text, startPos, paraEnd, hasNl, maxWidth, softWrapped, autospace);
     (vl, nextPos, hitNl)
 }
 
@@ -706,7 +896,7 @@ pub def layoutNextVisualLine(
 ): (VisualLine, Int, Bool) = {
     let n = strLen(text);
     if (startPos >= n) {
-        (VisualLine { text: "", startByte: n, endByte: n }, n, false)
+        (VisualLine { text: "", startByte: n, endByte: n, leadPx: 0.0, trailPx: 0.0 }, n, false)
     } else {
         let nl = cell startPos;
         while (@nl < n && strByteAt(text, @nl) != 10) {
@@ -714,27 +904,28 @@ pub def layoutNextVisualLine(
         };
         let paraEnd = @nl;
         let hasNl = paraEnd < n;
-        layoutNextVisualLineInRange(m, font, text, startPos, paraEnd, hasNl, maxWidth)
+        layoutNextVisualLineInRangeEx(m, font, text, startPos, paraEnd, hasNl, maxWidth, false, true)
     }
 }
 
-/// Wrap `text` into `VisualLine`s with exact source byte ranges `[startByte, endByte]`.
+/// Wrap `text` into `VisualLine`s with exact source byte ranges `[startByte, endByte]` and explicit `autospace` toggle.
 /// `maxWidth <= 0.0` splits only on explicit `\n`.
 /// Uses O(1) fast path for single-line fits and O(P) paragraph scanning with O(lineLen log lineLen) wrapping.
-pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec VisualLine = {
+pub def layoutVisualLinesWith(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float, autospace: Bool): Vec VisualLine = {
     let out: Vec VisualLine = vecNew();
     let n = strLen(text);
     if (n == 0) {
-        vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0 });
+        vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0, leadPx: 0.0, trailPx: 0.0 });
         out
     } else if (!strHasNewline(text)
-        && (maxWidth <= 0.0 || (intToFloat(n) * font.size * 0.22 <= maxWidth && measureText(m, font, text) <= maxWidth))) {
-        vecPush(out, VisualLine { text: text, startByte: 0, endByte: n });
+        && (maxWidth <= 0.0 || (intToFloat(n) * font.size * 0.22 <= maxWidth && measureTextWith(m, font, text, autospace) <= maxWidth))) {
+        vecPush(out, VisualLine { text: text, startByte: 0, endByte: n, leadPx: 0.0, trailPx: 0.0 });
         out
     } else {
         let pos = cell 0;
         let paraEnd = cell (-1);
         let paraHasNl = cell false;
+        let softWrapped = cell false;
         while (@pos < n) {
             if (@paraEnd < @pos) {
                 let nl = cell @pos;
@@ -742,24 +933,32 @@ pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidt
                     nl <- @nl + 1
                 };
                 paraEnd <- @nl;
-                paraHasNl <- @nl < n
+                paraHasNl <- @nl < n;
+                softWrapped <- false
             };
-            let (vl, nextPos, hitNl) = layoutNextVisualLineInRange(
-                m, font, text, @pos, @paraEnd, @paraHasNl, maxWidth
+            let (vl, nextPos, hitNl) = layoutNextVisualLineInRangeEx(
+                m, font, text, @pos, @paraEnd, @paraHasNl, maxWidth, @softWrapped, autospace
             );
             vecPush(out, vl);
             if (hitNl || nextPos > @paraEnd) {
-                paraEnd <- -1
+                paraEnd <- -1;
+                softWrapped <- false
+            } else {
+                softWrapped <- true
             };
             pos <- if (nextPos > @pos) nextPos else n
         };
         // Preserve trailing empty line when text ends with '\n'
         if (n > 0 && strByteAt(text, n - 1) == 10) {
-            vecPush(out, VisualLine { text: "", startByte: n, endByte: n })
+            vecPush(out, VisualLine { text: "", startByte: n, endByte: n, leadPx: 0.0, trailPx: 0.0 })
         };
         out
     }
 }
+
+/// Wrap `text` into `VisualLine`s with exact source byte ranges `[startByte, endByte]` (`autospace = true`).
+pub def layoutVisualLines(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec VisualLine =
+    layoutVisualLinesWith(m, font, text, maxWidth, true)
 
 def isTrimSpaceByte(b: Int): Bool = b == 32 || b == 9 || b == 13
 
@@ -772,14 +971,14 @@ def trimTrailingSpacesEnd(s: String, endByte: Int): Int = {
 }
 
 /// Ellipsize a single line `lineText` so it fits within `maxWidth`, appending `…` when it overflows
-/// or when `forceEllipsis` is true (e.g. additional paragraphs follow).
-/// Returns `(displayText, consumedByteEnd)`.
-pub def ellipsizeLine(
+/// or when `forceEllipsis` is true (e.g. additional paragraphs follow), with explicit `autospace` toggle.
+pub def ellipsizeLineWith(
     m: TextMeasurer,
     font: FontSpec,
     lineText: String,
     maxWidth: Float,
-    forceEllipsis: Bool
+    forceEllipsis: Bool,
+    autospace: Bool
 ): (String, Int) = {
     let n = strLen(lineText);
     let ell = "…";
@@ -790,18 +989,18 @@ pub def ellipsizeLine(
         } else {
             (lineText, n)
         }
-    } else if (!forceEllipsis && measureText(m, font, lineText) <= maxWidth) {
+    } else if (!forceEllipsis && measureTextWith(m, font, lineText, autospace) <= maxWidth) {
         (lineText, n)
     } else if (n == 0) {
         (ell, 0)
     } else {
-        let ellW = measureText(m, font, ell);
+        let ellW = measureTextWith(m, font, ell, autospace);
         if (ellW >= maxWidth) {
             (ell, 0)
         } else {
             let teFull = trimTrailingSpacesEnd(lineText, n);
             let fullCand = if (forceEllipsis) strSlice(lineText, 0, teFull) + ell else "";
-            if (forceEllipsis && measureTextProbe(m, font, fullCand) <= maxWidth) {
+            if (forceEllipsis && measureTextProbeWith(m, font, fullCand, autospace) <= maxWidth) {
                 (fullCand, teFull)
             } else {
                 let bounds = m.scratchBounds;
@@ -824,7 +1023,7 @@ pub def ellipsizeLine(
                     let curCps = vecLen(bounds) - 1;
                     let eByte = vecGetOr(bounds, curCps, n);
                     let cand = strSlice(lineText, 0, eByte) + ell;
-                    if (measureTextProbe(m, font, cand) <= maxWidth) {
+                    if (measureTextProbeWith(m, font, cand, autospace) <= maxWidth) {
                         best <- curCps;
                         lo <- curCps + 1;
                         if (@cursor >= n) {
@@ -841,7 +1040,7 @@ pub def ellipsizeLine(
                     while (@lo <= @hi) {
                         let mid = (@lo + @hi) / 2;
                         let eByte = vecGetOr(bounds, mid, n);
-                        if (measureTextProbe(m, font, strSlice(lineText, 0, eByte) + ell) <= maxWidth) {
+                        if (measureTextProbeWith(m, font, strSlice(lineText, 0, eByte) + ell, autospace) <= maxWidth) {
                             best <- mid;
                             lo <- mid + 1
                         } else {
@@ -857,31 +1056,43 @@ pub def ellipsizeLine(
     }
 }
 
+/// Ellipsize a single line `lineText` so it fits within `maxWidth` (`autospace = true`).
+pub def ellipsizeLine(
+    m: TextMeasurer,
+    font: FontSpec,
+    lineText: String,
+    maxWidth: Float,
+    forceEllipsis: Bool
+): (String, Int) = ellipsizeLineWith(m, font, lineText, maxWidth, forceEllipsis, true)
+
 /// Wrap `text` into at most `maxLines` visual lines (`maxLines > 0`), ellipsizing the final line
-/// with `…` at the exact measured `maxWidth` whenever the text overflows `maxLines` lines.
-pub def layoutVisualLinesClamped(
+/// with `…` at the exact measured `maxWidth` whenever the text overflows `maxLines` lines,
+/// with explicit `autospace` toggle.
+pub def layoutVisualLinesClampedWith(
     m: TextMeasurer,
     font: FontSpec,
     text: String,
     maxWidth: Float,
-    maxLines: Int
+    maxLines: Int,
+    autospace: Bool
 ): Vec VisualLine = {
     if (maxLines <= 0) {
-        layoutVisualLines(m, font, text, maxWidth)
+        layoutVisualLinesWith(m, font, text, maxWidth, autospace)
     } else {
         let out: Vec VisualLine = vecNew();
         let n = strLen(text);
         if (n == 0) {
-            vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0 });
+            vecPush(out, VisualLine { text: "", startByte: 0, endByte: 0, leadPx: 0.0, trailPx: 0.0 });
             out
         } else if (!strHasNewline(text)
-            && (maxWidth <= 0.0 || (intToFloat(n) * font.size * 0.22 <= maxWidth && measureText(m, font, text) <= maxWidth))) {
-            vecPush(out, VisualLine { text: text, startByte: 0, endByte: n });
+            && (maxWidth <= 0.0 || (intToFloat(n) * font.size * 0.22 <= maxWidth && measureTextWith(m, font, text, autospace) <= maxWidth))) {
+            vecPush(out, VisualLine { text: text, startByte: 0, endByte: n, leadPx: 0.0, trailPx: 0.0 });
             out
         } else {
             let pos = cell 0;
             let paraEnd = cell (-1);
             let paraHasNl = cell false;
+            let softWrapped = cell false;
             let lineIdx = cell 0;
             while (@pos < n && @lineIdx < maxLines) {
                 if (@paraEnd < @pos) {
@@ -890,22 +1101,28 @@ pub def layoutVisualLinesClamped(
                         nl <- @nl + 1
                     };
                     paraEnd <- @nl;
-                    paraHasNl <- @nl < n
+                    paraHasNl <- @nl < n;
+                    softWrapped <- false
                 };
                 if (@lineIdx == maxLines - 1) {
                     let hasMore = @paraHasNl && (@paraEnd + 1 < n);
                     let rem = strSlice(text, @pos, @paraEnd);
-                    let (disp, endRel) = ellipsizeLine(m, font, rem, maxWidth, hasMore);
-                    vecPush(out, VisualLine { text: disp, startByte: @pos, endByte: @pos + endRel });
+                    let leadPx = leadingTrimPx(m, font, rem, @softWrapped, autospace);
+                    let effMaxW = if (maxWidth > 0.0) maxWidth + leadPx else maxWidth;
+                    let (disp, endRel) = ellipsizeLineWith(m, font, rem, effMaxW, hasMore, autospace);
+                    vecPush(out, VisualLine { text: disp, startByte: @pos, endByte: @pos + endRel, leadPx: leadPx, trailPx: 0.0 });
                     pos <- n;
                     lineIdx <- @lineIdx + 1
                 } else {
-                    let (vl, nextPos, hitNl) = layoutNextVisualLineInRange(
-                        m, font, text, @pos, @paraEnd, @paraHasNl, maxWidth
+                    let (vl, nextPos, hitNl) = layoutNextVisualLineInRangeEx(
+                        m, font, text, @pos, @paraEnd, @paraHasNl, maxWidth, @softWrapped, autospace
                     );
                     vecPush(out, vl);
                     if (hitNl || nextPos > @paraEnd) {
-                        paraEnd <- -1
+                        paraEnd <- -1;
+                        softWrapped <- false
+                    } else {
+                        softWrapped <- true
                     };
                     pos <- if (nextPos > @pos) nextPos else n;
                     lineIdx <- @lineIdx + 1
@@ -915,6 +1132,15 @@ pub def layoutVisualLinesClamped(
         }
     }
 }
+
+/// Wrap `text` into at most `maxLines` visual lines (`maxLines > 0`, `autospace = true`).
+pub def layoutVisualLinesClamped(
+    m: TextMeasurer,
+    font: FontSpec,
+    text: String,
+    maxWidth: Float,
+    maxLines: Int
+): Vec VisualLine = layoutVisualLinesClampedWith(m, font, text, maxWidth, maxLines, true)
 
 /// Wrap `text` into plain line strings (compat helper over `layoutVisualLines`).
 pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float): Vec String = {
@@ -932,12 +1158,12 @@ pub def wrapText(m: TextMeasurer, font: FontSpec, text: String, maxWidth: Float)
     out
 }
 
-/// Hit-test a local horizontal offset `x` in `text`, returning the nearest UTF-8 byte boundary (O(log N) shaping calls).
-pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): Int = {
+/// Hit-test a local horizontal offset `x` in `text` with optional `space-first` left trim `leadPx` and `autospace` toggle.
+pub def hitTestTextXWithLead(m: TextMeasurer, font: FontSpec, text: String, leadPx: Float, x: Float, autospace: Bool): Int = {
     let n = strLen(text);
     if (x <= 0.0 || n == 0) 0
     else {
-        let fullW = measureText(m, font, text);
+        let fullW = maxFloat(0.0, measureTextWith(m, font, text, autospace) - leadPx);
         if (x >= fullW) n
         else {
             let bounds: Vec Int = vecNew();
@@ -957,7 +1183,7 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
                 let byteOff = vecGetOr(bounds, mid, n);
                 let w = if (byteOff == 0) 0.0
                         else if (byteOff == n) fullW
-                        else measureLineOffsetProbe(m, font, text, byteOff);
+                        else maxFloat(0.0, measureLineOffsetProbeWith(m, font, text, byteOff, autospace) - leadPx);
                 if (w <= x) {
                     best <- mid;
                     bestW <- w;
@@ -971,13 +1197,18 @@ pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): I
             else {
                 let b0 = vecGetOr(bounds, k, 0);
                 let b1 = vecGetOr(bounds, k + 1, n);
-                let w1 = if (b1 == n) fullW else measureLineOffsetProbe(m, font, text, b1);
+                let w1 = if (b1 == n) fullW
+                         else maxFloat(0.0, measureLineOffsetProbeWith(m, font, text, b1, autospace) - leadPx);
                 let midX = (@bestW + w1) * 0.5;
                 if (x < midX) b0 else b1
             }
         }
     }
 }
+
+/// Hit-test a local horizontal offset `x` in `text`, returning the nearest UTF-8 byte boundary (O(log N) shaping calls).
+pub def hitTestTextX(m: TextMeasurer, font: FontSpec, text: String, x: Float): Int =
+    hitTestTextXWithLead(m, font, text, 0.0, x, true)
 
 /// True for full-width CJK punctuation whose standalone trailing advance can be compressed
 /// by CoreText/HarfBuzz `chws`/`halt`/`palt` when measured at the end of a sliced prefix.
@@ -1000,88 +1231,132 @@ def isLatinLikeCp(cp: Int): Bool =
     (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
     || (cp >= 0xC0 && cp <= 0x024F)
 
-/// Measure visual X offset of `byteOffset` inside `lineText` (cached), preserving contextual CJK
-/// punctuation advances (`chws`/`halt`) when `byteOffset` sits mid-line after CJK punctuation.
-pub def measureLineOffset(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int): Float = {
+/// Measure visual X offset of `byteOffset` inside `lineText` with explicit `autospace` toggle (cached),
+/// preserving contextual CJK punctuation advances (`chws`/`halt`) when `byteOffset` sits mid-line after CJK punctuation.
+pub def measureLineOffsetWith(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int, autospace: Bool): Float = {
     let n = strLen(lineText);
     let b = clampInt(0, n, byteOffset);
     if (b <= 0) 0.0
-    else if (b >= n) measureText(m, font, lineText)
+    else if (b >= n) measureTextWith(m, font, lineText, autospace)
     else {
         let prevStart = utf8Prev(lineText, b);
         let prevCp = utf8CodepointAt(lineText, prevStart);
+        let nextCp = utf8CodepointAt(lineText, b);
         if (isContextualCjkPunctCp(prevCp)) {
-            let nextEnd = utf8Next(lineText, b);
-            let wWithNext = measureText(m, font, strSlice(lineText, 0, nextEnd));
-            let wNext = measureText(m, font, strSlice(lineText, b, nextEnd));
-            maxFloat(0.0, wWithNext - wNext)
+            let ma = cjkPunctClass(prevCp);
+            let mb = cjkPunctClass(nextCp);
+            // Opening + opening on untrimmed fonts shrinks the SECOND mark (shifted -0.5em),
+            // so the boundary between them is the full prefix width, not `wWithNext - wNext`.
+            if (ma == 2 && mb == 2 && measureTextWith(m, font, strSlice(lineText, prevStart, b), autospace) >= measureCjkEm(m, font) * 0.85) {
+                measureTextWith(m, font, strSlice(lineText, 0, b), autospace)
+            } else {
+                let nextEnd = utf8Next(lineText, b);
+                let wWithNext = measureTextWith(m, font, strSlice(lineText, 0, nextEnd), autospace);
+                let wNext = measureTextWith(m, font, strSlice(lineText, b, nextEnd), autospace);
+                maxFloat(0.0, wWithNext - wNext)
+            }
         } else {
-            measureText(m, font, strSlice(lineText, 0, b))
+            measureTextWith(m, font, strSlice(lineText, 0, b), autospace)
         }
     }
 }
+
+/// Measure visual X offset of `byteOffset` inside `lineText` (cached, `autospace = true`).
+pub def measureLineOffset(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int): Float =
+    measureLineOffsetWith(m, font, lineText, byteOffset, true)
 
 /// Measure visual X offset of `byteOffset` inside `lineText` without populating the measure cache (for hit-testing probes).
-def measureLineOffsetProbe(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int): Float = {
+def measureLineOffsetProbeWith(m: TextMeasurer, font: FontSpec, lineText: String, byteOffset: Int, autospace: Bool): Float = {
     let n = strLen(lineText);
     let b = clampInt(0, n, byteOffset);
     if (b <= 0) 0.0
-    else if (b >= n) measureTextProbe(m, font, lineText)
+    else if (b >= n) measureTextProbeWith(m, font, lineText, autospace)
     else {
         let prevStart = utf8Prev(lineText, b);
         let prevCp = utf8CodepointAt(lineText, prevStart);
+        let nextCp = utf8CodepointAt(lineText, b);
         if (isContextualCjkPunctCp(prevCp)) {
-            let nextEnd = utf8Next(lineText, b);
-            let wWithNext = measureTextProbe(m, font, strSlice(lineText, 0, nextEnd));
-            let wNext = measureTextProbe(m, font, strSlice(lineText, b, nextEnd));
-            maxFloat(0.0, wWithNext - wNext)
+            let ma = cjkPunctClass(prevCp);
+            let mb = cjkPunctClass(nextCp);
+            if (ma == 2 && mb == 2 && measureTextWith(m, font, strSlice(lineText, prevStart, b), autospace) >= measureCjkEm(m, font) * 0.85) {
+                measureTextProbeWith(m, font, strSlice(lineText, 0, b), autospace)
+            } else {
+                let nextEnd = utf8Next(lineText, b);
+                let wWithNext = measureTextProbeWith(m, font, strSlice(lineText, 0, nextEnd), autospace);
+                let wNext = measureTextProbeWith(m, font, strSlice(lineText, b, nextEnd), autospace);
+                maxFloat(0.0, wWithNext - wNext)
+            }
         } else {
-            measureTextProbe(m, font, strSlice(lineText, 0, b))
+            measureTextProbeWith(m, font, strSlice(lineText, 0, b), autospace)
         }
     }
 }
 
-/// Measure exact visual start X of a non-empty span `[startByte, endByte)` inside `lineText`,
-/// accounting for both contextual CJK punctuation width and CoreText CJK↔Latin inter-script spacing.
+/// Visual X offset of `relByte` inside `vl`, subtracting `vl.leadPx` (`space-first`) and capping at `vl.trailPx` (`allow-end`).
+pub def visualLineOffsetXWith(m: TextMeasurer, font: FontSpec, vl: VisualLine, relByte: Int, autospace: Bool): Float = {
+    let n = strLen(vl.text);
+    let b = clampInt(0, n, relByte);
+    if (b <= 0) 0.0
+    else if (b >= n) visualLineWidthWith(m, font, vl, autospace)
+    else maxFloat(0.0, measureLineOffsetWith(m, font, vl.text, b, autospace) - vl.leadPx)
+}
+
+/// Measure exact visual start X of a non-empty span `[startByte, endByte)` inside `lineText` with `autospace` toggle.
+pub def measureLineSpanStartWith(
+    m: TextMeasurer,
+    font: FontSpec,
+    lineText: String,
+    startByte: Int,
+    endByte: Int,
+    autospace: Bool
+): Float = {
+    let n = strLen(lineText);
+    let s0 = clampInt(0, n, startByte);
+    let s1 = clampInt(s0, n, endByte);
+    if (s0 <= 0) 0.0
+    else if (s0 >= s1) measureLineOffsetWith(m, font, lineText, s0, autospace)
+    else {
+        let prevStart = utf8Prev(lineText, s0);
+        let prevCp = utf8CodepointAt(lineText, prevStart);
+        let nextCp = utf8CodepointAt(lineText, s0);
+        let cjkLatinBoundary = isAutospacePair(prevCp, nextCp)
+            || (isCjkIdeographCp(prevCp) && isLatinLikeCp(nextCp))
+            || (isLatinLikeCp(prevCp) && isCjkIdeographCp(nextCp));
+        if (isContextualCjkPunctCp(prevCp) || cjkLatinBoundary) {
+            let ma = cjkPunctClass(prevCp);
+            let mb = cjkPunctClass(nextCp);
+            if (ma == 2 && mb == 2 && measureTextWith(m, font, strSlice(lineText, prevStart, s0), autospace) >= measureCjkEm(m, font) * 0.85) {
+                measureTextWith(m, font, strSlice(lineText, 0, s0), autospace)
+            } else {
+                let nextEnd = utf8Next(lineText, s0);
+                let wWithNext = measureTextWith(m, font, strSlice(lineText, 0, nextEnd), autospace);
+                let wNext = measureTextWith(m, font, strSlice(lineText, s0, nextEnd), autospace);
+                maxFloat(0.0, wWithNext - wNext)
+            }
+        } else {
+            measureTextWith(m, font, strSlice(lineText, 0, s0), autospace)
+        }
+    }
+}
+
+/// Measure exact visual start X of a non-empty span `[startByte, endByte)` inside `lineText` (`autospace = true`).
 pub def measureLineSpanStart(
     m: TextMeasurer,
     font: FontSpec,
     lineText: String,
     startByte: Int,
     endByte: Int
-): Float = {
-    let n = strLen(lineText);
-    let s0 = clampInt(0, n, startByte);
-    let s1 = clampInt(s0, n, endByte);
-    if (s0 <= 0) 0.0
-    else if (s0 >= s1) measureLineOffset(m, font, lineText, s0)
-    else {
-        let prevStart = utf8Prev(lineText, s0);
-        let prevCp = utf8CodepointAt(lineText, prevStart);
-        let nextCp = utf8CodepointAt(lineText, s0);
-        let cjkLatinBoundary = (isCjkIdeographCp(prevCp) && isLatinLikeCp(nextCp))
-            || (isLatinLikeCp(prevCp) && isCjkIdeographCp(nextCp));
-        if (isContextualCjkPunctCp(prevCp) || cjkLatinBoundary) {
-            let nextEnd = utf8Next(lineText, s0);
-            let wWithNext = measureText(m, font, strSlice(lineText, 0, nextEnd));
-            let wNext = measureText(m, font, strSlice(lineText, s0, nextEnd));
-            maxFloat(0.0, wWithNext - wNext)
-        } else {
-            measureText(m, font, strSlice(lineText, 0, s0))
-        }
-    }
-}
+): Float = measureLineSpanStartWith(m, font, lineText, startByte, endByte, true)
 
-/// Hit-test `(localX, localY)` across wrapped `VisualLine`s with an explicit line height `lh`.
-/// Coordinates above line 0 snap to the start of the text (`lines[0].startByte`), and coordinates
-/// below the last line snap to the end (`lines[nl - 1].endByte`), matching native browser selection.
-pub def hitTestVisualLinesWith(
+/// Hit-test `(localX, localY)` across wrapped `VisualLine`s with an explicit line height `lh` and `autospace` toggle.
+pub def hitTestVisualLinesEx(
     m: TextMeasurer,
     font: FontSpec,
     lh: Float,
     lines: Vec VisualLine,
     localX: Float,
-    localY: Float
+    localY: Float,
+    autospace: Bool
 ): Int = {
     let nl = vecLen(lines);
     if (nl <= 0) 0
@@ -1099,11 +1374,21 @@ pub def hitTestVisualLinesWith(
         let rawRow = if (lh > 0.0) floatToInt(localY / lh) else 0;
         let rowIdx = clampInt(0, nl - 1, rawRow);
         match vecGet(lines, rowIdx) {
-            Some(vl) -> vl.startByte + hitTestTextX(m, font, vl.text, localX),
+            Some(vl) -> vl.startByte + hitTestTextXWithLead(m, font, vl.text, vl.leadPx, localX, autospace),
             None -> 0,
         }
     }
 }
+
+/// Hit-test `(localX, localY)` across wrapped `VisualLine`s with an explicit line height `lh` (`autospace = true`).
+pub def hitTestVisualLinesWith(
+    m: TextMeasurer,
+    font: FontSpec,
+    lh: Float,
+    lines: Vec VisualLine,
+    localX: Float,
+    localY: Float
+): Int = hitTestVisualLinesEx(m, font, lh, lines, localX, localY, true)
 
 /// Hit-test `(localX, localY)` across wrapped `VisualLine`s using the default `lineHeightOf(font)`.
 pub def hitTestVisualLines(
@@ -1112,7 +1397,7 @@ pub def hitTestVisualLines(
     lines: Vec VisualLine,
     localX: Float,
     localY: Float
-): Int = hitTestVisualLinesWith(m, font, lineHeightOf(font), lines, localX, localY)
+): Int = hitTestVisualLinesEx(m, font, lineHeightOf(font), lines, localX, localY, true)
 
 /// Find the visual line index containing byte offset `pos` (O(log L) binary search).
 pub def visualLineForByte(lines: Vec VisualLine, pos: Int): Int = {
@@ -1138,23 +1423,32 @@ pub def visualLineForByte(lines: Vec VisualLine, pos: Int): Int = {
     }
 }
 
-/// Compute visual `(lineIdx, xOffset)` of byte offset `pos` in `lines`.
-pub def caretVisualPos(
+/// Compute visual `(lineIdx, xOffset)` of byte offset `pos` in `lines` with explicit `autospace` toggle.
+pub def caretVisualPosWith(
     m: TextMeasurer,
     font: FontSpec,
     lines: Vec VisualLine,
-    pos: Int
+    pos: Int,
+    autospace: Bool
 ): (Int, Float) = {
     let idx = visualLineForByte(lines, pos);
     match vecGet(lines, idx) {
         Some(vl) -> {
             let rel = clampInt(0, strLen(vl.text), pos - vl.startByte);
-            let x = measureLineOffset(m, font, vl.text, rel);
+            let x = visualLineOffsetXWith(m, font, vl, rel, autospace);
             (idx, x)
         },
         None -> (0, 0.0),
     }
 }
+
+/// Compute visual `(lineIdx, xOffset)` of byte offset `pos` in `lines` (`autospace = true`).
+pub def caretVisualPos(
+    m: TextMeasurer,
+    font: FontSpec,
+    lines: Vec VisualLine,
+    pos: Int
+): (Int, Float) = caretVisualPosWith(m, font, lines, pos, true)
 
 // ============================================================================
 // Pure Text Editing, Undo/Redo History & IME Composition Model
@@ -1392,7 +1686,7 @@ pub def editMoveUp(m: TextMeasurer, font: FontSpec, lines: Vec VisualLine, e: Te
     let (rowIdx, colX) = caretVisualPos(m, font, lines, ce.cursor);
     if (rowIdx <= 0) editSetCursor(ce, 0, extend)
     else match vecGet(lines, rowIdx - 1) {
-        Some(vl) -> editSetCursor(ce, vl.startByte + hitTestTextX(m, font, vl.text, colX), extend),
+        Some(vl) -> editSetCursor(ce, vl.startByte + hitTestTextXWithLead(m, font, vl.text, vl.leadPx, colX, true), extend),
         None -> ce,
     }
 }
@@ -1404,7 +1698,7 @@ pub def editMoveDown(m: TextMeasurer, font: FontSpec, lines: Vec VisualLine, e: 
     let (rowIdx, colX) = caretVisualPos(m, font, lines, ce.cursor);
     if (rowIdx >= nl - 1) editSetCursor(ce, strLen(ce.text), extend)
     else match vecGet(lines, rowIdx + 1) {
-        Some(vl) -> editSetCursor(ce, vl.startByte + hitTestTextX(m, font, vl.text, colX), extend),
+        Some(vl) -> editSetCursor(ce, vl.startByte + hitTestTextXWithLead(m, font, vl.text, vl.leadPx, colX, true), extend),
         None -> ce,
     }
 }

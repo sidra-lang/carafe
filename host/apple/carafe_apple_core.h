@@ -218,7 +218,7 @@ static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSi
 
 static CTFontRef carafe_ctfont(int32_t familyId, float sizePx, int32_t weight) {
     if (!g_ctfont_cache) g_ctfont_cache = [[NSMutableDictionary alloc] init];
-    uint64_t key = (((uint64_t)(familyId & 0xFF)) << 44) | (((uint64_t)(weight & 0xFFF)) << 32) | (uint64_t)(uint32_t)llroundf(sizePx * 4.0f);
+    uint64_t key = (((uint64_t)(familyId & 0x7)) << 44) | (((uint64_t)(weight & 0xFFF)) << 32) | (uint64_t)(uint32_t)llroundf(sizePx * 4.0f);
     NSNumber *keyObj = @(key); id cached = g_ctfont_cache[keyObj];
     if (cached) return (__bridge CTFontRef)cached;
     int32_t baseFam = familyId & 3;
@@ -340,11 +340,193 @@ static inline void carafe_mt_insert(uint64_t h, uint32_t sk, const char *s, size
     }
 }
 
+typedef struct {
+    BOOL used;
+    int32_t key;
+    BOOL nativeAutospace;
+    BOOL nativeChws;
+    BOOL nativeAsciiStopClose;
+    BOOL closeFull;
+    BOOL openFull;
+    BOOL stopLeft[5];
+    float emRatio;
+} CarafeCtCjkCaps;
+
+static CarafeCtCjkCaps g_ct_cjk_caps[32];
+
+static inline BOOL carafe_is_autospace_wide(uint32_t c) {
+    return (c >= 0x3400u && c <= 0x4DBFu) || (c >= 0x4E00u && c <= 0x9FFFu) || (c >= 0xF900u && c <= 0xFAFFu)
+        || (c >= 0x20000u && c <= 0x323AFu) || (c >= 0x3041u && c <= 0x3096u) || (c >= 0x30A1u && c <= 0x30FAu) || c == 0x30FCu;
+}
+static inline BOOL carafe_is_autospace_narrow(uint32_t c) {
+    return (c >= 48u && c <= 57u) || (c >= 65u && c <= 90u) || (c >= 97u && c <= 122u);
+}
+static inline BOOL carafe_is_autospace_pair(uint32_t a, uint32_t b) {
+    return (carafe_is_autospace_wide(a) && carafe_is_autospace_narrow(b))
+        || (carafe_is_autospace_narrow(a) && carafe_is_autospace_wide(b));
+}
+static inline int carafe_cjk_punct_class(uint32_t c) {
+    if (c == 0xFF09u || c == 0x300Du || c == 0x300Fu || c == 0x3011u || c == 0x300Bu || c == 0x3009u
+        || c == 0x3015u || c == 0x3017u || c == 0xFF3Du || c == 0xFF5Du || c == 0x201Du || c == 0x2019u) return 1;
+    if (c == 0xFF08u || c == 0x300Cu || c == 0x300Eu || c == 0x3010u || c == 0x300Au || c == 0x3008u
+        || c == 0x3014u || c == 0x3016u || c == 0xFF3Bu || c == 0xFF5Bu || c == 0x201Cu || c == 0x2018u) return 2;
+    if (c == 0xFF0Cu || c == 0x3002u || c == 0x3001u || c == 0xFF1Au || c == 0xFF1Bu) return 3;
+    return 0;
+}
+static inline int carafe_cjk_stop_idx(uint32_t c) {
+    return c == 0xFF0Cu ? 0 : c == 0x3002u ? 1 : c == 0x3001u ? 2 : c == 0xFF1Au ? 3 : c == 0xFF1Bu ? 4 : -1;
+}
+static inline BOOL carafe_is_ascii_stop(uint32_t c) {
+    return c == 0x2Cu || c == 0x2Eu || c == 0x3Au || c == 0x3Bu || c == 0x21u || c == 0x3Fu;
+}
+static double carafe_raw_ct_width(CTFontRef font, NSString *s) {
+    NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)font };
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
+    CTLineRef ln = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!ln) return 0.0;
+    double w = CTLineGetTypographicBounds(ln, NULL, NULL, NULL);
+    CFRelease(ln);
+    return w;
+}
+static BOOL carafe_ct_stop_ink_left(CTFontRef font, NSString *s, double probeSz) {
+    NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)font };
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
+    CTLineRef ln = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!ln) return NO;
+    BOOL isLeft = NO;
+    CFArrayRef runs = CTLineGetGlyphRuns(ln);
+    if (runs && CFArrayGetCount(runs) == 1) {
+        CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, 0);
+        if (CTRunGetGlyphCount(run) == 1) {
+            CGGlyph g = 0;
+            CTRunGetGlyphs(run, CFRangeMake(0, 1), &g);
+            CFDictionaryRef ra = CTRunGetAttributes(run);
+            CTFontRef rf = ra ? (CTFontRef)CFDictionaryGetValue(ra, kCTFontAttributeName) : font;
+            if (!rf) rf = font;
+            CGRect bb = CGRectZero;
+            CTFontGetBoundingRectsForGlyphs(rf, kCTFontOrientationDefault, &g, &bb, 1);
+            isLeft = (bb.size.width <= 0.0) || ((bb.origin.x + bb.size.width) <= probeSz * 0.45);
+        }
+    }
+    CFRelease(ln);
+    return isLeft;
+}
+static CarafeCtCjkCaps carafe_ct_caps_for(int32_t fid7, int32_t wNorm) {
+    int32_t key = ((fid7 & 7) << 11) | (wNorm & 1023);
+    for (int i = 0; i < 32; i++) {
+        if (g_ct_cjk_caps[i].used && g_ct_cjk_caps[i].key == key) return g_ct_cjk_caps[i];
+    }
+    const float probeSz = 16.0f;
+    CTFontRef pf = carafe_ctfont(fid7, probeSz, wNorm);
+    CarafeCtCjkCaps c; memset(&c, 0, sizeof(c));
+    c.used = YES; c.key = key; c.emRatio = 1.0f;
+    if (pf) {
+        double wHan = carafe_raw_ct_width(pf, @"国");
+        if (wHan <= 0.0) wHan = probeSz;
+        double wLat = carafe_raw_ct_width(pf, @"a");
+        double wPair = carafe_raw_ct_width(pf, @"国a");
+        c.nativeAutospace = (wPair - wHan - wLat) > (probeSz * 0.0625);
+        double wClose = carafe_raw_ct_width(pf, @"）");
+        double wOpen = carafe_raw_ct_width(pf, @"（");
+        double wComma = carafe_raw_ct_width(pf, @"，");
+        c.nativeChws = carafe_raw_ct_width(pf, @"），") < (wClose + wComma - wHan * 0.25);
+        double wAsciiComma = carafe_raw_ct_width(pf, @",");
+        c.nativeAsciiStopClose = carafe_raw_ct_width(pf, @"）,") < (wClose + wAsciiComma - wHan * 0.25);
+        c.closeFull = wClose >= wHan * 0.85;
+        c.openFull = wOpen >= wHan * 0.85;
+        c.emRatio = (float)(wHan / probeSz);
+        NSString *stops[5] = { @"，", @"。", @"、", @"：", @"；" };
+        for (int k = 0; k < 5; k++) c.stopLeft[k] = carafe_ct_stop_ink_left(pf, stops[k], probeSz);
+    }
+    for (int i = 0; i < 32; i++) {
+        if (!g_ct_cjk_caps[i].used) { g_ct_cjk_caps[i] = c; break; }
+    }
+    return c;
+}
+static CTLineRef carafe_create_ctline(NSString *ns, CTFontRef primaryFont, int32_t fid, float sz, int32_t wNorm) {
+    NSUInteger n = ns.length;
+    int32_t baseFam = fid & 3;
+    BOOL noAsp = (baseFam == 1) || ((fid & 8) != 0);
+    BOOL hasCjk = NO;
+    if (n > 1) {
+        for (NSUInteger i = 0; i < n; i++) {
+            if ([ns characterAtIndex:i] >= 0x2018u) { hasCjk = YES; break; }
+        }
+    }
+    if (!hasCjk) {
+        NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+        return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    }
+    CarafeCtCjkCaps caps = carafe_ct_caps_for(fid & 7, wNorm);
+    if ((!noAsp && caps.nativeAutospace && caps.nativeChws && caps.nativeAsciiStopClose)
+        || (noAsp && !caps.nativeAutospace)) {
+        NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+        return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    }
+    NSMutableAttributedString *mas = nil;
+    double gap = (double)sz * 0.125;
+    double half = (double)sz * (double)caps.emRatio * 0.5;
+    uint32_t prevCp = 0;
+    NSUInteger prevStart = 0, prevLen = 0;
+    NSUInteger i = 0;
+    while (i < n) {
+        unichar cu = [ns characterAtIndex:i];
+        uint32_t cp = cu;
+        NSUInteger step = 1;
+        if (cu >= 0xD800u && cu <= 0xDBFFu && i + 1 < n) {
+            unichar lo = [ns characterAtIndex:i + 1];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((uint32_t)(cu - 0xD800u)) << 10) + (uint32_t)(lo - 0xDC00u);
+                step = 2;
+            }
+        }
+        if (prevCp != 0) {
+            double kern = 0.0;
+            if (noAsp) {
+                if (caps.nativeAutospace && carafe_is_autospace_pair(prevCp, cp)) kern = -gap;
+            } else {
+                if (!caps.nativeAutospace && carafe_is_autospace_pair(prevCp, cp)) {
+                    kern = gap;
+                } else {
+                    int ma = carafe_cjk_punct_class(prevCp);
+                    if (ma == 1 && carafe_is_ascii_stop(cp)) {
+                        if (!caps.nativeAsciiStopClose && caps.closeFull) kern = -half;
+                    } else if (!caps.nativeChws && ma != 0) {
+                        int mb = carafe_cjk_punct_class(cp);
+                        if (ma == 2 && mb == 2) {
+                            if (caps.openFull) kern = -half;
+                        } else if (mb != 0) {
+                            BOOL openAfter = (ma == 1) ? caps.closeFull : (ma == 3 && caps.stopLeft[carafe_cjk_stop_idx(prevCp)]);
+                            BOOL nextFull = (mb == 2) ? caps.openFull : caps.closeFull;
+                            if (openAfter && nextFull) kern = -half;
+                        }
+                    }
+                }
+            }
+            if (kern != 0.0) {
+                if (!mas) {
+                    NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
+                    mas = [[NSMutableAttributedString alloc] initWithString:ns attributes:attrs];
+                }
+                [mas addAttribute:(id)kCTKernAttributeName value:@(kern) range:NSMakeRange(prevStart, prevLen)];
+            }
+        }
+        prevCp = cp; prevStart = i; prevLen = step;
+        i += step;
+    }
+    if (mas) return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)mas);
+    NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+    return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+}
+
 float carafe_host_measure_text(const char *text, int32_t fontFamilyId, float sizePx, int32_t weight) {
     if (!text || text[0] == '\0') return 0.0f;
     size_t len = strlen(text);
     int32_t wNorm = (weight >= 700) ? 700 : (weight >= 600) ? 600 : (weight >= 500) ? 500 : 400;
-    uint32_t sk = ((uint32_t)(fontFamilyId & 7) << 21) | ((uint32_t)(wNorm & 1023) << 11) | ((uint32_t)lrintf(sizePx * 10.0f) & 2047u);
+    uint32_t sk = ((uint32_t)(fontFamilyId & 15) << 21) | ((uint32_t)(wNorm & 1023) << 11) | ((uint32_t)lrintf(sizePx * 10.0f) & 2047u);
     uint64_t h = 0;
     if (len <= CARAFE_MT_MAXB) {
         h = carafe_mt_hash(sk, text, len);
@@ -359,9 +541,7 @@ float carafe_host_measure_text(const char *text, int32_t fontFamilyId, float siz
         NSString *ns = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
         if (!ns || ns.length == 0) return 0.0f;
         CTFontRef font = carafe_ctfont(fontFamilyId, sizePx, weight);
-        NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)font };
-        NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
-        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+        CTLineRef line = carafe_create_ctline(ns, font, fontFamilyId, sizePx, wNorm);
         if (!line) return 0.0f;
         double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
         CFRelease(line);
@@ -1171,6 +1351,7 @@ void carafe_host_configure_font_slot(
     cfg->weightOffset = weightOffset;
     cfg->boldWeight = boldWeight;
     [g_ctfont_cache removeAllObjects];
+    memset(g_ct_cjk_caps, 0, sizeof(g_ct_cjk_caps));
     memset(g_mt_a, 0, sizeof(g_mt_a));
     memset(g_mt_b, 0, sizeof(g_mt_b));
     g_mt_hot_n = 0;
@@ -1739,12 +1920,11 @@ void carafe_host_configure_font_slot(
         ? (nominalH * 0.5f + (float)capH * 0.5f)
         : ((nominalH - (float)(fontAsc + fontDesc)) * 0.5f + (float)fontAsc);
 
-    NSArray *key = fullStr.length <= CARAFE_MT_MAXB ? @[fullStr, (__bridge id)primaryFont] : nil;
+    int32_t wNorm = (wt >= 700) ? 700 : (wt >= 600) ? 600 : (wt >= 500) ? 500 : 400;
+    NSArray *key = fullStr.length <= CARAFE_MT_MAXB ? @[fullStr, (__bridge id)primaryFont, @(fid & 8)] : nil;
     __attribute__((objc_precise_lifetime)) id shaped = key ? [_lines objectForKey:key] : nil;
     if (!shaped) {
-        NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)primaryFont };
-        NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:fullStr attributes:attrs];
-        shaped = CFBridgingRelease(CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr));
+        shaped = CFBridgingRelease(carafe_create_ctline(fullStr, primaryFont, fid, sz, wNorm));
         if (!shaped) return;
         if (key) [_lines setObject:shaped forKey:key];
     }
