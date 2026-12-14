@@ -286,6 +286,29 @@ static void testProseAndMonoSlots(void) {
     puts("PASS Apple CoreText FontProse cascade (ui-serif + Songti SC), FontProseItalic inheritance & FontMono hot-switch");
 }
 
+static void testSyntheticBold(void) {
+    CarafeMetalRenderer *renderer = [CarafeMetalRenderer new];
+    CTFontRef regFont = carafe_ctfont(0, 15.0f, 400);
+    CTFontRef semiFont = carafe_ctfont(0, 15.0f, 600);
+    CTFontRef boldFont = carafe_ctfont(0, 15.0f, 700);
+    assert(regFont != NULL && semiFont != NULL && boldFont != NULL);
+
+    // Real SemiBold/Bold faces never trigger synthetic bold; Regular face triggers level 1 (600) / level 2 (700).
+    assert(carafe_synth_bold_level(regFont, 400) == 0);
+    assert(carafe_synth_bold_level(regFont, 600) == 1);
+    assert(carafe_synth_bold_level(regFont, 700) == 2);
+    assert(carafe_synth_bold_level(semiFont, 600) == 0);
+    assert(carafe_synth_bold_level(boldFont, 700) == 0);
+
+    // Regular and synthetic-bold variants of the exact same CTFontRef get distinct atlas font IDs.
+    uint32_t idReg = [renderer fontIdForFont:regFont textMatrix:CGAffineTransformIdentity hasNonIdTm:NO synthBold:0 dpr:3];
+    uint32_t idSb  = [renderer fontIdForFont:regFont textMatrix:CGAffineTransformIdentity hasNonIdTm:NO synthBold:1 dpr:3];
+    uint32_t idBd  = [renderer fontIdForFont:regFont textMatrix:CGAffineTransformIdentity hasNonIdTm:NO synthBold:2 dpr:3];
+    assert(idReg != idSb && idSb != idBd && idReg != idBd);
+    assert([renderer fontIdForFont:regFont textMatrix:CGAffineTransformIdentity hasNonIdTm:NO synthBold:1 dpr:3] == idSb);
+    puts("PASS Apple synthetic bold level gating and distinct atlas font IDs");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -293,6 +316,7 @@ int main(void) {
         testFallbackFonts();
         testBilingualAutospaceAndChws();
         testProseAndMonoSlots();
+        testSyntheticBold();
         testLayerScroll();
         testHorizontalScroll();
         testOverlaySlideEdgeShadow();
