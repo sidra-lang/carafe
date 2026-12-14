@@ -77,6 +77,7 @@ use carafe.{
     httpRequestBytes, httpRequestFileSlice, httpAbort,
     SafeAreaInsets, safeAreaInsetsSignal, keyboardHeightSignal, systemDarkModeSignal, onLifecycle,
     runtimeSetSafeArea, runtimeSetKeyboardHeight, runtimeSetSystemDark, runtimeOnLifecycle, runtimeOnImageRequest,
+    runtimeSetNativeInputEditMenu,
     selectableText, richParagraph, codeBlock, disclosure, splitPane, modal, popover,
     checkbox, toggle, card,
     ChartTone, ToneAuto, ToneBlue, ToneGreen, ToneAmber, TonePurple, ToneRed,
@@ -9868,6 +9869,7 @@ def main(): Void = {
     testKitPhase2TextFieldMono();
     testBilingualTypographyWave1();
     testBilingualTypographyWave2();
+    testIosNativeInputEditMenuStateMachine();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -11666,4 +11668,112 @@ def testBilingualTypographyWave2(): Void = {
     runtimeDispose(ctRt);
 
     printLn("[PASS] Bilingual typography wave 2 (1/8 em autospace, cross-span spacing, trail strip, chws, allow-end, space-first & CoreText stop context)")
+}
+
+def testIosNativeInputEditMenuStateMachine(): Void = {
+    let emptyVal = signal("");
+    let filledVal = signal("hello world");
+    let t = testerNew(390.0, 600.0, () -> {
+        let _ = col(() -> {
+            let _ = textInput(emptyVal, "Empty") |> height(40.0) |> testId("em-empty");
+            let _ = textInput(filledVal, "Filled") |> height(40.0) |> testId("em-filled");
+            let _ = selectableText("Read only message") |> height(32.0) |> testId("em-readonly");
+            let _ = emptyBox() |> height(40.0) |> testId("em-outside");
+            ()
+        }) |> fill |> pad(12.0) |> gap(10.0) |> alignStretch;
+        ()
+    });
+    runtimeSetNativeInputEditMenu(t.rt, true);
+    let _ = testerStep(t);
+
+    let tapAt = (x: Float, y: Float) -> {
+        runtimeTouchStart(t.rt, x, y);
+        runtimeTouchEnd(t.rt, x, y);
+        let _ = testerStep(t);
+        ()
+    };
+
+    // 1. Empty input: first tap focuses (menu hidden), second tap opens caret menu, third tap toggles closed
+    let er = testerBounds(t, "em-empty");
+    let ex = er.x + 20.0;
+    let ey = er.y + er.h * 0.5;
+    tapAt(ex, ey);
+    assert(runtimeImeInfo(t.rt, 0) == 1);
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+    // Advance clock past 320ms double-tap window so next tap is a single tap
+    testerAdvanceMs(t, 450);
+    let gen0 = runtimeImeInfo(t.rt, 21);
+    tapAt(ex, ey);
+    assert(runtimeImeInfo(t.rt, 20) == 1);
+    assert(runtimeImeInfo(t.rt, 21) > gen0);
+    // Native edit menu delegation suppresses duplicate canvas menu items on editable TextInput
+    assert(vecLen(t.rt.tree.selMenuItems) == 0);
+    testerAdvanceMs(t, 450);
+    tapAt(ex, ey);
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+
+    // 2. Non-empty input: tap focuses -> tap elsewhere moves caret (no menu) -> tap same caret opens menu
+    let fr = testerBounds(t, "em-filled");
+    let fy = fr.y + fr.h * 0.5;
+    tapAt(fr.x + fr.w - 16.0, fy); // focuses at end ("hello world|")
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+    let endPos = runtimeImeInfo(t.rt, 6);
+    assert(endPos == 11);
+    testerAdvanceMs(t, 450);
+    // Tap near start moves caret WITHOUT popping edit menu
+    tapAt(fr.x + 12.0, fy);
+    let startPos = runtimeImeInfo(t.rt, 6);
+    assert(startPos < endPos);
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+    // Tap again at same caret position opens edit menu
+    testerAdvanceMs(t, 450);
+    let gen1 = runtimeImeInfo(t.rt, 21);
+    tapAt(fr.x + 12.0, fy);
+    assert(runtimeImeInfo(t.rt, 20) == 1);
+    assert(runtimeImeInfo(t.rt, 21) > gen1);
+
+    // 3. IME preedit & typing dismiss caret menu immediately
+    testerImePreedit(t, "ni");
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+    testerImeCommit(t, "你");
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+
+    // 4. Double-tap word in focused TextInput -> selection edit menu (state == 2), keeps lollipop handles, no duplicate canvas menu
+    let gen2 = runtimeImeInfo(t.rt, 21);
+    testerTouchDoubleTap(t, fr.x + 36.0, fy);
+    let _ = testerStep(t);
+    assert(runtimeImeInfo(t.rt, 20) == 2);
+    assert(runtimeImeInfo(t.rt, 21) > gen2);
+    assert(vecLen(t.rt.tree.selMenuItems) == 0);
+    assert((@(t.rt.tree.selStartHandleRect)).w > 10.0);
+    assert((@(t.rt.tree.selEndHandleRect)).w > 10.0);
+
+    // 5. Long-press on TextInput (away from selection handles) -> hidden during caret scrub (dm==7), opens on lift (state==1)
+    let lpX = fr.x + fr.w - 16.0;
+    let gen3 = runtimeImeInfo(t.rt, 21);
+    runtimeTouchStart(t.rt, lpX, fy);
+    runtimeTouchLongPress(t.rt, lpX, fy);
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+    runtimeTouchEnd(t.rt, lpX, fy);
+    let _ = testerStep(t);
+    assert(runtimeImeInfo(t.rt, 20) == 1);
+    assert(runtimeImeInfo(t.rt, 21) > gen3);
+
+    // 6. App backgrounding clears caret edit menu state
+    runtimeOnLifecycle(t.rt, false);
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+
+    // 7. Non-editable selectableText still renders Carafe's canvas selection menu normally
+    let rr = testerBounds(t, "em-readonly");
+    testerTouchLongPress(t, rr.x + 24.0, rr.y + rr.h * 0.5);
+    let _ = testerStep(t);
+    assert(vecLen(t.rt.tree.selMenuItems) >= 2);
+
+    // 8. Tapping outside blurs input and leaves edit menu hidden
+    let or = testerBounds(t, "em-outside");
+    tapAt(or.x + 12.0, or.y + 12.0);
+    assert(runtimeImeInfo(t.rt, 0) == 0);
+    assert(runtimeImeInfo(t.rt, 20) == 0);
+
+    printLn("[PASS] iOS native TextInput edit menu state machine (tap-to-toggle, move-caret, double-tap, long-press, IME preedit, & no-duplicate-canvas)")
 }

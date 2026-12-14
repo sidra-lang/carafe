@@ -103,7 +103,7 @@ const env = {
   carafe_host_http_send: () => {}, carafe_host_sse_open: () => {}, carafe_host_sse_close: () => {},
   carafe_host_timer_start: (id, ms, rep) => { timersStarted.push({ id, ms, rep }); }, carafe_host_timer_stop: () => {},
   carafe_host_clipboard_write: () => {}, carafe_host_clipboard_read: () => {}, carafe_host_open_url: () => {}, carafe_host_request_redraw: () => {},
-  carafe_host_reduced_motion: () => 0, carafe_host_system_locale: () => "en-US", carafe_host_pick_files: () => {}, carafe_host_set_file_drop: () => {},
+  carafe_host_reduced_motion: () => 0, carafe_host_native_input_edit_menu: () => 0, carafe_host_system_locale: () => "en-US", carafe_host_pick_files: () => {}, carafe_host_set_file_drop: () => {},
 };
 
 await glue.instantiate(null, { env });

@@ -57,6 +57,8 @@ int32_t carafe_host_reduced_motion(void) {
     return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0;
 }
 
+int32_t carafe_host_native_input_edit_menu(void) { return 0; }
+
 void carafe_host_set_cursor(const char *cursor) {
     if (!g_active_view || !cursor) return;
     if (strcmp(cursor, "pointer") == 0) [[NSCursor pointingHandCursor] set];

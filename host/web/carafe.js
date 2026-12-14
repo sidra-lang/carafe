@@ -2418,6 +2418,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_request_redraw: () => { if (gen === instanceGen) scheduleRedraw(inStepFrame); },
     carafe_host_reduced_motion: () =>
       (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) ? 1 : 0,
+    carafe_host_native_input_edit_menu: () => 0,
     carafe_host_system_locale: () =>
       (typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || "",
     carafe_host_pick_files: (reqId, accept, multiple, maxBytes) => {
