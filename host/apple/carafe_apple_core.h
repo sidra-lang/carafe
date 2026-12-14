@@ -1595,6 +1595,12 @@ void carafe_host_configure_font_slot(
 
 - (void)invalidateFontCaches {
     [_lines removeAllObjects];
+    for (int32_t i = 0; i < _fontCount; i++) {
+        if (_fonts[i].font) CFRelease(_fonts[i].font);
+    }
+    memset(_fonts, 0, sizeof(_fonts));
+    _fontCount = 0;
+    _lastFontId = 0;
     [self resetAtlasWithDpr:(_cachedDpr > 0.0f ? _cachedDpr : 2.0f)];
     [self invalidateAllLayers];
 }
