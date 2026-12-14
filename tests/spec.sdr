@@ -9880,6 +9880,7 @@ def main(): Void = {
     testIosNativeInputEditMenuStateMachine();
     testProseFontSlots();
     testWebFfPerfAndWasmGcChurnFixes();
+    testWebScrollJankInvariants();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -12045,4 +12046,110 @@ def testWebFfPerfAndWasmGcChurnFixes(): Void = {
     assert(testerHasDrawnText(tStream, "Static Header"));
 
     printLn("[PASS] Web/Firefox perf & WasmGC churn fixes (CjkTrimCaps, Node pool, streaming PaintSegment gate, bounded painterFinish)")
+}
+
+def testWebScrollJankInvariants(): Void = {
+    setDarkTheme(false);
+
+    // 1. scrollOverscanY caps at 1200px for large desktop viewports while preserving h*3 for small boxes
+    assert(carafe.scroll.scrollOverscanY(220.0) == 660.0);
+    assert(carafe.scroll.scrollOverscanY(400.0) == 1200.0);
+    assert(carafe.scroll.scrollOverscanY(900.0) == 1200.0);
+
+    // 2. shiftSubtreeRec pure-Y shift preserves translatable PaintSegment (paintCache stays Some with shifted ty,
+    //    and subsequent repaint hits painterSegCacheHits instead of rebuilding).
+    let spacerH = signal(20.0);
+    let tShift = testerNew(420.0, 420.0, () -> {
+        let _ = col(() -> {
+            let _ = emptyBox() |> fillW |> height(spacerH) |> testId("shift-spacer");
+            let _ = col(() -> {
+                let _ = text("Cached Card Title") |> bold;
+                let _ = text("Line one of cached card");
+                let _ = text("Line two of cached card");
+                let _ = text("Line three of cached card");
+                let _ = text("Line four of cached card");
+                let _ = text("Line five of cached card");
+                ()
+            }) |> fillW |> pad(8.0) |> bg(rgba(242, 244, 248, 255)) |> testId("shift-card");
+            ()
+        }) |> fill |> gap(6.0) |> pad(8.0);
+        ()
+    });
+    let _ = testerStep(tShift);
+    let tyBefore = match testerFindTag(tShift, "shift-card") {
+        Some(cn) -> match @cn.paintCache {
+            Some(seg) -> seg.segXf.ty,
+            None -> panic("shift-card should have cached PaintSegment"),
+        },
+        None -> panic("missing shift-card"),
+    };
+    let hitsBeforeShift = painterSegCacheHits(tShift.rt.painter);
+    spacerH := 64.0;
+    let _ = testerStep(tShift);
+    let tyAfter = match testerFindTag(tShift, "shift-card") {
+        Some(cn) -> match @cn.paintCache {
+            Some(seg) -> seg.segXf.ty,
+            None -> panic("shift-card PaintSegment was wiped on pure-Y shift"),
+        },
+        None -> panic("missing shift-card after shift"),
+    };
+    assert(absFloat((tyBefore - tyAfter) - 44.0) < 0.01);
+    assert(painterSegCacheHits(tShift.rt.painter) > hitsBeforeShift);
+    assert(testerHasDrawnText(tShift, "Cached Card Title"));
+
+    // 3. Partially-culled tall scroll ancestor does NOT capture redundant paintCache,
+    //    and consecutive wheel ticks do NOT cancel/recreate the wheel settle host timer.
+    let sc = scrollController();
+    let tScroll = testerNew(420.0, 220.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                let ci = cell 0;
+                while (@ci < 40) {
+                    let idx = @ci;
+                    let _ = col(() -> {
+                        let _ = text("Scroll Card " + intToStr(idx)) |> bold;
+                        let _ = text("Body line A " + intToStr(idx));
+                        let _ = text("Body line B " + intToStr(idx));
+                        let _ = text("Body line C " + intToStr(idx));
+                        let _ = text("Body line D " + intToStr(idx));
+                        ()
+                    }) |> fillW |> pad(8.0) |> bg(rgba(245, 246, 248, 255)) |> testId("sc-card-" + intToStr(idx));
+                    ci <- idx + 1
+                };
+                ()
+            }) |> fillW |> gap(8.0) |> testId("sc-inner-col");
+            ()
+        }) |> fill |> bindScroll(sc) |> testId("sc-box");
+        ()
+    });
+    let _ = testerStep(tScroll);
+    match testerFindTag(tScroll, "sc-inner-col") {
+        Some(colN) -> assert(match @colN.paintCache { None -> true, Some(_) -> false }),
+        None -> panic("missing sc-inner-col"),
+    };
+    match testerFindTag(tScroll, "sc-card-0") {
+        Some(c0) -> assert(match @c0.paintCache { Some(_) -> true, None -> false }),
+        None -> panic("missing sc-card-0"),
+    };
+    // Wheel tick #1 arms settle timer; subsequent rapid ticks within 100ms reuse it without spawning new timers
+    testerSetCompScrollEnabled(tScroll, true);
+    let sbR = testerBounds(tScroll, "sc-box");
+    testerScrollAt(tScroll, sbR.x + 80.0, sbR.y + 80.0, 0.0, 40.0);
+    let _ = testerStep(tScroll);
+    let timersAfterFirstWheel = vecLen(tScroll.timers);
+    assert(timersAfterFirstWheel >= 1);
+    let wi = cell 0;
+    while (@wi < 10) {
+        testerAdvanceMs(tScroll, 8);
+        testerScrollAt(tScroll, sbR.x + 80.0, sbR.y + 80.0, 0.0, 24.0);
+        let _ = testerStep(tScroll);
+        wi <- @wi + 1
+    };
+    assert(vecLen(tScroll.timers) == timersAfterFirstWheel);
+    // Once idle > 120ms, settle timer fires and flushes CompWheel cleanly
+    testerAdvanceMs(tScroll, 140);
+    let _ = testerStep(tScroll);
+    assert(scrollOffsetY(sc) > 100.0);
+
+    printLn("[PASS] Web scroll jank invariants (1200px overscan cap, pure-Y PaintSegment preservation, cull-ancestor skip, non-churning wheel settle timer)")
 }

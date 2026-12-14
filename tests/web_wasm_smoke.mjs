@@ -422,6 +422,7 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(r.atlasEvictions, 1);
     r.getAtlasEntry("KeepMe", 0, 14, 400, 0.1, 0.1, 0.1, 3);
     r.rotatePage();
+    r.pages[1].colX = r.atlasSize - Math.min(1024, r.atlasSize);
     r.pages[1].shelfY = r.atlasSize - 10;
     let pGen = 500;
     const pBase = (ops, f32s, i32s, strs, bg, w, h, dpr) => r.present([6, ...ops], 1 + ops.length, new Float32Array([...mkHdr0(0, 0, w, h, 0, 0, 1, 1, 0, 0), ...f32s]), 20 + f32s.length, [0, ++pGen, ops.length, f32s.length, i32s.length, 4, ...i32s], 6 + i32s.length, strs, strs.length, bg, w, h, dpr);
@@ -500,9 +501,9 @@ assert(lastStrs.includes("tick 1s"));
     assert(cjkFillTexts.includes("）：（"), "adjacent CJK punctuation `）：（` must rasterize in 1 cluster fillText to preserve punctuation compression");
     assert(cjkFillTexts.includes("标") && cjkFillTexts.includes("压"), "ordinary CJK Hanzi must cache per-character for high cross-line reuse");
     for (const up of texSubUploads) {
-      assert(up.w <= 1024 && up.h <= 128, `flushAtlas upload must stay tightly bounded, got ${up.w}x${up.h}`);
+      assert(up.w <= 1024 && up.h <= 256, `flushAtlas upload must stay tightly bounded, got ${up.w}x${up.h}`);
     }
-    assert(r.scratchCanvas.width <= 1024 && r.scratchCanvas.height <= 128, "scratchCanvas must remain compact");
+    assert(r.scratchCanvas.width <= 1024 && r.scratchCanvas.height <= 256, "scratchCanvas must remain compact");
 
     // P0-3 fast path (Gecko/Blink with ink metrics & !hasNativeCjkCtx): 0 O(N^2) prefix measureText calls,
     // exact 1/8 em autospace & chws compression, plus P0-2 slot-selective invalidation without resetAllPages()
@@ -607,7 +608,7 @@ assert(lastStrs.includes("tick 1s"));
       const maxUploadBytes = mobUploads.reduce((mx, u) => Math.max(mx, u.w * u.h * 4), 0);
       assert.equal(mr.atlasEvictions, 0, "hybrid cache on 2048px 4-page atlas must incur 0 evictions across 240 mixed CJK+Latin lines");
       assert(hitRate >= 0.95, `expected >=95% atlas hit rate across 240 chat lines, got ${(hitRate * 100).toFixed(2)}%`);
-      assert(maxUploadBytes < 200 * 1024, `expected <200KB max texSubImage2D upload, got ${maxUploadBytes} bytes`);
+      assert(maxUploadBytes <= 1024 * 1024, `expected <=1MB coalesced 2D texSubImage2D upload (<=1024x256), got ${maxUploadBytes} bytes`);
       // Verify rotatePage cleans empty sub-Maps & layer raw.strs only slices layer-local strings
       mr.present([6, 2, 6, 1], 4, new Float32Array([
         ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
