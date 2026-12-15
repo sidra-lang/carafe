@@ -54,7 +54,13 @@
 - (BOOL)isVertical { return NO; }
 @end
 
-@interface CarafeIOSView : UIView <UITextInput, UIEditMenuInteractionDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
+@interface CarafeStatusBarScrollView : UIScrollView
+@end
+@implementation CarafeStatusBarScrollView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { (void)point; (void)event; return nil; }
+@end
+
+@interface CarafeIOSView : UIView <UITextInput, UIScrollViewDelegate, UIEditMenuInteractionDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
@@ -88,6 +94,7 @@
     int32_t _lastEditMenuState;
     CGRect _editMenuTargetRect;
     CGPoint _touchStartPt;
+    CarafeStatusBarScrollView *_statusBarScrollProxy;
 }
 @property (nonatomic, weak) id<UITextInputDelegate> inputDelegate;
 @property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
@@ -262,6 +269,17 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         _editMenuInteraction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
         [self addInteraction:_editMenuInteraction];
     }
+    _statusBarScrollProxy = [[CarafeStatusBarScrollView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
+    _statusBarScrollProxy.backgroundColor = UIColor.clearColor;
+    _statusBarScrollProxy.showsVerticalScrollIndicator = NO;
+    _statusBarScrollProxy.showsHorizontalScrollIndicator = NO;
+    _statusBarScrollProxy.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    _statusBarScrollProxy.contentSize = CGSizeMake(1, 2);
+    _statusBarScrollProxy.contentOffset = CGPointMake(0, 1);
+    _statusBarScrollProxy.scrollsToTop = YES;
+    _statusBarScrollProxy.accessibilityElementsHidden = YES;
+    _statusBarScrollProxy.delegate = self;
+    [self addSubview:_statusBarScrollProxy];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(onKeyboardFrameChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -659,6 +677,13 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     [self redrawIfDirty:NO];
     if (_needsFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
     else link.paused = YES;
+}
+
+- (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView {
+    (void)scrollView;
+    carafe_on_status_bar_tap(NULL);
+    carafe_platform_schedule_redraw();
+    return NO;
 }
 
 - (BOOL)canBecomeFirstResponder { return YES; }
