@@ -30,9 +30,10 @@
      - Test UI/gesture/physics logic in `tests/spec.sdr`, not Node DOM mocks in `tests/web_wasm_smoke.mjs`.
      - `make check-host-budget` reports line counts as non-failing info and checks for forbidden scroll/gesture patterns in `host/web/carafe.js`.
    - Any PR touching `host/` must explicitly justify why the change is strictly OS/WebGL2/DOM-specific and cannot live in pure Sidra.
-3. **120Hz Continuous Gesture & Transition Compositing Invariant**:
-   - All continuous drag, swipe, and transition animations (scrolling, edge swipe-back, bidirectional tab swipe) MUST share the pure GPU compositor-layer transform fast path (`DirtyComposite` / layer `offsetX`/`offsetY` + 120Hz interactive drag cadence) across both finger-drag (`touchmove`) and inertia/easing frames.
-   - Never trigger `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base Layer 0 / page layers inside `touchmove` or per-frame callbacks (isolate any concurrent header chrome inside a fixed-size `|> layer`), and always pair new gesture primitives with regression tests asserting zero base/page relayout and zero rebuild during drag.
+3. **Framework-First Unified Primitives & 120Hz Compositor-First Hot Path**:
+   - Generalize reusable transitions, continuous gestures, page/overlay slides, and scroll-state persistence as unified Carafe primitives; never push per-screen frame-by-frame animation state machines or local workarounds onto downstream apps.
+   - Every continuous frame-driven interaction (scrolling, finger drag, tab/page transitions, overlay/zoom motion) must share the same GPU compositor fast path (`DirtyComposite` / layer transforms + 120Hz interactive drag cadence) across both interactive drag and inertia/easing frames, demoting cleanly back to Base Layer 0 at rest — never triggering per-frame `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base/page layers (isolate concurrent header chrome in fixed-size layers).
+   - Every new or modified continuous interaction/transition path must ship with regression tests asserting both zero per-frame Base/page relayout & rebuild during motion and cross-transition state invariants (scroll persistence, zero blank first frame, preview-to-settled alignment).
 4. **Host ABI parity**:
    - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, and `host/web/carafe.js`.
 5. **Sidra Taste & Flat Visual Identity**:
