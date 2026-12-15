@@ -52,6 +52,7 @@ __attribute__((weak)) void   carafe_set_safe_area(double t, double r, double b, 
 __attribute__((weak)) void   carafe_set_keyboard_height(double h, void *fv) { (void)h; (void)fv; }
 __attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (void)dark; (void)fv; }
 __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
+__attribute__((weak)) void   carafe_on_status_bar_tap(void *fv) { (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) { (void)url; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_file_handle(const char *kind, int32_t targetId, int32_t handleId, const char *name, const char *mime, int32_t sz, const char *err, void *fv) { (void)kind; (void)targetId; (void)handleId; (void)name; (void)mime; (void)sz; (void)err; (void)fv; return 0; }
