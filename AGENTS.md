@@ -30,13 +30,16 @@
      - Test UI/gesture/physics logic in `tests/spec.sdr`, not Node DOM mocks in `tests/web_wasm_smoke.mjs`.
      - `make check-host-budget` reports line counts as non-failing info and checks for forbidden scroll/gesture patterns in `host/web/carafe.js`.
    - Any PR touching `host/` must explicitly justify why the change is strictly OS/WebGL2/DOM-specific and cannot live in pure Sidra.
-3. **Host ABI parity**:
+3. **120Hz Continuous Gesture & Transition Compositing Invariant**:
+   - All continuous drag, swipe, and transition animations (scrolling, edge swipe-back, bidirectional tab swipe) MUST share the pure GPU compositor-layer transform fast path (`DirtyComposite` / layer `offsetX`/`offsetY` + 120Hz interactive drag cadence) across both finger-drag (`touchmove`) and inertia/easing frames.
+   - Never trigger `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base Layer 0 / page layers inside `touchmove` or per-frame callbacks (isolate any concurrent header chrome inside a fixed-size `|> layer`), and always pair new gesture primitives with regression tests asserting zero base/page relayout and zero rebuild during drag.
+4. **Host ABI parity**:
    - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, and `host/web/carafe.js`.
-4. **Sidra Taste & Flat Visual Identity**:
+5. **Sidra Taste & Flat Visual Identity**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Rect { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Keep flat content gradient-free and shadow-free. Reserve restrained, soft diffuse shadows and translucent hairlines for floating surfaces (menus, tooltips and dialogs).
-5. **macOS deployment target**:
+6. **macOS deployment target**:
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` when building native macOS binaries.
 
 ## Verification Commands
