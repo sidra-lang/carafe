@@ -305,12 +305,13 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
 
     _presentedScrollThisStep = NO;
+    if (_renderer) [_renderer setViewportW:(float)sz.width h:(float)sz.height dpr:(float)dpr];
     uint8_t changed = carafe_step_frame(sz.width, sz.height, NULL);
     if (_presentedScrollThisStep) return;
     if (!changed && !force && !dprChanged) return;
 
     id<CAMetalDrawable> drawable = carafe_metal_next_drawable(_metalLayer, sz, dpr, &_lastDpr);
-    if (!drawable) return;
+    if (!drawable) { _needsFrame = YES; return; }
     [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr syncTransaction:syncTx];
 }
 

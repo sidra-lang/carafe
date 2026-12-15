@@ -354,6 +354,64 @@ static void testSyntheticBold(void) {
     puts("PASS Apple synthetic bold level gating, distinct atlas font IDs & host font cache invalidation");
 }
 
+// A frame emitted via `carafe_host_present` must ingest its inline promoted layers
+// synchronously even if no drawable is presented before the next frame emits `LAYER_FLAG_CACHED`.
+static void testDroppedDrawablePreservesInlineLayers(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal dropped-drawable layer ingest test (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    [renderer setViewportW:64.0f h:128.0f dpr:1.0f];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+
+    // Sidra arrays store an 8-byte header before payload elements.
+    struct { int64_t hdr; int32_t v[6]; } ops1 = { 0, { 6, 1, 6, 1, 6, 1 } };
+    struct { int64_t hdr; int32_t v[18]; } i32s1 = { 0, {
+        0, 10, 1, 22, 0, 4,   // Base layer 0 (white background quad)
+        1, 11, 1, 22, 0, 0,   // Overlay layer 1 (white canvas quad)
+        20, 12, 1, 22, 0, 64, // Promoted overlay layer 20 (red bottom composer quad)
+    } };
+    struct { int64_t hdr; float v[126]; } f32s1 = { 0, {
+        // Layer 0 header + white quad
+        0,0,64,128, 0,0,1,1, 32,64, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,128, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        // Layer 1 header + white quad
+        0,0,64,128, 0,0,1,1, 32,64, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,128, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        // Layer 20 header + red quad at bottom (y=96..120)
+        0,96,64,24, 0,0,1,1, 32,108, 0,0,64,128, 0,0,0,0,0,0,
+        4,96,56,24, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+    } };
+    struct { int64_t hdr; const void *v[1]; } strs = { 0, { NULL } };
+
+    // Frame 1: inline layers presented, drawable skipped (no renderIntoTexture call).
+    carafe_host_present(&ops1, 6, &f32s1, 126, &i32s1, 18, &strs, 0, (int32_t)0xFFFFFFFFu);
+
+    // Frame 2: next tick overwrites g_ops with cached-only headers (0 payload ops).
+    struct { int64_t hdr; int32_t v[3]; } ops2 = { 0, { 6, 6, 6 } };
+    struct { int64_t hdr; int32_t v[18]; } i32s2 = { 0, {
+        0, 10, 0, 0, 0, 5,
+        1, 11, 0, 0, 0, 1,
+        20, 12, 0, 0, 0, 65,
+    } };
+    struct { int64_t hdr; float v[60]; } f32s2 = { 0, {
+        0,0,64,128, 0,0,1,1, 32,64, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,128, 0,0,1,1, 32,64, 0,0,64,128, 0,0,0,0,0,0,
+        0,96,64,24, 0,0,1,1, 32,108, 0,0,64,128, 0,0,0,0,0,0,
+    } };
+    carafe_host_present(&ops2, 3, &f32s2, 60, &i32s2, 18, &strs, 0, (int32_t)0xFFFFFFFFu);
+
+    // First drawable arrives on Frame 2: promoted overlay layer 20 must render solid red.
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    uint8_t pixels[128][64][4];
+    [target getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    assert(pixels[108][32][2] == 255 && pixels[108][32][1] == 0 && pixels[108][32][0] == 0);
+    assert(pixels[40][32][2] == 255 && pixels[40][32][1] == 255 && pixels[40][32][0] == 255);
+    puts("PASS Metal synchronous carafe_host_present ingestion preserves inline layers across dropped drawables");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -366,5 +424,6 @@ int main(void) {
         testHorizontalScroll();
         testOverlaySlideEdgeShadow();
         testPromotedOverlaySlideScrim();
+        testDroppedDrawablePreservesInlineLayers();
     }
 }

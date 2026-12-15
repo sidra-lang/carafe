@@ -684,6 +684,7 @@ static int32_t  g_i32_count = 0, g_i32_cap = 0;
 static NSMutableArray<NSString *> *g_strs = nil;
 static uint32_t g_bg_color = 0xF6F6F4FFu;
 static uint64_t g_frame_seq = 0;
+static void carafe_metal_ingest_captured_frame(void);
 
 void carafe_host_present(
     const void *ops_arr,  int32_t op_count,
@@ -714,6 +715,7 @@ void carafe_host_present(
         [g_strs addObject:ns];
     }
     g_bg_color = (uint32_t)bg_color; g_frame_seq++;
+    carafe_metal_ingest_captured_frame();
 }
 
 void carafe_host_request_redraw(void) { carafe_platform_schedule_redraw(); }
@@ -1433,6 +1435,7 @@ typedef struct {
     uint64_t _frameCounter;
 
     float _lastW, _lastH, _lastDpr;
+    float _viewW, _viewH, _viewDpr;
     uint32_t _lastBgColor;
     uint64_t _uploadedFrameSeq;
     // Last absolute uniform override for drawable-only redraws.
@@ -1446,6 +1449,8 @@ typedef struct {
 @property (nonatomic, readonly) id<MTLDevice> device;
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 - (BOOL)canCompScroll:(BOOL)inOverlay;
+- (void)setViewportW:(float)w h:(float)h dpr:(float)dpr;
+- (void)ingestCapturedFrame;
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr syncTransaction:(BOOL)syncTx;
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 - (void)renderIntoTexture:(id<MTLTexture>)target logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
@@ -2482,7 +2487,10 @@ void carafe_host_configure_font_slot(
             ent->lastFrame = _frameCounter;
             BOOL isCached = (fl.flags & 1) != 0;
             if (isCached || (sameVp && ent->contentGen == contentGen && ent->atlasGen == _atlasEvictionGen)) {
-                if (ent->atlasGen != _atlasEvictionGen) [self repackLayerRaw:ent dpr:dpr];
+                if (ent->atlasGen != _atlasEvictionGen) {
+                    if (ent->contentGen < 0) ent->contentGen = contentGen;
+                    [self repackLayerRaw:ent dpr:dpr];
+                }
                 if (!isCached) { oi += pOpN; fi += pF32N; ii += pI32N; }
             } else {
                 int32_t endOi = (oi + pOpN < g_op_count) ? (oi + pOpN) : g_op_count;
@@ -2542,6 +2550,28 @@ void carafe_host_configure_font_slot(
     }
 }
 
+- (void)setViewportW:(float)w h:(float)h dpr:(float)dpr {
+    _viewW = w; _viewH = h; _viewDpr = dpr;
+}
+
+// Synchronously ingest every `carafe_host_present` frame into retained Metal layers
+// (matching WebGL `carafe.js`) so a dropped drawable or multi-step frame loop can never
+// lose an inline layer payload before the next frame emits `LAYER_FLAG_CACHED`.
+- (void)ingestCapturedFrame {
+    float w = (_viewW > 0.0f) ? _viewW : _lastW;
+    float h = (_viewH > 0.0f) ? _viewH : _lastH;
+    float dpr = (_viewDpr > 0.0f) ? _viewDpr : _lastDpr;
+    if (!_uberPipe || w <= 0.0f || h <= 0.0f || dpr <= 0.0f || g_op_count <= 0) return;
+    if (_uploadedFrameSeq == g_frame_seq && fabsf(_lastW - w) < 0.01f && fabsf(_lastH - h) < 0.01f && fabsf(_lastDpr - dpr) < 0.01f) return;
+    @autoreleasepool {
+        dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+        if (_uploadedFrameSeq != g_frame_seq || fabsf(_lastW - w) >= 0.01f || fabsf(_lastH - h) >= 0.01f || fabsf(_lastDpr - dpr) >= 0.01f) {
+            [self uploadCapturedFrameW:w h:h dpr:dpr];
+        }
+        dispatch_semaphore_signal(_inFlightSem);
+    }
+}
+
 - (void)renderIntoTexture:(id<MTLTexture>)target logicalW:(float)w logicalH:(float)h dpr:(float)dpr {
     [self renderIntoTexture:target drawable:nil logicalW:w logicalH:h dpr:dpr syncTransaction:NO];
 }
@@ -2552,6 +2582,7 @@ void carafe_host_configure_font_slot(
 
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr syncTransaction:(BOOL)syncTx {
     if (!target || !_uberPipe) return;
+    _viewW = w; _viewH = h; _viewDpr = dpr;
     @autoreleasepool {
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
         // layoutSubviews and AppKit may request another drawable without
@@ -2565,6 +2596,11 @@ void carafe_host_configure_font_slot(
     }
 }
 @end
+
+static void carafe_metal_ingest_captured_frame(void) {
+    CarafeMetalRenderer *r = g_active_metal_renderer;
+    if (r) [r ingestCapturedFrame];
+}
 
 static inline id<CAMetalDrawable> carafe_metal_next_drawable(CAMetalLayer *ml, CGSize sz, CGFloat dpr, CGFloat *lastDpr) {
     CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);

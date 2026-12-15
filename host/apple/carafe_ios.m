@@ -715,6 +715,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     }
 
     BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
+    if (_renderer) [_renderer setViewportW:(float)sz.width h:(float)sz.height dpr:(float)dpr];
     _presentedScrollThisStep = NO;
     uint8_t changed = carafe_step_frame((double)sz.width, (double)sz.height, NULL);
     if ([self isFirstResponder] && ![self isInUIKitMutation]) {
@@ -726,7 +727,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (!_renderer) return;
 
     id<CAMetalDrawable> drawable = carafe_metal_next_drawable((CAMetalLayer *)self.layer, sz, dpr, &_lastDpr);
-    if (!drawable) return;
+    if (!drawable) { _needsFrame = YES; return; }
     [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr];
 }
 
