@@ -154,6 +154,10 @@ float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
   return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;
 }
 
+float aaCov(float d, float dpr) {
+  return clamp(0.5 - d * dpr, 0.0, 1.0);
+}
+
 void main() {
   if (v_mode < -2.5) {
     // Outer shadow. Discard the covered interior before evaluating the Gaussian.
@@ -176,7 +180,7 @@ void main() {
   if (v_mode > 3.5 && v_mode < 4.5) {
     vec2 a = v_borders.xy, ba = v_borders.zw - a, pa = v_localPos - a;
     float d = length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0)) - v_radius;
-    float aa = 0.65 / max(1.0, u_dpr), al = v_fill.a * (1.0 - smoothstep(-aa, aa, d));
+    float al = v_fill.a * aaCov(d, max(0.001, u_dpr));
     if (al <= 0.001) discard;
     fragColor = vec4(v_fill.rgb * al, al);
     return;
@@ -187,27 +191,39 @@ void main() {
       fragColor = vec4(v_fill.rgb * a, a);
       return;
     }
-    float aa = 0.65 / max(1.0, u_dpr);
+    float dpr = max(0.001, u_dpr);
     vec2 halfSz = v_size * 0.5;
-    float outerD = sdRoundedBox(v_localPos - halfSz, halfSz, v_radius);
-    float outerAlpha = 1.0 - smoothstep(-aa, aa, outerD);
-    if (outerAlpha <= 0.001) discard;
+    float outerR = clamp(v_radius, 0.0, min(halfSz.x, halfSz.y));
+    float outerD = sdRoundedBox(v_localPos - halfSz, halfSz, outerR);
+    float outerCov = aaCov(outerD, dpr);
+    if (outerCov <= 0.001) discard;
 
-    vec4 col = v_fill;
+    vec4 fillPm = vec4(v_fill.rgb * v_fill.a, v_fill.a);
     float bT = v_borders.x, bR = v_borders.y, bB = v_borders.z, bL = v_borders.w;
     if (v_borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {
-      vec2 innerMin = vec2(bL > 0.0 ? bL : -2.0, bT > 0.0 ? bT : -2.0);
-      vec2 innerMax = v_size - vec2(bR > 0.0 ? bR : -2.0, bB > 0.0 ? bB : -2.0);
-      vec2 innerSz = max(vec2(0.0), innerMax - innerMin);
-      vec2 innerHalf = innerSz * 0.5;
-      vec2 innerCenter = innerMin + innerHalf;
-      float maxB = max(max(bT, bB), max(bL, bR));
-      float innerR = max(0.0, v_radius - maxB);
-      float innerD = sdRoundedBox(v_localPos - innerCenter, innerHalf, innerR);
-      col = mix(col, v_borderColor, smoothstep(-aa, aa, innerD));
+      float innerCov = 0.0;
+      bool uniformB = (abs(bT - bR) < 0.0005 && abs(bT - bB) < 0.0005 && abs(bT - bL) < 0.0005);
+      if (uniformB && outerR >= bT && bT < min(halfSz.x, halfSz.y)) {
+        innerCov = min(outerCov, aaCov(outerD + bT, dpr));
+      } else {
+        vec2 innerMin = vec2(bL > 0.0 ? bL : -2.0, bT > 0.0 ? bT : -2.0);
+        vec2 innerMax = v_size - vec2(bR > 0.0 ? bR : -2.0, bB > 0.0 ? bB : -2.0);
+        if (innerMax.x > innerMin.x && innerMax.y > innerMin.y) {
+          vec2 innerHalf = (innerMax - innerMin) * 0.5;
+          vec2 innerCenter = innerMin + innerHalf;
+          float maxB = max(max(bT, bB), max(bL, bR));
+          float innerR = max(0.0, outerR - maxB);
+          float innerD = sdRoundedBox(v_localPos - innerCenter, innerHalf, innerR);
+          innerCov = min(outerCov, aaCov(innerD, dpr));
+        }
+      }
+      float borderCov = max(0.0, outerCov - innerCov);
+      vec4 borderPm = vec4(v_borderColor.rgb * v_borderColor.a, v_borderColor.a);
+      vec4 ringPm = borderPm + fillPm * (1.0 - borderPm.a);
+      fragColor = fillPm * innerCov + ringPm * borderCov;
+      return;
     }
-    float a = col.a * outerAlpha;
-    fragColor = vec4(col.rgb * a, a);
+    fragColor = fillPm * outerCov;
     return;
   }
 
@@ -240,9 +256,8 @@ void main() {
   if (c.a <= 0.001) discard;
 
   if (v_radius > 0.001) {
-    float aa = 0.65 / max(1.0, u_dpr);
     vec2 halfSz = v_size * 0.5;
-    float mask = 1.0 - smoothstep(-aa, aa, sdRoundedBox(v_localPos - halfSz, halfSz, v_radius));
+    float mask = aaCov(sdRoundedBox(v_localPos - halfSz, halfSz, v_radius), max(0.001, u_dpr));
     if (mask <= 0.001) discard;
     c *= mask;
   }

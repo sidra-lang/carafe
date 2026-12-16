@@ -412,6 +412,70 @@ static void testDroppedDrawablePreservesInlineLayers(void) {
     puts("PASS Metal synchronous carafe_host_present ingestion preserves inline layers across dropped drawables");
 }
 
+static void testRoundedBorderAAAndCompositing(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal rounded border AA test (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    for (int dpr = 1; dpr <= 2; dpr++) {
+        int rw = 96, rh = 96, pw = rw * dpr, ph = rh * dpr;
+        [renderer setViewportW:(float)rw h:(float)rh dpr:(float)dpr];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:(NSUInteger)pw height:(NSUInteger)ph mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+
+        int32_t ops[] = { 6, 1, 1, 1, 1, 1 };
+        int32_t ints[] = { 0, 40 + dpr, 5, 110, 0, 4 };
+        float floats[] = {
+            0,0,96,96, 0,0,1,1, 0,0, 0,0,96,96, 0,0,0,0,0,0,
+            0,0,96,72, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,96,96,
+            0,72,96,24, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,96,96,
+            // 1) 1px capsule with unclamped radius=999 on height=46 (x=8..88, y=4..50), #333 border on #FFF fill
+            8,4,80,46, 1,1,1,1, 0.2f,0.2f,0.2f,1, 1,1,1,1, 999,0, 0,0,96,96,
+            // 2) Hollow outline pill (fill=transparent, border=0.7) at y=54..68
+            8,54,80,14, 0,0,0,0, 0.7f,0.7f,0.7f,1, 1,1,1,1, 7,0, 0,0,96,96,
+            // 3) Opaque white card with translucent 20% black 1px border over pure blue bg (y=76..92)
+            8,76,80,16, 1,1,1,1, 0,0,0,0.2f, 1,1,1,1, 6,0, 0,0,96,96,
+        };
+        g_ops = ops; g_op_count = 6; g_i32s = ints; g_i32_count = 6; g_f32s = floats; g_f32_count = 130; g_bg_color = 0xFFFFFFFFu;
+        [renderer renderIntoTexture:target logicalW:(float)rw logicalH:(float)rh dpr:(float)dpr];
+
+        uint8_t *px = (uint8_t *)calloc((size_t)(pw * ph * 4), 1);
+        assert(px != NULL);
+        [target getBytes:px bytesPerRow:(NSUInteger)(pw * 4) fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)ph) mipmapLevel:0];
+        // BGRA8Unorm: index 0=B, 1=G, 2=R, 3=A
+        #define PX_R(x, y) (px[((y) * pw + (x)) * 4 + 2])
+        #define PX_B(x, y) (px[((y) * pw + (x)) * 4 + 0])
+        // 1a) Zero outer halo bleed above top straight edge & crisp border on edge
+        assert(PX_R(48 * dpr, 4 * dpr - 1) == 255);
+        assert(abs((int)PX_R(48 * dpr, 4 * dpr) - 51) <= 2);
+        assert(PX_R(48 * dpr, 5 * dpr) == 255);
+        // 1b) 45deg arc ink present
+        int ax = (int)floor((65.0 + 22.5 * M_SQRT1_2) * dpr);
+        int ay = (int)floor((27.0 - 22.5 * M_SQRT1_2) * dpr);
+        int minArcR = 255;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            int r = PX_R(ax + dx, ay + dy);
+            if (r < minArcR) minArcR = r;
+        }
+        assert(minArcR <= 95);
+        // 2) Hollow outline pill: no double-premul dark halo
+        for (int y = 53 * dpr; y < 70 * dpr; y++) {
+            for (int x = 7 * dpr; x < 90 * dpr; x++) {
+                assert(PX_R(x, y) >= 176);
+            }
+        }
+        // 3) Translucent hairline over opaque white on blue bg: no blue background bleed
+        int hlR = PX_R(48 * dpr, 76 * dpr);
+        int hlB = PX_B(48 * dpr, 76 * dpr);
+        assert(abs(hlR - 204) <= 3 && abs(hlB - hlR) <= 3);
+        #undef PX_R
+        #undef PX_B
+        free(px);
+    }
+    puts("PASS Metal rounded border AA, radius clamping, hollow premul, and translucent hairline Source-Over");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -425,5 +489,6 @@ int main(void) {
         testOverlaySlideEdgeShadow();
         testPromotedOverlaySlideScrim();
         testDroppedDrawablePreservesInlineLayers();
+        testRoundedBorderAAAndCompositing();
     }
 }
