@@ -323,9 +323,8 @@ static void testProportionalCurlyQuotesNoOverlap(void) {
     //    while CJK brackets/stops are full-width (1.0em): never apply -0.5em chws kern across curly quotes,
     //    while keeping -0.5em compression on genuine full-width pairs like 」（, ）, and （「.
     const char *propStacks[] = {
-        "Georgia, Songti SC, STSong",
-        "Songti SC, STSong",
-        "Charter, ui-serif, Kaiti SC, STKaiti",
+        "Georgia, Songti SC",
+        "Songti SC",
     };
     const char *noCompressPairs[] = {
         "”）", "’）", "”」", "”》", "”，", "”。", "”、", "”,", "”.",
@@ -371,20 +370,40 @@ static void testProportionalCurlyQuotesNoOverlap(void) {
         }
     }
 
-    // 2. Pure full-width CJK font where curly quotes ARE 1.0em with half-aligned ink (Hiragino Sans GB):
+    // 1b. System UI serif & optional downloadable CJK fallbacks (ui-serif / Kaiti SC / STKaiti):
+    //     must never stall fontd on headless CI runners and must never overlap curly quotes with CJK punctuation.
+    const char *mixedStacks[] = {
+        "ui-serif, Songti SC",
+        "Charter, ui-serif, Kaiti SC, STKaiti",
+    };
+    for (size_t si = 0; si < 2; si++) {
+        carafe_host_configure_font_slot(16, mixedStacks[si], 1.0f, 0, 700);
+        for (size_t wi = 0; wi < 2; wi++) {
+            int wt = weights[wi];
+            CarafeCtCjkCaps kCaps = carafe_ct_caps_for(16, wt);
+            assert(kCaps.quoteMask == 0);
+            assertCtLineNoGlyphInkOverlap(mixedStacks[si], "（管“不能混进什么”）", 16, 16.0f, wt);
+            assertCtLineNoGlyphInkOverlap(mixedStacks[si], "（“测试”）、（‘单’）", 16, 16.0f, wt);
+        }
+    }
+
+    // 2. Pure full-width CJK fonts where curly quotes ARE 1.0em with half-aligned ink (Heiti SC / Hiragino Sans GB):
     //    quoteMask is 0xF and adjacent full-width quote+bracket pairs compress cleanly without overlap.
-    carafe_host_configure_font_slot(16, "Hiragino Sans GB", 1.0f, 0, 700);
-    for (size_t wi = 0; wi < 2; wi++) {
-        int wt = weights[wi];
-        CarafeCtCjkCaps hCaps = carafe_ct_caps_for(16, wt);
-        if (hCaps.closeFull && hCaps.quoteMask == 0xFu && !hCaps.nativeChws) {
-            float wHan = carafe_host_measure_text("国", 16, 16.0f, wt);
-            float wQ = carafe_host_measure_text("”", 16, 16.0f, wt);
-            float wC = carafe_host_measure_text("）", 16, 16.0f, wt);
-            float wQC = carafe_host_measure_text("”）", 16, 16.0f, wt);
-            assert(wQC < wQ + wC - wHan * 0.35f);
-            assertCtLineNoGlyphInkOverlap("Hiragino Sans GB", "（管“不能混进什么”）", 16, 16.0f, wt);
-            assertCtLineNoGlyphInkOverlap("Hiragino Sans GB", "（“测试”）", 16, 16.0f, wt);
+    const char *fullQuoteFonts[] = { "Heiti SC", "Hiragino Sans GB" };
+    for (size_t fi = 0; fi < 2; fi++) {
+        carafe_host_configure_font_slot(16, fullQuoteFonts[fi], 1.0f, 0, 700);
+        for (size_t wi = 0; wi < 2; wi++) {
+            int wt = weights[wi];
+            CarafeCtCjkCaps hCaps = carafe_ct_caps_for(16, wt);
+            if (hCaps.closeFull && hCaps.quoteMask == 0xFu && !hCaps.nativeChws) {
+                float wHan = carafe_host_measure_text("国", 16, 16.0f, wt);
+                float wQ = carafe_host_measure_text("”", 16, 16.0f, wt);
+                float wC = carafe_host_measure_text("）", 16, 16.0f, wt);
+                float wQC = carafe_host_measure_text("”）", 16, 16.0f, wt);
+                assert(wQC < wQ + wC - wHan * 0.35f);
+                assertCtLineNoGlyphInkOverlap(fullQuoteFonts[fi], "（管“不能混进什么”）", 16, 16.0f, wt);
+                assertCtLineNoGlyphInkOverlap(fullQuoteFonts[fi], "（“测试”）", 16, 16.0f, wt);
+            }
         }
     }
 

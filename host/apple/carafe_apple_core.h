@@ -285,8 +285,14 @@ static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSi
                 (id)kCTFontNameAttribute: cand,
             });
             if (psQuery) {
-                bestDesc = CTFontDescriptorCreateMatchingFontDescriptor(psQuery, (__bridge CFSetRef)psMand);
+                CTFontDescriptorRef md = CTFontDescriptorCreateMatchingFontDescriptor(psQuery, (__bridge CFSetRef)psMand);
                 CFRelease(psQuery);
+                if (md) {
+                    // Also skip non-local MobileAsset stubs on PostScript-name matches so headless hosts never stall on fontd.
+                    NSURL *fontUrl = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontURLAttribute));
+                    if (fontUrl) bestDesc = md;
+                    else CFRelease(md);
+                }
             }
         }
 
