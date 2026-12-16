@@ -9891,6 +9891,7 @@ def main(): Void = {
     testHorizontalSwipeArbitrationAndBlur();
     testPromotedChildInTranslatedScrollBox();
     testInteractiveSwipe120HzScrollToTopAndStatusBarTap();
+    testMultilineFitHeightAndImePreeditScrollParity();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -12635,4 +12636,157 @@ def testInteractiveSwipe120HzScrollToTopAndStatusBarTap(): Void = {
     let _ = testerStep(pt);
 
     printLn("[PASS] Interactive 120Hz swipe/pinch/drag ProMotion cadence, overlay layer isolation, scrollToTopAnimated & native onStatusBarTap")
+}
+
+def testMultilineFitHeightAndImePreeditScrollParity(): Void = {
+    // Regression test for multiline TextArea `fitH` auto-grow (`minHeight`..`maxHeight`)
+    // and strict IME preedit <-> commit/backspace scroll stability (zero jump, zero bottom void,
+    // zero Base repaint & zero tree relayout when typing/composing at steady height or maxHeight).
+    let draft = signal("");
+    let fc = focusController();
+    let t = testerNew(390.0, 844.0, () -> {
+        let _ = col(() -> {
+            let _ = emptyBox() |> fillW |> carafe.grow(1.0) |> bg(rgb(250, 250, 250));
+            let _ = col(() -> {
+                let _ = row(() -> {
+                    let _ = emptyBox() |> width(36.0) |> height(40.0);
+                    let _ = carafe.plainTextArea(draft, "给 Loom 发消息…")
+                        |> bindFocus(fc)
+                        |> carafe.grow(1.0)
+                        |> carafe.minWidth(0.0)
+                        |> size(15.0)
+                        |> carafe.lineHeight(1.60)
+                        |> carafe.padTRBL(7.5, 6.0, 7.5, 4.0)
+                        |> carafe.fitH
+                        |> carafe.minHeight(40.0)
+                        |> carafe.maxHeight(152.0)
+                        |> testId("composer-fit-ta");
+                    let _ = emptyBox() |> width(36.0) |> height(40.0);
+                    ()
+                }) |> fillW |> carafe.padTRBL(4.0, 6.0, 4.0, 6.0) |> gap(4.0) |> carafe.alignEnd;
+                ()
+            }) |> fillW |> carafe.padTRBL(4.0, 16.0, 10.0, 16.0) |> layer |> testId("composer-layer");
+            ()
+        }) |> fill;
+        ()
+    });
+    let _ = testerStep(t);
+
+    // 1. Empty single-line start clamps cleanly to minHeight = 40.0
+    let r0 = testerBounds(t, "composer-fit-ta");
+    assert(absFloat(r0.h - 40.0) < 0.5);
+    let taNode = match testerFindTag(t, "composer-fit-ta") {
+        Some(n) -> n,
+        None -> { assert(false); match treeGet(t.rt.tree, 0) { Some(z) -> z, None -> { assert(false); (vecGet(t.rt.tree.nodes, 0) |> (o -> match o { Some(x) -> x, None -> { assert(false); panic("unreachable") } })) } } },
+    };
+    assert(absFloat(@taNode.inputScrollY) < 0.01);
+
+    // 2. Focus and type a 2nd line: fitH grows smoothly from 40.0 -> 2*24 + 15 = 63.0
+    focusInputEnd(fc);
+    let _ = testerStep(t);
+    testerImeCommit(t, "第一行");
+    let _ = testerStep(t);
+    let r1 = testerBounds(t, "composer-fit-ta");
+    assert(absFloat(r1.h - 40.0) < 0.5);
+    testerKey(t, "Enter", false, false);
+    testerImeCommit(t, "第二行");
+    let _ = testerStep(t);
+    let r2 = testerBounds(t, "composer-fit-ta");
+    assert(absFloat(r2.h - 63.0) < 0.5);
+    assert(absFloat(@taNode.inputScrollY) < 0.01);
+
+    // 3. External signal assignment to an overflowing 8-line CJK/Latin draft:
+    //    height clamps to maxHeight = 152.0 (innerH = 137.0) and caretScrollPending scrolls
+    //    inputScrollY flush to maxSy = contentH - inner.h (zero blank space at bottom!).
+    let longDraft = "第一行测试消息\n第二行测试消息\n第三行测试消息\n第四行测试消息\n第五行测试消息\n第六行测试消息\n第七行测试消息\n第八行：目前交互好像还是没有解决得很好。";
+    draft := longDraft;
+    let _ = testerStep(t);
+    let rCap = testerBounds(t, "composer-fit-ta");
+    assert(absFloat(rCap.h - 152.0) < 0.5);
+    let innerH = (@taNode.innerRect).h;
+    assert(absFloat(innerH - 137.0) < 0.5);
+    let lines8 = vecLen(@taNode.visualLines);
+    assert(lines8 >= 8);
+    let maxSy8 = carafe.geom.maxFloat(0.0, @taNode.contentH - innerH);
+    assert(maxSy8 > 30.0);
+    assert(absFloat(@taNode.inputScrollY - maxSy8) < 0.5);
+
+    // 4. IME preedit -> commit -> Backspace at maxHeight:
+    //    - 0 Base repaints & 0 layoutGen bumps (zero-layout in-place fast path!)
+    //    - inputScrollY stays strictly equal to maxSy (0.0px vertical jump!)
+    //    - caret Y stays anchored at bottom line (`inner.y + inner.h - lh`) throughout!
+    focusInputEnd(fc);
+    let _ = testerStep(t);
+    let baseBeforeIme = testerBaseRepaintCount(t);
+    let layGenBeforeIme = @(t.rt.tree.layoutGen);
+    let lh = 15.0 * 1.60;
+    let expectedBottomCaretY = (@taNode.innerRect).y + innerH - lh;
+
+    // 4a. Start preedit "k" (same line count)
+    testerImePreedit(t, "k");
+    let _ = testerStep(t);
+    let syDuringPreedit = @taNode.inputScrollY;
+    let maxSyDuring = carafe.geom.maxFloat(0.0, @taNode.contentH - innerH);
+    assert(absFloat(syDuringPreedit - maxSyDuring) < 0.5);
+    assert(testerBaseRepaintCount(t) == baseBeforeIme);
+    assert(@(t.rt.tree.layoutGen) == layGenBeforeIme);
+
+    // 4b. Simulate iOS insertText commit path: carafe_ime_preedit("") then carafe_ime_commit("好")
+    testerImePreedit(t, "");
+    testerImeCommit(t, "好");
+    let _ = testerStep(t);
+    let syAfterCommit = @taNode.inputScrollY;
+    let maxSyAfter = carafe.geom.maxFloat(0.0, @taNode.contentH - innerH);
+    assert(absFloat(syAfterCommit - maxSyAfter) < 0.5);
+    assert(absFloat(syAfterCommit - syDuringPreedit) < 0.5);
+    let (_, caretYAfter, _) = carafe.flex.textByteScreenPos(t.rt.tree, taNode, strLen(peek(draft)));
+    assert(absFloat(caretYAfter - expectedBottomCaretY) < 0.5);
+    assert(testerBaseRepaintCount(t) == baseBeforeIme);
+    assert(@(t.rt.tree.layoutGen) == layGenBeforeIme);
+
+    // 4c. Backspace keeps inputScrollY strictly clamped to maxSy (zero blank void below)
+    testerKey(t, "Backspace", false, false);
+    let _ = testerStep(t);
+    let maxSyBs = carafe.geom.maxFloat(0.0, @taNode.contentH - innerH);
+    assert(absFloat(@taNode.inputScrollY - maxSyBs) < 0.5);
+    assert(testerBaseRepaintCount(t) == baseBeforeIme);
+    assert(@(t.rt.tree.layoutGen) == layGenBeforeIme);
+
+    // 5. IME preedit that wraps onto a BRAND NEW line beyond viewport must scroll immediately
+    //    to reveal the preedit end, and cancelling preedit clamps cleanly back to previous maxSy.
+    let syBeforeWrapPreedit = @taNode.inputScrollY;
+    testerImePreedit(t, "这是一段非常长而且一定会触发自动换行的中文组合输入预览字符串");
+    let _ = testerStep(t);
+    let maxSyWrapped = carafe.geom.maxFloat(0.0, @taNode.contentH - innerH);
+    assert(maxSyWrapped > syBeforeWrapPreedit + lh * 0.5);
+    assert(absFloat(@taNode.inputScrollY - maxSyWrapped) < 0.5);
+    testerImePreedit(t, "");
+    let _ = testerStep(t);
+    assert(absFloat(@taNode.inputScrollY - syBeforeWrapPreedit) < 0.5);
+
+    // 6. Defensive clamp invariant: even if inputScrollY were somehow perturbed above maxSy,
+    //    commit / Backspace / preedit / setSelection ALWAYS restores 0 <= inputScrollY <= maxSy!
+    taNode.inputScrollY <- maxSyBs + 48.0;
+    testerKey(t, "Backspace", false, false);
+    let _ = testerStep(t);
+    let maxSyClamp = carafe.geom.maxFloat(0.0, @taNode.contentH - innerH);
+    assert(@taNode.inputScrollY <= maxSyClamp + 0.01 && @taNode.inputScrollY >= 0.0);
+    assert(absFloat(@taNode.inputScrollY - maxSyClamp) < 0.5);
+
+    // 7. Scrolling up to top, blurring, and calling focusInputEnd scrolls back to bottom caret
+    taNode.inputScrollY <- 0.0;
+    carafe.app.runtimeBlur(t.rt);
+    let _ = testerStep(t);
+    focusInputEnd(fc);
+    let _ = testerStep(t);
+    assert(absFloat(@taNode.inputScrollY - maxSyClamp) < 0.5);
+
+    // 8. Clearing draft shrinks fitH cleanly back to minHeight = 40.0 and resets inputScrollY = 0.0
+    draft := "";
+    let _ = testerStep(t);
+    let rEmpty = testerBounds(t, "composer-fit-ta");
+    assert(absFloat(rEmpty.h - 40.0) < 0.5);
+    assert(absFloat(@taNode.inputScrollY) < 0.01);
+
+    printLn("[PASS] Multiline TextArea fitH auto-grow & IME preedit/commit zero-jump scroll parity")
 }

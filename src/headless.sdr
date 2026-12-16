@@ -33,7 +33,7 @@ use carafe.flex.{
     findScrollAncestor, findScrollAncestorX, findScrollAncestorY,
     findDragAncestor, findPinchAncestor, findDoubleTapAncestor, findWheelAncestor,
     ancestorScrollOffset, nodeScreenLayoutRect, nodeScreenInnerRect, nodeScreenScrollbarTrackRect,
-    richHitTestPoint, nodeLineHeight, textByteScreenPos, resolveSelectionActions, relayoutTextInputSelf, markNodeLayoutDirty, markNodePaintDirty, markOverlayPaintDirty, markSelectionPaintDirty,
+    richHitTestPoint, nodeLineHeight, textByteScreenPos, resolveSelectionActions, relayoutTextInputSelf, scrollTextInputCaretIntoView, markNodeLayoutDirty, markNodePaintDirty, markOverlayPaintDirty, markSelectionPaintDirty,
     activeSelectionEndpoints, collectSelectedText, collectSelectedHtml, collectSelectedMarkdown, treeHasSelection
 }
 use carafe.async.{copyText, copyRichText, pasteText, openUrl, pickFiles}
@@ -169,33 +169,8 @@ def ensureCaretVisibleTracked(tree: UiTree, n: Node): Bool =
     if (@n.isTextInput && @n.multiline) {
         let lh = nodeLineHeight(n);
         let inner = @n.innerRect;
-        if (inner.h <= 0.0) {
-            false
-        } else {
-            let lines = @n.visualLines;
-            let rowIdx = visualLineForByte(lines, (@n.editState).cursor);
-            let topY = intToFloat(rowIdx) * lh;
-            let botY = topY + lh;
-            let sy = @n.inputScrollY;
-            let maxSy = maxFloat(0.0, intToFloat(maxInt(1, vecLen(lines))) * lh - inner.h);
-            let pad = if (@tree.caretTrackpadActive) minFloat(lh * 0.40, inner.h * 0.18) else 0.0;
-            let nextSy = if (topY - pad < sy) {
-                clampFloat(0.0, maxSy, topY - pad)
-            } else if (botY + pad > sy + inner.h) {
-                clampFloat(0.0, maxSy, botY + pad - inner.h)
-            } else {
-                sy
-            };
-            if (absFloat(nextSy - sy) > 0.01) {
-                n.inputScrollY <- nextSy;
-                if (@tree.caretVisInit && @tree.caretVisNodeId == n.id) {
-                    tree.caretVisY <- @tree.caretVisY + (sy - nextSy)
-                };
-                true
-            } else {
-                false
-            }
-        }
+        let pad = if (@tree.caretTrackpadActive) minFloat(lh * 0.40, inner.h * 0.18) else 0.0;
+        scrollTextInputCaretIntoView(tree, n, pad)
     } else {
         false
     }
@@ -512,7 +487,9 @@ def clearNodeSelection(tree: UiTree, nid: Int): Void = {
                         tree.imeStateGen <- @tree.imeStateGen + 1
                     };
                     if (@prevNode.multiline && hadPreedit) {
-                        markNodeLayoutDirty(tree, prevNode.id)
+                        if (!relayoutTextInputSelf(tree, prevNode)) {
+                            markNodeLayoutDirty(tree, prevNode.id)
+                        }
                     }
                 }
             },
@@ -1580,7 +1557,9 @@ def pointerDownInternal(tree: UiTree, x: Float, y: Float, fromTouch: Bool, click
                     }
                 };
                 if (@n.multiline && hadPreedit) {
-                    markNodeLayoutDirty(tree, n.id)
+                    if (!relayoutTextInputSelf(tree, n)) {
+                        markNodeLayoutDirty(tree, n.id)
+                    }
                 };
                 tree.selGranularity <- gran;
                 tree.selAnchorRangeLo <- initLo;
@@ -2468,9 +2447,12 @@ def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
     n.editState <- nextEdit;
     tree.imeStateGen <- @tree.imeStateGen + 1;
     tree.caretToolbarVisible <- false;
+    let needsLayout = cell false;
     if (textChanged || nextEdit.preedit != prevPreedit) {
         if (@n.multiline) {
             if (!relayoutTextInputSelf(tree, n)) {
+                needsLayout <- true;
+                n.caretScrollPending <- true;
                 markNodeLayoutDirty(tree, n.id)
             }
         };
@@ -2481,7 +2463,12 @@ def applyEditAndNotify(tree: UiTree, n: Node, nextEdit: TextEdit): Void = {
             }
         }
     };
-    ensureCaretVisible(tree, n);
+    if (@n.multiline && (@needsLayout || @n.subtreeLayoutDirty || !(@n.layoutValid))) {
+        n.caretScrollPending <- true
+    };
+    if (!(@needsLayout)) {
+        ensureCaretVisible(tree, n)
+    };
     markNodePaintDirty(tree, n.id);
     markSelectionPaintDirty(tree)
 }
@@ -2719,7 +2706,17 @@ pub def handleImePreedit(tree: UiTree, preedit: String): Void =
                 tree.caretToolbarVisible <- false
             };
             tree.imeStateGen <- @tree.imeStateGen + 1;
-            if (@n.multiline && !relayoutTextInputSelf(tree, n)) markNodeLayoutDirty(tree, n.id) else markNodePaintDirty(tree, n.id);
+            if (@n.multiline) {
+                if (!relayoutTextInputSelf(tree, n)) {
+                    n.caretScrollPending <- true;
+                    markNodeLayoutDirty(tree, n.id)
+                } else {
+                    ensureCaretVisible(tree, n);
+                    markNodePaintDirty(tree, n.id)
+                }
+            } else {
+                markNodePaintDirty(tree, n.id)
+            };
             markSelectionPaintDirty(tree)
         },
         _ -> (),
@@ -2760,10 +2757,15 @@ pub def handleImeSetSelection(tree: UiTree, anchorU16: Int, cursorU16: Int): Voi
                 tree.desktopSelMenuVisible <- false;
                 tree.caretBlinkOn <- true;
                 tree.caretTrackpadActive <- aByte == cByte;
+                let needsLayout = cell false;
                 if (@n.multiline && hadPreedit) {
-                    markNodeLayoutDirty(tree, n.id)
+                    if (!relayoutTextInputSelf(tree, n)) {
+                        needsLayout <- true;
+                        n.caretScrollPending <- true;
+                        markNodeLayoutDirty(tree, n.id)
+                    }
                 };
-                let scrolled = ensureCaretVisibleTracked(tree, n);
+                let scrolled = if (@needsLayout) false else ensureCaretVisibleTracked(tree, n);
                 let selChanged = prevHadSel || (aByte != cByte);
                 if (scrolled || selChanged || (@n.multiline && hadPreedit)) {
                     markNodePaintDirty(tree, n.id);
@@ -2853,7 +2855,9 @@ pub def handleBlurInput(tree: UiTree): Bool = {
             Some(n) if (@n.isTextInput && strLen((@n.editState).preedit) > 0) -> {
                 n.editState <- editSetPreedit(@n.editState, "");
                 if (@n.multiline) {
-                    markNodeLayoutDirty(tree, n.id)
+                    if (!relayoutTextInputSelf(tree, n)) {
+                        markNodeLayoutDirty(tree, n.id)
+                    }
                 }
             },
             _ -> (),

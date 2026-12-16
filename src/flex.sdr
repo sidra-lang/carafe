@@ -32,7 +32,7 @@ use carafe.text.{
     isAutospacePair, cjkPunctClass, isAsciiStopCp,
     VisualLine, layoutVisualLines, layoutVisualLinesWith, layoutVisualLinesClamped, layoutVisualLinesClampedWith,
     layoutNextVisualLine, layoutNextVisualLineInRangeMeasured, layoutNextVisualLineInRangeMeasuredEx, ellipsizeLine,
-    caretVisualPos, caretVisualPosWith, hitTestTextX, hitTestTextXWithLead,
+    caretVisualPos, caretVisualPosWith, visualLineForByte, hitTestTextX, hitTestTextXWithLead,
     measureLineOffset, measureLineOffsetWith, measureLineSpanStart, measureLineSpanStartWith, visualLineOffsetXWith,
     TextEdit, editNew, editClamp, editSelRange, editHasSelection, editSelected, editDisplayText, editSnippetAround,
     ChipIcon, ChipIconNone, ChipIconTask, ChipIconTrigger, ChipIconFile, ChipIconLink, ChipSpec,
@@ -261,6 +261,7 @@ pub data Node {
     submitOnEnter: Cell Bool,
     enterKeyHint: Cell EnterKeyHint,
     inputScrollY: Cell Float,
+    caretScrollPending: Cell Bool,
     placeholder: Cell String,
     placeholderColor: Cell Color,
     selectionColor: Cell Color,
@@ -597,6 +598,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     submitOnEnter: cell false,
     enterKeyHint: cell EnterKeyDefault,
     inputScrollY: cell 0.0,
+    caretScrollPending: cell false,
     placeholder: cell "",
     placeholderColor: cell colorFromRaw(0x9CA3AFFF),
     selectionColor: cell colorFromRaw(0x007AFF33),
@@ -787,6 +789,7 @@ def resetNodeInPlace(n: Node, parentId: Int, owner: Owner, parentInOv: Bool): No
     n.submitOnEnter <- false;
     n.enterKeyHint <- EnterKeyDefault;
     n.inputScrollY <- 0.0;
+    n.caretScrollPending <- false;
     n.placeholder <- "";
     n.placeholderColor <- colorFromRaw(0x9CA3AFFF);
     n.selectionColor <- colorFromRaw(0x007AFF33);
@@ -3103,24 +3106,79 @@ def cachedVisualLinesFor(tree: UiTree, n: Node, txt: String, maxW: Float, ml: In
     }
 }
 
-/// Re-wrap a fixed-size multiline `TextInput` strictly in-place (zero tree layout & zero Base repaint
-/// when inside a promoted layer). Returns `true` if handled locally, `false` when ancestor layout is needed.
+/// Re-wrap a multiline `TextInput` strictly in-place (zero tree layout & zero Base repaint
+/// when inside a promoted layer) whenever its outer height does not need to change.
+/// Handles both fixed-height inputs and auto-growing `SizeFit` (`fitH` + `minHeight`/`maxHeight`) inputs
+/// whose clamped height matches the current `layoutRect.h`. Returns `true` if handled locally,
+/// `false` when ancestor layout is needed.
 pub def relayoutTextInputSelf(tree: UiTree, n: Node): Bool = {
-    if (@n.isTextInput && @n.multiline && isSelfSizedNode(n)) {
+    let fixedWidth = match @n.width { SizeFit -> false, _ -> true };
+    if (@n.isTextInput && @n.multiline && @n.layoutValid && fixedWidth) {
         let inner = @n.innerRect;
         let disp = editDisplayText(@n.editState);
         let wrapW = maxFloat(24.0, inner.w - 4.0);
         let lines = cachedVisualLinesFor(tree, n, disp, wrapW, 0);
         let lh = nodeLineHeight(n);
         let totalH = intToFloat(if (vecLen(lines) > 0) vecLen(lines) else 1) * lh;
-        n.contentH <- totalH;
-        let maxSy = maxFloat(0.0, totalH - inner.h);
-        n.inputScrollY <- clampFloat(0.0, maxSy, @n.inputScrollY);
-        true
+        let heightUnchanged = match @n.height {
+            SizeFit -> {
+                let wantH = clampDim(totalH + edgesVert(@n.pad), @n.minH, @n.maxH);
+                absFloat(wantH - (@n.layoutRect).h) < 0.5
+            },
+            _ -> true,
+        };
+        if (heightUnchanged) {
+            n.contentH <- totalH;
+            let maxSy = maxFloat(0.0, totalH - inner.h);
+            n.inputScrollY <- clampFloat(0.0, maxSy, @n.inputScrollY);
+            true
+        } else {
+            false
+        }
     } else {
         false
     }
 }
+
+/// Clamp `inputScrollY` into `[0, maxSy]` and scroll minimally so the active caret
+/// (including live IME `preedit` end) stays inside `innerRect` with optional edge `pad`.
+/// Returns `true` when `inputScrollY` changed.
+pub def scrollTextInputCaretIntoView(tree: UiTree, n: Node, pad: Float): Bool =
+    if (@n.isTextInput && @n.multiline) {
+        let lh = nodeLineHeight(n);
+        let inner = @n.innerRect;
+        if (inner.h <= 0.0) {
+            false
+        } else {
+            let lines = @n.visualLines;
+            let e = editClamp(@n.editState);
+            let caretByte = e.cursor + strLen(e.preedit);
+            let rowIdx = visualLineForByte(lines, caretByte);
+            let topY = intToFloat(rowIdx) * lh;
+            let botY = topY + lh;
+            let sy = @n.inputScrollY;
+            let maxSy = maxFloat(0.0, intToFloat(maxInt(1, vecLen(lines))) * lh - inner.h);
+            let baseSy = clampFloat(0.0, maxSy, sy);
+            let nextSy = if (topY - pad < baseSy) {
+                clampFloat(0.0, maxSy, topY - pad)
+            } else if (botY + pad > baseSy + inner.h) {
+                clampFloat(0.0, maxSy, botY + pad - inner.h)
+            } else {
+                baseSy
+            };
+            if (absFloat(nextSy - sy) > 0.01) {
+                n.inputScrollY <- nextSy;
+                if (@tree.caretVisInit && @tree.caretVisNodeId == n.id) {
+                    tree.caretVisY <- @tree.caretVisY + (sy - nextSy)
+                };
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    }
 
 /// Cached wrapped `VisualLine`s for a plain text node (O(1) hit when text, font, maxLines, and width are unchanged).
 def cachedVisualLines(tree: UiTree, n: Node, maxW: Float): Vec VisualLine =
@@ -3377,6 +3435,14 @@ def resolveFitHeightForWidth(tree: UiTree, id: Int, availW: Float, full: Bool): 
                     if (@n.hasRichText) {
                         let rh = ensureRichLayout(tree, n, innerW);
                         clampDim(rh + edgesVert(p), @n.minH, @n.maxH)
+                    } else if (@n.isTextInput && @n.multiline) {
+                        let disp = editDisplayText(@n.editState);
+                        let wrapW = maxFloat(24.0, innerW - 4.0);
+                        let lines = cachedVisualLinesFor(tree, n, disp, wrapW, 0);
+                        let lh = nodeLineHeight(n);
+                        let lineCnt = if (vecLen(lines) > 0) vecLen(lines) else 1;
+                        let h = intToFloat(lineCnt) * lh + edgesVert(p);
+                        clampDim(h, @n.minH, @n.maxH)
                     } else if (@n.hasText && (@n.wrap || @n.maxLines > 0) && !(@n.isTextInput)) {
                         let lines = cachedVisualLines(tree, n, innerW);
                         let lh = nodeLineHeight(n);
@@ -3565,7 +3631,12 @@ def layoutSubtreeWork(tree: UiTree, n: Node, bounds: Rect, full: Bool): Void = {
             let totalH = intToFloat(if (vecLen(lines) > 0) vecLen(lines) else 1) * lh;
             n.contentH <- totalH;
             let maxSy = maxFloat(0.0, totalH - inner.h);
-            n.inputScrollY <- clampFloat(0.0, maxSy, @n.inputScrollY)
+            n.inputScrollY <- clampFloat(0.0, maxSy, @n.inputScrollY);
+            if (@n.multiline && @n.caretScrollPending && inner.h > 0.0) {
+                n.caretScrollPending <- false;
+                let _ = scrollTextInputCaretIntoView(tree, n, 0.0);
+                ()
+            }
         } else if (@n.hasRichText) {
             let _ = ensureRichLayout(tree, n, inner.w);
             ()
