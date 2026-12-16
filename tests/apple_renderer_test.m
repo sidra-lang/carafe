@@ -276,6 +276,128 @@ static void testBilingualAutospaceAndChws(void) {
     puts("PASS Apple CoreText autospace (zero double-space), noAutospace flag, mono exemption & custom font chws");
 }
 
+static void assertCtLineNoGlyphInkOverlap(const char *label, const char *utf8, int32_t fid, float sz, int32_t wt) {
+    NSString *ns = [NSString stringWithUTF8String:utf8];
+    int32_t wNorm = (wt >= 700) ? 700 : (wt >= 600) ? 600 : (wt >= 500) ? 500 : 400;
+    CTFontRef font = carafe_ctfont(fid, sz, wt);
+    assert(font != NULL);
+    CTLineRef line = carafe_create_ctline(ns, font, fid, sz, wNorm);
+    assert(line != NULL);
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    assert(runs != NULL);
+    double prevInkRight = -1e9;
+    BOOL havePrev = NO;
+    CFIndex runCount = CFArrayGetCount(runs);
+    for (CFIndex ri = 0; ri < runCount; ri++) {
+        CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, ri);
+        CFIndex gc = CTRunGetGlyphCount(run);
+        if (gc <= 0) continue;
+        CFDictionaryRef attrs = CTRunGetAttributes(run);
+        CTFontRef rf = attrs ? (CTFontRef)CFDictionaryGetValue(attrs, kCTFontAttributeName) : font;
+        if (!rf) rf = font;
+        CGGlyph glyphs[64];
+        CGPoint pos[64];
+        CGRect bbs[64];
+        assert(gc <= 64);
+        CTRunGetGlyphs(run, CFRangeMake(0, gc), glyphs);
+        CTRunGetPositions(run, CFRangeMake(0, gc), pos);
+        CTFontGetBoundingRectsForGlyphs(rf, kCTFontOrientationDefault, glyphs, bbs, gc);
+        for (CFIndex gi = 0; gi < gc; gi++) {
+            if (bbs[gi].size.width <= 0.0) continue;
+            double inkL = pos[gi].x + bbs[gi].origin.x;
+            double inkR = inkL + bbs[gi].size.width;
+            if (havePrev && inkL < prevInkRight - 0.05) {
+                fprintf(stderr, "FAIL %s (%s w=%d): glyph ink overlap prevR=%.2f nextL=%.2f\n",
+                        label, utf8, wt, prevInkRight, inkL);
+                assert(0);
+            }
+            prevInkRight = inkR;
+            havePrev = YES;
+        }
+    }
+    CFRelease(line);
+}
+
+static void testProportionalCurlyQuotesNoOverlap(void) {
+    // 1. Serif & CJK stacks where curly quotes U+201C/201D/2018/2019 are proportional (< 0.85em)
+    //    while CJK brackets/stops are full-width (1.0em): never apply -0.5em chws kern across curly quotes,
+    //    while keeping -0.5em compression on genuine full-width pairs like 」（, ）, and （「.
+    const char *propStacks[] = {
+        "Georgia, Songti SC, STSong",
+        "Songti SC, STSong",
+        "Charter, ui-serif, Kaiti SC, STKaiti",
+    };
+    const char *noCompressPairs[] = {
+        "”）", "’）", "”」", "”》", "”，", "”。", "”、", "”,", "”.",
+        "（“", "「“", "（‘", "“（", "“「", "“‘", "’”", "）”", "。”", "》”",
+    };
+    const char *fullCompressPairs[] = { "），", "」（", "（「", "）," };
+    int weights[] = { 400, 700 };
+
+    for (size_t si = 0; si < sizeof(propStacks) / sizeof(propStacks[0]); si++) {
+        carafe_host_configure_font_slot(16, propStacks[si], 1.0f, 0, 700);
+        for (size_t wi = 0; wi < 2; wi++) {
+            int wt = weights[wi];
+            CarafeCtCjkCaps caps = carafe_ct_caps_for(16, wt);
+            assert(caps.closeFull && caps.openFull && caps.quoteMask == 0);
+            float wHan = carafe_host_measure_text("国", 16, 16.0f, wt);
+
+            // Reported exact repro strings must have zero glyph ink overlap
+            assertCtLineNoGlyphInkOverlap(propStacks[si], "（管“不能混进什么”）", 16, 16.0f, wt);
+            assertCtLineNoGlyphInkOverlap(propStacks[si], "（管“能请求什么、外层怎么接”）", 16, 16.0f, wt);
+
+            for (size_t pi = 0; pi < sizeof(noCompressPairs) / sizeof(noCompressPairs[0]); pi++) {
+                const char *pair = noCompressPairs[pi];
+                NSString *ns = [NSString stringWithUTF8String:pair];
+                NSString *s0 = [ns substringToIndex:1];
+                NSString *s1 = [ns substringFromIndex:1];
+                float w0 = carafe_host_measure_text(s0.UTF8String, 16, 16.0f, wt);
+                float w1 = carafe_host_measure_text(s1.UTF8String, 16, 16.0f, wt);
+                float wp = carafe_host_measure_text(pair, 16, 16.0f, wt);
+                assert(fabsf(wp - (w0 + w1)) < 0.25f);
+                assertCtLineNoGlyphInkOverlap(propStacks[si], pair, 16, 16.0f, wt);
+            }
+            for (size_t pi = 0; pi < sizeof(fullCompressPairs) / sizeof(fullCompressPairs[0]); pi++) {
+                const char *pair = fullCompressPairs[pi];
+                NSString *ns = [NSString stringWithUTF8String:pair];
+                NSString *s0 = [ns substringToIndex:1];
+                NSString *s1 = [ns substringFromIndex:1];
+                float w0 = carafe_host_measure_text(s0.UTF8String, 16, 16.0f, wt);
+                float w1 = carafe_host_measure_text(s1.UTF8String, 16, 16.0f, wt);
+                float wp = carafe_host_measure_text(pair, 16, 16.0f, wt);
+                assert(wp < w0 + w1 - wHan * 0.35f);
+                assertCtLineNoGlyphInkOverlap(propStacks[si], pair, 16, 16.0f, wt);
+            }
+        }
+    }
+
+    // 2. Pure full-width CJK font where curly quotes ARE 1.0em with half-aligned ink (Hiragino Sans GB):
+    //    quoteMask is 0xF and adjacent full-width quote+bracket pairs compress cleanly without overlap.
+    carafe_host_configure_font_slot(16, "Hiragino Sans GB", 1.0f, 0, 700);
+    for (size_t wi = 0; wi < 2; wi++) {
+        int wt = weights[wi];
+        CarafeCtCjkCaps hCaps = carafe_ct_caps_for(16, wt);
+        if (hCaps.closeFull && hCaps.quoteMask == 0xFu && !hCaps.nativeChws) {
+            float wHan = carafe_host_measure_text("国", 16, 16.0f, wt);
+            float wQ = carafe_host_measure_text("”", 16, 16.0f, wt);
+            float wC = carafe_host_measure_text("）", 16, 16.0f, wt);
+            float wQC = carafe_host_measure_text("”）", 16, 16.0f, wt);
+            assert(wQC < wQ + wC - wHan * 0.35f);
+            assertCtLineNoGlyphInkOverlap("Hiragino Sans GB", "（管“不能混进什么”）", 16, 16.0f, wt);
+            assertCtLineNoGlyphInkOverlap("Hiragino Sans GB", "（“测试”）", 16, 16.0f, wt);
+        }
+    }
+
+    // 3. Default system sans (ui-sans-serif + PingFang SC): zero ink overlap at 400 and 700
+    carafe_host_configure_font_slot(16, "", 1.0f, 0, 0);
+    for (size_t wi = 0; wi < 2; wi++) {
+        int wt = weights[wi];
+        assertCtLineNoGlyphInkOverlap("DefaultSans", "（管“不能混进什么”）", 0, 16.0f, wt);
+        assertCtLineNoGlyphInkOverlap("DefaultSans", "（“测试”）、（‘单’）", 0, 16.0f, wt);
+    }
+    puts("PASS Apple CoreText proportional curly quotes (serif/sans, 400/700) zero ink overlap & full-width chws preserved");
+}
+
 static NSString *firstRunPostScriptName(CTFontRef font, NSString *text) {
     NSAttributedString *as = [[NSAttributedString alloc] initWithString:text attributes:@{
         (id)kCTFontAttributeName: (__bridge id)font,
@@ -639,6 +761,7 @@ int main(void) {
         testFileHandle();
         testFallbackFonts();
         testBilingualAutospaceAndChws();
+        testProportionalCurlyQuotesNoOverlap();
         testProseAndMonoSlots();
         testSyntheticBold();
         testLayerScroll();

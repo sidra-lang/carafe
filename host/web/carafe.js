@@ -450,18 +450,31 @@ function isAsciiStopCp(c) { return c === 0x2C || c === 0x2E || c === 0x3A || c =
 function normFontFamily(name) {
   return typeof name === "string" ? name.replace(/^["']+|["']+$/g, "").trim().toLowerCase() : "";
 }
+function cjkPunctIsFull(caps, c, cls) {
+  if (c === 0x201C) return (caps.quoteMask & 1) !== 0;
+  if (c === 0x2018) return (caps.quoteMask & 2) !== 0;
+  if (c === 0x201D) return (caps.quoteMask & 4) !== 0;
+  if (c === 0x2019) return (caps.quoteMask & 8) !== 0;
+  if (cls === 1) return caps.closeFull;
+  if (cls === 2) return caps.openFull;
+  if (cls === 3) {
+    const idx = cjkStopIndex(c);
+    return idx >= 0 && caps.stopFull[idx];
+  }
+  return false;
+}
 function cjkPairDelta(prevCp, cp, gap, half, caps) {
   if (!caps.nativeAutospace && isAutospacePair(prevCp, cp)) return gap;
   const ma = cjkPunctClass(prevCp);
   if (ma === 1 && isAsciiStopCp(cp)) {
-    return (!caps.nativeAsciiStopClose && caps.closeFull) ? -half : 0;
+    return (!caps.nativeAsciiStopClose && cjkPunctIsFull(caps, prevCp, 1)) ? -half : 0;
   }
   if (!caps.nativeChws && ma !== 0) {
     const mb = cjkPunctClass(cp);
-    if (ma === 2 && mb === 2) return caps.openFull ? -half : 0;
+    if (ma === 2 && mb === 2) return (cjkPunctIsFull(caps, prevCp, 2) && cjkPunctIsFull(caps, cp, 2)) ? -half : 0;
     if (mb !== 0) {
-      const openAfter = ma === 1 ? caps.closeFull : (ma === 3 && caps.stopLeft[cjkStopIndex(prevCp)]);
-      const nextFull = mb === 2 ? caps.openFull : caps.closeFull;
+      const openAfter = ma === 1 ? cjkPunctIsFull(caps, prevCp, 1) : (ma === 3 && caps.stopLeft[cjkStopIndex(prevCp)]);
+      const nextFull = cjkPunctIsFull(caps, cp, mb);
       if (openAfter && nextFull) return -half;
     }
   }
@@ -935,23 +948,42 @@ export class CarafeWebGLRenderer {
     const wPeriod = ctx.measureText("。").width;
     const nativeStopTrim = ctx.measureText("。国").width > (wPeriod + wHan + wHan * 0.15);
     const stops = ["，", "。", "、", "：", "；"];
+    const stopFull = [false, false, false, false, false];
     const stopLeft = [false, false, false, false, false];
     let hasInkMetrics = false;
     for (let k = 0; k < 5; k++) {
       const m = ctx.measureText(stops[k]);
+      stopFull[k] = m.width >= wHan * 0.85;
       const hasInk = typeof m.actualBoundingBoxRight === "number" && Number.isFinite(m.actualBoundingBoxRight);
       if (hasInk) {
         hasInkMetrics = true;
         const left = -(m.actualBoundingBoxLeft || 0);
         const right = m.actualBoundingBoxRight;
         const inkW = Math.max(0, right - left);
-        stopLeft[k] = (inkW === 0) || ((left + inkW) <= probeSz * 0.45);
+        stopLeft[k] = stopFull[k] && ((inkW === 0) || ((left + inkW) <= wHan * 0.45));
+      }
+    }
+    const quotes = ["“", "‘", "”", "’"];
+    let quoteMask = 0;
+    for (let k = 0; k < 4; k++) {
+      const m = ctx.measureText(quotes[k]);
+      if (m.width >= wHan * 0.85) {
+        const hasInk = typeof m.actualBoundingBoxRight === "number" && Number.isFinite(m.actualBoundingBoxRight);
+        if (hasInk) {
+          const left = -(m.actualBoundingBoxLeft || 0);
+          const right = m.actualBoundingBoxRight;
+          const inkW = Math.max(0, right - left);
+          const halfAligned = inkW === 0 || (k < 2 ? (left >= wHan * 0.45) : ((left + inkW) <= wHan * 0.55));
+          if (halfAligned) quoteMask |= (1 << k);
+        } else {
+          quoteMask |= (1 << k);
+        }
       }
     }
     caps = {
       nativeAutospace, nativeChws, nativeAsciiStopClose, nativeStopTrim,
       hasNativeBoundaryCtx: nativeAutospace || nativeAsciiStopClose || nativeStopTrim,
-      hasInkMetrics, stopLeft,
+      hasInkMetrics, stopFull, stopLeft, quoteMask,
       emRatio: wHan / probeSz,
       closeFull: wClose >= wHan * 0.85,
       openFull: wOpen >= wHan * 0.85,
