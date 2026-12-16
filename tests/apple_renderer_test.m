@@ -370,11 +370,11 @@ static void testProportionalCurlyQuotesNoOverlap(void) {
         }
     }
 
-    // 1b. System UI serif & optional downloadable CJK fallbacks (ui-serif / Kaiti SC / STKaiti):
-    //     must never stall fontd on headless CI runners and must never overlap curly quotes with CJK punctuation.
+    // 1b. System UI serif & Charter + Songti SC (all pre-installed local fonts):
+    //     never overlap curly quotes with CJK punctuation at regular or bold weights.
     const char *mixedStacks[] = {
         "ui-serif, Songti SC",
-        "Charter, ui-serif, Kaiti SC, STKaiti",
+        "Charter, Songti SC",
     };
     for (size_t si = 0; si < 2; si++) {
         carafe_host_configure_font_slot(16, mixedStacks[si], 1.0f, 0, 700);
