@@ -223,6 +223,64 @@ function testPixels() {
   if (pMid2[0] < 216 || pMid2[0] > 230 || pFar2[0] !== pMid2[0]) {
     throw Error("Promoted compScroll scrim shifted or unfaded: mid=" + [...pMid2] + " far=" + [...pFar2]);
   }
+
+  // Rounded capsule 1px border AA, radius clamping, hollow border premul, and translucent hairline Source-Over:
+  for (const dpr of [1, 2]) {
+    const rw = 96, rh = 96;
+    const rOps = [6, 1, 1, 1, 1, 1];
+    const rInts = [0, 30 + dpr, 5, 110, 0, 4];
+    const rData = new Float32Array([
+      0,0,rw,rh, 0,0,1,1, 0,0, 0,0,rw,rh, 0,0,0,0,0,0,
+      // White upper background + pure blue lower background
+      0,0,rw,72, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,rw,rh,
+      0,72,rw,24, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,rw,rh,
+      // 1) 1px capsule with unclamped radius=999 on height=46 (x=8..88, y=4..50), dark #333 border on #FFF fill
+      8,4,80,46, 1,1,1,1, 0.2,0.2,0.2,1, 1,1,1,1, 999,0, 0,0,rw,rh,
+      // 2) Hollow outline pill (fill=transparent, border=#B3B3B3=0.7) at y=54..68 (h=14, r=7)
+      8,54,80,14, 0,0,0,0, 0.7,0.7,0.7,1, 1,1,1,1, 7,0, 0,0,rw,rh,
+      // 3) Opaque white card with translucent 20% black 1px hairline border over pure blue bg (y=76..92, h=16, r=6)
+      8,76,80,16, 1,1,1,1, 0,0,0,0.2, 1,1,1,1, 6,0, 0,0,rw,rh,
+    ]);
+    renderer.present(rOps, rOps.length, rData, rData.length, rInts, rInts.length, [], 0, 0xffffffff, rw, rh, dpr);
+    const pw = rw * dpr, ph = rh * dpr;
+    const buf = new Uint8Array(pw * ph * 4);
+    gl.readPixels(0, 0, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    const pxAt = (x, y) => {
+      const o = ((ph - 1 - y) * pw + x) * 4;
+      return [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+    };
+    // 1a) Zero outer halo bleed above integer top straight edge (y=4 logical -> row 4*dpr - 1) & crisp inside (row 4*dpr)
+    const outTop = pxAt(48 * dpr, 4 * dpr - 1);
+    const onTop = pxAt(48 * dpr, 4 * dpr);
+    const inTop = pxAt(48 * dpr, 5 * dpr);
+    if (outTop[0] !== 255 || Math.abs(onTop[0] - 51) > 2 || inTop[0] !== 255) {
+      throw Error(`WebGL2 capsule straight border mismatch @${dpr}x: out=${outTop} on=${onTop} in=${inTop}`);
+    }
+    // 1b) 45° arc of capsule right end (center (65, 27), outer R=23, mid-border R=22.5) must have crisp border ink
+    const ax = Math.floor((65 + 22.5 * Math.SQRT1_2) * dpr);
+    const ay = Math.floor((27 - 22.5 * Math.SQRT1_2) * dpr);
+    let minArcR = 255;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      minArcR = Math.min(minArcR, pxAt(ax + dx, ay + dy)[0]);
+    }
+    if (minArcR > 95) {
+      throw Error(`WebGL2 capsule 45deg arc too faint @${dpr}x: minArcR=${minArcR}`);
+    }
+    // 2) Hollow outline pill: zero double-premultiplied dark halo (all pixels in pill region >= 176)
+    for (let y = 53 * dpr; y < 70 * dpr; y++) {
+      for (let x = 7 * dpr; x < 90 * dpr; x++) {
+        const c = pxAt(x, y);
+        if (c[0] < 176) {
+          throw Error(`WebGL2 hollow border dark halo @${dpr}x at (${x},${y}): ${c}`);
+        }
+      }
+    }
+    // 3) Translucent hairline over opaque white on blue bg: must NOT leak blue background into top border
+    const hlTop = pxAt(48 * dpr, 76 * dpr);
+    if (Math.abs(hlTop[0] - 204) > 3 || Math.abs(hlTop[2] - hlTop[0]) > 3) {
+      throw Error(`WebGL2 translucent border leaked background @${dpr}x: ${hlTop}`);
+    }
+  }
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"
