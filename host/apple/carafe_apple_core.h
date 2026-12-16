@@ -285,8 +285,14 @@ static CTFontRef carafe_resolve_custom_ctfont(const char *familyCsv, float effSi
                 (id)kCTFontNameAttribute: cand,
             });
             if (psQuery) {
-                bestDesc = CTFontDescriptorCreateMatchingFontDescriptor(psQuery, (__bridge CFSetRef)psMand);
+                CTFontDescriptorRef md = CTFontDescriptorCreateMatchingFontDescriptor(psQuery, (__bridge CFSetRef)psMand);
                 CFRelease(psQuery);
+                if (md) {
+                    // Also skip non-local MobileAsset stubs on PostScript-name matches so headless hosts never stall on fontd.
+                    NSURL *fontUrl = CFBridgingRelease(CTFontDescriptorCopyAttribute(md, kCTFontURLAttribute));
+                    if (fontUrl) bestDesc = md;
+                    else CFRelease(md);
+                }
             }
         }
 
@@ -468,6 +474,8 @@ typedef struct {
     BOOL nativeAsciiStopClose;
     BOOL closeFull;
     BOOL openFull;
+    uint8_t quoteMask; // bit 0=U+201C, bit 1=U+2018, bit 2=U+201D, bit 3=U+2019
+    BOOL stopFull[5];
     BOOL stopLeft[5];
     float emRatio;
 } CarafeCtCjkCaps;
@@ -499,6 +507,19 @@ static inline int carafe_cjk_stop_idx(uint32_t c) {
 static inline BOOL carafe_is_ascii_stop(uint32_t c) {
     return c == 0x2Cu || c == 0x2Eu || c == 0x3Au || c == 0x3Bu || c == 0x21u || c == 0x3Fu;
 }
+static inline BOOL carafe_ct_punct_is_full(CarafeCtCjkCaps caps, uint32_t c, int cls) {
+    if (c == 0x201Cu) return (caps.quoteMask & 1u) != 0;
+    if (c == 0x2018u) return (caps.quoteMask & 2u) != 0;
+    if (c == 0x201Du) return (caps.quoteMask & 4u) != 0;
+    if (c == 0x2019u) return (caps.quoteMask & 8u) != 0;
+    if (cls == 1) return caps.closeFull;
+    if (cls == 2) return caps.openFull;
+    if (cls == 3) {
+        int idx = carafe_cjk_stop_idx(c);
+        return idx >= 0 && caps.stopFull[idx];
+    }
+    return NO;
+}
 static double carafe_raw_ct_width(CTFontRef font, NSString *s) {
     NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)font };
     NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
@@ -508,12 +529,15 @@ static double carafe_raw_ct_width(CTFontRef font, NSString *s) {
     CFRelease(ln);
     return w;
 }
-static BOOL carafe_ct_stop_ink_left(CTFontRef font, NSString *s, double probeSz) {
+static double carafe_ct_glyph_ink(CTFontRef font, NSString *s, double *outLeft, double *outRight, BOOL *outHasInk) {
+    if (outLeft) *outLeft = 0.0;
+    if (outRight) *outRight = 0.0;
+    if (outHasInk) *outHasInk = NO;
     NSDictionary *attrs = @{ (id)kCTFontAttributeName: (__bridge id)font };
     NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
     CTLineRef ln = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-    if (!ln) return NO;
-    BOOL isLeft = NO;
+    if (!ln) return 0.0;
+    double w = CTLineGetTypographicBounds(ln, NULL, NULL, NULL);
     CFArrayRef runs = CTLineGetGlyphRuns(ln);
     if (runs && CFArrayGetCount(runs) == 1) {
         CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, 0);
@@ -525,11 +549,15 @@ static BOOL carafe_ct_stop_ink_left(CTFontRef font, NSString *s, double probeSz)
             if (!rf) rf = font;
             CGRect bb = CGRectZero;
             CTFontGetBoundingRectsForGlyphs(rf, kCTFontOrientationDefault, &g, &bb, 1);
-            isLeft = (bb.size.width <= 0.0) || ((bb.origin.x + bb.size.width) <= probeSz * 0.45);
+            if (bb.size.width > 0.0) {
+                if (outLeft) *outLeft = bb.origin.x;
+                if (outRight) *outRight = bb.origin.x + bb.size.width;
+                if (outHasInk) *outHasInk = YES;
+            }
         }
     }
     CFRelease(ln);
-    return isLeft;
+    return w;
 }
 static CarafeCtCjkCaps carafe_ct_caps_for(int32_t fidMasked, int32_t wNorm) {
     int32_t key = ((fidMasked & 31) << 11) | (wNorm & 1023);
@@ -556,7 +584,23 @@ static CarafeCtCjkCaps carafe_ct_caps_for(int32_t fidMasked, int32_t wNorm) {
         c.openFull = wOpen >= wHan * 0.85;
         c.emRatio = (float)(wHan / probeSz);
         NSString *stops[5] = { @"，", @"。", @"、", @"：", @"；" };
-        for (int k = 0; k < 5; k++) c.stopLeft[k] = carafe_ct_stop_ink_left(pf, stops[k], probeSz);
+        for (int k = 0; k < 5; k++) {
+            double inkL = 0.0, inkR = 0.0; BOOL hasInk = NO;
+            double adv = carafe_ct_glyph_ink(pf, stops[k], &inkL, &inkR, &hasInk);
+            c.stopFull[k] = adv >= wHan * 0.85;
+            c.stopLeft[k] = c.stopFull[k] && (!hasInk || inkR <= wHan * 0.45);
+        }
+        NSString *quotes[4] = { @"“", @"‘", @"”", @"’" };
+        uint8_t qMask = 0;
+        for (int k = 0; k < 4; k++) {
+            double inkL = 0.0, inkR = 0.0; BOOL hasInk = NO;
+            double adv = carafe_ct_glyph_ink(pf, quotes[k], &inkL, &inkR, &hasInk);
+            if (adv >= wHan * 0.85) {
+                BOOL halfAligned = !hasInk || (k < 2 ? (inkL >= wHan * 0.45) : (inkR <= wHan * 0.55));
+                if (halfAligned) qMask |= (uint8_t)(1u << k);
+            }
+        }
+        c.quoteMask = qMask;
     }
     for (int i = 0; i < 64; i++) {
         if (!g_ct_cjk_caps[i].used) { g_ct_cjk_caps[i] = c; break; }
@@ -612,14 +656,16 @@ static CTLineRef carafe_create_ctline(NSString *ns, CTFontRef primaryFont, int32
                 } else {
                     int ma = carafe_cjk_punct_class(prevCp);
                     if (ma == 1 && carafe_is_ascii_stop(cp)) {
-                        if (!caps.nativeAsciiStopClose && caps.closeFull) kern = -half;
+                        if (!caps.nativeAsciiStopClose && carafe_ct_punct_is_full(caps, prevCp, 1)) kern = -half;
                     } else if (!caps.nativeChws && ma != 0) {
                         int mb = carafe_cjk_punct_class(cp);
                         if (ma == 2 && mb == 2) {
-                            if (caps.openFull) kern = -half;
+                            if (carafe_ct_punct_is_full(caps, prevCp, 2) && carafe_ct_punct_is_full(caps, cp, 2)) kern = -half;
                         } else if (mb != 0) {
-                            BOOL openAfter = (ma == 1) ? caps.closeFull : (ma == 3 && caps.stopLeft[carafe_cjk_stop_idx(prevCp)]);
-                            BOOL nextFull = (mb == 2) ? caps.openFull : caps.closeFull;
+                            BOOL openAfter = (ma == 1)
+                                ? carafe_ct_punct_is_full(caps, prevCp, 1)
+                                : (ma == 3 && caps.stopLeft[carafe_cjk_stop_idx(prevCp)]);
+                            BOOL nextFull = carafe_ct_punct_is_full(caps, cp, mb);
                             if (openAfter && nextFull) kern = -half;
                         }
                     }

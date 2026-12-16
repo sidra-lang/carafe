@@ -119,9 +119,38 @@ function testPixels() {
   if (wClose >= wHan * 0.85 && !(wCloseAscii < wClose + wAsciiComma - wHan * 0.35)) {
     throw Error("Web closing bracket before ASCII comma not compressed: " + [wClose, wAsciiComma, wCloseAscii]);
   }
-  // Left-ink probe for clause stops (，。、：；) succeeds cleanly on system SC font
+  // Left-ink probe for clause stops (，。、：；) & quoteMask succeeds cleanly on system SC font
   const caps = renderer.getCjkShaperCaps(0, 400);
-  if (!caps || !Array.isArray(caps.stopLeft) || caps.stopLeft.length !== 5) throw Error("Missing cjk shaper caps");
+  if (!caps || !Array.isArray(caps.stopLeft) || caps.stopLeft.length !== 5 || !Array.isArray(caps.stopFull) || typeof caps.quoteMask !== "number") {
+    throw Error("Missing cjk shaper caps fields");
+  }
+
+  // Proportional curly quotes + full-width CJK punctuation (regular & bold serif):
+  // never apply -0.5em chws compression to proportional U+201C/201D/2018/2019, while preserving full-width pairs.
+  renderer.configureFontSlot(16, '"Georgia", "Songti SC", serif', 1.0, 0, 700);
+  for (const wt of [400, 700]) {
+    const scCaps = renderer.getCjkShaperCaps(16, wt);
+    if (scCaps.closeFull && !scCaps.nativeChws && scCaps.quoteMask === 0) {
+      const wHanS = renderer.measureText("国", 16, 16, wt);
+      for (const pair of ["”）", "’）", "”」", "”》", "”，", "”。", "”,", "（“", "「“", "“（", "“‘", "’”", "）”", "。”", "》”"]) {
+        const w0 = renderer.measureText(pair[0], 16, 16, wt);
+        const w1 = renderer.measureText(pair[1], 16, 16, wt);
+        const wp = renderer.measureText(pair, 16, 16, wt);
+        if (Math.abs(wp - (w0 + w1)) > 0.35) {
+          throw Error(`Web proportional quote pair ${pair} (w=${wt}) over-compressed: got ${wp}, expected ${w0 + w1}`);
+        }
+      }
+      for (const pair of ["），", "」（", "（「", "）, "].map((s) => s.trim())) {
+        const w0 = renderer.measureText(pair[0], 16, 16, wt);
+        const w1 = renderer.measureText(pair[1], 16, 16, wt);
+        const wp = renderer.measureText(pair, 16, 16, wt);
+        if (!(wp < w0 + w1 - wHanS * 0.35)) {
+          throw Error(`Web full-width CJK pair ${pair} (w=${wt}) lost chws compression: got ${wp}, sum=${w0 + w1}`);
+        }
+      }
+    }
+  }
+  renderer.configureFontSlot(16, "", 1.0, 0, 0);
 
   // Independent FontProse(16) / FontProseItalic(18) / FontProseCjkEmphasis(19) & FontMono(1) hot-switching
   const sansBefore = renderer.cssFont(0, 14.5, 400);
