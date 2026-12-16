@@ -4,7 +4,7 @@
 // undo/redo text editing + CJK IME model, and lightweight inline Rich Text spans.
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecGetOr, vecToList, vecClear}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecGetOr, vecToList, vecClear}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
 use carafe.geom.{minInt, maxInt, clampInt, maxFloat}
 use carafe.color.{Color}
@@ -797,61 +797,162 @@ def isCjkNoLineEndCp(cp: Int): Bool =
 pub def isCjkPunct(cp: Int): Bool =
     isCjkNoLineStartCp(cp) || isCjkNoLineEndCp(cp) || cp == 0x3000 || cp == 0x2013
 
-/// Whether Unicode scalar `cp` belongs to a CJK script (Han, Kana, Hangul, Bopomofo, or CJK/fullwidth punctuation).
+/// Whether Unicode scalar `cp` belongs to a CJK script (Han, Kana, Hangul, Bopomofo,
+/// CJK/fullwidth/small/vertical punctuation, or enclosed alphanumerics/CJK symbols).
 pub verified def isCjkScriptCp(cp: Int): Bool =
-    (cp >= 0x2E80 && cp <= 0x2FDF)
-    || (cp >= 0x3000 && cp <= 0x312F)
-    || (cp >= 0x31F0 && cp <= 0x31FF)
+    (cp >= 0x2460 && cp <= 0x24FF)
+    || (cp >= 0x2E80 && cp <= 0x2FDF)
+    || (cp >= 0x3000 && cp <= 0x33FF)
     || (cp >= 0x3400 && cp <= 0x4DBF)
     || (cp >= 0x4E00 && cp <= 0x9FFF)
     || (cp >= 0xAC00 && cp <= 0xD7AF)
     || (cp >= 0xF900 && cp <= 0xFAFF)
-    || (cp >= 0xFE30 && cp <= 0xFE4F)
+    || (cp >= 0xFE10 && cp <= 0xFE1F)
+    || (cp >= 0xFE30 && cp <= 0xFE6F)
     || (cp >= 0xFF00 && cp <= 0xFFEF)
     || (cp >= 0x20000 && cp <= 0x323AF)
 
-/// Whitespace and East Asian ambiguous punctuation that inherit surrounding script inside `EmphScriptSplit`.
-def isNeutralScriptCp(cp: Int): Bool =
-    cp == 32 || cp == 9 || cp == 10 || cp == 13
-    || cp == 0x2013 || cp == 0x2014 || cp == 0x2018 || cp == 0x2019
-    || cp == 0x201C || cp == 0x201D || cp == 0x2026 || cp == 0x00B7
+/// Matching closing delimiter for script-neutral opening brackets/quotes (`0` if not an opener).
+def neutralOpenClosePair(cp: Int): Int =
+    if (cp == 40) 41
+    else if (cp == 91) 93
+    else if (cp == 123) 125
+    else if (cp == 0x201C) 0x201D
+    else if (cp == 0x2018) 0x2019
+    else 0
 
-/// Split an emphasized string into contiguous `(segment, isCjk)` script runs for `EmphScriptSplit`.
-/// Neutral whitespace and ambiguous quotes/dashes attach to their surrounding strong script so
-/// `"Hello world"` stays one Latin italic run and `"“中文”测试"` stays one CJK upright run.
-pub def splitEmphasisByScript(text: String): List (String, Bool) = {
+/// Whether `cp` is a script-neutral closing bracket/quote paired with `neutralOpenClosePair`.
+def isNeutralCloseCp(cp: Int): Bool =
+    cp == 41 || cp == 93 || cp == 125 || cp == 0x201D || cp == 0x2019
+
+/// Whitespace, ASCII digits/punctuation, and East Asian ambiguous punctuation that inherit
+/// surrounding script inside `EmphScriptSplit`.
+def isNeutralScriptCp(cp: Int): Bool =
+    cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 0x00A0
+    || (cp >= 33 && cp <= 64)
+    || (cp >= 91 && cp <= 96)
+    || (cp >= 123 && cp <= 126)
+    || cp == 0x00B7 || cp == 0x2013 || cp == 0x2014 || cp == 0x2015
+    || cp == 0x2018 || cp == 0x2019 || cp == 0x201C || cp == 0x201D
+    || cp == 0x2022 || cp == 0x2026 || cp == 0x2027
+    || cp == 0x2032 || cp == 0x2033 || cp == 0x203B
+    || (cp >= 0x2190 && cp <= 0x2199)
+
+/// Scan forward from `startByte` for the first strong (non-neutral) script:
+/// returns `1` for CJK, `-1` for non-CJK/Latin, or `0` if none exists before end of string.
+pub def emphasisStrongScriptAt(text: String, startByte: Int): Int = {
+    let n = strLen(text);
+    let scan = cell startByte;
+    let res = cell 0;
+    while (@scan < n && @res == 0) {
+        let cp = utf8CodepointAt(text, @scan);
+        if (!isNeutralScriptCp(cp)) {
+            res <- if (isCjkScriptCp(cp)) 1 else (-1)
+        };
+        scan <- utf8Next(text, @scan)
+    };
+    @res
+}
+
+/// Scan inside a script-neutral delimiter pair `(openCp, closeCp)` starting at `afterOpenByte`:
+/// returns `1` if any strong CJK character appears inside (keeping paired delimiters upright),
+/// `-1` if only strong non-CJK/Latin characters appear, or `0` if purely neutral.
+def scanDelimPairScript(text: String, afterOpenByte: Int, openCp: Int, closeCp: Int): Int = {
+    let n = strLen(text);
+    let scan = cell afterOpenByte;
+    let depth = cell 1;
+    let res = cell 0;
+    let sawLat = cell false;
+    while (@scan < n && @depth > 0 && @res == 0) {
+        let cp = utf8CodepointAt(text, @scan);
+        if (cp == openCp) {
+            depth <- @depth + 1
+        } else if (cp == closeCp) {
+            depth <- @depth - 1
+        } else if (!isNeutralScriptCp(cp)) {
+            if (isCjkScriptCp(cp)) {
+                res <- 1
+            } else {
+                sawLat <- true
+            }
+        };
+        scan <- utf8Next(text, @scan)
+    };
+    if (@res != 0) @res
+    else if (@sawLat) (-1)
+    else 0
+}
+
+/// Split an emphasized string into contiguous `(segment, isCjk)` script runs for `EmphScriptSplit`,
+/// using `defaultCjk` when `text` contains only script-neutral characters (e.g. trailing `)` after inline code).
+/// Neutral whitespace, digits, and ASCII/ambiguous punctuation inherit surrounding script, and paired
+/// brackets/quotes (`()`, `[]`, `{}`, `“”`, `‘’`) stay visually matched to their enclosed script.
+pub def splitEmphasisByScriptWith(text: String, defaultCjk: Bool): List (String, Bool) = {
     let n = strLen(text);
     if (n <= 0) Nil
     else {
-        // Find the first strong (non-neutral) script to seed leading neutrals cleanly.
-        let initCjk = cell false;
-        let scan = cell 0;
-        let foundStrong = cell false;
-        while (@scan < n && !(@foundStrong)) {
-            let cp = utf8CodepointAt(text, @scan);
-            if (!isNeutralScriptCp(cp)) {
-                initCjk <- isCjkScriptCp(cp);
-                foundStrong <- true
-            };
-            scan <- utf8Next(text, @scan)
-        };
+        let firstStrong = emphasisStrongScriptAt(text, 0);
+        let initCjk = if (firstStrong == 1) true
+            else if (firstStrong == -1) false
+            else defaultCjk;
         let out: Vec (String, Bool) = vecNew();
-        let curCjk = cell @initCjk;
+        let openCloseCps: Vec Int = vecNew();
+        let openCjkFlags: Vec Bool = vecNew();
+        let curCjk = cell initCjk;
         let segStart = cell 0;
         let i = cell 0;
         while (@i < n) {
             let cp = utf8CodepointAt(text, @i);
-            if (!isNeutralScriptCp(cp)) {
-                let isCjk = isCjkScriptCp(cp);
-                if (isCjk != @curCjk) {
-                    if (@i > @segStart) {
-                        vecPush(out, (strSlice(text, @segStart, @i), @curCjk))
+            let nextI = utf8Next(text, @i);
+            let wantCjk = if (!isNeutralScriptCp(cp)) {
+                isCjkScriptCp(cp)
+            } else {
+                let closeCp = neutralOpenClosePair(cp);
+                if (closeCp != 0) {
+                    let inside = scanDelimPairScript(text, nextI, cp, closeCp);
+                    let pairCjk = if (inside == 1) true
+                        else if (inside == -1) false
+                        else @curCjk;
+                    vecPush(openCloseCps, closeCp);
+                    vecPush(openCjkFlags, pairCjk);
+                    pairCjk
+                } else if (isNeutralCloseCp(cp)) {
+                    let top = cell (vecLen(openCloseCps) - 1);
+                    let matched = cell (-1);
+                    while (@top >= 0 && @matched < 0) {
+                        if (vecGetOr(openCloseCps, @top, 0) == cp) {
+                            matched <- @top
+                        } else {
+                            top <- @top - 1
+                        }
                     };
-                    segStart <- @i;
-                    curCjk <- isCjk
+                    if (@matched >= 0) {
+                        let pairCjk = vecGetOr(openCjkFlags, @matched, @curCjk);
+                        // Pop through the matched opener so unclosed inner delimiters don't leak out.
+                        while (vecLen(openCloseCps) > @matched) {
+                            let _ = vecPop(openCloseCps);
+                            let _ = vecPop(openCjkFlags);
+                            ()
+                        };
+                        pairCjk
+                    } else {
+                        @curCjk
+                    }
+                } else if (!(@curCjk) && (cp == 0x2014 || cp == 0x2015 || cp == 0x2026)) {
+                    // Em-dash / ellipsis immediately preceding CJK prose (e.g. `WebP——等你`) stays upright CJK.
+                    if (emphasisStrongScriptAt(text, nextI) == 1) true else false
+                } else {
+                    @curCjk
                 }
             };
-            i <- utf8Next(text, @i)
+            if (wantCjk != @curCjk) {
+                if (@i > @segStart) {
+                    vecPush(out, (strSlice(text, @segStart, @i), @curCjk))
+                };
+                segStart <- @i;
+                curCjk <- wantCjk
+            };
+            i <- nextI
         };
         if (@segStart < n) {
             let seg = if (@segStart == 0) text else strSlice(text, @segStart, n);
@@ -860,6 +961,12 @@ pub def splitEmphasisByScript(text: String): List (String, Bool) = {
         vecToList(out)
     }
 }
+
+/// Split an emphasized string into contiguous `(segment, isCjk)` script runs for `EmphScriptSplit`.
+/// Neutral whitespace and ambiguous quotes/dashes attach to their surrounding strong script so
+/// `"Hello world"` stays one Latin italic run and `"“中文”测试"` stays one CJK upright run.
+pub def splitEmphasisByScript(text: String): List (String, Bool) =
+    splitEmphasisByScriptWith(text, false)
 
 /// Closing/terminating punctuation that must not begin a wrapped line (CJK Kinsoku 避头 + ASCII closers).
 pub def isNoLineStart(cp: Int): Bool =
