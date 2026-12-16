@@ -149,9 +149,75 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
-  float cr = clamp(r, 0.0, min(halfSize.x, halfSize.y));
-  vec2 q = abs(p) - halfSize + cr;
-  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;
+  float minHalf = max(0.0, min(halfSize.x, halfSize.y));
+  float cr = clamp(r, 0.0, minHalf);
+  // G2 Apple-matched continuous corner (Scheme A1: piecewise cubic clothoid + 53deg circular arc).
+  // Automatically attenuates by shoulder room so circles & full pills take the exact G1 circle fast path.
+  float room = (cr > 0.001) ? clamp((minHalf / cr - 1.0) * 1.90342921, 0.0, 1.0) : 0.0;
+  if (room < 0.02) {
+    vec2 q = abs(p) - halfSize + cr;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;
+  }
+  vec2 inP = (halfSize - abs(p)) / cr;
+  float u = max(inP.x, inP.y);
+  float v = min(inP.x, inP.y);
+  if (u >= 1.52536758) {
+    return -v * cr;
+  }
+  float c = 0.94204524, Ra = 0.92, sp = 0.31730466, cp = 0.94832366;
+  float p3x = 0.65012495, p3y = 0.06958748, L = 1.52536758;
+  float ax = -1.26039433, bx = 0.51898590, cx = -0.13383420;
+  if (room < 0.9999) {
+    float s = room, s2 = s * s;
+    float phi = 0.32288591 * s;
+    float dRa = 0.08 * s2;
+    Ra = 1.0 - dRa;
+    float cMinusRa = dRa * 0.29289322 - 0.00138622 * s2;
+    c = Ra + cMinusRa;
+    sp = sin(phi);
+    cp = cos(phi);
+    float sh = sin(phi * 0.5);
+    p3y = cMinusRa + 2.0 * Ra * sh * sh;
+    p3x = c - Ra * sp;
+    float h = p3y / sp;
+    float x2 = p3x + h * cp;
+    float b = 1.5 * h * h / (Ra * sp);
+    float x1 = x2 + b;
+    L = x1 + 1.70 * b;
+    ax = 3.0 * (x1 - L);
+    bx = 3.0 * (x2 - 2.0 * x1 + L);
+    cx = p3x - 3.0 * x2 + 3.0 * x1 - L;
+  }
+  if (u >= L) {
+    return -v * cr;
+  }
+  if ((p3x - u) * cp + (v - p3y) * sp >= 0.0) {
+    return (length(vec2(u - c, v - c)) - Ra) * cr;
+  }
+  float dx03 = p3x - L;
+  float t = clamp(((u - L) * dx03 + v * p3y) / max(dx03 * dx03 + p3y * p3y, 1e-10), 0.0, 1.0);
+  for (int i = 0; i < 3; i++) {
+    float t2 = t * t;
+    float xt = L + t * (ax + t * (bx + t * cx));
+    float yt = p3y * t2 * t;
+    float dxt = ax + t * (2.0 * bx + 3.0 * cx * t);
+    float dyt = 3.0 * p3y * t2;
+    float ddxt = 2.0 * bx + 6.0 * cx * t;
+    float ddyt = 6.0 * p3y * t;
+    float rx = xt - u, ry = yt - v;
+    float f = rx * dxt + ry * dyt;
+    float spd2 = dxt * dxt + dyt * dyt;
+    float df = spd2 + rx * ddxt + ry * ddyt;
+    t = clamp(t - f / max(df, spd2 * 0.1), 0.0, 1.0);
+  }
+  float t2 = t * t;
+  float xt = L + t * (ax + t * (bx + t * cx));
+  float yt = p3y * t2 * t;
+  float dxt = ax + t * (2.0 * bx + 3.0 * cx * t);
+  float dyt = 3.0 * p3y * t2;
+  float rx = u - xt, ry = v - yt;
+  float sgn = ((-rx * dyt + ry * dxt) >= 0.0) ? 1.0 : -1.0;
+  return sgn * length(vec2(rx, ry)) * cr;
 }
 
 float aaCov(float d, float dpr) {

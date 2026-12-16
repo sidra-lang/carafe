@@ -281,6 +281,127 @@ function testPixels() {
       throw Error(`WebGL2 translucent border leaked background @${dpr}x: ${hlTop}`);
     }
   }
+
+  // Continuous G2 corners (Scheme A1): Apple-matched silhouette, 0..90 deg 1px border width <= 0.01px,
+  // exact 34/36px circle & H=48 R=24 pill fast path, and glitch-free dynamic height growth (48 -> 140).
+  {
+    const dpr = 4;
+    const rw = 136, rh = 136, pw = rw * dpr, ph = rh * dpr;
+    const R = 24.0;
+    const cOps = [6, 1, 1];
+    const cInts = [0, 50, 2, 44, 0, 4];
+    const cData = new Float32Array([
+      0,0,rw,rh, 0,0,1,1, 0,0, 0,0,rw,rh, 0,0,0,0,0,0,
+      0,0,rw,rh, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,rw,rh,
+      // 120x120 R=24 quad at (8,8) with 1px black border on white fill (room == 1.0)
+      8,8,120,120, 1,1,1,1, 0,0,0,1, 1,1,1,1, R,0, 0,0,rw,rh,
+    ]);
+    renderer.present(cOps, cOps.length, cData, cData.length, cInts, cInts.length, [], 0, 0xffffffff, rw, rh, dpr);
+    const buf = new Uint8Array(pw * ph * 4);
+    gl.readPixels(0, 0, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    const inkAt = (px, py) => 1.0 - buf[((ph - 1 - py) * pw + px) * 4] / 255.0;
+    const bilin = (lx, ly) => {
+      const fx = lx * dpr - 0.5, fy = ly * dpr - 0.5;
+      const ix = Math.floor(fx), iy = Math.floor(fy), tx = fx - ix, ty = fy - iy;
+      return (1 - tx) * (1 - ty) * inkAt(ix, iy) + tx * (1 - ty) * inkAt(ix + 1, iy)
+           + (1 - tx) * ty * inkAt(ix, iy + 1) + tx * ty * inkAt(ix + 1, iy + 1);
+    };
+    // 1) Contour separation from G1 at shoulder u = 21.33px (t=0.65: A1 v=0.459px vs G1 v=0.149px):
+    //    Sample outer half-edge center y where ink crosses 0.5 from outside: must match A1 (8 + 0.459) within 0.08px.
+    const sx = 128.0 - 21.33;
+    let yA1 = 8.0;
+    for (let y = 7.5; y <= 9.5; y += 0.01) {
+      if (bilin(sx, y) >= 0.5) { yA1 = y; break; }
+    }
+    if (Math.abs(yA1 - (8.0 + 0.459)) > 0.08) {
+      throw Error(`WebGL2 A1 shoulder contour mismatch at u=21.33px: got y=${yA1.toFixed(3)}, expected ~8.459 (G1 would be 8.149)`);
+    }
+    // 2) 0..90 deg 1px border width uniformity <= 0.01px along exact A1 normals
+    const c = 0.94204524, Ra = 0.92, L = 1.52536758, p3y = 0.06958748;
+    const ax = -1.26039433, bx = 0.51898590, cx = -0.13383420;
+    const stripW = (lx0, ly0, inx, iny) => {
+      const tx = -iny, ty = inx;
+      let tot = 0.0;
+      for (let k = 0; k < 8; k++) {
+        const off = ((k - 3.5) / 8.0) * (Math.SQRT2 / dpr);
+        let acc = 0.0;
+        for (let s = -1.0; s <= 2.0001; s += 0.025) acc += bilin(lx0 + off * tx + s * inx, ly0 + off * ty + s * iny);
+        tot += acc * 0.025;
+      }
+      return tot / 8.0;
+    };
+    const testNormals = [[2.0, 0.0, 0.0, -1.0]];
+    for (const t of [0.4, 0.7]) {
+      const u0 = L + t * (ax + t * (bx + t * cx)), v0 = p3y * t * t * t;
+      const dxt = ax + t * (2 * bx + 3 * cx * t), dyt = 3 * p3y * t * t, spd = Math.hypot(dxt, dyt);
+      testNormals.push([u0, v0, -dyt / spd, dxt / spd]);
+    }
+    for (const deg of [25, 35, 45]) {
+      const th = deg * Math.PI / 180;
+      testNormals.push([c - Ra * Math.sin(th), c - Ra * Math.cos(th), -Math.sin(th), -Math.cos(th)]);
+    }
+    for (const [u0, v0, nx, ny] of testNormals) {
+      const w1 = stripW(128.0 - u0 * R, 8.0 + v0 * R, nx, -ny);
+      const w2 = stripW(128.0 - v0 * R, 8.0 + u0 * R, ny, -nx);
+      if (Math.abs(w1 - 1.0) > 0.01 || Math.abs(w2 - 1.0) > 0.01) {
+        throw Error(`WebGL2 A1 1px border width error > 0.01px: w1=${w1.toFixed(5)} w2=${w2.toFixed(5)}`);
+      }
+    }
+
+    // 3) Exact circle (34px, 36px) & single-line full pill (120x48, R=24) match FP64 analytical circle <= 1/255
+    for (const [cid, bw, bh, br] of [[51, 34, 34, 17], [52, 36, 36, 18], [53, 120, 48, 24]]) {
+      const cd = 2, crw = 136, crh = 64, cpw = crw * cd, cph = crh * cd;
+      const dArr = new Float32Array([
+        0,0,crw,crh, 0,0,1,1, 0,0, 0,0,crw,crh, 0,0,0,0,0,0,
+        0,0,crw,crh, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,crw,crh,
+        8,8,bw,bh, 0.9255,0.9255,0.9255,1, 0,0,0,0, 0,0,0,0, br,0, 0,0,crw,crh,
+      ]);
+      renderer.present([6, 1, 1], 3, dArr, dArr.length, [0, cid, 2, 44, 0, 4], 6, [], 0, 0xffffffff, crw, crh, cd);
+      const cb = new Uint8Array(cpw * cph * 4);
+      gl.readPixels(0, 0, cpw, cph, gl.RGBA, gl.UNSIGNED_BYTE, cb);
+      const hx = bw * 0.5, hy = bh * 0.5, cx0 = 8 + hx, cy0 = 8 + hy;
+      for (let py = 0; py < cph; py++) for (let px = 0; px < cpw; px++) {
+        const lx = (px + 0.5) / cd, ly = (py + 0.5) / cd;
+        const qx = Math.abs(lx - cx0) - hx + br, qy = Math.abs(ly - cy0) - hy + br;
+        const sd = Math.min(Math.max(qx, qy), 0) + Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - br;
+        const cov = Math.max(0, Math.min(1, 0.5 - sd * cd));
+        const exp = Math.round(255.0 * (1 - cov) + 0.9255 * 255.0 * cov);
+        const got = cb[((cph - 1 - py) * cpw + px) * 4];
+        if (Math.abs(got - exp) > 1) {
+          throw Error(`WebGL2 exact circle/pill mismatch (${bw}x${bh} r=${br}) at (${px},${py}): got=${got} exp=${exp}`);
+        }
+      }
+    }
+
+    // 4) Dynamic height growth (48 -> 48.05 -> 56 -> 140, W=120, R=24): zero glitches, smooth border ink
+    let prevInk = 0.0;
+    for (const [idx, H] of [[60, 48.0], [61, 48.05], [62, 56.0], [63, 140.0]]) {
+      const gd = 2, grw = 136, grh = 156, gpw = grw * gd, gph = grh * gd;
+      const gArr = new Float32Array([
+        0,0,grw,grh, 0,0,1,1, 0,0, 0,0,grw,grh, 0,0,0,0,0,0,
+        0,0,grw,grh, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,grw,grh,
+        8,8,120,H, 1,1,1,1, 0,0,0,1, 1,1,1,1, 24,0, 0,0,grw,grh,
+      ]);
+      renderer.present([6, 1, 1], 3, gArr, gArr.length, [0, idx, 2, 44, 0, 4], 6, [], 0, 0xffffffff, grw, grh, gd);
+      const gb = new Uint8Array(gpw * gph * 4);
+      gl.readPixels(0, 0, gpw, gph, gl.RGBA, gl.UNSIGNED_BYTE, gb);
+      // Interior center must stay pure white (255), outer top row pure white (255), total ink monotonically increases
+      const gPx = (x, y) => gb[((gph - 1 - y) * gpw + x) * 4];
+      if (gPx(68 * gd, Math.round((8 + H * 0.5) * gd)) !== 255 || gPx(68 * gd, 7 * gd) !== 255) {
+        throw Error(`WebGL2 dynamic height H=${H} corrupted interior/exterior`);
+      }
+      let inkSum = 0.0;
+      for (let i = 0; i < gpw * gph; i++) inkSum += (255 - gb[i * 4]) / 255.0;
+      const inkArea = inkSum / (gd * gd);
+      if (prevInk > 0 && inkArea < prevInk - 0.1) {
+        throw Error(`WebGL2 dynamic height H=${H} non-monotonic border ink: ${inkArea} < ${prevInk}`);
+      }
+      if (H === 48.05 && Math.abs(inkArea - prevInk) > 1.0) {
+        throw Error(`WebGL2 dynamic height H=48->48.05 border ink spike: ${prevInk} -> ${inkArea}`);
+      }
+      prevInk = inkArea;
+    }
+  }
 }
 
 const chrome = process.env.CHROME_BIN || (process.platform === "darwin"

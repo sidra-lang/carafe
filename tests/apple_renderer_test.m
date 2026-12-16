@@ -476,6 +476,163 @@ static void testRoundedBorderAAAndCompositing(void) {
     puts("PASS Metal rounded border AA, radius clamping, hollow premul, and translucent hairline Source-Over");
 }
 
+static void testContinuousG2CornersAndExactCircles(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal continuous G2 corner test (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+
+    // 1) 120x120 R=24 quad with 1px black border on white fill @ 4x DPR (room == 1.0)
+    {
+        int dpr = 4, rw = 136, rh = 136, pw = rw * dpr, ph = rh * dpr;
+        [renderer setViewportW:(float)rw h:(float)rh dpr:(float)dpr];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:(NSUInteger)pw height:(NSUInteger)ph mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+
+        int32_t ops[] = { 6, 1, 1 };
+        int32_t ints[] = { 0, 50, 2, 44, 0, 4 };
+        float floats[] = {
+            0,0,136,136, 0,0,1,1, 0,0, 0,0,136,136, 0,0,0,0,0,0,
+            0,0,136,136, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,136,136,
+            8,8,120,120, 1,1,1,1, 0,0,0,1, 1,1,1,1, 24,0, 0,0,136,136,
+        };
+        g_ops = ops; g_op_count = 3; g_i32s = ints; g_i32_count = 6; g_f32s = floats; g_f32_count = 64; g_bg_color = 0xFFFFFFFFu; g_frame_seq++;
+        [renderer renderIntoTexture:target logicalW:(float)rw logicalH:(float)rh dpr:(float)dpr];
+        uint8_t *px = (uint8_t *)calloc((size_t)(pw * ph * 4), 1);
+        assert(px != NULL);
+        [target getBytes:px bytesPerRow:(NSUInteger)(pw * 4) fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)ph) mipmapLevel:0];
+
+        double (^bilin)(double, double) = ^double(double lx, double ly) {
+            double fx = lx * dpr - 0.5, fy = ly * dpr - 0.5;
+            int ix = (int)floor(fx), iy = (int)floor(fy);
+            double tx = fx - ix, ty = fy - iy;
+            double i00 = 1.0 - px[(iy * pw + ix) * 4 + 2] / 255.0;
+            double i10 = 1.0 - px[(iy * pw + ix + 1) * 4 + 2] / 255.0;
+            double i01 = 1.0 - px[((iy + 1) * pw + ix) * 4 + 2] / 255.0;
+            double i11 = 1.0 - px[((iy + 1) * pw + ix + 1) * 4 + 2] / 255.0;
+            return (1.0 - tx) * (1.0 - ty) * i00 + tx * (1.0 - ty) * i10
+                 + (1.0 - tx) * ty * i01 + tx * ty * i11;
+        };
+        // 1a) Shoulder contour matches A1 (v=0.459px @ u=21.33px, distinctly separated from G1's 0.149px)
+        double sx = 128.0 - 21.33, yA1 = 8.0;
+        for (double y = 7.5; y <= 9.5; y += 0.01) {
+            if (bilin(sx, y) >= 0.5) { yA1 = y; break; }
+        }
+        assert(fabs(yA1 - (8.0 + 0.459)) <= 0.08);
+
+        // 1b) 0..90 deg 1px border width uniformity <= 0.01px along exact A1 normals
+        double c = 0.94204524, Ra = 0.92, L = 1.52536758, p3y = 0.06958748;
+        double ax = -1.26039433, bx = 0.51898590, cx = -0.13383420, R = 24.0;
+        double (^stripW)(double, double, double, double) = ^double(double lx0, double ly0, double inx, double iny) {
+            double tx = -iny, ty = inx, tot = 0.0;
+            for (int k = 0; k < 8; k++) {
+                double off = ((k - 3.5) / 8.0) * (M_SQRT2 / dpr), acc = 0.0;
+                for (double s = -1.0; s <= 2.0001; s += 0.025) acc += bilin(lx0 + off * tx + s * inx, ly0 + off * ty + s * iny);
+                tot += acc * 0.025;
+            }
+            return tot / 8.0;
+        };
+        double pts[6][4];
+        pts[0][0] = 2.0; pts[0][1] = 0.0; pts[0][2] = 0.0; pts[0][3] = -1.0;
+        double ts[2] = { 0.4, 0.7 };
+        for (int i = 0; i < 2; i++) {
+            double t = ts[i];
+            double dxt = ax + t * (2.0 * bx + 3.0 * cx * t), dyt = 3.0 * p3y * t * t, spd = hypot(dxt, dyt);
+            pts[1 + i][0] = L + t * (ax + t * (bx + t * cx));
+            pts[1 + i][1] = p3y * t * t * t;
+            pts[1 + i][2] = -dyt / spd;
+            pts[1 + i][3] = dxt / spd;
+        }
+        double degs[3] = { 25.0, 35.0, 45.0 };
+        for (int i = 0; i < 3; i++) {
+            double th = degs[i] * M_PI / 180.0;
+            pts[3 + i][0] = c - Ra * sin(th); pts[3 + i][1] = c - Ra * cos(th);
+            pts[3 + i][2] = -sin(th); pts[3 + i][3] = -cos(th);
+        }
+        for (int i = 0; i < 6; i++) {
+            double w1 = stripW(128.0 - pts[i][0] * R, 8.0 + pts[i][1] * R, pts[i][2], -pts[i][3]);
+            double w2 = stripW(128.0 - pts[i][1] * R, 8.0 + pts[i][0] * R, pts[i][3], -pts[i][2]);
+            assert(fabs(w1 - 1.0) <= 0.01 && fabs(w2 - 1.0) <= 0.01);
+        }
+        free(px);
+    }
+
+    // 2) Exact 34px/36px circles & 120x48 R=24 pill match FP64 analytical circle <= 1/255
+    struct { int cid; float w, h, r; } exactCases[3] = {
+        { 51, 34, 34, 17 }, { 52, 36, 36, 18 }, { 53, 120, 48, 24 },
+    };
+    for (int ci = 0; ci < 3; ci++) {
+        int dpr = 2, rw = 136, rh = 64, pw = rw * dpr, ph = rh * dpr;
+        [renderer setViewportW:(float)rw h:(float)rh dpr:(float)dpr];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:(NSUInteger)pw height:(NSUInteger)ph mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+        int32_t ops[] = { 6, 1, 1 };
+        int32_t ints[] = { 0, exactCases[ci].cid, 2, 44, 0, 4 };
+        float floats[] = {
+            0,0,136,64, 0,0,1,1, 0,0, 0,0,136,64, 0,0,0,0,0,0,
+            0,0,136,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,136,64,
+            8,8,exactCases[ci].w,exactCases[ci].h, 0.9255f,0.9255f,0.9255f,1, 0,0,0,0, 0,0,0,0, exactCases[ci].r,0, 0,0,136,64,
+        };
+        g_ops = ops; g_op_count = 3; g_i32s = ints; g_i32_count = 6; g_f32s = floats; g_f32_count = 64; g_bg_color = 0xFFFFFFFFu; g_frame_seq++;
+        [renderer renderIntoTexture:target logicalW:(float)rw logicalH:(float)rh dpr:(float)dpr];
+        uint8_t *px = (uint8_t *)calloc((size_t)(pw * ph * 4), 1);
+        assert(px != NULL);
+        [target getBytes:px bytesPerRow:(NSUInteger)(pw * 4) fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)ph) mipmapLevel:0];
+        double hx = exactCases[ci].w * 0.5, hy = exactCases[ci].h * 0.5, br = exactCases[ci].r;
+        double cx0 = 8.0 + hx, cy0 = 8.0 + hy;
+        for (int py = 0; py < ph; py++) for (int pxx = 0; pxx < pw; pxx++) {
+            double lx = (pxx + 0.5) / dpr, ly = (py + 0.5) / dpr;
+            double qx = fabs(lx - cx0) - hx + br, qy = fabs(ly - cy0) - hy + br;
+            double sd = fmin(fmax(qx, qy), 0.0) + hypot(fmax(qx, 0.0), fmax(qy, 0.0)) - br;
+            double cov = fmax(0.0, fmin(1.0, 0.5 - sd * dpr));
+            int exp = (int)llround(255.0 * (1.0 - cov) + 0.9255 * 255.0 * cov);
+            int got = px[(py * pw + pxx) * 4 + 2];
+            assert(abs(got - exp) <= 1);
+        }
+        free(px);
+    }
+
+    // 3) Dynamic height growth (48 -> 48.05 -> 56 -> 140, W=120, R=24): zero glitches, smooth border ink
+    float heights[4] = { 48.0f, 48.05f, 56.0f, 140.0f };
+    double prevInk = 0.0;
+    for (int hi = 0; hi < 4; hi++) {
+        int dpr = 2, rw = 136, rh = 156, pw = rw * dpr, ph = rh * dpr;
+        float H = heights[hi];
+        [renderer setViewportW:(float)rw h:(float)rh dpr:(float)dpr];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:(NSUInteger)pw height:(NSUInteger)ph mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+        int32_t ops[] = { 6, 1, 1 };
+        int32_t ints[] = { 0, 60 + hi, 2, 44, 0, 4 };
+        float floats[] = {
+            0,0,136,156, 0,0,1,1, 0,0, 0,0,136,156, 0,0,0,0,0,0,
+            0,0,136,156, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,136,156,
+            8,8,120,H, 1,1,1,1, 0,0,0,1, 1,1,1,1, 24,0, 0,0,136,156,
+        };
+        g_ops = ops; g_op_count = 3; g_i32s = ints; g_i32_count = 6; g_f32s = floats; g_f32_count = 64; g_bg_color = 0xFFFFFFFFu; g_frame_seq++;
+        [renderer renderIntoTexture:target logicalW:(float)rw logicalH:(float)rh dpr:(float)dpr];
+        uint8_t *px = (uint8_t *)calloc((size_t)(pw * ph * 4), 1);
+        assert(px != NULL);
+        [target getBytes:px bytesPerRow:(NSUInteger)(pw * 4) fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)ph) mipmapLevel:0];
+        assert(px[((int)llround((8.0 + H * 0.5) * dpr) * pw + 68 * dpr) * 4 + 2] == 255);
+        assert(px[(7 * dpr * pw + 68 * dpr) * 4 + 2] == 255);
+        double inkSum = 0.0;
+        for (int i = 0; i < pw * ph; i++) inkSum += (255 - px[i * 4 + 2]) / 255.0;
+        double inkArea = inkSum / (dpr * dpr);
+        if (prevInk > 0.0) {
+            assert(inkArea >= prevInk - 0.1);
+            if (hi == 1) assert(fabs(inkArea - prevInk) <= 1.0);
+        }
+        prevInk = inkArea;
+        free(px);
+    }
+    puts("PASS Metal G2 continuous corners (A1 silhouette, <=0.01px 0..90deg border, exact 34/36px circles & pill, smooth H=48..140)");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -490,5 +647,6 @@ int main(void) {
         testPromotedOverlaySlideScrim();
         testDroppedDrawablePreservesInlineLayers();
         testRoundedBorderAAAndCompositing();
+        testContinuousG2CornersAndExactCircles();
     }
 }
