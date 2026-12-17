@@ -2493,6 +2493,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     Object.assign(triggerFileInput.style, { pointerEvents: "none", left: "-9999px", top: "-9999px", width: "1px", height: "1px" });
   };
 
+  const normalizeFileAccept = (acc) => (!acc || String(acc).trim().toLowerCase() === "public.item") ? "" : String(acc);
   const syncNativeFilePicker = () => {
     if (!api || typeof api.carafe_file_picker_info !== "function" || api.carafe_file_picker_info(0) <= 0.5) { hideTriggerFileInput(); return; }
     const x = api.carafe_file_picker_info(1), y = api.carafe_file_picker_info(2);
@@ -2501,7 +2502,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     triggerFileNodeId = Math.round(api.carafe_file_picker_info(5));
     const mult = api.carafe_file_picker_info(6) > 0.5, maxB = Math.round(api.carafe_file_picker_info(7));
     triggerFileMaxBytes = maxB > 0 ? maxB : DEFAULT_MAX_FILE_BYTES;
-    const acc = typeof api.carafe_file_picker_accept === "function" ? String(api.carafe_file_picker_accept() || "") : "";
+    const acc = normalizeFileAccept(typeof api.carafe_file_picker_accept === "function" ? api.carafe_file_picker_accept() : "");
     if (triggerFileInput.accept !== acc) triggerFileInput.accept = acc;
     if (triggerFileInput.multiple !== mult) triggerFileInput.multiple = mult;
     const next = [`${rectLeft + x}px`, `${rectTop + y}px`, `${w}px`, `${h}px`], props = ["left", "top", "width", "height"];
@@ -2786,7 +2787,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (gen !== instanceGen) return;
       activeFilePickReqId = reqId | 0;
       activeFilePickMaxBytes = (maxBytes | 0) > 0 ? (maxBytes | 0) : DEFAULT_MAX_FILE_BYTES;
-      fileInput.accept = accept || "";
+      fileInput.accept = normalizeFileAccept(accept);
       fileInput.multiple = !!multiple;
       const vv = window.visualViewport;
       const vw = (vv && vv.width) || window.innerWidth || curW || 390;
