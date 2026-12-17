@@ -15,7 +15,7 @@ use carafe.geom.{
     CursorKind, CursorDefault, CursorPointer, CursorText,
     EnterKeyHint, EnterKeyDefault, SwipeEdge, EdgeLeft, EdgeSwipeEvent, PinchEvent,
     rect, rectZero, rectContains, rectInsetEdges, rectIntersect, rectIsEmpty,
-    edgesZero, edgesAll, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat, minInt, maxInt, clampInt
+    edgesZero, edgesAll, edgesTRBL, edgesHoriz, edgesVert, minFloat, maxFloat, clampFloat, absFloat, minInt, maxInt, clampInt
 }
 use carafe.async.PickedFile
 use carafe.color.{Color, colorR, colorG, colorB, colorA, colorFromRaw, transparent, mixColor, scaleAlpha}
@@ -218,6 +218,10 @@ pub data Node {
     scale: Cell Float,
     pointerEvents: Cell Bool,
     pointerEventsSelf: Cell Bool,
+    hitSlop: Cell Edges,
+    minHitW: Cell Float,
+    minHitH: Cell Float,
+    subtreeSlopMargin: Cell Float,
 
     // Image, Vector Icon & Custom GPU Canvas properties (`OP_IMAGE`, `OP_ICON`, `OP_QUAD`/`OP_LINE`/`OP_TEXT`)
     imageUrl: Cell String,
@@ -418,6 +422,7 @@ pub data UiTree {
     scrollBarColor: Cell Color,
     onOverlayDismiss: Cell (Option (() -> Void)),
     overlayDismissStack: Cell (Vec (Int, () -> Void)),
+    hitSlopCount: Cell Int,
 
     // Active pointer drag / touch scroll / touch handle tracking
     // dragMode: 0=none, 1=nodeDrag, 2=textSelect, 3=scrollbarV, 4=touchScroll,
@@ -560,6 +565,10 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     scale: cell 1.0,
     pointerEvents: cell true,
     pointerEventsSelf: cell true,
+    hitSlop: cell edgesZero(),
+    minHitW: cell 0.0,
+    minHitH: cell 0.0,
+    subtreeSlopMargin: cell 0.0,
 
     imageUrl: cell "",
     imageFit: cell 0,
@@ -753,6 +762,10 @@ def resetNodeInPlace(n: Node, parentId: Int, owner: Owner, parentInOv: Bool): No
     n.scale <- 1.0;
     n.pointerEvents <- true;
     n.pointerEventsSelf <- true;
+    n.hitSlop <- ez;
+    n.minHitW <- 0.0;
+    n.minHitH <- 0.0;
+    n.subtreeSlopMargin <- 0.0;
 
     n.imageUrl <- "";
     n.imageFit <- 0;
@@ -957,6 +970,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         scrollBarColor: cell colorFromRaw(0x94A3B888),
         onOverlayDismiss: cell None,
         overlayDismissStack: cell vecNew(),
+        hitSlopCount: cell 0,
         dragMode: cell 0,
         dragNodeId: cell (-1),
         dragScrollXNodeId: cell (-1),
@@ -1741,6 +1755,13 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         disposeOwner(n.owner);
         vecClear(chs);
         // Release heavy retained payloads on dead arena slots
+        if (nodeHasHitExpansion(n) && @tree.hitSlopCount > 0) {
+            tree.hitSlopCount <- @tree.hitSlopCount - 1
+        };
+        n.hitSlop <- edgesZero();
+        n.minHitW <- 0.0;
+        n.minHitH <- 0.0;
+        n.subtreeSlopMargin <- 0.0;
         n.text <- "";
         n.wrapCacheText <- "";
         n.phWrapCache <- None;
@@ -1820,6 +1841,23 @@ pub def treeClearChildren(tree: UiTree, parentId: Int): Void = match treeGet(tre
 pub def treeSetChildren(tree: UiTree, parentId: Int, nextChildren: Vec Int): Void = match treeGet(tree, parentId) {
     Some(p) -> {
         p.children <- nextChildren;
+        let maxM = cell 0.0;
+        let i = cell 0;
+        let len = vecLen(nextChildren);
+        while (@i < len) {
+            match vecGet(nextChildren, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) -> {
+                        let cm = @cn.subtreeSlopMargin;
+                        if (cm > @maxM) { maxM <- cm }
+                    },
+                    None -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@maxM > 0.0) { propagateSlopMarginUp(tree, parentId, @maxM) };
         markNodeLayoutDirty(tree, parentId)
     },
     None -> (),
@@ -4102,6 +4140,199 @@ pub def layoutTree(tree: UiTree, w: Float, h: Float): Void = {
 // Hit-Testing & Layout/Scroll Invariant Audits
 // ============================================================================
 
+def nodeSelfSlopMargin(n: Node): Float = {
+    let sl = @n.hitSlop;
+    let eMax = maxFloat(maxFloat(sl.top, sl.bottom), maxFloat(sl.left, sl.right));
+    let mMax = maxFloat(@n.minHitW, @n.minHitH) * 0.5;
+    maxFloat(eMax, mMax)
+}
+
+def nodeHasHitExpansion(n: Node): Bool = nodeSelfSlopMargin(n) > 0.0
+
+def propagateSlopMarginUp(tree: UiTree, startId: Int, margin: Float): Void = {
+    if (margin > 0.0) {
+        let cur = cell startId;
+        while (@cur >= 0) {
+            match treeGet(tree, @cur) {
+                Some(an) -> {
+                    if (@an.subtreeSlopMargin >= margin) {
+                        cur <- -1
+                    } else {
+                        an.subtreeSlopMargin <- margin;
+                        cur <- @an.parent
+                    }
+                },
+                None -> cur <- -1,
+            }
+        }
+    }
+}
+
+/// Set outward invisible hit-slop edges on a node without changing layout or painted bounds.
+pub def setNodeHitSlop(tree: UiTree, id: Int, sl: Edges): Void = match treeGet(tree, id) {
+    Some(n) -> {
+        let had = nodeHasHitExpansion(n);
+        n.hitSlop <- edgesTRBL(
+            maxFloat(0.0, sl.top),
+            maxFloat(0.0, sl.right),
+            maxFloat(0.0, sl.bottom),
+            maxFloat(0.0, sl.left)
+        );
+        let has = nodeHasHitExpansion(n);
+        if (!had && has) { tree.hitSlopCount <- @tree.hitSlopCount + 1 }
+        else if (had && !has && @tree.hitSlopCount > 0) { tree.hitSlopCount <- @tree.hitSlopCount - 1 };
+        let m = nodeSelfSlopMargin(n);
+        if (m > 0.0) { propagateSlopMarginUp(tree, id, m) }
+    },
+    None -> (),
+}
+
+/// Set minimum invisible hit-target box `(minW, minH)` centered on a node's visual rect without changing layout.
+pub def setNodeMinHitTarget(tree: UiTree, id: Int, minW: Float, minH: Float): Void = match treeGet(tree, id) {
+    Some(n) -> {
+        let had = nodeHasHitExpansion(n);
+        n.minHitW <- maxFloat(0.0, minW);
+        n.minHitH <- maxFloat(0.0, minH);
+        let has = nodeHasHitExpansion(n);
+        if (!had && has) { tree.hitSlopCount <- @tree.hitSlopCount + 1 }
+        else if (had && !has && @tree.hitSlopCount > 0) { tree.hitSlopCount <- @tree.hitSlopCount - 1 };
+        let m = nodeSelfSlopMargin(n);
+        if (m > 0.0) { propagateSlopMarginUp(tree, id, m) }
+    },
+    None -> (),
+}
+
+def distSqToRect(r: Rect, px: Float, py: Float): Float = {
+    let dx = if (px < r.x) r.x - px else if (px > r.x + r.w) px - (r.x + r.w) else 0.0;
+    let dy = if (py < r.y) r.y - py else if (py > r.y + r.h) py - (r.y + r.h) else 0.0;
+    dx * dx + dy * dy
+}
+
+def nodeIsDirectTapTarget(n: Node): Bool =
+    match @n.onClick { Some(_) -> true, None -> false }
+    || match @n.onFilePick { Some(_) -> true, None -> false }
+    || @n.isTextInput
+    || @n.focusable
+
+def findTapTargetOwner(tree: UiTree, startId: Int): Int = {
+    let cur = cell startId;
+    let found = cell (-1);
+    while (@cur >= 0 && @found < 0) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (nodeIsDirectTapTarget(n)) {
+                    found <- n.id
+                } else {
+                    cur <- @n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+def hitTestSlopRec(
+    tree: UiTree,
+    id: Int,
+    px: Float,
+    py: Float,
+    clipRect: Rect,
+    tx: Float,
+    ty: Float,
+    sc: Float,
+    bestId: Cell Int,
+    bestDist: Cell Float
+): Void = match treeGet(tree, id) {
+    None -> (),
+    Some(n) -> if (!(@n.alive) || !(@n.visible) || !(@n.pointerEvents) || @n.opacity <= 0.001) ()
+    else {
+        let margin = @n.subtreeSlopMargin;
+        if (margin <= 0.0 || !rectContains(clipRect, px, py)) ()
+        else {
+            let r = @n.layoutRect;
+            let ox = @n.offsetX;
+            let oy = @n.offsetY;
+            let ls = maxFloat(0.001, @n.scale);
+            let ntx = if (ox == 0.0 && oy == 0.0 && ls == 1.0) tx
+                      else tx + sc * ((r.x + r.w * 0.5) * (1.0 - ls) + ox);
+            let nty = if (ox == 0.0 && oy == 0.0 && ls == 1.0) ty
+                      else ty + sc * ((r.y + r.h * 0.5) * (1.0 - ls) + oy);
+            let nsc = sc * ls;
+            let sr = if (nsc == 1.0 && ntx == 0.0 && nty == 0.0) r
+                     else rect(r.x * nsc + ntx, r.y * nsc + nty, r.w * nsc, r.h * nsc);
+            let padM = margin * nsc;
+            if (px < sr.x - padM || px > sr.x + sr.w + padM || py < sr.y - padM || py > sr.y + sr.h + padM) ()
+            else {
+                let chs = @n.children;
+                let nCh = vecLen(chs);
+                if (nCh > 0) {
+                    let isClipped = @n.clip || @n.scrollable || @n.scrollXEnabled;
+                    let nextClip = if (isClipped) rectIntersect(sr, clipRect) else clipRect;
+                    if (!isClipped || rectContains(nextClip, px, py)) {
+                        let childTx = if (@n.scrollXEnabled) ntx - nsc * @n.scrollX else ntx;
+                        let childTy = if (@n.scrollable) nty - nsc * @n.scrollY else nty;
+                        let i = cell (nCh - 1);
+                        while (@i >= 0) {
+                            match vecGet(chs, @i) {
+                                Some(cid) -> hitTestSlopRec(tree, cid, px, py, nextClip, childTx, childTy, nsc, bestId, bestDist),
+                                None -> (),
+                            };
+                            i <- @i - 1
+                        }
+                    }
+                };
+                if (@n.pointerEventsSelf && nodeHasHitExpansion(n)) {
+                    let sl = @n.hitSlop;
+                    let extraW = maxFloat(0.0, (@n.minHitW * nsc - sr.w) * 0.5);
+                    let extraH = maxFloat(0.0, (@n.minHitH * nsc - sr.h) * 0.5);
+                    let ex = sr.x - maxFloat(sl.left * nsc, extraW);
+                    let ey = sr.y - maxFloat(sl.top * nsc, extraH);
+                    let ex2 = sr.x + sr.w + maxFloat(sl.right * nsc, extraW);
+                    let ey2 = sr.y + sr.h + maxFloat(sl.bottom * nsc, extraH);
+                    if (px >= ex && px <= ex2 && py >= ey && py <= ey2) {
+                        let d = distSqToRect(sr, px, py);
+                        if (@bestId < 0 || d < @bestDist) {
+                            bestId <- id;
+                            bestDist <- d
+                        }
+                    }
+                }
+            }
+        }
+    },
+}
+
+def hitTestBranch(tree: UiTree, cid: Int, px: Float, py: Float, vp: Rect): Int = {
+    let ex = hitTestRec(tree, cid, px, py, vp, 0.0, 0.0, 1.0);
+    if (@tree.hitSlopCount <= 0) {
+        ex
+    } else {
+        let tapOwner = if (ex >= 0) findTapTargetOwner(tree, ex) else -1;
+        let skipSlop = if (tapOwner >= 0) {
+            match treeGet(tree, tapOwner) {
+                Some(tn) -> @tn.subtreeSlopMargin <= 0.0,
+                None -> false,
+            }
+        } else false;
+        if (skipSlop) {
+            ex
+        } else {
+            let bestId = cell (-1);
+            let bestDist = cell 1000000000000.0;
+            hitTestSlopRec(tree, cid, px, py, vp, 0.0, 0.0, 1.0, bestId, bestDist);
+            let sl = @bestId;
+            if (sl >= 0 && sl != ex) {
+                if (tapOwner < 0) sl
+                else if (sl != tapOwner && isAncestorOf(tree, tapOwner, sl)) sl
+                else ex
+            } else {
+                ex
+            }
+        }
+    }
+}
+
 def hitTestRec(
     tree: UiTree,
     id: Int,
@@ -4165,7 +4396,7 @@ pub def hitTest(tree: UiTree, px: Float, py: Float): Int = {
             while (@i >= 0 && @h < 0) {
                 match vecGet(chs, @i) {
                     Some(cid) -> {
-                        let ch = hitTestRec(tree, cid, px, py, vp, 0.0, 0.0, 1.0);
+                        let ch = hitTestBranch(tree, cid, px, py, vp);
                         if (ch >= 0) { h <- ch }
                     },
                     None -> (),
@@ -4177,7 +4408,7 @@ pub def hitTest(tree: UiTree, px: Float, py: Float): Int = {
         _ -> -1,
     };
     if (ovHit >= 0) ovHit
-    else hitTestRec(tree, tree.rootId, px, py, vp, 0.0, 0.0, 1.0)
+    else hitTestBranch(tree, tree.rootId, px, py, vp)
 }
 
 /// Return `true` if `ancId` is an ancestor of `descId` (or equal to `descId`) in `tree`.
