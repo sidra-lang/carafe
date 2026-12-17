@@ -544,7 +544,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     for (NSString *raw in [accept componentsSeparatedByString:@","]) {
         NSString *t = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
         if (t.length == 0) continue;
-        if ([t isEqualToString:@"*/*"]) { any = YES; break; }
+        if ([t isEqualToString:@"*/*"] || [t isEqualToString:@"public.item"]) { any = YES; break; }
         UTType *u = [t hasPrefix:@"."] ? [UTType typeWithFilenameExtension:[t substringFromIndex:1]]
             : ([t isEqualToString:@"image/*"] ? UTTypeImage
             : ([t isEqualToString:@"video/*"] ? UTTypeMovie
@@ -562,6 +562,10 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     _pickReqId = reqId;
     _pickMaxBytes = maxBytes > 0 ? maxBytes : (16 * 1024 * 1024);
     NSString *trimmed = [accept stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if ([trimmed.lowercaseString isEqualToString:@"public.item"]) {
+        [self presentDocumentPickerAccept:@"" multiple:multiple];
+        return;
+    }
     BOOL wantsImg = NO, wantsVid = NO, wantsOther = NO;
     if (trimmed.length == 0 || [trimmed isEqualToString:@"*/*"]) {
         wantsImg = wantsVid = wantsOther = YES;
@@ -576,8 +580,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         }
     }
     if ((wantsImg || wantsVid) && !wantsOther) {
-        PHPickerFilter *f = (wantsImg && wantsVid)
-            ? [PHPickerFilter anyFilterMatchingSubfilters:@[[PHPickerFilter imagesFilter], [PHPickerFilter videosFilter]]]
+        PHPickerFilter *f = (wantsImg && wantsVid) ? nil
             : (wantsImg ? [PHPickerFilter imagesFilter] : [PHPickerFilter videosFilter]);
         [self presentPhotoPickerFilter:f multiple:multiple];
         return;

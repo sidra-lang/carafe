@@ -112,8 +112,8 @@ void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple,
         panel.allowsMultipleSelection = multiple != 0;
         NSMutableArray<UTType *> *allowed = [NSMutableArray array];
         for (NSString *item in [types componentsSeparatedByString:@","]) {
-            NSString *type = [item stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            if (!type.length || [type isEqual:@"*/*"]) { [allowed removeAllObjects]; break; }
+            NSString *type = [[item stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+            if (!type.length || [type isEqual:@"*/*"] || [type isEqual:@"public.item"]) { [allowed removeAllObjects]; break; }
             UTType *ut = [type hasPrefix:@"."] ? [UTType typeWithFilenameExtension:[type substringFromIndex:1]]
                 : [type isEqual:@"image/*"] ? UTTypeImage : [type isEqual:@"video/*"] ? UTTypeMovie
                 : [type isEqual:@"audio/*"] ? UTTypeAudio : [UTType typeWithMIMEType:type];
