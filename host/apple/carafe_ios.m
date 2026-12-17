@@ -54,10 +54,10 @@
 - (BOOL)isVertical { return NO; }
 @end
 
+@class CarafeIOSView;
+
 @interface CarafeStatusBarScrollView : UIScrollView
-@end
-@implementation CarafeStatusBarScrollView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { (void)point; (void)event; return nil; }
+@property (nonatomic, weak) CarafeIOSView *contentView;
 @end
 
 @interface CarafeIOSView : UIView <UITextInput, UIScrollViewDelegate, UIEditMenuInteractionDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate> {
@@ -94,7 +94,6 @@
     int32_t _lastEditMenuState;
     CGRect _editMenuTargetRect;
     CGPoint _touchStartPt;
-    CarafeStatusBarScrollView *_statusBarScrollProxy;
 }
 @property (nonatomic, weak) id<UITextInputDelegate> inputDelegate;
 @property (nonatomic, readonly) id<UITextInputTokenizer> tokenizer;
@@ -269,17 +268,6 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
         _editMenuInteraction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
         [self addInteraction:_editMenuInteraction];
     }
-    _statusBarScrollProxy = [[CarafeStatusBarScrollView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
-    _statusBarScrollProxy.backgroundColor = UIColor.clearColor;
-    _statusBarScrollProxy.showsVerticalScrollIndicator = NO;
-    _statusBarScrollProxy.showsHorizontalScrollIndicator = NO;
-    _statusBarScrollProxy.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    _statusBarScrollProxy.contentSize = CGSizeMake(1, 2);
-    _statusBarScrollProxy.contentOffset = CGPointMake(0, 1);
-    _statusBarScrollProxy.scrollsToTop = YES;
-    _statusBarScrollProxy.accessibilityElementsHidden = YES;
-    _statusBarScrollProxy.delegate = self;
-    [self addSubview:_statusBarScrollProxy];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(onKeyboardFrameChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -317,7 +305,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)syncSafeAreaAndTheme {
     if (!_inited) return;
-    UIEdgeInsets sa = self.safeAreaInsets;
+    UIEdgeInsets sa = self.superview ? self.superview.safeAreaInsets : self.safeAreaInsets;
     carafe_set_safe_area((double)sa.top, (double)sa.right, (double)sa.bottom, (double)sa.left, NULL);
     uint8_t isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark) ? 1 : 0;
     carafe_set_system_dark(isDark, NULL);
@@ -1532,6 +1520,78 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 @end
 
+@implementation CarafeStatusBarScrollView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = UIColor.clearColor;
+    self.showsVerticalScrollIndicator = NO;
+    self.showsHorizontalScrollIndicator = NO;
+    self.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.bounces = NO;
+    self.delaysContentTouches = NO;
+    self.canCancelContentTouches = NO;
+    self.scrollEnabled = YES;
+    self.scrollsToTop = YES;
+    self.panGestureRecognizer.enabled = NO;
+    self.pinchGestureRecognizer.enabled = NO;
+    self.contentSize = CGSizeMake(MAX(1.0, frame.size.width), MAX(2.0, frame.size.height + 1.0));
+    [super setContentOffset:CGPointMake(0.0, 1.0)];
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize sz = self.bounds.size;
+    if (sz.width > 0 && sz.height > 0) {
+        CGSize targetContent = CGSizeMake(sz.width, sz.height + 1.0);
+        if (!CGSizeEqualToSize(self.contentSize, targetContent)) {
+            self.contentSize = targetContent;
+        }
+        if (fabs(self.contentOffset.x) > 0.01 || fabs(self.contentOffset.y - 1.0) > 0.01) {
+            [super setContentOffset:CGPointMake(0.0, 1.0)];
+        }
+        if (self.contentView) {
+            CGRect targetFrame = CGRectMake(0.0, 1.0, sz.width, sz.height);
+            if (!CGRectEqualToRect(self.contentView.frame, targetFrame)) {
+                self.contentView.frame = targetFrame;
+            }
+        }
+    }
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    if (self.contentView) [self.contentView syncSafeAreaAndTheme];
+}
+
+- (void)setContentOffset:(CGPoint)contentOffset {
+    (void)contentOffset;
+    [super setContentOffset:CGPointMake(0.0, 1.0)];
+}
+
+- (void)setContentOffset:(CGPoint)contentOffset animated:(BOOL)animated {
+    (void)contentOffset; (void)animated;
+    [super setContentOffset:CGPointMake(0.0, 1.0) animated:NO];
+}
+
+- (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated {
+    (void)rect; (void)animated;
+}
+
+- (BOOL)touchesShouldBegin:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event inContentView:(UIView *)view {
+    (void)touches; (void)event; (void)view;
+    return YES;
+}
+
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view {
+    (void)view;
+    return NO;
+}
+
+@end
+
 @interface CarafeSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @end
@@ -1545,10 +1605,14 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     CGRect bounds = ws.coordinateSpace.bounds;
     self.window = [[UIWindow alloc] initWithWindowScene:ws];
     UIViewController *vc = [[UIViewController alloc] init];
-    CarafeIOSView *view = [[CarafeIOSView alloc] initWithFrame:bounds];
-    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    CarafeStatusBarScrollView *hostScroll = [[CarafeStatusBarScrollView alloc] initWithFrame:bounds];
+    hostScroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    CarafeIOSView *view = [[CarafeIOSView alloc] initWithFrame:CGRectMake(0.0, 1.0, bounds.size.width, bounds.size.height)];
+    hostScroll.contentView = view;
+    hostScroll.delegate = view;
+    [hostScroll addSubview:view];
     g_ios_view = view;
-    vc.view = view;
+    vc.view = hostScroll;
     self.window.rootViewController = vc;
     [self.window makeKeyAndVisible];
     [view syncSafeAreaAndTheme];
