@@ -72,6 +72,7 @@ pub data OvSlideSpec {
 /// Cached laid-out inline rich text run relative to a node's `innerRect` origin.
 pub data RichRun {
     text: String,
+    sourceText: String,
     style: SpanStyle,
     cjkEmph: Bool,
     dx: Float,
@@ -354,6 +355,7 @@ pub data Node {
     paintCache: Cell (Option PaintSegment),
     isOverlayScrim: Cell Bool,
     isLayer: Cell Bool,
+    autoPromotedLayer: Cell Bool,
     layerContentDirty: Cell Bool,
     layerContentGen: Cell Int,
     layerGlobalPaintGen: Cell Int,
@@ -717,6 +719,7 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     paintCache: cell None,
     isOverlayScrim: cell false,
     isLayer: cell false,
+    autoPromotedLayer: cell false,
     layerContentDirty: cell true,
     layerContentGen: cell 0,
     layerGlobalPaintGen: cell 0,
@@ -913,6 +916,7 @@ def resetNodeInPlace(n: Node, parentId: Int, owner: Owner, parentInOv: Bool): No
     n.paintCache <- None;
     n.isOverlayScrim <- false;
     n.isLayer <- false;
+    n.autoPromotedLayer <- false;
     n.layerContentDirty <- true;
     n.layerContentGen <- 0;
     n.layerGlobalPaintGen <- 0;
@@ -1462,13 +1466,16 @@ pub def markLayerTransformDirty(tree: UiTree, id: Int): Void = {
 
 /// Promote a node into an independent Compositor Layer (if already mounted, marks owning layer once to detach from Base).
 pub def promoteNodeLayer(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
-    Some(n) if (@n.alive && !(@n.isLayer) && id != tree.rootId && id != tree.overlayRootId && !(@n.scrollable)) -> {
-        // Invalidate the previous paint owner before changing the layer
-        // boundary, including any cached ancestor segments inside that owner.
-        if (@n.layoutValid) { markNodePaintDirty(tree, id) };
-        n.isLayer <- true;
-        n.layerContentDirty <- true;
-        tree.layersDirty <- true
+    Some(n) if (@n.alive && id != tree.rootId && id != tree.overlayRootId && !(@n.scrollable)) -> {
+        n.autoPromotedLayer <- false;
+        if (!(@n.isLayer)) {
+            // Invalidate the previous paint owner before changing the layer
+            // boundary, including any cached ancestor segments inside that owner.
+            if (@n.layoutValid) { markNodePaintDirty(tree, id) };
+            n.isLayer <- true;
+            n.layerContentDirty <- true;
+            tree.layersDirty <- true
+        }
     },
     _ -> (),
 }
@@ -1477,6 +1484,7 @@ pub def promoteNodeLayer(tree: UiTree, id: Int): Void = match treeGet(tree, id) 
 pub def demoteNodeLayer(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
     Some(n) if (@n.alive && @n.isLayer && id != tree.rootId && id != tree.overlayRootId) -> {
         n.isLayer <- false;
+        n.autoPromotedLayer <- false;
         vecClear(n.layerChildLayers);
         vecPush(tree.disposedLayers, id + 16);
         tree.layersDirty <- true;
@@ -1777,6 +1785,7 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
         if ((@n.isLayer || @n.scrollXEnabled) && id != tree.rootId && id != tree.overlayRootId) {
             vecPush(tree.disposedLayers, id + 16);
             n.isLayer <- false;
+            n.autoPromotedLayer <- false;
             vecClear(n.layerChildLayers)
         };
         if (@tree.hoveredId == id) { tree.hoveredId <- -1 };
@@ -2525,9 +2534,10 @@ def layoutRichSpans(
     let lineStartByte = cell 0;
     let fullBuf = bytesNew();
 
-    let pushRunEx = (txt: String, st: SpanStyle, cjkE: Bool, w: Float, leadPx: Float, trailGap: Float) -> {
+    let pushRunFull = (txt: String, srcTxt: String, st: SpanStyle, cjkE: Bool, w: Float, leadPx: Float, trailGap: Float) -> {
         vecPush(runs, RichRun {
             text: txt,
+            sourceText: srcTxt,
             style: st,
             cjkEmph: cjkE,
             dx: @curX,
@@ -2542,6 +2552,9 @@ def layoutRichSpans(
         curX <- @curX + w;
         endedWithNl <- false
     };
+
+    let pushRunEx = (txt: String, st: SpanStyle, cjkE: Bool, w: Float, leadPx: Float, trailGap: Float) ->
+        pushRunFull(txt, "", st, cjkE, w, leadPx, trailGap);
 
     let peekPrevBoundaryAt = (nextTxt: String, nextOff: Int, nextSt: SpanStyle, nextCjkE: Bool) -> {
         let rStart = @lineRunStart;
@@ -2573,6 +2586,7 @@ def layoutRichSpans(
                     let nextGap = if (isGap) prev.trailGap + prevDelta else prev.trailGap;
                     vecSet(runs, pIdx, RichRun {
                         text: prev.text,
+                        sourceText: prev.sourceText,
                         style: prev.style,
                         cjkEmph: prev.cjkEmph,
                         dx: prev.dx,
@@ -2601,6 +2615,7 @@ def layoutRichSpans(
                     let cleanW = maxFloat(0.0, prev.w - prev.trailGap);
                     vecSet(runs, pIdx, RichRun {
                         text: prev.text,
+                        sourceText: prev.sourceText,
                         style: prev.style,
                         cjkEmph: prev.cjkEmph,
                         dx: prev.dx,
@@ -2644,6 +2659,7 @@ def layoutRichSpans(
                         let eb = sb + tlen;
                         vecSet(runs, @ri, RichRun {
                             text: rr.text,
+                            sourceText: rr.sourceText,
                             style: rr.style,
                             cjkEmph: rr.cjkEmph,
                             dx: rr.dx,
@@ -2689,6 +2705,7 @@ def layoutRichSpans(
                         if (rr.dy != @curY || rr.lineIdx != @curLineIdx) {
                             vecSet(runs, @ri, RichRun {
                                 text: rr.text,
+                                sourceText: rr.sourceText,
                                 style: rr.style,
                                 cjkEmph: rr.cjkEmph,
                                 dx: rr.dx,
@@ -2757,6 +2774,7 @@ def layoutRichSpans(
                         let sufW = measureTextWith(m, lf, sufTxt, autospace);
                         vecSet(runs, lastIdx, RichRun {
                             text: preTxt,
+                            sourceText: "",
                             style: last.style,
                             cjkEmph: last.cjkEmph,
                             dx: last.dx,
@@ -2770,6 +2788,7 @@ def layoutRichSpans(
                         });
                         vecPush(carried, RichRun {
                             text: sufTxt,
+                            sourceText: "",
                             style: last.style,
                             cjkEmph: last.cjkEmph,
                             dx: 0.0,
@@ -2812,6 +2831,7 @@ def layoutRichSpans(
                         let sufW = measureTextWith(m, tf, sufTxt, autospace);
                         vecSet(runs, tailIdx, RichRun {
                             text: preTxt,
+                            sourceText: "",
                             style: tail.style,
                             cjkEmph: tail.cjkEmph,
                             dx: tail.dx,
@@ -2825,6 +2845,7 @@ def layoutRichSpans(
                         });
                         vecPush(carried, RichRun {
                             text: sufTxt,
+                            sourceText: "",
                             style: tail.style,
                             cjkEmph: tail.cjkEmph,
                             dx: 0.0,
@@ -2861,7 +2882,7 @@ def layoutRichSpans(
                         SpanChip(spec) -> {
                             let pillW = chipChromeW(spec) + measureTextWith(m, cf, cr.text, autospace);
                             let rw = chipMarginL(@curX) + pillW + chipMarginR();
-                            pushRunEx(cr.text, cr.style, cr.cjkEmph, rw, 0.0, 0.0)
+                            pushRunFull(cr.text, cr.sourceText, cr.style, cr.cjkEmph, rw, 0.0, 0.0)
                         },
                         SpanCode -> {
                             let (pDelta, _, isGap) = peekPrevBoundary(cr.text, cr.style, false);
@@ -2946,7 +2967,8 @@ def layoutRichSpans(
                             softBreakWithKinsoku(false)
                         };
                         let mL = chipMarginL(@curX);
-                        pushRunEx(dispText, sp.style, false, mL + pillW + chipMarginR(), 0.0, 0.0)
+                        let srcTxt = if (dispText != sp.text) sp.text else "";
+                        pushRunFull(dispText, srcTxt, sp.style, false, mL + pillW + chipMarginR(), 0.0, 0.0)
                     },
                     None -> if (isCode) {
                     let s = sp.text;
@@ -4704,11 +4726,13 @@ def effectiveSelectionColor(tree: UiTree, n: Node): Color = {
     }
 }
 
-/// Paint one horizontal band of a text selection without alpha double-blending:
+/// Paint one horizontal band of a text selection without alpha double-blending or local vertical clipping:
 /// - `isFirst && isLast` (single line): 3.0px rounded corners, glyph-fitted height, ±1.25px horizontal micro-expansion.
-/// - `isFirst` (top of multi-line): 3.0px rounded top corners, flat bottom flush at `rowY + lh`.
+/// - `isFirst` (top of multi-line): glyph-fitted top inset, flat bottom flush at `rowY + lh` (overscan/GPU-scroll safe).
 /// - middle line: flat top & bottom spanning exact `[rowY, rowY + lh]` (zero horizontal seam).
-/// - `isLast` (bottom of multi-line): flat top flush at `rowY`, 3.0px rounded bottom corners.
+/// - `isLast` (bottom of multi-line): flat top flush at `rowY`, glyph-fitted bottom inset (overscan/GPU-scroll safe).
+/// Never calls local vertical `pushClip`, so selection bands recorded in vertical scroll overscan or
+/// promoted layers replaying against a `carriedVbo` never collapse to an empty clip rect.
 def paintSelectionBand(
     p: Painter,
     sx: Float,
@@ -4728,14 +4752,10 @@ def paintSelectionBand(
     } else if (isFirst) {
         let y0 = rowY + vInset;
         let h0 = maxFloat(4.0, lh - vInset);
-        pushClip(p, rect(x0, y0, w, h0));
-        drawQuad(p, rect(x0, y0, w, h0 + 4.0), selCol, transparent(), edgesZero(), 3.0);
-        popClip(p)
+        drawFillRect(p, rect(x0, y0, w, h0), selCol)
     } else if (isLast) {
         let hN = maxFloat(4.0, lh - vInset);
-        pushClip(p, rect(x0, rowY, w, hN));
-        drawQuad(p, rect(x0, rowY - 4.0, w, hN + 4.0), selCol, transparent(), edgesZero(), 3.0);
-        popClip(p)
+        drawFillRect(p, rect(x0, rowY, w, hN), selCol)
     } else {
         drawFillRect(p, rect(x0, rowY, w, lh), selCol)
     }
@@ -5187,12 +5207,25 @@ def paintChildren(tree: UiTree, p: Painter, n: Node): (Bool, Int, Int) = {
         match vecGet(chs, @i) {
             Some(cid) -> {
                 // Exact z-order guard for DirStack: if an earlier child contained a promoted layer,
-                // auto-promote subsequent visible non-scrollable siblings so they stay strictly on top.
+                // auto-promote subsequent visible non-scrollable siblings so they stay strictly on top;
+                // once no earlier sibling is promoted (or dir leaves DirStack), auto-demote back to Base.
                 if (isStack && @stackSawPromoted) {
                     match treeGet(tree, cid) {
                         Some(cn) if (@cn.alive && @cn.visible && !(@cn.isLayer) && !(@cn.scrollable)) -> {
                             cn.isLayer <- true;
+                            cn.autoPromotedLayer <- true;
                             cn.layerContentDirty <- true
+                        },
+                        _ -> (),
+                    }
+                } else {
+                    match treeGet(tree, cid) {
+                        Some(cn) if (@cn.alive && @cn.isLayer && @cn.autoPromotedLayer) -> {
+                            cn.isLayer <- false;
+                            cn.autoPromotedLayer <- false;
+                            vecClear(cn.layerChildLayers);
+                            vecPush(tree.disposedLayers, cid + 16);
+                            tree.layersDirty <- true
                         },
                         _ -> (),
                     }
@@ -6228,7 +6261,7 @@ pub def treeHasSelection(tree: UiTree): Bool =
     }
 
 /// Collect the full selected text across single-node or multi-node range selection
-/// (joins same-row cells with `\t` and distinct vertical blocks with `\n`).
+/// (joins same-row cells with `\t` and distinct vertical blocks with `\n`, restoring full untruncated `SpanChip` labels).
 pub def collectSelectedText(tree: UiTree): String = {
     if (@tree.selMultiActive && vecLen(tree.selNodes) > 0) {
         let buf = bytesNew();
@@ -6241,7 +6274,9 @@ pub def collectSelectedText(tree: UiTree): String = {
             match vecGet(tree.selNodes, @i) {
                 Some(nid) -> match treeGet(tree, nid) {
                     Some(n) if (@n.alive && @n.visible && @n.selectable && !(@n.isTextInput)) -> {
-                        let seg = editSelected(editClamp(@n.editState));
+                        let e = editClamp(@n.editState);
+                        let (lo, hi) = editSelRange(e);
+                        let seg = if (hi > lo) renderNodeInlinePlain(n, lo, hi) else "";
                         if (strLen(seg) > 0) {
                             let curY = (nodeScreenInnerRect(tree, n)).y;
                             let curLh = nodeLineHeight(n);
@@ -6268,8 +6303,14 @@ pub def collectSelectedText(tree: UiTree): String = {
         if (@hasAny) bytesToString(buf) else ""
     } else {
         match treeGet(tree, @tree.focusedId) {
-            Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) ->
-                editSelected(editClamp(@n.editState)),
+            Some(n) if (@n.alive && @n.visible && (@n.selectable || @n.isTextInput)) -> {
+                let e = editClamp(@n.editState);
+                let (lo, hi) = editSelRange(e);
+                if (hi > lo) {
+                    if (@n.hasRichText && !(@n.isTextInput)) renderNodeInlinePlain(n, lo, hi)
+                    else strSlice(e.text, lo, hi)
+                } else ""
+            },
             _ -> "",
         }
     }
@@ -6492,7 +6533,11 @@ def sliceRichMergedRuns(n: Node, lo: Int, hi: Int): Vec (SpanStyle, String) = {
                 };
                 let rel0 = s0 - run.startByte;
                 let rel1 = s1 - run.startByte;
-                let seg = strSlice(run.text, rel0, rel1);
+                let seg = if (s0 == run.startByte && s1 == run.endByte && strLen(run.sourceText) > 0) {
+                    run.sourceText
+                } else {
+                    strSlice(run.text, rel0, rel1)
+                };
                 pushSeg(run.style, seg);
                 cursor <- s1
             },
@@ -6506,6 +6551,26 @@ def sliceRichMergedRuns(n: Node, lo: Int, hi: Int): Vec (SpanStyle, String) = {
     };
     flushCur();
     out
+}
+
+def renderNodeInlinePlain(n: Node, lo: Int, hi: Int): String = {
+    if (@n.hasRichText) {
+        let segs = sliceRichMergedRuns(n, lo, hi);
+        let len = vecLen(segs);
+        let b = bytesNew();
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(segs, @i) {
+                Some((_, txt)) -> bytesPushStr(b, txt),
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        bytesToString(b)
+    } else {
+        let e = editClamp(@n.editState);
+        strSlice(e.text, lo, hi)
+    }
 }
 
 def renderNodeInlineHtml(n: Node, lo: Int, hi: Int): String = {
@@ -6617,7 +6682,7 @@ def collectSelectedEntries(tree: UiTree): Vec SelSliceEntry = {
             let (lo, hi) = editSelRange(e);
             if (hi > lo) {
                 let fullLen = strLen(e.text);
-                let plain = strSlice(e.text, lo, hi);
+                let plain = renderNodeInlinePlain(n, lo, hi);
                 vecPush(out, SelSliceEntry {
                     selNode: n,
                     selLo: lo,
