@@ -12,6 +12,7 @@ use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFl
 use carafe.color.Color
 use carafe.signal.{Signal, signal, sameOwner, setEq, setDirtyHook, peek, effect, disposeOwner}
 use carafe.anim.{
+    CubicBezier, evalEase,
     evalSpring1, animInstallClock, animInstallBaseCheck, animInstallNodeVisibleCheck, animDisposeClock,
     animHasActive, animHasSleeping, animWakeVisible, animHasLayerSafeActive, animHasLayerTransition, animHasPendingAnchors, animAnchorPending,
     animTick, animTickEx, animMinStepMs, animLastTickEmitted, animResetClock, reducedMotion, setReducedMotion
@@ -26,7 +27,7 @@ use carafe.flex.{
     shouldPinBottom,
     Node, UiTree, CompScrollSpec, OvSlideSpec,
     treeNew, treeGet, treeGetGen, treeClearChildren, treeInvalidateTextMetrics, nodeLineHeight, textByteScreenPos,
-    layoutTree, paintTreeUnified, hasVisibleOverlay, hasInteractiveOverlay,
+    layoutTree, paintTreeUnified, hasVisibleOverlay, hasInteractiveOverlay, selectionOverlayTargets,
     markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty,
     nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorY, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection
 }
@@ -688,6 +689,149 @@ def stepCaretAnim(rt: Runtime, now: Float): Bool = {
     }
 }
 
+def selOverlayAnimNeedsStep(rt: Runtime): Bool = {
+    let t = rt.tree;
+    if (@t.selMenuAnimActive || @t.selLoupeAnimActive) {
+        true
+    } else {
+        let (wantLoupe, wantMenu, loupeTargetY, _) = selectionOverlayTargets(t);
+        if (wantMenu != @t.selMenuAnimWant || wantLoupe != @t.selLoupeAnimWant) {
+            true
+        } else {
+            wantLoupe && @t.selLoupeVisInit && !reducedMotion() && absFloat(@t.selLoupeVisY - loupeTargetY) > 0.25
+        }
+    }
+}
+
+/// Step smooth Selection Toolbar & Cursor Loupe enter/exit and vertical tracking animations
+/// strictly on Layer 2 (`selPaintDirty` only — zero Base/Overlay repaints or layout passes).
+def stepSelectionOverlayAnim(rt: Runtime, now: Float): Bool = {
+    let t = rt.tree;
+    let (wantLoupe, wantMenu, loupeTargetY, occluded) = selectionOverlayTargets(t);
+    let rm = reducedMotion() || occluded;
+
+    // 1. Selection Toolbar enter/exit transition (160ms ease-out enter / 120ms ease-in exit)
+    if (wantMenu != @t.selMenuAnimWant) {
+        t.selMenuAnimWant <- wantMenu;
+        let hasSnap = match @t.selMenuSnap { Some(_) -> true, None -> false };
+        if (rm || (!wantMenu && !hasSnap)) {
+            t.selMenuAnimProg <- if (wantMenu) 1.0 else 0.0;
+            t.selMenuAnimActive <- false;
+            if (!wantMenu) { t.selMenuSnap <- None }
+        } else {
+            let fromP = @t.selMenuAnimProg;
+            t.selMenuAnimFrom <- fromP;
+            t.selMenuAnimEntering <- wantMenu;
+            t.selMenuAnimStartMs <- now;
+            t.selMenuAnimDurMs <- if (wantMenu) 160.0 else if (wantLoupe) 55.0 else 120.0;
+            t.selMenuAnimActive <- true;
+            t.selMenuAnimProg <- if (wantMenu) maxFloat(0.06, fromP) else minFloat(0.96, fromP)
+        };
+        markSelectionPaintDirty(t)
+    } else if (@t.selMenuAnimActive) {
+        let dur = maxFloat(1.0, @t.selMenuAnimDurMs);
+        let u = clampFloat(0.0, 1.0, (now - @t.selMenuAnimStartMs) / dur);
+        if (rm || u >= 1.0) {
+            let entering = @t.selMenuAnimEntering;
+            t.selMenuAnimProg <- if (entering) 1.0 else 0.0;
+            t.selMenuAnimActive <- false;
+            if (!entering) { t.selMenuSnap <- None }
+        } else {
+            let entering = @t.selMenuAnimEntering;
+            let ease = if (entering) {
+                evalEase(CubicBezier(0.22, 1.0, 0.36, 1.0), u)
+            } else {
+                evalEase(CubicBezier(0.4, 0.0, 1.0, 1.0), u)
+            };
+            let target = if (entering) 1.0 else 0.0;
+            let nextP = clampFloat(0.0, 1.0, @t.selMenuAnimFrom + (target - @t.selMenuAnimFrom) * ease);
+            t.selMenuAnimProg <- if (entering) maxFloat(0.06, nextP) else nextP
+        };
+        markSelectionPaintDirty(t)
+    };
+
+    // 2. Selection Magnifier (Loupe) enter/exit transition (145ms enter / 110ms exit) & smooth Y tracking
+    if (wantLoupe != @t.selLoupeAnimWant) {
+        t.selLoupeAnimWant <- wantLoupe;
+        let hasSnap = match @t.selLoupeSnap { Some(_) -> true, None -> false };
+        if (rm || (!wantLoupe && !hasSnap)) {
+            t.selLoupeAnimProg <- if (wantLoupe) 1.0 else 0.0;
+            t.selLoupeAnimActive <- false;
+            if (!wantLoupe) {
+                t.selLoupeVisInit <- false;
+                t.selLoupeSnap <- None
+            }
+        } else {
+            let fromP = @t.selLoupeAnimProg;
+            t.selLoupeAnimFrom <- fromP;
+            t.selLoupeAnimEntering <- wantLoupe;
+            t.selLoupeAnimStartMs <- now;
+            t.selLoupeAnimDurMs <- if (wantLoupe) 145.0 else if (wantMenu) 70.0 else 110.0;
+            t.selLoupeAnimActive <- true;
+            t.selLoupeAnimProg <- if (wantLoupe) maxFloat(0.06, fromP) else minFloat(0.96, fromP)
+        };
+        if (wantLoupe && !(@t.selLoupeVisInit)) {
+            t.selLoupeVisY <- loupeTargetY;
+            t.selLoupeVisInit <- true;
+            t.selLoupePrevStepMs <- now
+        };
+        markSelectionPaintDirty(t)
+    } else if (@t.selLoupeAnimActive) {
+        let dur = maxFloat(1.0, @t.selLoupeAnimDurMs);
+        let u = clampFloat(0.0, 1.0, (now - @t.selLoupeAnimStartMs) / dur);
+        if (rm || u >= 1.0) {
+            let entering = @t.selLoupeAnimEntering;
+            t.selLoupeAnimProg <- if (entering) 1.0 else 0.0;
+            t.selLoupeAnimActive <- false;
+            if (!entering) {
+                t.selLoupeVisInit <- false;
+                t.selLoupeSnap <- None
+            }
+        } else {
+            let entering = @t.selLoupeAnimEntering;
+            let ease = if (entering) {
+                evalEase(CubicBezier(0.22, 1.0, 0.36, 1.0), u)
+            } else {
+                evalEase(CubicBezier(0.4, 0.0, 1.0, 1.0), u)
+            };
+            let target = if (entering) 1.0 else 0.0;
+            let nextP = clampFloat(0.0, 1.0, @t.selLoupeAnimFrom + (target - @t.selLoupeAnimFrom) * ease);
+            t.selLoupeAnimProg <- if (entering) maxFloat(0.06, nextP) else nextP
+        };
+        markSelectionPaintDirty(t)
+    };
+
+    let loupeTracking = if (wantLoupe) {
+        if (!(@t.selLoupeVisInit) || rm) {
+            t.selLoupeVisY <- loupeTargetY;
+            t.selLoupeVisInit <- true;
+            t.selLoupePrevStepMs <- now;
+            false
+        } else if (absFloat(@t.selLoupeVisY - loupeTargetY) > 0.25) {
+            let prevMs = @t.selLoupePrevStepMs;
+            let dtMs = if (prevMs <= 0.0 || now <= prevMs) 16.67 else clampFloat(4.0, 48.0, now - prevMs);
+            t.selLoupePrevStepMs <- now;
+            let aY = 1.0 - exp(0.0 - (dtMs * 0.001) / 0.022);
+            let ny = @t.selLoupeVisY + (loupeTargetY - @t.selLoupeVisY) * aY;
+            t.selLoupeVisY <- if (absFloat(loupeTargetY - ny) <= 0.25) loupeTargetY else ny;
+            markSelectionPaintDirty(t);
+            absFloat(@t.selLoupeVisY - loupeTargetY) > 0.25
+        } else {
+            t.selLoupeVisY <- loupeTargetY;
+            t.selLoupePrevStepMs <- now;
+            false
+        }
+    } else {
+        if (!(@t.selLoupeAnimActive)) {
+            t.selLoupeVisInit <- false;
+            t.selLoupeSnap <- None
+        };
+        false
+    };
+
+    @t.selMenuAnimActive || @t.selLoupeAnimActive || loupeTracking
+}
+
 def hasActiveOverlaySelection(t: UiTree): Bool =
     treeHasSelection(t) || match treeGet(t, @t.focusedId) {
         Some(fn) if (@fn.alive && @fn.visible && @fn.isTextInput && @t.caretToolbarVisible && !(@t.nativeInputEditMenu)) -> true,
@@ -1055,7 +1199,7 @@ pub def runtimeSetSystemLocale(rt: Runtime, tag: String): Void = {
 }
 
 /// Whether the runtime currently has active in-flight animations requiring vsync frames.
-pub def runtimeIsAnimating(rt: Runtime): Bool = animHasActive() || @rt.ovSlideAnimActive
+pub def runtimeIsAnimating(rt: Runtime): Bool = animHasActive() || @rt.ovSlideAnimActive || selOverlayAnimNeedsStep(rt)
 
 // Interactive continuous gestures (scroll drag, horizontal/edge swipe, two-finger pinch,
 // custom `onDrag`) have no autonomous animation loop while fingers are down, yet still
@@ -1076,7 +1220,7 @@ pub def runtimeAnimStepMs(rt: Runtime): Float = {
     let handleAuto = ((dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove))
         || (dm == 2 && isEdgeAutoScrollHot(rt.tree));
     if (interactiveGestureActive(rt) || scrollEngineHasActiveLoop(rt.scroll) || handleAuto
-        || @rt.ovSlideActive || @rt.ovSlideAnimActive || caretAnimNeedsStep(rt)) 0.0
+        || @rt.ovSlideActive || @rt.ovSlideAnimActive || caretAnimNeedsStep(rt) || selOverlayAnimNeedsStep(rt)) 0.0
     else {
         let ms = animMinStepMs();
         if (ms > 0.0 && @rt.offscreenAnimTicks >= 2) maxFloat(ms, 400.0)
@@ -1339,6 +1483,7 @@ def applyCompScrollY(
             CompStepNeedRepaint { keepActive: keepActive, postVisualY: visualY, postClampedY: clampedY }
         } else {
             // Tick promoted-layer-safe animations concurrently with GPU scrolling (zero Base rebuild!)
+            let selOverlayMoreComp = stepSelectionOverlayAnim(rt, now);
             let needsLayerUpload = @t.layoutDirty || @t.layersDirty || @t.rootPaintDirty || @t.overlayPaintDirty || @t.selPaintDirty;
             let (stillLayerAnim, deferredBase) = if (animHasActive()) {
                 animTickEx(now, needsLayerUpload, true)
@@ -1374,18 +1519,18 @@ def applyCompScrollY(
                     if (animHasPendingAnchors()) {
                         animAnchorPending((rt.host.nowMs)())
                     };
-                    if (stillLayerAnim || animHasLayerSafeActive() || animHasPendingAnchors()) {
+                    if (stillLayerAnim || selOverlayMoreComp || animHasLayerSafeActive() || animHasPendingAnchors()) {
                         (rt.host.asyncHost.requestRedraw)()
                     };
                     CompStepPresented(true)
                 } else if (!scrollMoved) {
-                    if (stillLayerAnim || animHasLayerSafeActive()) {
+                    if (stillLayerAnim || selOverlayMoreComp || animHasLayerSafeActive()) {
                         (rt.host.asyncHost.requestRedraw)()
                     };
                     CompStepPresented(false)
                 } else if (emitCompScroll(rt, c, visualY)) {
                     c.renderedY <- visualY;
-                    if (stillLayerAnim || animHasLayerSafeActive()) {
+                    if (stillLayerAnim || selOverlayMoreComp || animHasLayerSafeActive()) {
                         (rt.host.asyncHost.requestRedraw)()
                     };
                     CompStepPresented(true)
@@ -1682,8 +1827,9 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             false
         };
 
-        // 4b. Step smooth floating caret lift & position tracking (zero Base & Overlay rebuild!)
+        // 4b. Step smooth floating caret lift, selection toolbar & cursor loupe animations (zero Base & Overlay rebuild!)
         let caretMore = if (inCompFlight) false else stepCaretAnim(rt, now);
+        let selOverlayMore = stepSelectionOverlayAnim(rt, now);
 
         let visualDirty = resized
             || @t.layoutDirty
@@ -1702,7 +1848,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             if (animHasPendingAnchors()) {
                 animAnchorPending((rt.host.nowMs)())
             };
-            if (stillAnimating || (!inCompFlight && animHasActive()) || animHasPendingAnchors() || caretMore || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+            if (stillAnimating || (!inCompFlight && animHasActive()) || animHasPendingAnchors() || caretMore || selOverlayMore || @compKeepLoop || @se.fallback.active || handleAutoActive) {
                 (rt.host.asyncHost.requestRedraw)()
             };
             false
@@ -1845,7 +1991,7 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
                 }
             };
 
-            if (stillAnimating || wokeAnims || (!inCompFlight && animHasActive()) || animHasPendingAnchors() || caretMore || @rt.ovSlideAnimActive || @compKeepLoop || @se.fallback.active || handleAutoActive) {
+            if (stillAnimating || wokeAnims || (!inCompFlight && animHasActive()) || animHasPendingAnchors() || caretMore || selOverlayMore || @rt.ovSlideAnimActive || @compKeepLoop || @se.fallback.active || handleAutoActive) {
                 (rt.host.asyncHost.requestRedraw)()
             };
             didPresent
