@@ -556,13 +556,15 @@ export class CarafeWebGLRenderer {
     const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
     const plat = (typeof navigator !== "undefined" && navigator.platform) || "";
     const isWk = /iPhone|iPad|iPod/i.test(ua) || (/AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Android/i.test(ua));
+    const isGecko = /Firefox\//i.test(ua) || /\bGecko\/\d/i.test(ua);
     // macOS/iOS CoreGraphics applies stem-dilation font smoothing to detached 2D canvases on WebKit, Gecko, and Blink alike;
     // attaching scratchCanvas with `-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale` keeps glyphs pixel-identical.
     this.needsAttachedScratch = isWk || /Mac|iPhone|iPad|iPod/i.test(`${plat} ${ua}`);
     this.scratchCanvas = document.createElement("canvas"); this.scratchCanvas.width = 1024; this.scratchCanvas.height = 128;
     this.scratchAttached = false;
     if (this.needsAttachedScratch) this.ensureScratchAttached();
-    this.scratchCtx = this.scratchCanvas.getContext("2d", isWk ? { willReadFrequently: true } : undefined);
+    // Both WebKit and Gecko pay a steep GPU-to-CPU sync stall on texSubImage2D from an attached default-mode 2D canvas.
+    this.scratchCtx = this.scratchCanvas.getContext("2d", (isWk || isGecko) ? { willReadFrequently: true } : undefined);
     this.lastScratchFont = ""; this.lastScratchFill = ""; this.scratchBaselineSet = false;
     this.measureCtx = document.createElement("canvas").getContext("2d"); this.lastMeasureFont = "";
     this.fontSlots = Array.from({ length: 8 }, () => ({ familyName: "", scale: 1.0, weightOffset: 0, boldWeight: 0 }));
@@ -614,6 +616,7 @@ export class CarafeWebGLRenderer {
     for (const e of this.layers.values()) {
       e.ring = e.id === 0 ? this.baseRing : e.id === 1 ? this.ovRing : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
       e.ringIdx = 0; e.slot = e.ring[0]; e.fbo = null; e.atlasGen = -1; e.contentGen = -1;
+      e.lastCompVboVer = -1; e.lastCompBg = -1; e.consecutiveDirty = 0;
     }
     if (this.activeFrameLayers.length > 0 && this.lastW > 0 && this.lastH > 0) {
       for (let i = 0; i < this.activeFrameLayers.length; i++) if (this.activeFrameLayers[i].ent.raw) this.repackLayerRaw(this.activeFrameLayers[i].ent, this.lastDpr, this.lastH);
@@ -1680,7 +1683,7 @@ export class CarafeWebGLRenderer {
     const gl = this.gl;
     const ring = layerId === 0 ? this.baseRing : layerId === 1 ? this.ovRing
       : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
-    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
+    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, lastCompVboVer: -1, lastCompBg: -1, consecutiveDirty: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
     this.layers.set(layerId, ent);
     return ent;
   }
@@ -1791,15 +1794,26 @@ export class CarafeWebGLRenderer {
       const fl = frameLayers[i];
       if (fl.ent.id !== 0 && ((fl.flags & 24) !== 0 || fl.op < 0.999) && fl.op > 0.001 && fl.ent.count > 0) { hasOtherAnim = true; break; }
     }
+    const baseEnt = (frameLayers.length > 0 && frameLayers[0].ent.id === 0) ? frameLayers[0].ent : null;
+    let baseSkipFbo = false;
+    if (baseEnt) {
+      const baseChanged = baseEnt.lastCompVboVer !== -1 && (baseEnt.lastCompVboVer !== baseEnt.vboVer || baseEnt.lastCompBg !== bgColor);
+      baseEnt.consecutiveDirty = baseChanged ? (baseEnt.consecutiveDirty + 1) : 0;
+      baseEnt.lastCompVboVer = baseEnt.vboVer;
+      baseEnt.lastCompBg = bgColor;
+      // Avoid thrashing a full-viewport offscreen FBO on consecutive dirty Base frames (e.g. accordion/streaming alongside an animated layer).
+      baseSkipFbo = baseEnt.consecutiveDirty >= 2;
+    }
     if (this.canvas.width !== pxW) this.canvas.width = pxW;
     if (this.canvas.height !== pxH) this.canvas.height = pxH;
     const useFbo = new Array(frameLayers.length);
     if (hasFbo) {
+      let boundFbo = false;
       for (let i = 0; i < frameLayers.length; i++) {
         const fl = frameLayers[i], ent = fl.ent;
         if (fl.op <= 0.001 || ent.count <= 0) continue;
         const isBase = ent.id === 0, isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromSlide = ent.id >= 16 && (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0;
-        const wantFbo = (isBase && hasOtherAnim && !isScroll && pxW <= this.atlasSize && pxH <= this.atlasSize)
+        const wantFbo = (isBase && hasOtherAnim && !isScroll && !baseSkipFbo && pxW <= this.atlasSize && pxH <= this.atlasSize)
           || (isOvSlide && pxW <= this.atlasSize && pxH <= this.atlasSize)
           || (!isBase && ent.id >= 16 && !isScroll && !isPromSlide && fl.bw > 0 && fl.bh > 0 && ((fl.flags & 16) !== 0 || fl.op < 0.999) && ent.count >= 2);
         if (!wantFbo) continue;
@@ -1811,7 +1825,7 @@ export class CarafeWebGLRenderer {
         if (!s) continue;
         ent.fbo = s; useFbo[i] = s;
         if (s.ver !== ent.vboVer || (isBase && s.bg !== bgColor) || s.ox !== ox || s.oy !== oy) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo); boundFbo = true;
           if (this.glViewportW !== fboW || this.glViewportH !== fboH) { gl.viewport(0, 0, fboW, fboH); this.glViewportW = fboW; this.glViewportH = fboH; }
           const lvW = fboW * invDpr, lvH = fboH * invDpr;
           if (this.glUniformW !== lvW || this.glUniformH !== lvH) { gl.uniform2f(this.uViewport, lvW, lvH); this.glUniformW = lvW; this.glUniformH = lvH; }
@@ -1825,7 +1839,7 @@ export class CarafeWebGLRenderer {
           s.ver = ent.vboVer; s.bg = bgColor; s.ox = ox; s.oy = oy; this.fboBakes += 1;
         }
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (boundFbo) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
     const baseBlit = frameLayers.length > 0 && frameLayers[0].ent.id === 0 && !!useFbo[0];
     if (baseBlit) {
