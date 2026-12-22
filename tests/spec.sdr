@@ -18,30 +18,30 @@ use std.str.{intToStr, strContains, strStartsWith}
 use carafe.async
 use carafe.color
 use carafe.elevation
-use carafe.geom
-use carafe.hmr.{hmrHubNew, hmrHubLoadSnapshot, hmrHubAdoptPending, hmrHubHasPending, hmrHubPendingGet}
+use carafe.geom.{clampSliceLo, clampSliceHi, clampUtf8ByteOffset, utf8SeqByteLen, isUtf8ContByte, utf8StepForward, flagBitSet}
+use carafe.hmr.{HmrCodec, hmrEncode, hmrDecode, hmrBind}
 use carafe.markdown
-use carafe.paint
 use carafe.reactive.{
-    reactorNew, reactorSignal, reactorSetDirtyHook, reactorOwnerNew, reactorWithOwner,
-    reactorEffect, reactorGet, reactorBatch, reactorSet,
-    envKeyNew, withReactor, provideEnvInReactor, captureEnvFrame, withEnvFrame, hasEnv, readEnvInFrame
+    reactorNew, reactorId, sameOwner, reactorSignal, reactorGet, reactorSet,
+    reactorOwnerNew, reactorWithOwner, reactorCurrentOwner, reactorEffect,
+    reactorBatch, reactorUntracked, reactorWithObserver, noObserver,
+    reactorCaptureScope, envKeyNew, withReactor, provideEnvInReactor,
+    captureEnvFrame, withEnvFrame, hasEnv, useEnv, readEnvInFrame
 }
 use carafe.sse
-use carafe.theme.{themeDark, themeLight}
 use carafe.{
     Signal, Context, signal, signalSubCount, ownerNew, ownerChild, ownerChildCount, withOwner, disposeOwner, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch,
     createContext, hasContextProvider, useContext, peekContext, provideContext, overrideContext, (:=), (+=), (-=), (~=),
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
     Color, rgb, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
-    Motion, Instant, LoopRepeat, LoopPingPong, Anim,
+    Motion, Instant, LoopRepeat, LoopPingPong,
     tween, easeOut, easeInOut, linear, delay, spring, motionSpring, springSnappy, springGentle, springBouncy,
     evalEase, reducedMotion, setReducedMotion,
     animValue, animate, animateWith, animLoop, animLoopFps, animResetClock,
     getAnim, peekAnim, animVelocity, isAnimating, animTo, animToThen, animSnap, animFling,
     projectLanding, snapDetent,
-    ScrollController, scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
+    scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     scrollMaxY, scrollIsAtBottom, scrollIsPinnedBottom, scrollToTopAnimated, scrollToBottomAnimated, scrollCancelAnim,
     scrollIsAnimating, scrollIsProgrammatic, scrollIntoView,
     focusController, bindFocus, autoFocus, focusInput, focusInputEnd,
@@ -94,8 +94,8 @@ use carafe.{
     SwipeEdge, EdgeLeft, EdgeRight, EdgeSwipeEvent, SwipeMove, SwipeEnd,
     PickedFile, PickedFileHandle, AsyncHost, pickFiles, onImageRequest, uploadImage, configureFontSlot, onFileHandle, closeFileHandle,
     httpRequestBytes, httpRequestFileSlice, httpAbort,
-    SafeAreaInsets, safeAreaInsetsSignal, keyboardHeightSignal, systemDarkModeSignal, onLifecycle, onStatusBarTap,
-    runtimeSetSafeArea, runtimeSetKeyboardHeight, runtimeSetSystemDark, runtimeOnLifecycle, runtimeOnStatusBarTap, runtimeOnImageRequest,
+    SafeAreaInsets, safeAreaInsetsSignal, keyboardHeightSignal, systemDarkModeSignal, onLifecycle,
+    runtimeSetSafeArea, runtimeSetKeyboardHeight, runtimeSetSystemDark, runtimeOnLifecycle, runtimeOnImageRequest,
     runtimeSetNativeInputEditMenu,
     selectableText, richParagraph, codeBlock, disclosure, splitPane, modal, popover,
     checkbox, toggle, card,
@@ -2021,11 +2021,8 @@ def testEdgeSwipeEnterKeyHintAndFilePrimitives(): Void = {
     assert(match vecGet(pickedNames, 0) { Some(n) -> n == "spec.pdf", None -> false });
 
     // Direct iOS split-picker accept tokens (`image/*,video/*` -> Photos, `public.item` -> Files)
-    carafe.app.withRuntime(t.rt, () -> {
-        let _ = pickFiles("image/*,video/*", true, 0, f -> vecPush(pickedNames, "media:" + f.name));
-        let _ = pickFiles("public.item", true, 0, f -> vecPush(pickedNames, "doc:" + f.name));
-        ()
-    });
+    let _ = pickFiles("image/*,video/*", true, 0, f -> vecPush(pickedNames, "media:" + f.name));
+    let _ = pickFiles("public.item", true, 0, f -> vecPush(pickedNames, "doc:" + f.name));
     let reqs2 = testerPickRequests(t);
     assert(vecLen(reqs2) == 3);
     assert(match vecGet(reqs2, 1) { Some(r) -> r.accept == "image/*,video/*" && r.multiple, None -> false });
@@ -4141,8 +4138,8 @@ def testGpuOverlaySlideFastPath(): Void = {
     assert(carafe.scroll.edgeSwipeEstimateVx(se, 1065.0) > 1.2); // recent flick dominates slow start
     assert(carafe.scroll.edgeSwipeEstimateVx(se, 1130.0) == 0.0); // resting pause > 48ms zeroes velocity!
 
-    // Reduced motion snaps animateOverlaySlide immediately on this Runtime's isolated AnimClock
-    testerSetReducedMotion(t, true);
+    // Reduced motion snaps animateOverlaySlide immediately
+    setReducedMotion(true);
     runtimeSetOverlaySlide(t.rt, true, 390.0, 0.0);
     runtimeAnimateOverlaySlide(t.rt, 0.0, 1.0, 220.0, () -> {
         settledCount <- @settledCount + 1;
@@ -4150,7 +4147,7 @@ def testGpuOverlaySlideFastPath(): Void = {
     });
     assert(@settledCount == 4);
     assert(!(@(t.rt.ovSlideActive)));
-    testerSetReducedMotion(t, false);
+    setReducedMotion(false);
 
     printLn("[PASS] 120Hz GPU overlay slide fast-path (critically-damped spring + release velocity + post-upload anchor + zero-dirty release + reducedMotion)")
 }
@@ -7200,7 +7197,7 @@ def testMobileHostSignalsAndCustomImageLoader(): Void = {
 
     let handled = runtimeOnImageRequest(t.rt, "/api/artifacts/pic.png");
     assert(handled && @seenUrl == "/api/artifacts/pic.png");
-    carafe.app.withRuntime(t.rt, () -> uploadImage("/api/artifacts/pic.png", ""));
+    uploadImage("/api/artifacts/pic.png", "");
 
     printLn("[PASS] mobile safe-area, keyboard height, system dark, lifecycle & custom OP_IMAGE hook")
 }
@@ -8051,10 +8048,8 @@ def testBinaryHttpFileHandleSliceAndAbort(): Void = {
         },
         None -> assert(false),
     };
-    let req1 = carafe.app.withRuntime(t.rt, () ->
-        httpRequestFileSlice("PUT", "/api/chunks/0", "{\"Content-Type\":\"application/octet-stream\"}", 7, 1, 4, (st, b) ->
-            vecPush(seenResps, (st, b))
-        )
+    let req1 = httpRequestFileSlice("PUT", "/api/chunks/0", "{\"Content-Type\":\"application/octet-stream\"}", 7, 1, 4, (st, b) ->
+        vecPush(seenResps, (st, b))
     );
     let q = testerHttpQueue(t);
     assert(vecLen(q) == 1);
@@ -8068,20 +8063,18 @@ def testBinaryHttpFileHandleSliceAndAbort(): Void = {
         },
         None -> assert(false),
     };
-    carafe.app.withRuntime(t.rt, () -> httpAbort(req1));
+    httpAbort(req1);
     testerResolveHttp(t, req1, 200, "ignored-after-abort");
     assert(vecLen(seenResps) == 0);
     assert(vecLen(testerAbortedHttpIds(t)) == 1);
 
-    let req2 = carafe.app.withRuntime(t.rt, () ->
-        httpRequestBytes("PUT", "/api/chunks/1", "{}", raw, 6, (st, b) ->
-            vecPush(seenResps, (st, b))
-        )
+    let req2 = httpRequestBytes("PUT", "/api/chunks/1", "{}", raw, 6, (st, b) ->
+        vecPush(seenResps, (st, b))
     );
     assert(vecLen(testerHttpQueue(t)) == 2);
     testerResolveHttp(t, req2, 200, "ok");
     assert(vecLen(seenResps) == 1);
-    carafe.app.withRuntime(t.rt, () -> closeFileHandle(7));
+    closeFileHandle(7);
     assert(vecLen(testerClosedFileHandles(t)) == 1);
     printLn("[PASS] Binary HTTP bytes, file-handle slice upload (with NUL/0xFF), abort & close")
 }
@@ -9974,8 +9967,7 @@ def main(): Void = {
     testOverlayKitMountPreservesBaseAndGlobalPaintGen();
     testReactiveInputSelectionCursorAndSwipeTravel();
     testScrollControllerAnimatedGlideAndIntoView();
-    testWave0AReactiveEnvAndRuntimeIsolation();
-    testWave0ARound1ReviewRegressions();
+    testWave0AReactiveEnvAndHmrCodec();
     testScrollToTopSuppressAnchorAndTopPull();
     testAnchoredPopoverOverlayAndZeroBaseShift();
     testOverlayDismissStackPassiveInputThemeCursorAndAutoFocus();
@@ -11311,9 +11303,7 @@ def testBilingualTypographyWave1(): Void = {
         }) |> fill |> alignStretch;
         ()
     });
-    carafe.app.withRuntime(mdSplit.rt, () -> {
-        configureFontSlot(FontCjkEmphasis, fontSlotConfig("TestCjkEmph", 1.04, 0, 500))
-    });
+    configureFontSlot(FontCjkEmphasis, fontSlotConfig("TestCjkEmph", 1.04, 0, 500));
     let _ = testerStep(mdSplit);
     let fSplit = testerFrame(mdSplit);
     let sawLatItalic = cell false;
@@ -11558,9 +11548,7 @@ def testBilingualTypographyWave1(): Void = {
 
     let _ = pillStyle;
     let _ = bareStyle;
-    carafe.app.withRuntime(mdSplit.rt, () -> {
-        configureFontSlot(FontCjkEmphasis, defaultFontSlotConfig())
-    });
+    configureFontSlot(FontCjkEmphasis, defaultFontSlotConfig());
     printLn("[PASS] Bilingual typography wave 1 (EmphScriptSplit, bare inline code, margin collapse, heading scale & tabular tables)")
 }
 
@@ -12170,17 +12158,15 @@ def testProseFontSlots(): Void = {
         ()
     });
     let _ = runtimeStepFrame(spyRt, 200.0, 120.0);
-    carafe.app.withRuntime(spyRt, () -> {
-        configureFontSlot(FontProse, fontSlotConfig("SerifA, CjkA", 1.03, 0, 600));
-        assert(@spyRt.tree.layoutFullDirty && @spyRt.tree.layersDirty && @spyRt.tree.selPaintDirty);
-        let _ = runtimeStepFrame(spyRt, 200.0, 120.0);
-        assert(!@spyRt.tree.layoutFullDirty);
-        carafe.async.invalidateHostFonts();
-        assert(@invCalls == 1 && @spyRt.tree.layoutFullDirty && @spyRt.tree.layersDirty && @spyRt.tree.selPaintDirty);
-        configureFontSlot(FontProseItalic, fontSlotConfig("SerifA", 1.0, 0, 600));
-        configureFontSlot(FontProseCjkEmphasis, fontSlotConfig("KaiA", 1.03, 0, 700));
-        configureFontSlot(FontMono, fontSlotConfig("MonoA", 1.0, 0, 0))
-    });
+    configureFontSlot(FontProse, fontSlotConfig("SerifA, CjkA", 1.03, 0, 600));
+    assert(@spyRt.tree.layoutFullDirty && @spyRt.tree.layersDirty && @spyRt.tree.selPaintDirty);
+    let _ = runtimeStepFrame(spyRt, 200.0, 120.0);
+    assert(!@spyRt.tree.layoutFullDirty);
+    carafe.async.invalidateHostFonts();
+    assert(@invCalls == 1 && @spyRt.tree.layoutFullDirty && @spyRt.tree.layersDirty && @spyRt.tree.selPaintDirty);
+    configureFontSlot(FontProseItalic, fontSlotConfig("SerifA", 1.0, 0, 600));
+    configureFontSlot(FontProseCjkEmphasis, fontSlotConfig("KaiA", 1.03, 0, 700));
+    configureFontSlot(FontMono, fontSlotConfig("MonoA", 1.0, 0, 0));
     assert(vecLen(seenSlots) == 4);
     match vecGet(seenSlots, 0) { Some((s, f, sc)) -> assert(s == 16 && f == "SerifA, CjkA" && absFloat(sc - 1.03) < 0.001), None -> panic("missing prose slot") };
     match vecGet(seenSlots, 1) { Some((s, f, _)) -> assert(s == 18 && f == "SerifA"), None -> panic("missing prose italic slot") };
@@ -13794,7 +13780,7 @@ def testPromotedLayerScrollShiftZeroRepaint(): Void = {
 data Wave0AHmrMode {
     W0ModeAuto,
     W0ModeManual(Int),
-} : Eq, carafe.hmr.HmrCodec
+} : Eq, HmrCodec
 
 data Wave0AHmrPrefs {
     title: String,
@@ -13802,21 +13788,21 @@ data Wave0AHmrPrefs {
     pinned: Bool,
     note: Option String,
     mode: Wave0AHmrMode,
-} : Eq, carafe.hmr.HmrCodec
+} : Eq, HmrCodec
 
-def testWave0AReactiveEnvAndRuntimeIsolation(): Void = {
+def testWave0AReactiveEnvAndHmrCodec(): Void = {
     // 1. EnvFrame single-source-of-truth: restoring a captured frame via `withEnvFrame`
-    //    must keep sync read, `captureEnvFrame()`, `reactorCaptureScope(r)`, AND
-    //    deferred Effect reruns registered inside `withEnvFrame` 100% consistent.
-    let rEnv = carafe.reactive.reactorNew();
-    let kEnv = carafe.reactive.envKeyNew(rEnv, () -> "default");
-    let kInner = carafe.reactive.envKeyNew(rEnv, () -> "inner-default");
-    let trig = carafe.reactive.reactorSignal(rEnv, 0);
-    let own = carafe.reactive.reactorOwnerNew(rEnv);
-    let capturedFrame = carafe.reactive.reactorWithOwner(rEnv, own, () ->
-        carafe.reactive.withReactor(rEnv, () ->
-            carafe.reactive.provideEnvInReactor(rEnv, kEnv, () -> "captured", () ->
-                carafe.reactive.captureEnvFrame()
+    //    must keep sync read, `captureEnvFrame()`, `reactorCaptureScope(r)`, nested
+    //    `provideEnvInReactor`, AND deferred Effect reruns 100% consistent.
+    let rEnv = reactorNew();
+    let kEnv = envKeyNew(rEnv, () -> "default");
+    let kInner = envKeyNew(rEnv, () -> "inner-default");
+    let trig = reactorSignal(rEnv, 0);
+    let own = reactorOwnerNew(rEnv);
+    let capturedFrame = reactorWithOwner(rEnv, own, () ->
+        withReactor(rEnv, () ->
+            provideEnvInReactor(rEnv, kEnv, () -> "captured", () ->
+                captureEnvFrame()
             )
         )
     );
@@ -13826,22 +13812,22 @@ def testWave0AReactiveEnvAndRuntimeIsolation(): Void = {
     let effVal = cell "";
     let innerSeen = cell "";
     let innerAfter = cell "";
-    carafe.reactive.reactorWithOwner(rEnv, own, () ->
-        carafe.reactive.withReactor(rEnv, () ->
-            carafe.reactive.withEnvFrame(capturedFrame, () -> {
-                syncVal <- carafe.reactive.useEnv(kEnv);
-                capVal <- carafe.reactive.readEnvInFrame(carafe.reactive.captureEnvFrame(), kEnv);
-                hasScopeSnap <- match carafe.reactive.reactorCaptureScope(rEnv) {
+    reactorWithOwner(rEnv, own, () ->
+        withReactor(rEnv, () ->
+            withEnvFrame(capturedFrame, () -> {
+                syncVal <- useEnv(kEnv);
+                capVal <- readEnvInFrame(captureEnvFrame(), kEnv);
+                hasScopeSnap <- match reactorCaptureScope(rEnv) {
                     Some(_) -> true,
                     None -> false,
                 };
-                carafe.reactive.provideEnvInReactor(rEnv, kInner, () -> "nested", () -> {
-                    innerSeen <- carafe.reactive.useEnv(kEnv) + ":" + carafe.reactive.useEnv(kInner)
+                provideEnvInReactor(rEnv, kInner, () -> "nested", () -> {
+                    innerSeen <- useEnv(kEnv) + ":" + useEnv(kInner)
                 });
-                innerAfter <- carafe.reactive.useEnv(kEnv) + ":" + carafe.reactive.useEnv(kInner);
-                carafe.reactive.reactorEffect(rEnv, () -> {
-                    let _ = carafe.reactive.reactorGet(rEnv, trig);
-                    effVal <- carafe.reactive.withReactor(rEnv, () -> carafe.reactive.useEnv(kEnv))
+                innerAfter <- useEnv(kEnv) + ":" + useEnv(kInner);
+                reactorEffect(rEnv, () -> {
+                    let _ = reactorGet(rEnv, trig);
+                    effVal <- withReactor(rEnv, () -> useEnv(kEnv))
                 })
             })
         )
@@ -13852,90 +13838,96 @@ def testWave0AReactiveEnvAndRuntimeIsolation(): Void = {
     assert(@innerSeen == "captured:nested");
     assert(@innerAfter == "captured:inner-default");
     assert(@effVal == "captured");
-    // After exiting `withEnvFrame`, reactor EnvFrame is restored to default...
-    assert(carafe.reactive.withReactor(rEnv, () -> carafe.reactive.useEnv(kEnv)) == "default");
-    // ...while the deferred Effect registered inside `withEnvFrame` STILL reruns with `"captured"`!
+    assert(withReactor(rEnv, () -> useEnv(kEnv)) == "default");
+    // Deferred Effect registered inside `withEnvFrame` STILL reruns with `"captured"`!
     effVal <- "";
-    carafe.reactive.reactorSet(rEnv, trig, 1);
+    reactorSet(rEnv, trig, 1);
     assert(@effVal == "captured");
-    carafe.reactive.disposeOwner(own);
+    disposeOwner(own);
 
-    // 2. Cross-Reactor Owner inequality (same per-reactor local ID `1` must never collide)
-    let rA = carafe.reactive.reactorNew();
-    let rB = carafe.reactive.reactorNew();
-    assert(carafe.reactive.reactorId(rA) != carafe.reactive.reactorId(rB));
-    let oA = carafe.reactive.reactorOwnerNew(rA);
-    let oB = carafe.reactive.reactorOwnerNew(rB);
-    assert(!(carafe.reactive.sameOwner(oA, oB)));
-    assert(carafe.reactive.sameOwner(oA, oA));
+    // 2. Globally unique Owner, EnvKey, and EnvFrame IDs across independent Reactors
+    let rA = reactorNew();
+    let rB = reactorNew();
+    assert(reactorId(rA) != reactorId(rB));
+    let oA = reactorOwnerNew(rA);
+    let oB = reactorOwnerNew(rB);
+    assert(!(sameOwner(oA, oB)));
+    assert(sameOwner(oA, oA));
+    let kA = envKeyNew(rA, () -> "A-fallback");
+    let kB = envKeyNew(rB, () -> "B-fallback");
+    let frameA = withReactor(rA, () ->
+        provideEnvInReactor(rA, kA, () -> "A-provided", () -> captureEnvFrame())
+    );
+    let frameB = withReactor(rB, () ->
+        provideEnvInReactor(rB, kB, () -> "B-provided", () -> captureEnvFrame())
+    );
+    assert(!(withReactor(rB, () -> withEnvFrame(frameB, () -> hasEnv(kA)))));
+    assert(readEnvInFrame(frameB, kA) == "A-fallback");
+    assert(readEnvInFrame(frameA, kA) == "A-provided");
+    assert(readEnvInFrame(frameB, kB) == "B-provided");
 
-    // 3. `defer` abort-safety on `batchEff` / `untrackedEff` / `withOwnerEff` / `withObserverEff` / `withEnvFrame`
-    let rDef = carafe.reactive.reactorNew();
-    let kDef = carafe.reactive.envKeyNew(rDef, () -> "base");
-    let oDef = carafe.reactive.reactorOwnerNew(rDef);
-    let sDef = carafe.reactive.reactorSignal(rDef, 0);
+    // 3. `defer` LIFO abort-safety via L2 `boundary`/`exit`
+    let rDef = reactorNew();
+    let kDef = envKeyNew(rDef, () -> "base");
+    let oDef = reactorOwnerNew(rDef);
+    let sDef = reactorSignal(rDef, 0);
     let defRuns = cell 0;
-    carafe.reactive.reactorEffect(rDef, () -> {
-        let _ = carafe.reactive.reactorGet(rDef, sDef);
+    reactorEffect(rDef, () -> {
+        let _ = reactorGet(rDef, sDef);
         defRuns <- @defRuns + 1
     });
     assert(@defRuns == 1);
-    let esc1 = carafe.reactive.withReactor(rDef, () ->
+    let esc1 = withReactor(rDef, () ->
         boundary done {
-            carafe.reactive.reactorBatch(rDef, () -> {
-                carafe.reactive.reactorSet(rDef, sDef, 1);
+            reactorBatch(rDef, () -> {
+                reactorSet(rDef, sDef, 1);
                 exit done 99;
                 0
             })
         }
     );
-    assert(esc1 == 99);
-    // Also verify `untrackedEff`, `withOwnerEff`, `withObserverEff`, `provideEnvInReactor`, and `withEnvFrame` abort cleanly via `defer`
-    let esc2 = carafe.reactive.withReactor(rDef, () ->
+    let esc2 = withReactor(rDef, () ->
         boundary done {
-            carafe.reactive.reactorUntracked(rDef, () -> { exit done 11; 0 })
+            reactorUntracked(rDef, () -> { exit done 11; 0 })
         }
     );
-    let esc3 = carafe.reactive.withReactor(rDef, () ->
+    let esc3 = withReactor(rDef, () ->
         boundary done {
-            carafe.reactive.reactorWithOwner(rDef, oDef, () -> { exit done 22; 0 })
+            reactorWithOwner(rDef, oDef, () -> { exit done 22; 0 })
         }
     );
-    let esc4 = carafe.reactive.withReactor(rDef, () ->
+    let esc4 = withReactor(rDef, () ->
         boundary done {
-            carafe.reactive.reactorWithObserver(rDef, carafe.reactive.noObserver(), () -> { exit done 33; 0 })
+            reactorWithObserver(rDef, noObserver(), () -> { exit done 33; 0 })
         }
     );
-    let esc5 = carafe.reactive.withReactor(rDef, () ->
+    let esc5 = withReactor(rDef, () ->
         boundary done {
-            carafe.reactive.withEnvFrame(capturedFrame, () -> { exit done 44; 0 })
+            withEnvFrame(capturedFrame, () -> { exit done 44; 0 })
         }
     );
-    let esc6 = carafe.reactive.withReactor(rDef, () ->
+    let esc6 = withReactor(rDef, () ->
         boundary done {
-            carafe.reactive.provideEnvInReactor(rDef, kDef, () -> "temp", () -> { exit done 55; 0 })
+            provideEnvInReactor(rDef, kDef, () -> "temp", () -> { exit done 55; 0 })
         }
     );
-    assert(esc2 == 11 && esc3 == 22 && esc4 == 33 && esc5 == 44 && esc6 == 55);
-    // Batch depth restored to 0 (flush happened & subsequent updates run immediately)
+    assert(esc1 == 99 && esc2 == 11 && esc3 == 22 && esc4 == 33 && esc5 == 44 && esc6 == 55);
     assert(@defRuns == 2);
-    carafe.reactive.reactorSet(rDef, sDef, 2);
+    reactorSet(rDef, sDef, 2);
     assert(@defRuns == 3);
-    // Owner & EnvFrame restored to pre-boundary state
-    assert(match carafe.reactive.reactorCurrentOwner(rDef) { None -> true, Some(_) -> false });
-    assert(carafe.reactive.withReactor(rDef, () -> carafe.reactive.useEnv(kDef)) == "base");
-    // Observer restored so tracking works again
+    assert(match reactorCurrentOwner(rDef) { None -> true, Some(_) -> false });
+    assert(withReactor(rDef, () -> useEnv(kDef)) == "base");
     let trackedRuns = cell 0;
-    let sDef2 = carafe.reactive.reactorSignal(rDef, 10);
-    carafe.reactive.reactorEffect(rDef, () -> {
-        let _ = carafe.reactive.reactorGet(rDef, sDef2);
+    let sDef2 = reactorSignal(rDef, 10);
+    reactorEffect(rDef, () -> {
+        let _ = reactorGet(rDef, sDef2);
         trackedRuns <- @trackedRuns + 1
     });
-    carafe.reactive.reactorSet(rDef, sDef2, 11);
+    reactorSet(rDef, sDef2, 11);
     assert(@trackedRuns == 2);
-    carafe.reactive.disposeOwner(oDef);
+    disposeOwner(oDef);
 
-    // 4. Generic `HmrCodec` roundtrip (`hmrEncode` / `hmrDecode` / `hmrBind`) + invalid input safety
+    // 4. Generic `HmrCodec` roundtrip + `hmrBind` save/restore + invalid/trailing rejection
     let samplePrefs = Wave0AHmrPrefs {
         title: "hello \"wave0a\"\nline2",
         zoom: 125,
@@ -13943,329 +13935,45 @@ def testWave0AReactiveEnvAndRuntimeIsolation(): Void = {
         note: Some("ok"),
         mode: W0ModeManual(7),
     };
-    let encoded = carafe.hmr.hmrEncode(samplePrefs);
-    match carafe.hmr.hmrDecode(encoded) {
+    let encoded = hmrEncode(samplePrefs);
+    match hmrDecode(encoded) {
         Some(decoded) -> assert(decoded == samplePrefs),
         None -> assert(false),
     };
-    let badOpt: Option Wave0AHmrPrefs = carafe.hmr.hmrDecode("{invalid");
+    let badOpt: Option Wave0AHmrPrefs = hmrDecode("{invalid");
     assert(match badOpt { None -> true, Some(_) -> false });
-    let trailingOpt: Option Wave0AHmrPrefs = carafe.hmr.hmrDecode(encoded + "x");
+    let trailingOpt: Option Wave0AHmrPrefs = hmrDecode(encoded + "x");
     assert(match trailingOpt { None -> true, Some(_) -> false });
-
-    // 5. True multi-instance Runtime isolation (Reactor / AnimClock / AsyncHub / HmrHub / Painter.imageDims)
-    carafe.hmr.hmrReset();
-    let rtA = runtimeCreate(240.0, 160.0, headlessHost(), () -> {
-        let _ = hmrInt("w0a.build", 1);
-        ()
+    hmrReset();
+    let bound1 = hmrBind("w0a.prefs", Wave0AHmrPrefs {
+        title: "init", zoom: 100, pinned: false, note: None, mode: W0ModeAuto,
     });
-    assert(carafe.hmr.hmrHubEntryCount(carafe.app.runtimeHmrHub(rtA)) == 1);
-    let _ = carafe.hmr.hmrHubBind(carafe.app.runtimeHmrHub(rtA), "k", 11);
-    assert(carafe.hmr.hmrHubEntryCount(carafe.app.runtimeHmrHub(rtA)) == 2);
-
-    // Creating Runtime B MUST NOT clear or alias Runtime A's hubs!
-    let rtB = runtimeCreate(240.0, 160.0, headlessHost(), () -> {
-        let _ = hmrInt("w0a.build", 2);
-        ()
+    bound1 := samplePrefs;
+    let snap = hmrSaveSnapshot();
+    hmrReset();
+    assert(hmrLoadSnapshot(snap));
+    let bound2 = hmrBind("w0a.prefs", Wave0AHmrPrefs {
+        title: "fallback", zoom: 50, pinned: false, note: None, mode: W0ModeAuto,
     });
-    assert(carafe.reactive.reactorId(carafe.app.runtimeReactor(rtA)) != carafe.reactive.reactorId(carafe.app.runtimeReactor(rtB)));
-    assert(carafe.hmr.hmrHubEntryCount(carafe.app.runtimeHmrHub(rtA)) == 2);
-    assert(carafe.hmr.hmrHubEntryCount(carafe.app.runtimeHmrHub(rtB)) == 1);
+    assert(peek(bound2) == samplePrefs);
+    hmrReset();
 
-    let _ = carafe.hmr.hmrHubBind(carafe.app.runtimeHmrHub(rtB), "k", 22);
-    let snapA = carafe.app.runtimeSaveHmr(rtA);
-    let snapB = carafe.app.runtimeSaveHmr(rtB);
-    assert(strContains(snapA, "\"k\":\"11\""));
-    assert(!strContains(snapA, "\"k\":\"22\""));
-    assert(strContains(snapB, "\"k\":\"22\""));
-    assert(!strContains(snapB, "\"k\":\"11\""));
+    // 5. Integer verified def SMT helpers sanity
+    assert(clampSliceLo(10, -3) == 0);
+    assert(clampSliceLo(10, 42) == 10);
+    assert(clampSliceHi(10, 6, 2) == 6);
+    assert(clampSliceHi(10, 6, 20) == 10);
+    assert(clampUtf8ByteOffset(8, -1) == 0);
+    assert(clampUtf8ByteOffset(8, 12) == 8);
+    assert(utf8SeqByteLen(0x41) == 1);
+    assert(utf8SeqByteLen(0xC3) == 2);
+    assert(utf8SeqByteLen(0xE4) == 3);
+    assert(utf8SeqByteLen(0xF0) == 4);
+    assert(isUtf8ContByte(0x80));
+    assert(!isUtf8ContByte(0xC0));
+    assert(utf8StepForward(5, 3, 0xE4) == 5);
+    assert(flagBitSet(0b1010, 0b0010));
+    assert(!flagBitSet(0b1010, 0b0100));
 
-    // AnimClock reducedMotion isolated per Runtime
-    carafe.app.runtimeSetReducedMotion(rtB, true);
-    let rmA = carafe.app.withRuntime(rtA, () -> reducedMotion());
-    let rmB = carafe.app.withRuntime(rtB, () -> reducedMotion());
-    assert(!rmA && rmB);
-
-    // Painter.imageDims isolated per Runtime (visual hashes differ when only A recorded natural size 2:1)
-    carafe.app.runtimeOnImageLoaded(rtA, "https://example.com/a.png", 200.0, 100.0);
-    let pA = carafe.paint.painterNew(100.0, 100.0, hex(0x000000));
-    carafe.paint.recordPainterImageNaturalSize(pA, "https://example.com/a.png", 200.0, 100.0);
-    let pB = carafe.paint.painterNew(100.0, 100.0, hex(0x000000));
-    carafe.paint.drawImage(pA, carafe.geom.rect(0.0, 0.0, 100.0, 100.0), "https://example.com/a.png", 0.0, 0);
-    carafe.paint.drawImage(pB, carafe.geom.rect(0.0, 0.0, 100.0, 100.0), "https://example.com/a.png", 0.0, 0);
-    let _ = carafe.paint.painterFinish(pA);
-    let _ = carafe.paint.painterFinish(pB);
-    assert(carafe.paint.painterVisualHash(pA) != carafe.paint.painterVisualHash(pB));
-
-    // Disposing B must NOT corrupt A's HMR hub or Reactor
-    runtimeDispose(rtB);
-    assert(carafe.hmr.hmrHubEntryCount(carafe.app.runtimeHmrHub(rtA)) == 2);
-    assert(strContains(carafe.app.runtimeSaveHmr(rtA), "\"k\":\"11\""));
-    runtimeDispose(rtA);
-
-    // 6. Cross-reactor shared signal triggers both RunTimes cleanly while private signals stay isolated
-    let sharedSig = signal(0);
-    let dirtyA = cell 0;
-    let dirtyB = cell 0;
-    let privA = cell 0;
-    let privB = cell 0;
-    let sHostA = HostBridge {
-        ..headlessHost(),
-        asyncHost: AsyncHost {
-            ..carafe.async.noopAsyncHost(),
-            requestRedraw: () -> { dirtyA <- @dirtyA + 1 },
-        },
-    };
-    let sHostB = HostBridge {
-        ..headlessHost(),
-        asyncHost: AsyncHost {
-            ..carafe.async.noopAsyncHost(),
-            requestRedraw: () -> { dirtyB <- @dirtyB + 1 },
-        },
-    };
-    let sSigA: Cell (Option (Signal Int)) = cell None;
-    let sRtA = runtimeCreate(200.0, 120.0, sHostA, () -> {
-        let localA = signal(0);
-        sSigA <- Some(localA);
-        effect(() -> { let _ = get(sharedSig); let _ = get(localA); privA <- @privA + 1 })
-    });
-    let sRtB = runtimeCreate(200.0, 120.0, sHostB, () -> {
-        effect(() -> { let _ = get(sharedSig); privB <- @privB + 1 })
-    });
-    assert(@privA == 1 && @privB == 1);
-    let _ = runtimeStepFrame(sRtA, 200.0, 120.0);
-    let _ = runtimeStepFrame(sRtB, 200.0, 120.0);
-    let dA0 = @dirtyA;
-    let dB0 = @dirtyB;
-    match @sSigA {
-        Some(localA) -> localA := 5,
-        None -> assert(false),
-    };
-    assert(@privA == 2 && @privB == 1);
-    assert(@dirtyA > dA0 && @dirtyB == dB0);
-    sharedSig := 1;
-    assert(@privA == 3 && @privB == 2);
-    runtimeDispose(sRtA);
-    runtimeDispose(sRtB);
-
-    // 7. Markdown defaultMdStyle purity (no global cache)
-    let mdDark = carafe.markdown.defaultMdStyle(themeDark());
-    let mdLight = carafe.markdown.defaultMdStyle(themeLight());
-    assert(mdDark.textColor != mdLight.textColor);
-
-    // 8. Integer verified def SMT helpers sanity
-    assert(carafe.geom.clampSliceLo(10, -3) == 0);
-    assert(carafe.geom.clampSliceLo(10, 42) == 10);
-    assert(carafe.geom.clampSliceHi(10, 6, 2) == 6);
-    assert(carafe.geom.clampSliceHi(10, 6, 20) == 10);
-    assert(carafe.geom.clampUtf8ByteOffset(8, -1) == 0);
-    assert(carafe.geom.clampUtf8ByteOffset(8, 12) == 8);
-    assert(carafe.geom.utf8SeqByteLen(0x41) == 1);
-    assert(carafe.geom.utf8SeqByteLen(0xC3) == 2);
-    assert(carafe.geom.utf8SeqByteLen(0xE4) == 3);
-    assert(carafe.geom.utf8SeqByteLen(0xF0) == 4);
-    assert(carafe.geom.isUtf8ContByte(0x80));
-    assert(!carafe.geom.isUtf8ContByte(0xC0));
-    assert(carafe.geom.utf8StepForward(5, 3, 0xE4) == 5);
-    assert(carafe.geom.flagBitSet(0b1010, 0b0010));
-    assert(!carafe.geom.flagBitSet(0b1010, 0b0100));
-
-    printLn("[PASS] Wave 0A (EnvFrame single-source, Runtime isolation, cross-reactor Owner, defer safety, Generic HmrCodec, SMT ints)")
-}
-
-def testWave0ARound1ReviewRegressions(): Void = {
-    // P1-1: Cross-Reactor batch flush timing & batchDirty propagation
-    let rA = reactorNew();
-    let rB = reactorNew();
-    let sharedB = reactorSignal(rA, 0);
-    let bRuns = cell 0;
-    let bDirty = cell 0;
-    reactorSetDirtyHook(rB, Some(() -> { bDirty <- @bDirty + 1 }));
-    let oB = reactorOwnerNew(rB);
-    reactorWithOwner(rB, oB, () -> {
-        reactorEffect(rB, () -> {
-            let _ = reactorGet(rB, sharedB);
-            bRuns <- @bRuns + 1
-        })
-    });
-    assert(@bRuns == 1 && @bDirty == 0);
-    // Case A: B outer batch wraps A inner batch — A exit must NOT flush B early, B exit flushes once
-    reactorBatch(rB, () -> {
-        reactorBatch(rA, () -> {
-            reactorSet(rA, sharedB, 1)
-        });
-        assert(@bRuns == 1 && @bDirty == 0)
-    });
-    assert(@bRuns == 2 && @bDirty == 1);
-    // Case B: A unbatched writes while B is inside a batch — B must still notify dirty on exit
-    reactorBatch(rB, () -> {
-        reactorSet(rA, sharedB, 2);
-        assert(@bRuns == 2 && @bDirty == 1)
-    });
-    assert(@bRuns == 3 && @bDirty == 2);
-    disposeOwner(oB);
-
-    // P1-2: External animTo wakes idle Runtime & pre-created Anim adopts mounted Runtime clock
-    let animWakes = cell 0;
-    let clk = cell 0.0;
-    let animHost = HostBridge {
-        ..headlessHost(),
-        nowMs: () -> @clk,
-        asyncHost: AsyncHost {
-            ..carafe.async.noopAsyncHost(),
-            requestRedraw: () -> { animWakes <- @animWakes + 1 },
-        },
-    };
-    let mountedAnim: Cell (Option (Anim Float)) = cell None;
-    let rtAnim1 = runtimeCreate(200.0, 120.0, animHost, () -> {
-        let a = animValue(0.0);
-        mountedAnim <- Some(a);
-        let _ = text(() -> intToStr(floatToInt(getAnim(a) * 100.0)));
-        ()
-    });
-    let _ = runtimeStepFrame(rtAnim1, 200.0, 120.0);
-    let wakesBefore = @animWakes;
-    match @mountedAnim {
-        Some(a) -> {
-            animTo(a, 1.0, tween(100.0, Linear));
-            assert(isAnimating(a));
-            assert(@animWakes > wakesBefore)
-        },
-        None -> assert(false),
-    };
-    runtimeDispose(rtAnim1);
-
-    let preClk = cell 0.0;
-    let preAnim = animValue(0.0);
-    let preHost = HostBridge { ..headlessHost(), nowMs: () -> @preClk };
-    let rtAnim2 = runtimeCreate(200.0, 120.0, preHost, () -> {
-        animTo(preAnim, 1.0, tween(100.0, Linear));
-        let _ = text(() -> intToStr(floatToInt(getAnim(preAnim) * 100.0)));
-        ()
-    });
-    let _ = runtimeStepFrame(rtAnim2, 200.0, 120.0);
-    preClk <- 50.0;
-    let _ = runtimeStepFrame(rtAnim2, 200.0, 120.0);
-    assert(isAnimating(preAnim));
-    assert(absFloat(peekAnim(preAnim) - 0.5) < 0.05);
-    runtimeDispose(rtAnim2);
-
-    // P1-3: External scrollToY wakes idle Runtime & ScrollController rebind across identical A->B drops A's Anim
-    let scWakes = cell 0;
-    let scClkA = cell 0.0;
-    let scClkB = cell 0.0;
-    let scHostA = HostBridge {
-        ..headlessHost(),
-        nowMs: () -> @scClkA,
-        asyncHost: AsyncHost {
-            ..carafe.async.noopAsyncHost(),
-            requestRedraw: () -> { scWakes <- @scWakes + 1 },
-        },
-    };
-    let scHostB = HostBridge { ..headlessHost(), nowMs: () -> @scClkB };
-    let sharedSc = scrollController();
-    let buildScroller = (sc: ScrollController) -> () -> {
-        let _ = scrollBox(() -> {
-            let _ = emptyBox() |> fillW |> height(600.0);
-            ()
-        }) |> fillW |> height(200.0) |> bindScroll(sc);
-        ()
-    };
-    let rtScA = runtimeCreate(200.0, 200.0, scHostA, buildScroller(sharedSc));
-    let _ = runtimeStepFrame(rtScA, 200.0, 200.0);
-    let scWakes0 = @scWakes;
-    scrollToY(sharedSc, 25.0);
-    assert(absFloat(scrollOffsetY(sharedSc) - 25.0) < 0.01);
-    assert(@scWakes > scWakes0);
-    // Start an animated scroll on A so sharedSc materializes A's Anim
-    scrollToY(sharedSc, 200.0);
-    let _ = runtimeStepFrame(rtScA, 200.0, 200.0);
-    scrollToTopAnimated(sharedSc, easeOut(200.0));
-    scClkA <- 50.0;
-    let _ = runtimeStepFrame(rtScA, 200.0, 200.0);
-    // Rebind the same ScrollController to identically laid out Runtime B
-    let rtScB = runtimeCreate(200.0, 200.0, scHostB, buildScroller(sharedSc));
-    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
-    scrollToY(sharedSc, 200.0);
-    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
-    scrollToTopAnimated(sharedSc, easeOut(200.0));
-    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
-    scClkB <- 100.0;
-    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
-    scClkB <- 200.0;
-    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
-    scClkB <- 300.0;
-    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
-    assert(absFloat(scrollOffsetY(sharedSc)) < 0.5);
-    runtimeDispose(rtScB);
-    runtimeDispose(rtScA);
-
-    // P1-4: Context.reader isolated per Reactor during cross-Reactor shared-signal dispatch
-    let ctxP14: Context String = createContext(() -> "fallback");
-    let sigP14 = signal(0);
-    let seenA = cell "";
-    let rtCA = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
-        effect(() -> {
-            let _ = get(sigP14);
-            seenA <- useContext(ctxP14)
-        })
-    });
-    assert(@seenA == "fallback");
-    let rtCB = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
-        provideContext(ctxP14, "B-scope", () -> {
-            sigP14 := 1
-        })
-    });
-    assert(@seenA == "fallback");
-    runtimeDispose(rtCB);
-    runtimeDispose(rtCA);
-
-    // P1-5: Env key & frame IDs are globally unique across independent Reactors
-    let erA = reactorNew();
-    let erB = reactorNew();
-    let kA = envKeyNew(erA, () -> "A-fallback");
-    let kB = envKeyNew(erB, () -> "B-fallback");
-    let frameA = withReactor(erA, () ->
-        provideEnvInReactor(erA, kA, () -> "A-provided", () -> captureEnvFrame())
-    );
-    let frameB = withReactor(erB, () ->
-        provideEnvInReactor(erB, kB, () -> "B-provided", () -> captureEnvFrame())
-    );
-    assert(!(withReactor(erB, () -> withEnvFrame(frameB, () -> hasEnv(kA)))));
-    assert(readEnvInFrame(frameB, kA) == "A-fallback");
-    assert(readEnvInFrame(frameA, kA) == "A-provided");
-    assert(readEnvInFrame(frameB, kB) == "B-provided");
-
-    // P1-6: onLifecycle and onStatusBarTap isolated per Runtime
-    let lifeA = cell 0;
-    let lifeB = cell 0;
-    let sbA = cell 0;
-    let sbB = cell 0;
-    let rtEvA = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
-        onLifecycle(_ -> { lifeA <- @lifeA + 1 });
-        onStatusBarTap(() -> { sbA <- @sbA + 1 })
-    });
-    let rtEvB = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
-        onLifecycle(_ -> { lifeB <- @lifeB + 1 });
-        onStatusBarTap(() -> { sbB <- @sbB + 1 })
-    });
-    runtimeOnLifecycle(rtEvB, false);
-    runtimeOnStatusBarTap(rtEvB);
-    assert(@lifeA == 0 && @lifeB == 1);
-    assert(@sbA == 0 && @sbB == 1);
-    runtimeOnLifecycle(rtEvA, true);
-    runtimeOnStatusBarTap(rtEvA);
-    assert(@lifeA == 1 && @lifeB == 1);
-    assert(@sbA == 1 && @sbB == 1);
-    runtimeDispose(rtEvB);
-    runtimeDispose(rtEvA);
-
-    // P2: hmrHubAdoptPending(hub, hub) must not wipe itself
-    let selfHub = hmrHubNew();
-    assert(hmrHubLoadSnapshot(selfHub, "{\"x\":\"1\"}"));
-    assert(!hmrHubAdoptPending(selfHub, selfHub));
-    assert(hmrHubHasPending(selfHub));
-    assert(match hmrHubPendingGet(selfHub, "x") { Some(v) -> v == "1", None -> false });
-
-    printLn("[PASS] Wave 0A Round 1 review regressions (all 6 P1s + self-adopt guard)")
+    printLn("[PASS] Wave 0A (L1 Reactive/EnvFrame single-source, global IDs, defer safety, Generic HmrCodec, SMT ints)")
 }

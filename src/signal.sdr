@@ -1,17 +1,15 @@
-// Carafe Layer 0 compat facade (`carafe.signal`):
-// Delegates all reactive operations to `carafe.reactive.Reactor`.
-// Top-level zero-arg APIs forward strictly to the currently active `Reactor`
-// (`activeReactorCell`, bound via `defer` by `withActiveReactor` / `Runtime` entry points).
-// Outside any active `Runtime`, calls fall back to `defaultReactor`.
+// Carafe Layer 0 facade (`carafe.signal`):
+// Delegates all reactive operations to a single default `carafe.reactive.Reactor`
+// (replacing the 11 legacy module-level mutable `Cell`/`Vec` singletons).
+// Multi-`Runtime` hub isolation is intentionally deferred to Wave 1/2.
 
 use std.option.{Option, Some, None}
-use std.map.{Map, mapNew, mapGet, mapContains, mapInsert, mapRemove}
 pub use carafe.reactive.{
     Reactor, EnvFrame, EnvKey, ScopeSnapshot, Observer, Owner, Signal, Memo, Live, liveIsDyn, liveRead,
-    reactorNew, reactorId, reactorSetEnterHook, sameOwner, ownerChildCount, disposeOwner, signalSubCount, peek, peekMemo, noObserver
+    reactorNew, reactorId, sameOwner, ownerChildCount, disposeOwner, signalSubCount, peek, peekMemo, noObserver
 }
 use carafe.reactive.{
-    reactorFreshId, reactorRegisterScopeContext, reactorPushScopeDepth, reactorPopScopeDepth,
+    reactorRegisterScopeContext, reactorPushScopeDepth, reactorPopScopeDepth,
     reactorCaptureScope, reactorWithScope,
     reactorSetDirtyHook, reactorHasDirtyHook, reactorNotifyDirty,
     reactorOwnerNew, reactorOwnerChild, reactorWithOwner, reactorCurrentObserver, reactorWithObserver,
@@ -21,68 +19,46 @@ use carafe.reactive.{
     reactorMemo, reactorMemoEq, reactorGetMemo, reactorBindLive
 }
 
-// Default staging reactor + active reactor slot (bound per-Runtime via `defer`).
+// Single default reactor backing the top-level `carafe.signal` API.
 def defaultReactor: Reactor = reactorNew()
-def activeReactorCell: Cell Reactor = cell defaultReactor
 
-/// Return the currently active `Reactor` instance (falls back to `defaultReactor`).
-pub def activeReactor(): Reactor = @activeReactorCell
+/// Return the default `Reactor` instance used by top-level `carafe.signal` APIs.
+pub def compatReactor(): Reactor = defaultReactor
 
-/// Return the currently active `Reactor` instance (compat alias for `activeReactor`).
-pub def compatReactor(): Reactor = @activeReactorCell
-
-/// Return the default standalone `Reactor` used outside any mounted `Runtime`.
-pub def defaultCompatReactor(): Reactor = defaultReactor
-
-/// Execute `body` with `r` bound as the active `Reactor` for legacy zero-arg APIs (`defer`-guarded).
-pub def withActiveReactor(r: Reactor, body: () -> a): a = {
-    let prev = @activeReactorCell;
-    activeReactorCell <- r;
-    defer { activeReactorCell <- prev };
-    body()
-}
-
-/// Register a typed scoped-context capturer on the active reactor.
+/// Register a typed scoped-context capturer on the default reactor.
 pub def registerScopeContext(capturer: () -> (() -> (() -> Void))): Void =
-    reactorRegisterScopeContext(activeReactor(), capturer)
+    reactorRegisterScopeContext(defaultReactor, capturer)
 
-/// Mark entry into a scoped context provider on the active reactor.
-pub def pushScopeDepth(): Void = reactorPushScopeDepth(activeReactor())
+/// Mark entry into a scoped context provider.
+pub def pushScopeDepth(): Void = reactorPushScopeDepth(defaultReactor)
 
-/// Mark exit from a scoped context provider on the active reactor.
-pub def popScopeDepth(): Void = reactorPopScopeDepth(activeReactor())
+/// Mark exit from a scoped context provider.
+pub def popScopeDepth(): Void = reactorPopScopeDepth(defaultReactor)
 
 /// Snapshot all active scoped contexts (zero allocation when no scoped provider is active).
-pub def captureScope(): Option ScopeSnapshot = reactorCaptureScope(activeReactor())
+pub def captureScope(): Option ScopeSnapshot = reactorCaptureScope(defaultReactor)
 
 /// Execute `body` with a previously captured `ScopeSnapshot` restored (abort-safe via `defer`).
 pub def withScope(snap: Option ScopeSnapshot, body: () -> a): a =
-    reactorWithScope(activeReactor(), snap, body)
+    reactorWithScope(defaultReactor, snap, body)
 
-/// Typed scoped reactive context isolated per `Reactor` whose value propagates automatically across
+/// Typed scoped reactive context whose value propagates automatically across
 /// deferred `when` / `switchView` / `each` / overlays and reactive `effect`s.
 pub opaque data Context a {
     fallback: () -> a,
-    readers: Map Int (() -> a),
-    registeredReactors: Map Int Bool,
-}
-
-def restoreContextReader(ctx: Context a, rid: Int, prev: Option (() -> a)): Void = match prev {
-    Some(rd) -> mapInsert(ctx.readers, rid, rd),
-    None -> { let _ = mapRemove(ctx.readers, rid); () },
+    reader: Cell (Option (() -> a)),
+    registered: Cell Bool,
 }
 
 def ensureContextRegistered(ctx: Context a): Void = {
-    let r = activeReactor();
-    let rid = reactorId(r);
-    if (!mapContains(ctx.registeredReactors, rid)) {
-        mapInsert(ctx.registeredReactors, rid, true);
-        reactorRegisterScopeContext(r, () -> {
-            let saved = mapGet(ctx.readers, rid);
+    if (!(@ctx.registered)) {
+        ctx.registered <- true;
+        registerScopeContext(() -> {
+            let saved = @ctx.reader;
             () -> {
-                let prev = mapGet(ctx.readers, rid);
-                restoreContextReader(ctx, rid, saved);
-                () -> { restoreContextReader(ctx, rid, prev) }
+                let prev = @ctx.reader;
+                ctx.reader <- saved;
+                () -> { ctx.reader <- prev }
             }
         })
     }
@@ -91,16 +67,18 @@ def ensureContextRegistered(ctx: Context a): Void = {
 /// Create a typed scoped `Context` with a lazy reactive `fallback` reader used when no provider is active.
 pub def createContext(fallback: () -> a): Context a = Context {
     fallback: fallback,
-    readers: mapNew(),
-    registeredReactors: mapNew(),
+    reader: cell None,
+    registered: cell false,
 }
 
-/// Whether `ctx` currently has an enclosing `provideContext` or `overrideContext` provider active on the active `Reactor`.
-pub def hasContextProvider(ctx: Context a): Bool =
-    mapContains(ctx.readers, reactorId(activeReactor()))
+/// Whether `ctx` currently has an enclosing `provideContext` or `overrideContext` provider active.
+pub def hasContextProvider(ctx: Context a): Bool = match @ctx.reader {
+    Some(_) -> true,
+    None -> false,
+}
 
-/// Read the active reactive value of `ctx` from the nearest enclosing provider on the active `Reactor` (or its `fallback`).
-pub def useContext(ctx: Context a): a = match mapGet(ctx.readers, reactorId(activeReactor())) {
+/// Read the active reactive value of `ctx` from the nearest enclosing provider (or its `fallback`).
+pub def useContext(ctx: Context a): a = match @ctx.reader {
     Some(r) -> r(),
     None -> (ctx.fallback)(),
 }
@@ -111,101 +89,99 @@ pub def peekContext(ctx: Context a): a = untracked(() -> useContext(ctx))
 /// Provide a reactive `Live` value for `ctx` to all descendants inside `body` (abort-safe via `defer`).
 pub def (Live s a) => provideContext(ctx: Context a, src: s, body: () -> r): r = {
     ensureContextRegistered(ctx);
-    let rid = reactorId(activeReactor());
-    let prev = mapGet(ctx.readers, rid);
-    mapInsert(ctx.readers, rid, () -> liveRead(src));
+    let prev = @ctx.reader;
+    ctx.reader <- Some(() -> liveRead(src));
     pushScopeDepth();
     defer {
         popScopeDepth();
-        restoreContextReader(ctx, rid, prev)
+        ctx.reader <- prev
     };
     body()
 }
 
-/// Derive a nested value for `ctx` by transforming the enclosing provider on the active `Reactor` (abort-safe via `defer`).
+/// Derive a nested value for `ctx` by transforming the enclosing provider (abort-safe via `defer`).
 pub def overrideContext(ctx: Context a, transform: a -> a, body: () -> r): r = {
     ensureContextRegistered(ctx);
-    let rid = reactorId(activeReactor());
-    let prev = mapGet(ctx.readers, rid);
+    let prev = @ctx.reader;
     let outerReader = match prev {
         Some(r) -> r,
         None -> ctx.fallback,
     };
-    mapInsert(ctx.readers, rid, () -> transform(outerReader()));
+    ctx.reader <- Some(() -> transform(outerReader()));
     pushScopeDepth();
     defer {
         popScopeDepth();
-        restoreContextReader(ctx, rid, prev)
+        ctx.reader <- prev
     };
     body()
 }
 
-/// Register a callback invoked whenever any signal changes on the active reactor.
+/// Register a callback invoked whenever any signal changes (used by the UI runtime to schedule a redraw).
 pub def setDirtyHook(hook: Option (() -> Void)): Void =
-    reactorSetDirtyHook(activeReactor(), hook)
+    reactorSetDirtyHook(defaultReactor, hook)
 
-/// Whether a dirty hook is currently installed on the active reactor.
-pub def hasDirtyHook(): Bool = reactorHasDirtyHook(activeReactor())
+/// Whether a dirty hook is currently installed.
+pub def hasDirtyHook(): Bool = reactorHasDirtyHook(defaultReactor)
 
-/// Notify the dirty hook on the active reactor directly.
-pub def notifyDirty(): Void = reactorNotifyDirty(activeReactor())
+/// Notify the dirty hook directly (e.g. for non-signal input/layout invalidations).
+pub def notifyDirty(): Void = reactorNotifyDirty(defaultReactor)
 
-/// Create a new root disposal scope (`Owner`) on the active reactor.
-pub def ownerNew(): Owner = reactorOwnerNew(activeReactor())
+/// Create a new root disposal scope (`Owner`).
+pub def ownerNew(): Owner = reactorOwnerNew(defaultReactor)
 
-/// Create a child disposal scope attached to the current `Owner` (if any) on the active reactor.
-pub def ownerChild(): Owner = reactorOwnerChild(activeReactor())
+/// Create a child disposal scope attached to the current `Owner` (if any).
+pub def ownerChild(): Owner = reactorOwnerChild(defaultReactor)
 
 /// Return the enclosing `Owner` for a static layout node (zero extra allocation when inside a scope).
-pub def sharedOwner(): Owner = reactorSharedOwner(activeReactor())
+pub def sharedOwner(): Owner = reactorSharedOwner(defaultReactor)
 
-/// Run `body` with `owner` active on the active reactor (abort-safe via `defer`).
+/// Run `body` with `owner` active (abort-safe via `defer`).
 pub def withOwner(owner: Owner, body: () -> a): a =
-    reactorWithOwner(activeReactor(), owner, body)
+    reactorWithOwner(defaultReactor, owner, body)
 
-/// Return the active `Observer` on the active reactor.
-pub def currentObserver(): Observer = reactorCurrentObserver(activeReactor())
+/// Return the active `Observer` on the default reactor.
+pub def currentObserver(): Observer = reactorCurrentObserver(defaultReactor)
 
-/// Run `body` with `obs` active on the active reactor (abort-safe via `defer`).
+/// Run `body` with `obs` active (abort-safe via `defer`).
 pub def withObserver(obs: Observer, body: () -> a): a =
-    reactorWithObserver(activeReactor(), obs, body)
+    reactorWithObserver(defaultReactor, obs, body)
 
 /// Register a teardown callback on the active `Owner`.
-pub def onCleanup(cb: () -> Void): Void = reactorOnCleanup(activeReactor(), cb)
+pub def onCleanup(cb: () -> Void): Void = reactorOnCleanup(defaultReactor, cb)
 
 /// Batch multiple signal updates so downstream effects run once at the end of `body` (`defer`-guarded).
-pub def batch(body: () -> a): a = reactorBatch(activeReactor(), body)
+pub def batch(body: () -> a): a = reactorBatch(defaultReactor, body)
 
 /// Evaluate `body` without subscribing the active observer (`defer`-guarded).
-pub def untracked(body: () -> a): a = reactorUntracked(activeReactor(), body)
+pub def untracked(body: () -> a): a = reactorUntracked(defaultReactor, body)
 
-/// Create a reactive `Signal` initialized to `initial` on the active reactor.
-pub def signal(initial: a): Signal a = reactorSignal(activeReactor(), initial)
+/// Create a reactive `Signal` initialized to `initial`.
+pub def signal(initial: a): Signal a = reactorSignal(defaultReactor, initial)
 
 /// Read a `Signal`, tracking dependency if inside an active `effect` or `memo`.
-pub def get(sig: Signal a): a = reactorGet(activeReactor(), sig)
+pub def get(sig: Signal a): a = reactorGet(defaultReactor, sig)
 
 /// Write a new value to `sig` and notify live subscribers.
-pub def set(sig: Signal a, nextVal: a): Void = reactorSet(activeReactor(), sig, nextVal)
+pub def set(sig: Signal a, nextVal: a): Void = reactorSet(defaultReactor, sig, nextVal)
 
 /// Equality-guarded write: returns `true` if the signal changed.
-pub def (Eq a) => setEq(sig: Signal a, nextVal: a): Bool = reactorSetEq(activeReactor(), sig, nextVal)
+pub def (Eq a) => setEq(sig: Signal a, nextVal: a): Bool = reactorSetEq(defaultReactor, sig, nextVal)
 
 /// Update `sig` by transforming its current value (without tracking a read).
 pub def update(sig: Signal a, f: a -> a): Void =
     set(sig, f(peek(sig)))
 
 /// Create a reactive effect bound to the active `Owner`.
-pub def effect(run: () -> Void): Void = reactorEffect(activeReactor(), run)
+pub def effect(run: () -> Void): Void = reactorEffect(defaultReactor, run)
 
 /// Create a derived read-only `Memo`.
-pub def memo(compute: () -> a): Memo a = reactorMemo(activeReactor(), compute)
+pub def memo(compute: () -> a): Memo a = reactorMemo(defaultReactor, compute)
 
 /// Equality-guarded `Memo`.
-pub def (Eq a) => memoEq(compute: () -> a): Memo a = reactorMemoEq(activeReactor(), compute)
+pub def (Eq a) => memoEq(compute: () -> a): Memo a = reactorMemoEq(defaultReactor, compute)
 
 /// Read a `Memo`, tracking dependency if inside an active observer.
-pub def getMemo(m: Memo a): a = reactorGetMemo(activeReactor(), m)
+pub def getMemo(m: Memo a): a = reactorGetMemo(defaultReactor, m)
 
 // Ergonomic signal operators
 pub def (:=)(s: Signal a, v: a): Void = set(s, v)
@@ -225,4 +201,4 @@ instance Live (Memo a) a {
 
 /// Bind a `Live` source to `apply`.
 pub def (Live s a) => bindLive(src: s, apply: a -> Void): Void =
-    reactorBindLive(activeReactor(), src, apply)
+    reactorBindLive(defaultReactor, src, apply)

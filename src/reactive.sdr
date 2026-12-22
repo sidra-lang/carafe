@@ -230,7 +230,6 @@ pub def noObserver(): Observer = Observer { inner: None }
 
 /// Internal reactive effect node.
 data EffectNode {
-    reactor: Reactor,
     id: Int,
     alive: Cell Bool,
     queued: Cell Bool,
@@ -283,9 +282,7 @@ pub opaque data Reactor {
     flushing: Cell Bool,
     pending: Cell (Vec EffectNode),
     pendingAlt: Cell (Vec EffectNode),
-    deferredForeign: Cell (Vec Reactor),
     dirtyHook: Cell (Option (() -> Void)),
-    enterHook: Cell (Option ((() -> Void) -> Void)),
     envFrame: Cell EnvFrame,
     scopeDepth: Cell Int,
     scopeContexts: Vec (() -> (() -> (() -> Void))),
@@ -323,9 +320,7 @@ pub def reactorNew(): Reactor = {
         flushing: cell false,
         pending: cell vecNew(),
         pendingAlt: cell vecNew(),
-        deferredForeign: cell vecNew(),
         dirtyHook: cell None,
-        enterHook: cell None,
         envFrame: cell emptyEnvFrame(),
         scopeDepth: cell 0,
         scopeContexts: vecNew(),
@@ -370,11 +365,6 @@ pub def reactorWithEnvFrame(r: Reactor, frame: EnvFrame, body: () -> a / e): a /
     defer { r.envFrame <- prev };
     body()
 }
-
-/// Install an optional context-entry wrapper invoked when `r`'s effects execute
-/// (used by `Runtime` so foreign-triggered effects from shared signals bind `rt`'s active context).
-pub def reactorSetEnterHook(r: Reactor, hook: Option ((() -> Void) -> Void)): Void =
-    r.enterHook <- hook
 
 /// Register a legacy scoped-context capturer on `r`.
 pub def reactorRegisterScopeContext(r: Reactor, capturer: () -> (() -> (() -> Void))): Void =
@@ -741,11 +731,7 @@ def runEffectNode(r: Reactor, e: EffectNode): Void = {
                     r.envFrame <- prevEnv;
                     r.observer <- prev
                 };
-                let invoke = () -> reactorWithScope(r, e.scope, () -> withEnvFrameInReactor(r, e.envFrame, fn));
-                match @r.enterHook {
-                    Some(enter) -> enter(invoke),
-                    None -> invoke(),
-                }
+                reactorWithScope(r, e.scope, () -> withEnvFrameInReactor(r, e.envFrame, fn))
             },
             None -> (),
         }
@@ -784,49 +770,6 @@ def flushPending(r: Reactor): Void = {
     }
 }
 
-def recordDeferredForeignReactor(host: Reactor, target: Reactor): Void = {
-    let fs = @host.deferredForeign;
-    let n = vecLen(fs);
-    let found = cell false;
-    let i = cell 0;
-    while (@i < n && !(@found)) {
-        match vecGet(fs, @i) {
-            Some(fr) if (fr.reactorId == target.reactorId) -> found <- true,
-            _ -> (),
-        };
-        i <- @i + 1
-    };
-    if (!(@found)) {
-        vecPush(fs, target)
-    }
-}
-
-def flushDeferredForeignReactors(r: Reactor): Void = {
-    let fs = @r.deferredForeign;
-    let n = vecLen(fs);
-    if (n > 0) {
-        let i = cell 0;
-        while (@i < n) {
-            match vecGet(fs, @i) {
-                Some(fr) -> {
-                    if (@fr.batchDepth > 0) {
-                        fr.batchDirty <- true
-                    } else if (vecLen(@fr.pending) > 0) {
-                        flushPending(fr);
-                        reactorNotifyDirty(fr)
-                    } else if (@fr.batchDirty) {
-                        fr.batchDirty <- false;
-                        reactorNotifyDirty(fr)
-                    }
-                },
-                None -> (),
-            };
-            i <- @i + 1
-        };
-        vecClear(fs)
-    }
-}
-
 /// Batch multiple signal updates on `r` with abort-safe `defer` depth restoration.
 pub def reactorBatch(r: Reactor, body: () -> a / e): a / e = {
     r.batchDepth <- @r.batchDepth + 1;
@@ -838,8 +781,7 @@ pub def reactorBatch(r: Reactor, body: () -> a / e): a / e = {
             if (@r.batchDirty) {
                 r.batchDirty <- false;
                 reactorNotifyDirty(r)
-            };
-            flushDeferredForeignReactors(r)
+            }
         }
     };
     body()
@@ -890,7 +832,7 @@ pub def reactorGet(r: Reactor, sig: Signal a): a = {
                     while (@i < n) {
                         match vecGet(subs, @i) {
                             Some(e) -> if (@e.alive) {
-                                if (e.reactor.reactorId == obs.reactor.reactorId && e.id == obs.id) { found <- true }
+                                if (e.id == obs.id) { found <- true }
                             } else {
                                 dead <- @dead + 1
                             },
@@ -938,47 +880,23 @@ pub def reactorGet(r: Reactor, sig: Signal a): a = {
 /// Read a `Signal` without registering a reactive dependency.
 pub def peek(sig: Signal a): a = @sig.value
 
-/// Write a new value to `sig` and notify live subscribers on their owning `Reactor`s.
+/// Write a new value to `sig` and notify live subscribers on `r`.
 pub def reactorSet(r: Reactor, sig: Signal a, nextVal: a): Void = {
     sig.value <- nextVal;
     let sl = sig.subList;
     let oldSubs = @sl.subs;
     let n = vecLen(oldSubs);
-    let enqueuedLocal = cell false;
-    let enqueuedForeign: Cell (Option (Vec Reactor)) = cell None;
+    let enqueued = cell false;
     if (n > 0) {
         let hasDead = cell false;
         let i = cell 0;
         while (@i < n) {
             match vecGet(oldSubs, @i) {
                 Some(e) -> if (@e.alive) {
-                    let target = e.reactor;
+                    enqueued <- true;
                     if (!(@e.queued)) {
                         e.queued <- true;
-                        vecPush(@target.pending, e)
-                    };
-                    if (target.reactorId == r.reactorId) {
-                        enqueuedLocal <- true
-                    } else {
-                        let fs = match @enqueuedForeign {
-                            Some(v) -> v,
-                            None -> {
-                                let v = vecNew();
-                                enqueuedForeign <- Some(v);
-                                v
-                            },
-                        };
-                        let fn = vecLen(fs);
-                        let seen = cell false;
-                        let j = cell 0;
-                        while (@j < fn && !(@seen)) {
-                            match vecGet(fs, @j) {
-                                Some(fr) if (fr.reactorId == target.reactorId) -> seen <- true,
-                                _ -> (),
-                            };
-                            j <- @j + 1
-                        };
-                        if (!(@seen)) { vecPush(fs, target) }
+                        vecPush(@r.pending, e)
                     }
                 } else {
                     hasDead <- true
@@ -991,36 +909,13 @@ pub def reactorSet(r: Reactor, sig: Signal a, nextVal: a): Void = {
             compactSubList(sl)
         }
     };
-    if (@enqueuedLocal) {
+    if (@enqueued) {
         if (@r.batchDepth == 0) {
             flushPending(r);
             reactorNotifyDirty(r)
         } else {
             r.batchDirty <- true
         }
-    };
-    match @enqueuedForeign {
-        Some(fs) -> {
-            let fnCount = vecLen(fs);
-            let fi = cell 0;
-            while (@fi < fnCount) {
-                match vecGet(fs, @fi) {
-                    Some(fr) -> {
-                        if (@fr.batchDepth > 0) {
-                            fr.batchDirty <- true
-                        } else if (@r.batchDepth > 0) {
-                            recordDeferredForeignReactor(r, fr)
-                        } else {
-                            flushPending(fr);
-                            reactorNotifyDirty(fr)
-                        }
-                    },
-                    None -> (),
-                };
-                fi <- @fi + 1
-            }
-        },
-        None -> (),
     }
 }
 
@@ -1037,7 +932,6 @@ pub def (Eq a) => reactorSetEq(r: Reactor, sig: Signal a, nextVal: a): Bool = {
 /// Create a reactive effect on `r` bound to its active `Owner`.
 pub def reactorEffect(r: Reactor, run: () -> Void): Void = {
     let node = EffectNode {
-        reactor: r,
         id: freshGlobalEffectId(),
         alive: cell true,
         queued: cell false,

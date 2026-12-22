@@ -299,7 +299,6 @@ instance Animatable Color {
 
 data AnimDriver {
     id: Int,
-    clock: Cell AnimClock,
     alive: Cell Bool,
     active: Cell Bool,
     sleeping: Cell Bool,
@@ -313,162 +312,75 @@ data AnimDriver {
     tick: Float -> Bool,
 }
 
-/// Isolated per-`Runtime` animation clock and driver queue (replaces 12 scattered globals).
-pub opaque data AnimClock {
-    clockId: Int,
-    reducedMotion: Cell Bool,
-    clockNowFn: Cell (() -> Float),
-    clockLastMs: Cell Float,
-    baseDirtyCheckFn: Cell (() -> Bool),
-    nodeVisibleCheckFn: Cell (Int -> Bool),
-    dirtyHook: Cell (Option (() -> Void)),
-    currentBindNodeId: Cell Int,
-    activeDrivers: Cell (Vec AnimDriver),
-    activeScratch: Cell (Vec AnimDriver),
-    sleepingDrivers: Cell (Vec AnimDriver),
-    sleepingScratch: Cell (Vec AnimDriver),
-    nextDriverId: Cell Int,
-    lastTickEmitted: Cell Bool,
-}
-instance !Send AnimClock
-
-def nextAnimClockIdCell: Cell Int = cell 1
-
-/// Allocate a fresh, isolated `AnimClock` instance.
-pub def animClockNew(): AnimClock = {
-    let cid = @nextAnimClockIdCell;
-    nextAnimClockIdCell <- cid + 1;
-    AnimClock {
-        clockId: cid,
-        reducedMotion: cell false,
-        clockNowFn: cell (() -> 0.0),
-        clockLastMs: cell (-1.0),
-        baseDirtyCheckFn: cell (() -> false),
-        nodeVisibleCheckFn: cell (_ -> true),
-        dirtyHook: cell None,
-        currentBindNodeId: cell (-1),
-        activeDrivers: cell vecNew(),
-        activeScratch: cell vecNew(),
-        sleepingDrivers: cell vecNew(),
-        sleepingScratch: cell vecNew(),
-        nextDriverId: cell 1,
-        lastTickEmitted: cell false,
-    }
-}
-
-/// Return the process-unique monotonic identity of `clock`.
-pub def animClockId(clock: AnimClock): Int = clock.clockId
-
-def notifyClockDirty(clock: AnimClock): Void = match @clock.dirtyHook {
-    Some(cb) -> cb(),
-    None -> notifyDirty(),
-}
-
-def resolveDriverClock(d: AnimDriver): AnimClock = {
-    let cur = activeAnimClock();
-    let bound = @d.clock;
-    if (bound.clockId == defaultAnimClock.clockId && cur.clockId != defaultAnimClock.clockId) {
-        d.clock <- cur;
-        if (@d.alive && @d.active) {
-            let now = (@cur.clockNowFn)();
-            d.lastTickMs <- now;
-            d.needsAnchor <- true;
-            if (@d.sleeping) {
-                vecPush(@cur.sleepingDrivers, d)
-            } else {
-                vecPush(@cur.activeDrivers, d)
-            };
-            notifyClockDirty(cur)
-        };
-        cur
-    } else {
-        bound
-    }
-}
-
-/// Install a dirty-notification callback on the active `AnimClock` so external `animTo` calls
-/// wake the owning `Runtime` even when invoked outside `withRuntime`.
-pub def animInstallDirtyHook(hook: Option (() -> Void)): Void = {
-    activeAnimClock().dirtyHook <- hook
-}
-
-// Default staging clock + active clock slot (bound per-Runtime via `defer`).
-def defaultAnimClock: AnimClock = animClockNew()
-def activeAnimClockCell: Cell AnimClock = cell defaultAnimClock
-
-/// Return the currently active `AnimClock` (falls back to `defaultAnimClock`).
-pub def activeAnimClock(): AnimClock = @activeAnimClockCell
-
-/// Return the currently active `AnimClock` (compat alias).
-pub def compatAnimClock(): AnimClock = @activeAnimClockCell
-
-/// Execute `body` with `clock` bound as the active `AnimClock` (`defer`-guarded).
-pub def withActiveAnimClock(clock: AnimClock, body: () -> a): a = {
-    let prev = @activeAnimClockCell;
-    activeAnimClockCell <- clock;
-    defer { activeAnimClockCell <- prev };
-    body()
-}
+def rtReducedMotion: Cell Bool = cell false
+def rtClockNowFn: Cell (() -> Float) = cell (() -> 0.0)
+def rtClockLastMs: Cell Float = cell (-1.0)
+def rtBaseDirtyCheckFn: Cell (() -> Bool) = cell (() -> false)
+def rtNodeVisibleCheckFn: Cell (Int -> Bool) = cell (_ -> true)
+def rtCurrentBindNodeId: Cell Int = cell (-1)
+def rtActiveDrivers: Cell (Vec AnimDriver) = cell vecNew()
+def rtActiveScratch: Cell (Vec AnimDriver) = cell vecNew()
+def rtSleepingDrivers: Cell (Vec AnimDriver) = cell vecNew()
+def rtSleepingScratch: Cell (Vec AnimDriver) = cell vecNew()
+def rtNextDriverId: Cell Int = cell 1
+def rtLastTickEmitted: Cell Bool = cell false
 
 /// Whether the most recent `animTickEx` call emitted at least one paced `animLoopFps` update.
-pub def animLastTickEmitted(): Bool = @(activeAnimClock().lastTickEmitted)
+pub def animLastTickEmitted(): Bool = @rtLastTickEmitted
 
-def freshDriverIdOn(clock: AnimClock): Int = {
-    let id = @clock.nextDriverId;
-    clock.nextDriverId <- id + 1;
+def freshDriverId(): Int = {
+    let id = @rtNextDriverId;
+    rtNextDriverId <- id + 1;
     id
 }
 
 /// Whether system/app reduced-motion mode is active (causes motions to snap cleanly).
-pub def reducedMotion(): Bool = @(activeAnimClock().reducedMotion)
+pub def reducedMotion(): Bool = @rtReducedMotion
 
-/// Enable or disable reduced-motion mode on the active `AnimClock`.
+/// Enable or disable reduced-motion mode.
 pub def setReducedMotion(enabled: Bool): Void = {
-    let clock = activeAnimClock();
-    clock.reducedMotion <- enabled;
-    if (enabled && animHasActiveOn(clock)) {
-        notifyClockDirty(clock)
+    rtReducedMotion <- enabled;
+    if (enabled && animHasActive()) {
+        notifyDirty()
     }
 }
 
-/// Install monotonic millisecond clock function for the active `AnimClock` and clear stale drivers.
+/// Install monotonic millisecond clock function for `AnimClock` and clear stale drivers (called by `runtimeCreate`).
 pub def animInstallClock(nowFn: () -> Float): Void = {
-    let clock = activeAnimClock();
-    clock.clockNowFn <- nowFn;
-    clock.clockLastMs <- -1.0;
-    clock.baseDirtyCheckFn <- (() -> false);
-    clock.nodeVisibleCheckFn <- (_ -> true);
-    clock.currentBindNodeId <- -1;
-    vecClear(@clock.activeDrivers);
-    vecClear(@clock.activeScratch);
-    vecClear(@clock.sleepingDrivers);
-    vecClear(@clock.sleepingScratch)
+    rtClockNowFn <- nowFn;
+    rtClockLastMs <- -1.0;
+    rtBaseDirtyCheckFn <- (() -> false);
+    rtNodeVisibleCheckFn <- (_ -> true);
+    rtCurrentBindNodeId <- -1;
+    vecClear(@rtActiveDrivers);
+    vecClear(@rtActiveScratch);
+    vecClear(@rtSleepingDrivers);
+    vecClear(@rtSleepingScratch)
 }
 
 /// Register a runtime hook to detect whether ticking a driver dirtied the base layer (`rootPaintDirty`).
 /// Allows compositor scroll fast-paths to run promoted-layer animations concurrently while shielding base-dirtying ones.
 pub def animInstallBaseCheck(checkFn: () -> Bool): Void = {
-    activeAnimClock().baseDirtyCheckFn <- checkFn
+    rtBaseDirtyCheckFn <- checkFn
 }
 
 /// Register a runtime hook to check whether a UI node `id` is currently within the visible viewport
 /// (not clipped outside an ancestor `scrollBox` or viewport), letting offscreen ambient loops sleep at 0 FPS.
 pub def animInstallNodeVisibleCheck(checkFn: Int -> Bool): Void = {
-    activeAnimClock().nodeVisibleCheckFn <- checkFn
+    rtNodeVisibleCheckFn <- checkFn
 }
 
 /// Associate any `Anim` reads inside `body` with UI node `nodeId` for automatic offscreen viewport culling.
 pub def animWithNodeBind(nodeId: Int, body: () -> a): a = {
-    let clock = activeAnimClock();
-    let prev = @clock.currentBindNodeId;
-    clock.currentBindNodeId <- nodeId;
-    defer { clock.currentBindNodeId <- prev };
-    body()
+    let prev = @rtCurrentBindNodeId;
+    rtCurrentBindNodeId <- nodeId;
+    let res = body();
+    rtCurrentBindNodeId <- prev;
+    res
 }
 
 def bindDriverToCurrentNode(d: AnimDriver): Void = {
-    let _ = resolveDriverClock(d);
-    let nid = @(activeAnimClock().currentBindNodeId);
+    let nid = @rtCurrentBindNodeId;
     if (nid >= 0) {
         let bs = d.boundNodes;
         let n = vecLen(bs);
@@ -510,7 +422,7 @@ def isDriverBoundOffscreen(d: AnimDriver, visCheck: Int -> Bool): Bool = {
 
 /// Whether at least one ambient loop animation is currently sleeping offscreen.
 pub def animHasSleeping(): Bool = {
-    let ds = @(activeAnimClock().sleepingDrivers);
+    let ds = @rtSleepingDrivers;
     let n = vecLen(ds);
     let found = cell false;
     let i = cell 0;
@@ -527,29 +439,28 @@ pub def animHasSleeping(): Bool = {
 /// Re-evaluate sleeping offscreen loop animations and seamlessly wake any whose bound node(s)
 /// scrolled or laid out back into the visible viewport. Returns `true` if any driver woke.
 pub def animWakeVisible(): Bool = {
-    let clock = activeAnimClock();
-    let snap = @clock.sleepingDrivers;
+    let snap = @rtSleepingDrivers;
     let n = vecLen(snap);
     if (n <= 0) false
     else {
-        let nextBuf = @clock.sleepingScratch;
+        let nextBuf = @rtSleepingScratch;
         vecClear(nextBuf);
-        clock.sleepingDrivers <- nextBuf;
-        clock.sleepingScratch <- snap;
-        let visCheck = @clock.nodeVisibleCheckFn;
-        let now = (@clock.clockNowFn)();
+        rtSleepingDrivers <- nextBuf;
+        rtSleepingScratch <- snap;
+        let visCheck = @rtNodeVisibleCheckFn;
+        let now = (@rtClockNowFn)();
         let woke = cell false;
         let i = cell 0;
         while (@i < n) {
             match vecGet(snap, @i) {
                 Some(d) if (@d.alive && @d.active && @d.sleeping) -> {
                     if (isDriverBoundOffscreen(d, visCheck)) {
-                        vecPush(@clock.sleepingDrivers, d)
+                        vecPush(@rtSleepingDrivers, d)
                     } else {
                         d.sleeping <- false;
                         d.lastTickMs <- now;
                         d.needsAnchor <- true;
-                        vecPush(@clock.activeDrivers, d);
+                        vecPush(@rtActiveDrivers, d);
                         woke <- true
                     }
                 },
@@ -558,16 +469,15 @@ pub def animWakeVisible(): Bool = {
             i <- @i + 1
         };
         vecClear(snap);
-        if (@woke) { notifyClockDirty(clock) };
+        if (@woke) { notifyDirty() };
         @woke
     }
 }
 
 /// Reset the last-tick clock timestamp (e.g. after returning from a backgrounded tab) without losing active drivers.
 pub def animResetClock(): Void = {
-    let clock = activeAnimClock();
-    clock.clockLastMs <- -1.0;
-    let ds = @clock.activeDrivers;
+    rtClockLastMs <- -1.0;
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let i = cell 0;
     while (@i < n) {
@@ -581,7 +491,7 @@ pub def animResetClock(): Void = {
 
 /// Whether any live active animation driver is waiting for post-upload Frame-0 clock anchoring.
 pub def animHasPendingAnchors(): Bool = {
-    let ds = @(activeAnimClock().activeDrivers);
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let found = cell false;
     let i = cell 0;
@@ -598,8 +508,7 @@ pub def animHasPendingAnchors(): Bool = {
 /// Anchor all pending Frame-0 animations to `anchorMs` (called right after Frame-0 layout & GPU upload finish),
 /// preventing Frame-0 layout/upload latency from causing initial frame jumps or truncated animations.
 pub def animAnchorPending(anchorMs: Float): Void = {
-    let clock = activeAnimClock();
-    let ds = @clock.activeDrivers;
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let i = cell 0;
     while (@i < n) {
@@ -612,8 +521,8 @@ pub def animAnchorPending(anchorMs: Float): Void = {
         };
         i <- @i + 1
     };
-    if (@clock.clockLastMs < 0.0 || anchorMs > @clock.clockLastMs) {
-        clock.clockLastMs <- anchorMs
+    if (@rtClockLastMs < 0.0 || anchorMs > @rtClockLastMs) {
+        rtClockLastMs <- anchorMs
     }
 }
 
@@ -624,7 +533,7 @@ pub def animHasLayerSafeActive(): Bool = hasLayerWork(true)
 pub def animHasLayerTransition(): Bool = hasLayerWork(false)
 
 def hasLayerWork(includeLoops: Bool): Bool = {
-    let ds = @(activeAnimClock().activeDrivers);
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let found = cell false;
     let i = cell 0;
@@ -640,47 +549,45 @@ def hasLayerWork(includeLoops: Bool): Bool = {
 
 /// Clear all active animation drivers (called by `runtimeDispose`).
 pub def animDisposeClock(): Void = {
-    let clock = activeAnimClock();
-    let ds = @clock.activeDrivers;
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let i = cell 0;
     while (@i < n) {
         match vecGet(ds, @i) {
-            Some(d) if ((@d.clock).clockId == clock.clockId) -> {
+            Some(d) -> {
                 d.alive <- false;
                 d.active <- false;
                 d.sleeping <- false
             },
-            _ -> (),
+            None -> (),
         };
         i <- @i + 1
     };
-    let sds = @clock.sleepingDrivers;
+    let sds = @rtSleepingDrivers;
     let sn = vecLen(sds);
     let si = cell 0;
     while (@si < sn) {
         match vecGet(sds, @si) {
-            Some(d) if ((@d.clock).clockId == clock.clockId) -> {
+            Some(d) -> {
                 d.alive <- false;
                 d.active <- false;
                 d.sleeping <- false
             },
-            _ -> (),
+            None -> (),
         };
         si <- @si + 1
     };
-    vecClear(@clock.activeDrivers);
-    vecClear(@clock.activeScratch);
-    vecClear(@clock.sleepingDrivers);
-    vecClear(@clock.sleepingScratch);
-    clock.clockLastMs <- -1.0;
-    clock.dirtyHook <- None
+    vecClear(@rtActiveDrivers);
+    vecClear(@rtActiveScratch);
+    vecClear(@rtSleepingDrivers);
+    vecClear(@rtSleepingScratch);
+    rtClockLastMs <- -1.0
 }
 
 /// Minimum cadence interval (ms) across active animations (`0.0` when idle or when any full-vsync tween/spring runs;
 /// `> 0.0` when ONLY frame-rate-paced `animLoopFps` drivers are running, letting hosts sleep between ticks).
 pub def animMinStepMs(): Float = {
-    let ds = @(activeAnimClock().activeDrivers);
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let found = cell false;
     let best = cell 100000.0;
@@ -699,14 +606,14 @@ pub def animMinStepMs(): Float = {
 }
 
 /// Number of currently live, actively ticking animations.
-def animActiveCountOn(clock: AnimClock): Int = {
-    let ds = @clock.activeDrivers;
+pub def animActiveCount(): Int = {
+    let ds = @rtActiveDrivers;
     let n = vecLen(ds);
     let count = cell 0;
     let i = cell 0;
     while (@i < n) {
         match vecGet(ds, @i) {
-            Some(d) if (@d.alive && @d.active && (@d.clock).clockId == clock.clockId) -> count <- @count + 1,
+            Some(d) if (@d.alive && @d.active) -> count <- @count + 1,
             _ -> (),
         };
         i <- @i + 1
@@ -714,32 +621,26 @@ def animActiveCountOn(clock: AnimClock): Int = {
     @count
 }
 
-def animHasActiveOn(clock: AnimClock): Bool = animActiveCountOn(clock) > 0
-
-/// Number of currently live, actively ticking animations.
-pub def animActiveCount(): Int = animActiveCountOn(activeAnimClock())
-
 /// Whether at least one animation is currently active and needs future vsync frames.
-pub def animHasActive(): Bool = animHasActiveOn(activeAnimClock())
+pub def animHasActive(): Bool = animActiveCount() > 0
 
-def wakeDriverOn(d: AnimDriver): Void = {
+def wakeDriver(d: AnimDriver): Void = {
     if (@d.alive) {
-        let clock = resolveDriverClock(d);
-        let now = (@clock.clockNowFn)();
+        let now = (@rtClockNowFn)();
         d.baseClassified <- false;
         d.touchesBase <- false;
         if (!(@d.active) || @d.sleeping) {
-            if (!animHasActiveOn(clock)) {
-                clock.clockLastMs <- now
+            if (!animHasActive()) {
+                rtClockLastMs <- now
             };
             d.lastTickMs <- now;
             d.needsAnchor <- true;
             d.active <- true;
             d.sleeping <- false;
-            vecPush(@clock.activeDrivers, d);
-            notifyClockDirty(clock)
+            vecPush(@rtActiveDrivers, d);
+            notifyDirty()
         } else {
-            notifyClockDirty(clock)
+            notifyDirty()
         }
     }
 }
@@ -753,22 +654,21 @@ def wakeDriverOn(d: AnimDriver): Void = {
 ///   are automatically moved to sleep at 0 FPS and resume seamlessly via `animWakeVisible()`.
 /// Returns `(anyStillActive, deferredBaseDriver)`.
 pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bool): (Bool, Bool) = {
-    let clock = activeAnimClock();
-    clock.lastTickEmitted <- false;
-    if (!animHasActiveOn(clock)) {
-        clock.clockLastMs <- -1.0;
+    rtLastTickEmitted <- false;
+    if (!animHasActive()) {
+        rtClockLastMs <- -1.0;
         (false, false)
     } else {
-        clock.clockLastMs <- nowMs;
-        let snap = @clock.activeDrivers;
-        let nextBuf = @clock.activeScratch;
+        rtClockLastMs <- nowMs;
+        let snap = @rtActiveDrivers;
+        let nextBuf = @rtActiveScratch;
         vecClear(nextBuf);
-        clock.activeDrivers <- nextBuf;
-        clock.activeScratch <- snap;
+        rtActiveDrivers <- nextBuf;
+        rtActiveScratch <- snap;
         let n = vecLen(snap);
         let deferredBase = cell false;
-        let baseCheck = @clock.baseDirtyCheckFn;
-        let visCheck = @clock.nodeVisibleCheckFn;
+        let baseCheck = @rtBaseDirtyCheckFn;
+        let visCheck = @rtNodeVisibleCheckFn;
         let batched: Vec (AnimDriver, Float) = vecNew();
 
         // Pass 1: filter sleeping/deferred/anchor-held drivers, and probe unclassified drivers
@@ -776,18 +676,18 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
         let i = cell 0;
         while (@i < n) {
             match vecGet(snap, @i) {
-                Some(d) if (@d.alive && @d.active && (@d.clock).clockId == clock.clockId) -> {
+                Some(d) if (@d.alive && @d.active) -> {
                     if (isDriverBoundOffscreen(d, visCheck)) {
                         d.sleeping <- true;
                         d.lastTickMs <- nowMs;
-                        vecPush(@clock.sleepingDrivers, d)
+                        vecPush(@rtSleepingDrivers, d)
                     } else if (skipBaseTouching && @d.touchesBase) {
                         deferredBase <- true;
                         d.lastTickMs <- nowMs;
-                        vecPush(@clock.activeDrivers, d)
-                    } else if (@d.needsAnchor && deferPendingAnchors && !(@clock.reducedMotion)) {
+                        vecPush(@rtActiveDrivers, d)
+                    } else if (@d.needsAnchor && deferPendingAnchors && !(@rtReducedMotion)) {
                         // Hold at t=0 during Frame-0 layout/upload; `animAnchorPending` will set t0 after present.
-                        vecPush(@clock.activeDrivers, d)
+                        vecPush(@rtActiveDrivers, d)
                     } else {
                         if (@d.needsAnchor) {
                             d.needsAnchor <- false
@@ -811,7 +711,7 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
                                 d.baseClassified <- true
                             };
                             if (keep && @d.alive && @d.active) {
-                                vecPush(@clock.activeDrivers, d)
+                                vecPush(@rtActiveDrivers, d)
                             }
                         } else {
                             vecPush(batched, (d, dtMs))
@@ -833,7 +733,7 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
                         Some((d, dtMs)) if (@d.alive && @d.active) -> {
                             let keep = (d.tick)(dtMs);
                             if (keep && @d.alive && @d.active) {
-                                vecPush(@clock.activeDrivers, d)
+                                vecPush(@rtActiveDrivers, d)
                             }
                         },
                         _ -> (),
@@ -843,9 +743,9 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
             })
         };
         vecClear(snap);
-        let stillActive = animHasActiveOn(clock);
+        let stillActive = animHasActive();
         if (!stillActive) {
-            clock.clockLastMs <- -1.0
+            rtClockLastMs <- -1.0
         };
         (stillActive, @deferredBase)
     }
@@ -1034,10 +934,8 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
         }
     };
 
-    let clockCell: Cell AnimClock = cell activeAnimClock();
     let tickFn = (dtMs: Float) -> {
-        let clock = @clockCell;
-        if (@clock.reducedMotion) {
+        if (@rtReducedMotion) {
             finishRun();
             false
         } else {
@@ -1116,8 +1014,7 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
     };
 
     let drv = AnimDriver {
-        id: freshDriverIdOn(@clockCell),
-        clock: clockCell,
+        id: freshDriverId(),
         alive: cell true,
         active: cell false,
         sleeping: cell false,
@@ -1154,9 +1051,8 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
     };
 
     let toTarget = (nextTarget: a, m: Motion, cbOpt: Option (() -> Void)) -> {
-        let effClock = resolveDriverClock(drv);
         let next4 = toAnim(nextTarget);
-        let isInstant = @effClock.reducedMotion || match m { Instant -> true, _ -> false };
+        let isInstant = @rtReducedMotion || match m { Instant -> true, _ -> false };
         if (isInstant) {
             pos <- next4;
             vel <- anim4Zero();
@@ -1207,7 +1103,7 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
                     },
                     _ -> startVel <- @vel,
                 };
-                wakeDriverOn(drv)
+                wakeDriver(drv)
             }
         }
     };
@@ -1322,14 +1218,12 @@ pub def (Live s Bool) => animLoopFps(
     let emittedOnce = cell false;
     let running = cell false;
 
-    let clockCell: Cell AnimClock = cell activeAnimClock();
     let drvRef: Cell (Option AnimDriver) = cell None;
     let tickFn = (dtMs: Float) -> {
-        let clock = @clockCell;
         if (!(@running)) {
             match @drvRef { Some(d) -> d.active <- false, None -> () };
             false
-        } else if (@clock.reducedMotion) {
+        } else if (@rtReducedMotion) {
             set(sig, 1.0);
             match @drvRef { Some(d) -> d.active <- false, None -> () };
             false
@@ -1344,7 +1238,7 @@ pub def (Live s Bool) => animLoopFps(
             let nextAcc = @accum + dtMs;
             if (stepMs <= 0.0 || !(@emittedOnce) || nextAcc >= stepMs - 3.0) {
                 emittedOnce <- true;
-                clock.lastTickEmitted <- true;
+                rtLastTickEmitted <- true;
                 accum <- if (stepMs > 0.0 && nextAcc >= stepMs) {
                     let rem = nextAcc - stepMs;
                     if (rem < stepMs) rem else 0.0
@@ -1364,8 +1258,7 @@ pub def (Live s Bool) => animLoopFps(
     };
 
     let drv = AnimDriver {
-        id: freshDriverIdOn(@clockCell),
-        clock: clockCell,
+        id: freshDriverId(),
         alive: cell true,
         active: cell false,
         sleeping: cell false,
@@ -1389,14 +1282,13 @@ pub def (Live s Bool) => animLoopFps(
     bindLive(active, isOn -> {
         running <- isOn;
         if (isOn) {
-            let effClock = resolveDriverClock(drv);
-            if (@effClock.reducedMotion) {
+            if (@rtReducedMotion) {
                 drv.active <- false;
                 set(sig, 1.0)
             } else {
                 emittedOnce <- false;
                 accum <- 0.0;
-                wakeDriverOn(drv)
+                wakeDriver(drv)
             }
         } else {
             drv.active <- false;
