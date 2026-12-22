@@ -153,6 +153,9 @@ pub def provideEnvInReactor(
         },
         None -> (),
     };
+    let prevR = @r.envFrame;
+    r.envFrame <- nextFrame;
+    defer { r.envFrame <- prevR };
     withEnvFrame(nextFrame, body)
 }
 
@@ -216,6 +219,7 @@ data SubList {
 
 /// Disposal scope owning effects, child scopes, and teardown callbacks.
 pub opaque data Owner {
+    reactorId: Int,
     id: Int,
     disposed: Cell Bool,
     parent: Cell (Option Owner),
@@ -239,6 +243,7 @@ pub opaque data Memo a {
 /// Per-runtime isolated reactive graph state.
 /// Replaces all process-level global `Cell` / `Vec` singletons from legacy `carafe.signal`.
 pub opaque data Reactor {
+    reactorId: Int,
     nextId: Cell Int,
     observer: Cell (Option EffectNode),
     owner: Cell (Option Owner),
@@ -254,20 +259,28 @@ pub opaque data Reactor {
 }
 instance !Send Reactor
 
+// Monotonic process-unique Reactor identity counter (prevents cross-Reactor Owner ID collisions).
+def nextReactorIdCell: Cell Int = cell 1
+
 /// Create a fresh, completely isolated `Reactor` instance.
-pub def reactorNew(): Reactor = Reactor {
-    nextId: cell 1,
-    observer: cell None,
-    owner: cell None,
-    batchDepth: cell 0,
-    batchDirty: cell false,
-    flushing: cell false,
-    pending: cell vecNew(),
-    pendingAlt: cell vecNew(),
-    dirtyHook: cell None,
-    envFrame: cell emptyEnvFrame(),
-    scopeDepth: cell 0,
-    scopeContexts: vecNew(),
+pub def reactorNew(): Reactor = {
+    let rid = @nextReactorIdCell;
+    nextReactorIdCell <- rid + 1;
+    Reactor {
+        reactorId: rid,
+        nextId: cell 1,
+        observer: cell None,
+        owner: cell None,
+        batchDepth: cell 0,
+        batchDirty: cell false,
+        flushing: cell false,
+        pending: cell vecNew(),
+        pendingAlt: cell vecNew(),
+        dirtyHook: cell None,
+        envFrame: cell emptyEnvFrame(),
+        scopeDepth: cell 0,
+        scopeContexts: vecNew(),
+    }
 }
 
 /// L1 tail-resumptive effect supplying the active `Reactor` instance.
@@ -410,6 +423,7 @@ pub def reactorNotifyDirty(r: Reactor): Void = match @r.dirtyHook {
 
 /// Create a new root disposal scope (`Owner`) scoped to `r`.
 pub def reactorOwnerNew(r: Reactor): Owner = Owner {
+    reactorId: r.reactorId,
     id: reactorFreshId(r),
     disposed: cell false,
     parent: cell None,
@@ -418,8 +432,8 @@ pub def reactorOwnerNew(r: Reactor): Owner = Owner {
     children: vecNew(),
 }
 
-/// Whether two handles belong to the same disposal scope.
-pub def sameOwner(a: Owner, b: Owner): Bool = a.id == b.id
+/// Whether two handles belong to the same disposal scope across any `Reactor` instances.
+pub def sameOwner(a: Owner, b: Owner): Bool = a.reactorId == b.reactorId && a.id == b.id
 
 /// Number of live child scopes currently retained on `owner`.
 pub def ownerChildCount(owner: Owner): Int = vecLen(owner.children)
@@ -653,8 +667,13 @@ def runEffectNode(r: Reactor, e: EffectNode): Void = {
                 unlinkEffectDeps(e);
                 let prev = @r.observer;
                 r.observer <- Some(e);
-                defer { r.observer <- prev };
-                reactorWithScope(r, e.scope, fn)
+                let prevEnv = @r.envFrame;
+                r.envFrame <- e.envFrame;
+                defer {
+                    r.envFrame <- prevEnv;
+                    r.observer <- prev
+                };
+                reactorWithScope(r, e.scope, () -> withEnvFrame(e.envFrame, fn))
             },
             None -> (),
         }
