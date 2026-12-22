@@ -23,8 +23,10 @@ use carafe.hmr.{HmrCodec, hmrEncode, hmrDecode, hmrBind}
 use carafe.markdown
 use carafe.reactive.{
     reactorNew, reactorId, sameOwner, reactorSignal, reactorGet, reactorSet,
+    reactorMemo, reactorBindLive,
     reactorOwnerNew, reactorWithOwner, reactorCurrentOwner, reactorEffect,
     reactorBatch, reactorUntracked, reactorWithObserver, noObserver,
+    batchEff, untrackedEff, signalEff, getEff, setEff, effectEff, withOwnerEff, withObserverEff,
     reactorCaptureScope, envKeyNew, withReactor, provideEnvInReactor,
     captureEnvFrame, withEnvFrame, hasEnv, useEnv, readEnvInFrame
 }
@@ -13790,6 +13792,11 @@ data Wave0AHmrPrefs {
     mode: Wave0AHmrMode,
 } : Eq, HmrCodec
 
+data Wave0AFloatRec {
+    threshold: Float,
+    revision: Int,
+} : Eq, HmrCodec
+
 def testWave0AReactiveEnvAndHmrCodec(): Void = {
     // 1. EnvFrame single-source-of-truth: restoring a captured frame via `withEnvFrame`
     //    must keep sync read, `captureEnvFrame()`, `reactorCaptureScope(r)`, nested
@@ -13974,6 +13981,85 @@ def testWave0AReactiveEnvAndHmrCodec(): Void = {
     assert(utf8StepForward(5, 3, 0xE4) == 5);
     assert(flagBitSet(0b1010, 0b0010));
     assert(!flagBitSet(0b1010, 0b0100));
+
+    // 6. Final-review regressions:
+    //    (a) Minimal & nested L1 `batchEff` + `setEff`, `effectEff` + `getEff`, and `boundary`/`exit`
+    let rL1 = reactorNew();
+    let l1Runs = cell 0;
+    let l1Last = cell (-1);
+    let l1Own = reactorOwnerNew(rL1);
+    withReactor(rL1, () -> {
+        withOwnerEff(l1Own, () -> {
+            let s = signalEff(0);
+            effectEff(() -> {
+                let v = getEff(s);
+                l1Runs <- @l1Runs + 1;
+                l1Last <- v
+            });
+            assert(@l1Runs == 1 && @l1Last == 0);
+            batchEff(() -> setEff(s, 1));
+            assert(@l1Runs == 2 && @l1Last == 1);
+            batchEff(() -> batchEff(() -> {
+                setEff(s, 2);
+                setEff(s, 3)
+            }));
+            assert(@l1Runs == 3 && @l1Last == 3);
+            let escL1 = boundary done {
+                batchEff(() -> {
+                    setEff(s, 4);
+                    exit done 77;
+                    0
+                })
+            };
+            assert(escL1 == 77 && @l1Runs == 4 && @l1Last == 4);
+            let qv = untrackedEff(() -> getEff(s));
+            assert(qv == 4);
+            setEff(s, 5);
+            assert(@l1Runs == 5 && @l1Last == 5);
+            withObserverEff(noObserver(), () -> {
+                let _ = getEff(s);
+                ()
+            });
+            ()
+        })
+    });
+    disposeOwner(l1Own);
+
+    //    (b) Explicit Reactor `reactorBindLive` tracks `Signal` and `Memo` on `r` (not `defaultReactor`)
+    let rLive = reactorNew();
+    let rs = reactorSignal(rLive, 0);
+    let rm = reactorMemo(rLive, () -> reactorGet(rLive, rs) * 10);
+    let boundSigVal = cell (-1);
+    let boundMemoVal = cell (-1);
+    reactorBindLive(rLive, rs, v -> { boundSigVal <- v });
+    reactorBindLive(rLive, rm, v -> { boundMemoVal <- v });
+    assert(@boundSigVal == 0 && @boundMemoVal == 0);
+    reactorSet(rLive, rs, 1);
+    assert(@boundSigVal == 1 && @boundMemoVal == 10);
+    reactorSet(rLive, rs, 3);
+    assert(@boundSigVal == 3 && @boundMemoVal == 30);
+
+    //    (c) Generic `HmrCodec` non-finite Float (`+inf`, `-inf`, `NaN`) round-trip preserves sibling fields
+    let posInf = 1.0 / 0.0;
+    let negInf = -1.0 / 0.0;
+    let nanVal = 0.0 / 0.0;
+    hmrReset();
+    let frPos = hmrBind("w0a.f.pos", Wave0AFloatRec { threshold: 0.0, revision: 0 });
+    let frNeg = hmrBind("w0a.f.neg", Wave0AFloatRec { threshold: 0.0, revision: 0 });
+    let frNan = hmrBind("w0a.f.nan", Wave0AFloatRec { threshold: 0.0, revision: 0 });
+    frPos := Wave0AFloatRec { threshold: posInf, revision: 42 };
+    frNeg := Wave0AFloatRec { threshold: negInf, revision: 43 };
+    frNan := Wave0AFloatRec { threshold: nanVal, revision: 44 };
+    let fSnap = hmrSaveSnapshot();
+    hmrReset();
+    assert(hmrLoadSnapshot(fSnap));
+    let frPos2 = peek(hmrBind("w0a.f.pos", Wave0AFloatRec { threshold: 1.0, revision: 0 }));
+    let frNeg2 = peek(hmrBind("w0a.f.neg", Wave0AFloatRec { threshold: 1.0, revision: 0 }));
+    let frNan2 = peek(hmrBind("w0a.f.nan", Wave0AFloatRec { threshold: 1.0, revision: 0 }));
+    assert(frPos2.revision == 42 && frPos2.threshold == posInf);
+    assert(frNeg2.revision == 43 && frNeg2.threshold == negInf);
+    assert(frNan2.revision == 44 && frNan2.threshold != frNan2.threshold);
+    hmrReset();
 
     printLn("[PASS] Wave 0A (L1 Reactive/EnvFrame single-source, global IDs, defer safety, Generic HmrCodec, SMT ints)")
 }

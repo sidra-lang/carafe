@@ -154,6 +154,8 @@ pub def useEnv(key: EnvKey a): a / Env =
 
 /// Bind `key` to `reader` for all dynamic calls inside `body` using a fresh immutable `EnvFrame`.
 /// Routes through `withEnvFrameInReactor` so `r.envFrame` and L1 `effect Env` share one sync path.
+/// Note: if an enclosing `Owner` disposes later, the binding entry is removed and reading the stale
+/// `EnvFrame` via `readEnvInFrame` / `useEnv` safely falls back to `key.fallback` (`hasEnv` only checks `keyId`).
 pub def provideEnvInReactor(
     r: Reactor,
     key: EnvKey a,
@@ -993,12 +995,33 @@ pub def peekMemo(m: Memo a): a = peek(m.inner)
 // ============================================================================
 
 /// L1 `batch` guarded by `defer`: guarantees depth & flush restoration on any exit.
-pub def batchEff(body: () -> a / e): a / {Reactive | e} =
-    reactorBatch(Reactive.reactor(), body)
+/// Explicitly keeps `Reactive` in `body`'s effect row so nested `batchEff(() -> setEff(...))`
+/// and `boundary`/`exit` receive the live `Reactive` evidence binding directly.
+pub def batchEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    r.batchDepth <- @r.batchDepth + 1;
+    defer {
+        let next = @r.batchDepth - 1;
+        r.batchDepth <- if (next < 0) 0 else next;
+        if (@r.batchDepth == 0) {
+            flushPending(r);
+            if (@r.batchDirty) {
+                r.batchDirty <- false;
+                reactorNotifyDirty(r)
+            }
+        }
+    };
+    body()
+}
 
 /// L1 `untracked` guarded by `defer`.
-pub def untrackedEff(body: () -> a / e): a / {Reactive | e} =
-    reactorUntracked(Reactive.reactor(), body)
+pub def untrackedEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    let prev = @r.observer;
+    r.observer <- None;
+    defer { r.observer <- prev };
+    body()
+}
 
 /// L1 `signal` creation via `effect Reactive`.
 pub def signalEff(initial: a): Signal a / Reactive =
@@ -1013,8 +1036,11 @@ pub def setEff(sig: Signal a, nextVal: a): Void / Reactive =
     reactorSet(Reactive.reactor(), sig, nextVal)
 
 /// L1 `effect` registration via `effect Reactive`.
-pub def effectEff(run: () -> Void): Void / Reactive =
-    reactorEffect(Reactive.reactor(), run)
+/// Accepts both pure callbacks and callbacks using `effect Reactive` (`getEff` / `setEff` / etc.).
+pub def effectEff(run: () -> Void / Reactive): Void / Reactive = {
+    let r = Reactive.reactor();
+    reactorEffect(r, () -> withReactorOnly(r, run))
+}
 
 /// L1 `ownerNew` via `effect Reactive`.
 pub def ownerNewEff(): Owner / Reactive =
@@ -1029,12 +1055,22 @@ pub def sharedOwnerEff(): Owner / Reactive =
     reactorSharedOwner(Reactive.reactor())
 
 /// L1 `withOwner` via `effect Reactive` (abort-safe via `defer`).
-pub def withOwnerEff(owner: Owner, body: () -> a / e): a / {Reactive | e} =
-    reactorWithOwner(Reactive.reactor(), owner, body)
+pub def withOwnerEff(owner: Owner, body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    let prev = @r.owner;
+    r.owner <- Some(owner);
+    defer { r.owner <- prev };
+    body()
+}
 
 /// L1 `withObserver` via `effect Reactive` (abort-safe via `defer`).
-pub def withObserverEff(obs: Observer, body: () -> a / e): a / {Reactive | e} =
-    reactorWithObserver(Reactive.reactor(), obs, body)
+pub def withObserverEff(obs: Observer, body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    let prev = @r.observer;
+    r.observer <- obs.inner;
+    defer { r.observer <- prev };
+    body()
+}
 
 // ============================================================================
 // Unified `Live s a | s -> a` Concept
@@ -1044,73 +1080,86 @@ pub def withObserverEff(obs: Observer, body: () -> a / e): a / {Reactive | e} =
 pub concept Live s a | s -> a {
     def liveIsDyn(src: s): Bool,
     def liveRead(src: s): a,
+    def liveReadIn(_r: Reactor, src: s): a = liveRead(src),
 }
 
 instance Live String String {
     def liveIsDyn(_: String): Bool = false
     def liveRead(s: String): String = s
+    def liveReadIn(_: Reactor, s: String): String = s
 }
 
 instance Live Int Int {
     def liveIsDyn(_: Int): Bool = false
     def liveRead(n: Int): Int = n
+    def liveReadIn(_: Reactor, n: Int): Int = n
 }
 
 instance Live Float Float {
     def liveIsDyn(_: Float): Bool = false
     def liveRead(f: Float): Float = f
+    def liveReadIn(_: Reactor, f: Float): Float = f
 }
 
 instance Live Bool Bool {
     def liveIsDyn(_: Bool): Bool = false
     def liveRead(b: Bool): Bool = b
+    def liveReadIn(_: Reactor, b: Bool): Bool = b
 }
 
 instance Live Color Color {
     def liveIsDyn(_: Color): Bool = false
     def liveRead(c: Color): Color = c
+    def liveReadIn(_: Reactor, c: Color): Color = c
 }
 
 instance Live Vec2 Vec2 {
     def liveIsDyn(_: Vec2): Bool = false
     def liveRead(v: Vec2): Vec2 = v
+    def liveReadIn(_: Reactor, v: Vec2): Vec2 = v
 }
 
 instance Live Rect Rect {
     def liveIsDyn(_: Rect): Bool = false
     def liveRead(r: Rect): Rect = r
+    def liveReadIn(_: Reactor, r: Rect): Rect = r
 }
 
 instance Live Edges Edges {
     def liveIsDyn(_: Edges): Bool = false
     def liveRead(e: Edges): Edges = e
+    def liveReadIn(_: Reactor, e: Edges): Edges = e
 }
 
 instance Live CursorKind CursorKind {
     def liveIsDyn(_: CursorKind): Bool = false
     def liveRead(c: CursorKind): CursorKind = c
+    def liveReadIn(_: Reactor, c: CursorKind): CursorKind = c
 }
 
 instance Live (List a) (List a) {
     def liveIsDyn(_: List a): Bool = false
     def liveRead(xs: List a): List a = xs
+    def liveReadIn(_: Reactor, xs: List a): List a = xs
 }
 
 instance Live (Vec a) (Vec a) {
     def liveIsDyn(_: Vec a): Bool = false
     def liveRead(v: Vec a): Vec a = v
+    def liveReadIn(_: Reactor, v: Vec a): Vec a = v
 }
 
 instance Live (() -> a) a {
     def liveIsDyn(_: () -> a): Bool = true
     def liveRead(f: () -> a): a = f()
+    def liveReadIn(_: Reactor, f: () -> a): a = f()
 }
 
 /// Bind a `Live` source on `r`: static sources apply once with zero effect overhead.
 pub def (Live s a) => reactorBindLive(r: Reactor, src: s, apply: a -> Void): Void = {
     if (liveIsDyn(src)) {
-        reactorEffect(r, () -> apply(liveRead(src)))
+        reactorEffect(r, () -> apply(liveReadIn(r, src)))
     } else {
-        apply(liveRead(src))
+        apply(liveReadIn(r, src))
     }
 }
