@@ -17,7 +17,7 @@ use carafe.signal.{
 use carafe.anim.{
     AnimClock, animClockNew, withActiveAnimClock,
     CubicBezier, evalEase,
-    evalSpring1, animInstallClock, animInstallBaseCheck, animInstallNodeVisibleCheck, animDisposeClock,
+    evalSpring1, animInstallClock, animInstallBaseCheck, animInstallNodeVisibleCheck, animInstallDirtyHook, animDisposeClock,
     animHasActive, animHasSleeping, animWakeVisible, animHasLayerSafeActive, animHasLayerTransition, animHasPendingAnchors, animAnchorPending,
     animTick, animTickEx, animMinStepMs, animLastTickEmitted, animResetClock, reducedMotion, setReducedMotion
 }
@@ -92,6 +92,8 @@ pub data Runtime {
     animClock: AnimClock,
     asyncHub: AsyncHub,
     hmrHub: HmrHub,
+    lifecycleCallbacks: Cell (List (Bool -> Void)),
+    statusBarTapCallbacks: Cell (List (() -> Void)),
     dirty: Cell Bool,
     lastFrame: Cell (Option FrameBuffers),
     baseRepaintCount: Cell Int,
@@ -147,8 +149,26 @@ def safeAreaCell: Signal SafeAreaInsets = signal(SafeAreaInsets { top: 0.0, righ
 def keyboardHeightCell: Signal Float = signal(0.0)
 def systemDarkCell: Signal Bool = signal(false)
 def defaultNativeInputEditMenu: Cell Bool = cell false
-def lifecycleCallbacks: Cell (List (Bool -> Void)) = cell Nil
-def statusBarTapCallbacks: Cell (List (() -> Void)) = cell Nil
+def defaultLifecycleCallbacks: Cell (List (Bool -> Void)) = cell Nil
+def defaultStatusBarTapCallbacks: Cell (List (() -> Void)) = cell Nil
+def activeLifecycleCallbacksCell: Cell (Cell (List (Bool -> Void))) = cell defaultLifecycleCallbacks
+def activeStatusBarTapCallbacksCell: Cell (Cell (List (() -> Void))) = cell defaultStatusBarTapCallbacks
+
+def withActiveEventLists(
+    lifeCbs: Cell (List (Bool -> Void)),
+    statusCbs: Cell (List (() -> Void)),
+    body: () -> a
+): a = {
+    let prevLife = @activeLifecycleCallbacksCell;
+    let prevStatus = @activeStatusBarTapCallbacksCell;
+    activeLifecycleCallbacksCell <- lifeCbs;
+    activeStatusBarTapCallbacksCell <- statusCbs;
+    defer {
+        activeStatusBarTapCallbacksCell <- prevStatus;
+        activeLifecycleCallbacksCell <- prevLife
+    };
+    body()
+}
 
 /// Execute `body` with explicit isolated hubs bound as active compat contexts (`defer`-guarded).
 pub def withRuntimeContext(
@@ -166,9 +186,11 @@ pub def withRuntimeContext(
         )
     )
 
-/// Execute `body` with `rt`'s isolated `Reactor`, `AnimClock`, `AsyncHub`, and `HmrHub` bound (`defer`-guarded).
+/// Execute `body` with `rt`'s isolated `Reactor`, `AnimClock`, `AsyncHub`, `HmrHub`, and event callbacks bound (`defer`-guarded).
 pub def withRuntime(rt: Runtime, body: () -> a): a =
-    withRuntimeContext(rt.reactor, rt.animClock, rt.asyncHub, rt.hmrHub, body)
+    withRuntimeContext(rt.reactor, rt.animClock, rt.asyncHub, rt.hmrHub, () ->
+        withActiveEventLists(rt.lifecycleCallbacks, rt.statusBarTapCallbacks, body)
+    )
 
 /// Return the isolated `Reactor` owned by `rt`.
 pub def runtimeReactor(rt: Runtime): Reactor = rt.reactor
@@ -205,13 +227,17 @@ pub def keyboardHeightSignal(): Signal Float = keyboardHeightCell
 /// Reactive signal of platform dark appearance (`true` when OS dark mode is active).
 pub def systemDarkModeSignal(): Signal Bool = systemDarkCell
 
-/// Register a callback invoked on app foreground (`true`) / background (`false`) transitions.
-pub def onLifecycle(cb: Bool -> Void): Void =
-    lifecycleCallbacks <- Cons(cb, @lifecycleCallbacks)
+/// Register a callback invoked on app foreground (`true`) / background (`false`) transitions on the active `Runtime`.
+pub def onLifecycle(cb: Bool -> Void): Void = {
+    let target = @activeLifecycleCallbacksCell;
+    target <- Cons(cb, @target)
+}
 
-/// Register a callback invoked when the user taps the native iOS status bar (scroll-to-top gesture).
-pub def onStatusBarTap(cb: () -> Void): Void =
-    statusBarTapCallbacks <- Cons(cb, @statusBarTapCallbacks)
+/// Register a callback invoked when the user taps the native iOS status bar on the active `Runtime`.
+pub def onStatusBarTap(cb: () -> Void): Void = {
+    let target = @activeStatusBarTapCallbacksCell;
+    target <- Cons(cb, @target)
+}
 
 /// Zero-FFI deterministic host bridge for headless unit tests and CI.
 pub def headlessHost(): HostBridge = HostBridge {
@@ -350,8 +376,12 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     let animClock = animClockNew();
     let asyncHub = asyncHubNew();
     let hmrHub = hmrHubNew();
+    let lifecycleCbs: Cell (List (Bool -> Void)) = cell Nil;
+    let statusBarTapCbs: Cell (List (() -> Void)) = cell Nil;
     reactorSetEnterHook(reactor, Some(fn -> {
-        withRuntimeContext(reactor, animClock, asyncHub, hmrHub, fn)
+        withRuntimeContext(reactor, animClock, asyncHub, hmrHub, () ->
+            withActiveEventLists(lifecycleCbs, statusBarTapCbs, fn)
+        )
     }));
     let _ = hmrHubAdoptPending(hmrHub, defaultStagingHmrHub());
     let meas = measurerNew(host.measureText);
@@ -360,47 +390,51 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     tree.nativeInputEditMenu <- @defaultNativeInputEditMenu;
     let painter = painterNew(w, h, initBg);
     let dirty = cell false;
-    withRuntimeContext(reactor, animClock, asyncHub, hmrHub, () -> {
-        clearPainterImageNaturalSizes(painter);
-        installAsyncHost(host.asyncHost);
-        animInstallClock(host.nowMs);
-        animInstallBaseCheck(() -> @tree.rootPaintDirty);
-        animInstallNodeVisibleCheck(nid -> match treeGet(tree, nid) {
-            Some(n) -> nodeInVisibleViewport(tree, n),
-            None -> false,
-        });
-        setReducedMotion((host.reducedMotion)());
-        setSystemLocale((host.systemLocale)());
-        setDirtyHook(Some(() -> {
-            let wasDirty = @dirty;
-            dirty <- true;
-            tree.paintDirty <- true;
-            if (!wasDirty) {
-                (host.asyncHost.requestRedraw)()
-            }
-        }));
-        let _ = mountView(tree, () -> {
-            effect(() -> {
-                let th = theme();
-                tree.bgColor <- th.canvas;
-                tree.scrollBarColor <- th.scrollThumb;
-                tree.paintDirty <- true;
-                tree.rootPaintDirty <- true;
-                tree.overlayPaintDirty <- true;
-                tree.globalPaintGen <- @tree.globalPaintGen + 1
-            });
-            effect(() -> {
-                let _ = uiLabels();
-                tree.paintDirty <- true;
-                tree.overlayPaintDirty <- true;
-                tree.globalPaintGen <- @tree.globalPaintGen + 1
-            });
-            build()
-        });
-        if (hmrHubHasPending(hmrHub)) {
-            restoreTreeHmrState(tree, w, h)
+    let markDirty = () -> {
+        let wasDirty = @dirty;
+        dirty <- true;
+        tree.paintDirty <- true;
+        if (!wasDirty) {
+            (host.asyncHost.requestRedraw)()
         }
-    });
+    };
+    withRuntimeContext(reactor, animClock, asyncHub, hmrHub, () ->
+        withActiveEventLists(lifecycleCbs, statusBarTapCbs, () -> {
+            clearPainterImageNaturalSizes(painter);
+            installAsyncHost(host.asyncHost);
+            animInstallClock(host.nowMs);
+            animInstallDirtyHook(Some(markDirty));
+            animInstallBaseCheck(() -> @tree.rootPaintDirty);
+            animInstallNodeVisibleCheck(nid -> match treeGet(tree, nid) {
+                Some(n) -> nodeInVisibleViewport(tree, n),
+                None -> false,
+            });
+            setReducedMotion((host.reducedMotion)());
+            setSystemLocale((host.systemLocale)());
+            setDirtyHook(Some(markDirty));
+            let _ = mountView(tree, () -> {
+                effect(() -> {
+                    let th = theme();
+                    tree.bgColor <- th.canvas;
+                    tree.scrollBarColor <- th.scrollThumb;
+                    tree.paintDirty <- true;
+                    tree.rootPaintDirty <- true;
+                    tree.overlayPaintDirty <- true;
+                    tree.globalPaintGen <- @tree.globalPaintGen + 1
+                });
+                effect(() -> {
+                    let _ = uiLabels();
+                    tree.paintDirty <- true;
+                    tree.overlayPaintDirty <- true;
+                    tree.globalPaintGen <- @tree.globalPaintGen + 1
+                });
+                build()
+            });
+            if (hmrHubHasPending(hmrHub)) {
+                restoreTreeHmrState(tree, w, h)
+            }
+        })
+    );
     dirty <- true;
     let rt = Runtime {
         tree: tree,
@@ -411,6 +445,8 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         animClock: animClock,
         asyncHub: asyncHub,
         hmrHub: hmrHub,
+        lifecycleCallbacks: lifecycleCbs,
+        statusBarTapCallbacks: statusBarTapCbs,
         dirty: dirty,
         lastFrame: cell None,
         baseRepaintCount: cell 0,
@@ -536,8 +572,8 @@ pub def runtimeDispose(rt: Runtime): Void = withRuntime(rt, () -> {
     rt.cachedPrimaryScrollId <- -1;
     rt.cachedWheelScrollId <- -1;
     rt.cachedFilePickerGen <- -1;
-    lifecycleCallbacks <- Nil;
-    statusBarTapCallbacks <- Nil;
+    rt.lifecycleCallbacks <- Nil;
+    rt.statusBarTapCallbacks <- Nil;
     rt.cachedFilePickerId <- -1;
     setDirtyHook(None);
     setScrollRequestHook(None);
@@ -3285,7 +3321,7 @@ pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = withRuntime(rt
         rt.tree.caretToolbarVisible <- false;
         runtimeTouchCancel(rt)
     };
-    let cur = cell @lifecycleCallbacks;
+    let cur = cell @(rt.lifecycleCallbacks);
     while (match @cur { Nil -> false, _ -> true }) {
         match @cur {
             Cons(cb, rest) -> { cb(foreground); cur <- rest },
@@ -3298,7 +3334,7 @@ pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = withRuntime(rt
 /// Dispatch a native iOS status-bar tap (scroll-to-top gesture) to registered `onStatusBarTap` listeners.
 pub def runtimeOnStatusBarTap(rt: Runtime): Void = withRuntime(rt, () -> {
     stopScrollMomentum(rt, false);
-    let cur = cell @statusBarTapCallbacks;
+    let cur = cell @(rt.statusBarTapCallbacks);
     while (match @cur { Nil -> false, _ -> true }) {
         match @cur {
             Cons(cb, rest) -> { cb(); cur <- rest },

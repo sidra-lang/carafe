@@ -19,10 +19,14 @@ use carafe.async
 use carafe.color
 use carafe.elevation
 use carafe.geom
-use carafe.hmr
+use carafe.hmr.{hmrHubNew, hmrHubLoadSnapshot, hmrHubAdoptPending, hmrHubHasPending, hmrHubPendingGet}
 use carafe.markdown
 use carafe.paint
-use carafe.reactive
+use carafe.reactive.{
+    reactorNew, reactorSignal, reactorSetDirtyHook, reactorOwnerNew, reactorWithOwner,
+    reactorEffect, reactorGet, reactorBatch, reactorSet,
+    envKeyNew, withReactor, provideEnvInReactor, captureEnvFrame, withEnvFrame, hasEnv, readEnvInFrame
+}
 use carafe.sse
 use carafe.theme.{themeDark, themeLight}
 use carafe.{
@@ -31,13 +35,13 @@ use carafe.{
     hmrReset, hmrLoadSnapshot, hmrSaveSnapshot, hmrSignal, hmrInt, hmrFloat, hmrBool, hmrString, hmrChoice,
     Color, rgb, rgba, hex, transparent, colorRaw, colorFromRaw,
     Ease, Linear, EaseIn, EaseOut, EaseInOut, CubicOut, CubicInOut, BackOut, CubicBezier,
-    Motion, Instant, LoopRepeat, LoopPingPong,
+    Motion, Instant, LoopRepeat, LoopPingPong, Anim,
     tween, easeOut, easeInOut, linear, delay, spring, motionSpring, springSnappy, springGentle, springBouncy,
     evalEase, reducedMotion, setReducedMotion,
     animValue, animate, animateWith, animLoop, animLoopFps, animResetClock,
     getAnim, peekAnim, animVelocity, isAnimating, animTo, animToThen, animSnap, animFling,
     projectLanding, snapDetent,
-    scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
+    ScrollController, scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     scrollMaxY, scrollIsAtBottom, scrollIsPinnedBottom, scrollToTopAnimated, scrollToBottomAnimated, scrollCancelAnim,
     scrollIsAnimating, scrollIsProgrammatic, scrollIntoView,
     focusController, bindFocus, autoFocus, focusInput, focusInputEnd,
@@ -90,8 +94,8 @@ use carafe.{
     SwipeEdge, EdgeLeft, EdgeRight, EdgeSwipeEvent, SwipeMove, SwipeEnd,
     PickedFile, PickedFileHandle, AsyncHost, pickFiles, onImageRequest, uploadImage, configureFontSlot, onFileHandle, closeFileHandle,
     httpRequestBytes, httpRequestFileSlice, httpAbort,
-    SafeAreaInsets, safeAreaInsetsSignal, keyboardHeightSignal, systemDarkModeSignal, onLifecycle,
-    runtimeSetSafeArea, runtimeSetKeyboardHeight, runtimeSetSystemDark, runtimeOnLifecycle, runtimeOnImageRequest,
+    SafeAreaInsets, safeAreaInsetsSignal, keyboardHeightSignal, systemDarkModeSignal, onLifecycle, onStatusBarTap,
+    runtimeSetSafeArea, runtimeSetKeyboardHeight, runtimeSetSystemDark, runtimeOnLifecycle, runtimeOnStatusBarTap, runtimeOnImageRequest,
     runtimeSetNativeInputEditMenu,
     selectableText, richParagraph, codeBlock, disclosure, splitPane, modal, popover,
     checkbox, toggle, card,
@@ -9971,6 +9975,7 @@ def main(): Void = {
     testReactiveInputSelectionCursorAndSwipeTravel();
     testScrollControllerAnimatedGlideAndIntoView();
     testWave0AReactiveEnvAndRuntimeIsolation();
+    testWave0ARound1ReviewRegressions();
     testScrollToTopSuppressAnchorAndTopPull();
     testAnchoredPopoverOverlayAndZeroBaseShift();
     testOverlayDismissStackPassiveInputThemeCursorAndAutoFocus();
@@ -14066,4 +14071,201 @@ def testWave0AReactiveEnvAndRuntimeIsolation(): Void = {
     assert(!carafe.geom.flagBitSet(0b1010, 0b0100));
 
     printLn("[PASS] Wave 0A (EnvFrame single-source, Runtime isolation, cross-reactor Owner, defer safety, Generic HmrCodec, SMT ints)")
+}
+
+def testWave0ARound1ReviewRegressions(): Void = {
+    // P1-1: Cross-Reactor batch flush timing & batchDirty propagation
+    let rA = reactorNew();
+    let rB = reactorNew();
+    let sharedB = reactorSignal(rA, 0);
+    let bRuns = cell 0;
+    let bDirty = cell 0;
+    reactorSetDirtyHook(rB, Some(() -> { bDirty <- @bDirty + 1 }));
+    let oB = reactorOwnerNew(rB);
+    reactorWithOwner(rB, oB, () -> {
+        reactorEffect(rB, () -> {
+            let _ = reactorGet(rB, sharedB);
+            bRuns <- @bRuns + 1
+        })
+    });
+    assert(@bRuns == 1 && @bDirty == 0);
+    // Case A: B outer batch wraps A inner batch — A exit must NOT flush B early, B exit flushes once
+    reactorBatch(rB, () -> {
+        reactorBatch(rA, () -> {
+            reactorSet(rA, sharedB, 1)
+        });
+        assert(@bRuns == 1 && @bDirty == 0)
+    });
+    assert(@bRuns == 2 && @bDirty == 1);
+    // Case B: A unbatched writes while B is inside a batch — B must still notify dirty on exit
+    reactorBatch(rB, () -> {
+        reactorSet(rA, sharedB, 2);
+        assert(@bRuns == 2 && @bDirty == 1)
+    });
+    assert(@bRuns == 3 && @bDirty == 2);
+    disposeOwner(oB);
+
+    // P1-2: External animTo wakes idle Runtime & pre-created Anim adopts mounted Runtime clock
+    let animWakes = cell 0;
+    let clk = cell 0.0;
+    let animHost = HostBridge {
+        ..headlessHost(),
+        nowMs: () -> @clk,
+        asyncHost: AsyncHost {
+            ..carafe.async.noopAsyncHost(),
+            requestRedraw: () -> { animWakes <- @animWakes + 1 },
+        },
+    };
+    let mountedAnim: Cell (Option (Anim Float)) = cell None;
+    let rtAnim1 = runtimeCreate(200.0, 120.0, animHost, () -> {
+        let a = animValue(0.0);
+        mountedAnim <- Some(a);
+        let _ = text(() -> intToStr(floatToInt(getAnim(a) * 100.0)));
+        ()
+    });
+    let _ = runtimeStepFrame(rtAnim1, 200.0, 120.0);
+    let wakesBefore = @animWakes;
+    match @mountedAnim {
+        Some(a) -> {
+            animTo(a, 1.0, tween(100.0, Linear));
+            assert(isAnimating(a));
+            assert(@animWakes > wakesBefore)
+        },
+        None -> assert(false),
+    };
+    runtimeDispose(rtAnim1);
+
+    let preClk = cell 0.0;
+    let preAnim = animValue(0.0);
+    let preHost = HostBridge { ..headlessHost(), nowMs: () -> @preClk };
+    let rtAnim2 = runtimeCreate(200.0, 120.0, preHost, () -> {
+        animTo(preAnim, 1.0, tween(100.0, Linear));
+        let _ = text(() -> intToStr(floatToInt(getAnim(preAnim) * 100.0)));
+        ()
+    });
+    let _ = runtimeStepFrame(rtAnim2, 200.0, 120.0);
+    preClk <- 50.0;
+    let _ = runtimeStepFrame(rtAnim2, 200.0, 120.0);
+    assert(isAnimating(preAnim));
+    assert(absFloat(peekAnim(preAnim) - 0.5) < 0.05);
+    runtimeDispose(rtAnim2);
+
+    // P1-3: External scrollToY wakes idle Runtime & ScrollController rebind across identical A->B drops A's Anim
+    let scWakes = cell 0;
+    let scClkA = cell 0.0;
+    let scClkB = cell 0.0;
+    let scHostA = HostBridge {
+        ..headlessHost(),
+        nowMs: () -> @scClkA,
+        asyncHost: AsyncHost {
+            ..carafe.async.noopAsyncHost(),
+            requestRedraw: () -> { scWakes <- @scWakes + 1 },
+        },
+    };
+    let scHostB = HostBridge { ..headlessHost(), nowMs: () -> @scClkB };
+    let sharedSc = scrollController();
+    let buildScroller = (sc: ScrollController) -> () -> {
+        let _ = scrollBox(() -> {
+            let _ = emptyBox() |> fillW |> height(600.0);
+            ()
+        }) |> fillW |> height(200.0) |> bindScroll(sc);
+        ()
+    };
+    let rtScA = runtimeCreate(200.0, 200.0, scHostA, buildScroller(sharedSc));
+    let _ = runtimeStepFrame(rtScA, 200.0, 200.0);
+    let scWakes0 = @scWakes;
+    scrollToY(sharedSc, 25.0);
+    assert(absFloat(scrollOffsetY(sharedSc) - 25.0) < 0.01);
+    assert(@scWakes > scWakes0);
+    // Start an animated scroll on A so sharedSc materializes A's Anim
+    scrollToY(sharedSc, 200.0);
+    let _ = runtimeStepFrame(rtScA, 200.0, 200.0);
+    scrollToTopAnimated(sharedSc, easeOut(200.0));
+    scClkA <- 50.0;
+    let _ = runtimeStepFrame(rtScA, 200.0, 200.0);
+    // Rebind the same ScrollController to identically laid out Runtime B
+    let rtScB = runtimeCreate(200.0, 200.0, scHostB, buildScroller(sharedSc));
+    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
+    scrollToY(sharedSc, 200.0);
+    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
+    scrollToTopAnimated(sharedSc, easeOut(200.0));
+    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
+    scClkB <- 100.0;
+    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
+    scClkB <- 200.0;
+    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
+    scClkB <- 300.0;
+    let _ = runtimeStepFrame(rtScB, 200.0, 200.0);
+    assert(absFloat(scrollOffsetY(sharedSc)) < 0.5);
+    runtimeDispose(rtScB);
+    runtimeDispose(rtScA);
+
+    // P1-4: Context.reader isolated per Reactor during cross-Reactor shared-signal dispatch
+    let ctxP14: Context String = createContext(() -> "fallback");
+    let sigP14 = signal(0);
+    let seenA = cell "";
+    let rtCA = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
+        effect(() -> {
+            let _ = get(sigP14);
+            seenA <- useContext(ctxP14)
+        })
+    });
+    assert(@seenA == "fallback");
+    let rtCB = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
+        provideContext(ctxP14, "B-scope", () -> {
+            sigP14 := 1
+        })
+    });
+    assert(@seenA == "fallback");
+    runtimeDispose(rtCB);
+    runtimeDispose(rtCA);
+
+    // P1-5: Env key & frame IDs are globally unique across independent Reactors
+    let erA = reactorNew();
+    let erB = reactorNew();
+    let kA = envKeyNew(erA, () -> "A-fallback");
+    let kB = envKeyNew(erB, () -> "B-fallback");
+    let frameA = withReactor(erA, () ->
+        provideEnvInReactor(erA, kA, () -> "A-provided", () -> captureEnvFrame())
+    );
+    let frameB = withReactor(erB, () ->
+        provideEnvInReactor(erB, kB, () -> "B-provided", () -> captureEnvFrame())
+    );
+    assert(!(withReactor(erB, () -> withEnvFrame(frameB, () -> hasEnv(kA)))));
+    assert(readEnvInFrame(frameB, kA) == "A-fallback");
+    assert(readEnvInFrame(frameA, kA) == "A-provided");
+    assert(readEnvInFrame(frameB, kB) == "B-provided");
+
+    // P1-6: onLifecycle and onStatusBarTap isolated per Runtime
+    let lifeA = cell 0;
+    let lifeB = cell 0;
+    let sbA = cell 0;
+    let sbB = cell 0;
+    let rtEvA = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
+        onLifecycle(_ -> { lifeA <- @lifeA + 1 });
+        onStatusBarTap(() -> { sbA <- @sbA + 1 })
+    });
+    let rtEvB = runtimeCreate(160.0, 100.0, headlessHost(), () -> {
+        onLifecycle(_ -> { lifeB <- @lifeB + 1 });
+        onStatusBarTap(() -> { sbB <- @sbB + 1 })
+    });
+    runtimeOnLifecycle(rtEvB, false);
+    runtimeOnStatusBarTap(rtEvB);
+    assert(@lifeA == 0 && @lifeB == 1);
+    assert(@sbA == 0 && @sbB == 1);
+    runtimeOnLifecycle(rtEvA, true);
+    runtimeOnStatusBarTap(rtEvA);
+    assert(@lifeA == 1 && @lifeB == 1);
+    assert(@sbA == 1 && @sbB == 1);
+    runtimeDispose(rtEvB);
+    runtimeDispose(rtEvA);
+
+    // P2: hmrHubAdoptPending(hub, hub) must not wipe itself
+    let selfHub = hmrHubNew();
+    assert(hmrHubLoadSnapshot(selfHub, "{\"x\":\"1\"}"));
+    assert(!hmrHubAdoptPending(selfHub, selfHub));
+    assert(hmrHubHasPending(selfHub));
+    assert(match hmrHubPendingGet(selfHub, "x") { Some(v) -> v == "1", None -> false });
+
+    printLn("[PASS] Wave 0A Round 1 review regressions (all 6 P1s + self-adopt guard)")
 }

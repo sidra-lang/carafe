@@ -5,7 +5,7 @@
 // Outside any active `Runtime`, calls fall back to `defaultReactor`.
 
 use std.option.{Option, Some, None}
-use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.map.{Map, mapNew, mapGet, mapContains, mapInsert, mapRemove}
 pub use carafe.reactive.{
     Reactor, EnvFrame, EnvKey, ScopeSnapshot, Observer, Owner, Signal, Memo, Live, liveIsDyn, liveRead,
     reactorNew, reactorId, reactorSetEnterHook, sameOwner, ownerChildCount, disposeOwner, signalSubCount, peek, peekMemo, noObserver
@@ -59,12 +59,17 @@ pub def captureScope(): Option ScopeSnapshot = reactorCaptureScope(activeReactor
 pub def withScope(snap: Option ScopeSnapshot, body: () -> a): a =
     reactorWithScope(activeReactor(), snap, body)
 
-/// Typed scoped reactive context whose value propagates automatically across
+/// Typed scoped reactive context isolated per `Reactor` whose value propagates automatically across
 /// deferred `when` / `switchView` / `each` / overlays and reactive `effect`s.
 pub opaque data Context a {
     fallback: () -> a,
-    reader: Cell (Option (() -> a)),
+    readers: Map Int (() -> a),
     registeredReactors: Map Int Bool,
+}
+
+def restoreContextReader(ctx: Context a, rid: Int, prev: Option (() -> a)): Void = match prev {
+    Some(rd) -> mapInsert(ctx.readers, rid, rd),
+    None -> { let _ = mapRemove(ctx.readers, rid); () },
 }
 
 def ensureContextRegistered(ctx: Context a): Void = {
@@ -73,11 +78,11 @@ def ensureContextRegistered(ctx: Context a): Void = {
     if (!mapContains(ctx.registeredReactors, rid)) {
         mapInsert(ctx.registeredReactors, rid, true);
         reactorRegisterScopeContext(r, () -> {
-            let saved = @ctx.reader;
+            let saved = mapGet(ctx.readers, rid);
             () -> {
-                let prev = @ctx.reader;
-                ctx.reader <- saved;
-                () -> { ctx.reader <- prev }
+                let prev = mapGet(ctx.readers, rid);
+                restoreContextReader(ctx, rid, saved);
+                () -> { restoreContextReader(ctx, rid, prev) }
             }
         })
     }
@@ -86,18 +91,16 @@ def ensureContextRegistered(ctx: Context a): Void = {
 /// Create a typed scoped `Context` with a lazy reactive `fallback` reader used when no provider is active.
 pub def createContext(fallback: () -> a): Context a = Context {
     fallback: fallback,
-    reader: cell None,
+    readers: mapNew(),
     registeredReactors: mapNew(),
 }
 
-/// Whether `ctx` currently has an enclosing `provideContext` or `overrideContext` provider active.
-pub def hasContextProvider(ctx: Context a): Bool = match @ctx.reader {
-    Some(_) -> true,
-    None -> false,
-}
+/// Whether `ctx` currently has an enclosing `provideContext` or `overrideContext` provider active on the active `Reactor`.
+pub def hasContextProvider(ctx: Context a): Bool =
+    mapContains(ctx.readers, reactorId(activeReactor()))
 
-/// Read the active reactive value of `ctx` from the nearest enclosing provider (or its `fallback`).
-pub def useContext(ctx: Context a): a = match @ctx.reader {
+/// Read the active reactive value of `ctx` from the nearest enclosing provider on the active `Reactor` (or its `fallback`).
+pub def useContext(ctx: Context a): a = match mapGet(ctx.readers, reactorId(activeReactor())) {
     Some(r) -> r(),
     None -> (ctx.fallback)(),
 }
@@ -108,29 +111,31 @@ pub def peekContext(ctx: Context a): a = untracked(() -> useContext(ctx))
 /// Provide a reactive `Live` value for `ctx` to all descendants inside `body` (abort-safe via `defer`).
 pub def (Live s a) => provideContext(ctx: Context a, src: s, body: () -> r): r = {
     ensureContextRegistered(ctx);
-    let prev = @ctx.reader;
-    ctx.reader <- Some(() -> liveRead(src));
+    let rid = reactorId(activeReactor());
+    let prev = mapGet(ctx.readers, rid);
+    mapInsert(ctx.readers, rid, () -> liveRead(src));
     pushScopeDepth();
     defer {
         popScopeDepth();
-        ctx.reader <- prev
+        restoreContextReader(ctx, rid, prev)
     };
     body()
 }
 
-/// Derive a nested value for `ctx` by transforming the enclosing provider (abort-safe via `defer`).
+/// Derive a nested value for `ctx` by transforming the enclosing provider on the active `Reactor` (abort-safe via `defer`).
 pub def overrideContext(ctx: Context a, transform: a -> a, body: () -> r): r = {
     ensureContextRegistered(ctx);
-    let prev = @ctx.reader;
+    let rid = reactorId(activeReactor());
+    let prev = mapGet(ctx.readers, rid);
     let outerReader = match prev {
         Some(r) -> r,
         None -> ctx.fallback,
     };
-    ctx.reader <- Some(() -> transform(outerReader()));
+    mapInsert(ctx.readers, rid, () -> transform(outerReader()));
     pushScopeDepth();
     defer {
         popScopeDepth();
-        ctx.reader <- prev
+        restoreContextReader(ctx, rid, prev)
     };
     body()
 }
