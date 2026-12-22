@@ -22,19 +22,16 @@ use carafe.async.{PickedFile, subscribeFileDrop}
 use carafe.color.{Color, colorA}
 use carafe.signal.{
     Signal, signal, get, set, setEq, peek, effect, batch, untracked, Live, liveIsDyn, bindLive,
-    Owner, ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
+    Owner, ownerNew, ownerChild, sharedOwner, withOwner, onCleanup, disposeOwner
 }
 use carafe.anim.{Anim, Motion, Instant, animValue, animTo, animToThen, animSnap, getAnim, reducedMotion, animWithNodeBind}
 use carafe.text.{FontFamily, FontSpec, FontSans, FontMono, FontProse, EmphasisMode, fontWithTabular, TextMeasurer, TextSpan, editMoveEnd}
 use carafe.paint.{Painter, Shadow, ImageFit, imageFitCode}
-use carafe.flex.{
-    shouldPinBottom,
-    UiTree, Node, findScrollAncestorY, SelectionAction, TextBlockRole, treeGet, treeGetGen, treeAddChild, treeAddOverlayChild, treeDisposeNode, treeClearChildren, treeSetChildren,
-    markLayoutDirty, markNodeLayoutDirty, markPaintDirty, markNodePaintDirty, markLayerTransformDirty, promoteNodeLayer, demoteNodeLayer,
-    scrollTextInputCaretIntoView,
-    hasVisibleOverlay, pushOverlayDismiss, removeOverlayDismiss, nodeScreenLayoutRect, nodeScreenInnerRect,
-    setNodeHitSlop, setNodeMinHitTarget
-}
+use carafe.tree.*
+use carafe.layout.*
+use carafe.hit.*
+use carafe.render_tree.*
+use carafe.flex.{Node, compatWrapNode, compatFlushNode}
 
 /// Handle to a retained node inside a `UiTree`.
 pub data View {
@@ -93,11 +90,11 @@ pub def scrollIsProgrammatic(sc: ScrollController): Bool = @sc.inProgrammatic
 // Like the dirty hook, scoped to the mounted render-thread runtime.
 // A navigation request is observable even when the retained tree already
 // stores that value: the compositor may be showing another position.
-def scrollRequestHook: Cell (Option (Node -> Void)) = cell None
+def scrollRequestHook: Cell (Option (TreeNode -> Void)) = cell None
 
-pub def setScrollRequestHook(hook: Option (Node -> Void)): Void = scrollRequestHook <- hook
+pub def setScrollRequestHook(hook: Option (TreeNode -> Void)): Void = scrollRequestHook <- hook
 
-def beginScrollRequest(n: Node): Void = match @scrollRequestHook {
+def beginScrollRequest(n: TreeNode): Void = match @scrollRequestHook {
     Some(cb) -> cb(n),
     None -> (),
 }
@@ -106,19 +103,19 @@ def beginScrollRequest(n: Node): Void = match @scrollRequestHook {
 pub def scrollToY(sc: ScrollController, y: Float): Void = {
     if (!(@sc.inProgrammatic)) { scrollCancelAnim(sc) };
     match @sc.tree {
-        Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
             Some(n) -> {
                 beginScrollRequest(n);
-                let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
-                let prevY = @n.scrollY;
+                let maxY = maxFloat(0.0, nContentH(n) - (nInnerRect(n)).h);
+                let prevY = nScrollY(n);
                 let cy = clampFloat(0.0, maxY, y);
-                n.scrollY <- cy;
-                if (@n.stickToBottom) {
-                    n.pinnedBottom <- shouldPinBottom(n, maxY - cy)
+                setNScrollY(n, cy);
+                if (nStickToBottom(n)) {
+                    setNPinnedBottom(n, shouldPinBottom(n, maxY - cy))
                 };
                 let dy = cy - prevY;
                 if (absFloat(dy) > 0.001) {
-                    match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, cy), None -> () };
+                    match nOnScrollChange(n) { Some(cb) -> cb(nScrollX(n), cy), None -> () };
                     if (@t.layoutDirty) {
                         markNodeLayoutDirty(t, n.id)
                     } else {
@@ -135,12 +132,12 @@ pub def scrollToY(sc: ScrollController, y: Float): Void = {
 /// Scroll cleanly to the top of the bound `scrollBox`.
 pub def scrollToTop(sc: ScrollController): Void = {
     match @sc.tree {
-        Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
             Some(n) -> {
-                n.suppressAnchorOnce <- true;
-                if (@n.stickToBottom) { n.pinnedBottom <- false };
+                setNSuppressAnchorOnce(n, true);
+                if (nStickToBottom(n)) { setNPinnedBottom(n, false)};
                 scrollToY(sc, 0.0);
-                if (!(@t.layoutDirty)) { n.suppressAnchorOnce <- false }
+                if (!(@t.layoutDirty)) { setNSuppressAnchorOnce(n, false)}
             },
             None -> (),
         },
@@ -152,15 +149,15 @@ pub def scrollToTop(sc: ScrollController): Void = {
 pub def scrollToBottom(sc: ScrollController): Void = {
     if (!(@sc.inProgrammatic)) { scrollCancelAnim(sc) };
     match @sc.tree {
-        Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
             Some(n) -> {
                 beginScrollRequest(n);
-                n.pinnedBottom <- true;
-                let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
-                let prevY = @n.scrollY;
-                n.scrollY <- maxY;
+                setNPinnedBottom(n, true);
+                let maxY = maxFloat(0.0, nContentH(n) - (nInnerRect(n)).h);
+                let prevY = nScrollY(n);
+                setNScrollY(n, maxY);
                 let dy = maxY - prevY;
-                match @n.onScrollChange { Some(cb) -> cb(@n.scrollX, maxY), None -> () };
+                match nOnScrollChange(n) { Some(cb) -> cb(nScrollX(n), maxY), None -> () };
                 if (absFloat(dy) > 0.001) {
                     if (@t.layoutDirty) {
                         markNodeLayoutDirty(t, n.id)
@@ -177,8 +174,8 @@ pub def scrollToBottom(sc: ScrollController): Void = {
 
 /// Current vertical scroll offset of `sc`.
 pub def scrollOffsetY(sc: ScrollController): Float = match @sc.tree {
-    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
-        Some(n) -> @n.scrollY,
+    Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(n) -> nScrollY(n),
         None -> 0.0,
     },
     None -> 0.0,
@@ -186,8 +183,8 @@ pub def scrollOffsetY(sc: ScrollController): Float = match @sc.tree {
 
 /// Maximum scrollable vertical offset `max(0, contentH - innerRect.h)` of `sc`.
 pub def scrollMaxY(sc: ScrollController): Float = match @sc.tree {
-    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
-        Some(n) -> maxFloat(0.0, @n.contentH - (@n.innerRect).h),
+    Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(n) -> maxFloat(0.0, nContentH(n) - (nInnerRect(n)).h),
         None -> 0.0,
     },
     None -> 0.0,
@@ -199,8 +196,8 @@ pub def scrollIsAtBottom(sc: ScrollController, thresholdPx: Float): Bool =
 
 /// Whether `sc`'s bound `scrollBox` is currently pinned to the bottom (`stickToBottom`).
 pub def scrollIsPinnedBottom(sc: ScrollController): Bool = match @sc.tree {
-    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
-        Some(n) -> @n.pinnedBottom,
+    Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(n) -> nPinnedBottom(n),
         None -> false,
     },
     None -> false,
@@ -214,11 +211,11 @@ pub def scrollIsPinnedBottom(sc: ScrollController): Bool = match @sc.tree {
 /// - Automatically tracks live `contentH` growth during the glide, sets `scrollIsProgrammatic(sc)`
 ///   during animation steps, and re-pins `stickToBottom` upon completion.
 pub def scrollToBottomAnimated(sc: ScrollController, motion: Motion, snapThresholdPx: Float): Void = match @sc.tree {
-    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
+    Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
         Some(n) -> {
-            let curY = @n.scrollY;
-            let maxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
-            let alreadyAtBottom = snapThresholdPx > 0.0 && (@n.pinnedBottom || (maxY - curY) <= snapThresholdPx);
+            let curY = nScrollY(n);
+            let maxY = maxFloat(0.0, nContentH(n) - (nInnerRect(n)).h);
+            let alreadyAtBottom = snapThresholdPx > 0.0 && (nPinnedBottom(n) || (maxY - curY) <= snapThresholdPx);
             if (reducedMotion() || alreadyAtBottom) {
                 sc.animActive <- false;
                 sc.animGen <- @sc.animGen + 1;
@@ -231,31 +228,31 @@ pub def scrollToBottomAnimated(sc: ScrollController, motion: Motion, snapThresho
                 sc.inProgrammatic <- false
             } else {
                 let prog = match @sc.anim {
-                    Some(existing) if (@sc.animNodeId == n.id && @sc.animNodeGen == @n.gen) -> existing,
+                    Some(existing) if (@sc.animNodeId == n.id && @sc.animNodeGen == nGen(n)) -> existing,
                     _ -> {
                         let p = withOwner(n.owner, () -> animValue(1.0));
                         sc.anim <- Some(p);
                         sc.animNodeId <- n.id;
-                        sc.animNodeGen <- @n.gen;
+                        sc.animNodeGen <- nGen(n);
                         withOwner(n.owner, () -> bindLive(() -> getAnim(p), (pv: Float) -> {
                             if (@sc.animActive) {
                                 let sy0 = @sc.startY;
                                 if (@sc.animToTop) {
                                     let targetY = maxFloat(0.0, sy0 * (1.0 - pv));
                                     sc.inProgrammatic <- true;
-                                    n.suppressAnchorOnce <- true;
+                                    setNSuppressAnchorOnce(n, true);
                                     scrollToY(sc, targetY);
-                                    if (!(@t.layoutDirty)) { n.suppressAnchorOnce <- false };
-                                    if (@n.stickToBottom) { n.pinnedBottom <- false };
+                                    if (!(@t.layoutDirty)) { setNSuppressAnchorOnce(n, false)};
+                                    if (nStickToBottom(n)) { setNPinnedBottom(n, false)};
                                     sc.inProgrammatic <- false
                                 } else {
-                                    let curMaxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+                                    let curMaxY = maxFloat(0.0, nContentH(n) - (nInnerRect(n)).h);
                                     if (curMaxY > sy0 + 0.5) {
                                         let targetY = sy0 + (curMaxY - sy0) * pv;
                                         sc.inProgrammatic <- true;
                                         scrollToY(sc, targetY);
                                         if (pv < 0.995) {
-                                            n.pinnedBottom <- false
+                                            setNPinnedBottom(n, false)
                                         };
                                         sc.inProgrammatic <- false
                                     }
@@ -268,7 +265,7 @@ pub def scrollToBottomAnimated(sc: ScrollController, motion: Motion, snapThresho
                 let myGen = @sc.animGen + 1;
                 sc.animGen <- myGen;
                 sc.animToTop <- false;
-                n.pinnedBottom <- false;
+                setNPinnedBottom(n, false);
                 sc.startY <- curY;
                 sc.animActive <- true;
                 animSnap(prog, 0.0);
@@ -291,9 +288,9 @@ pub def scrollToBottomAnimated(sc: ScrollController, motion: Motion, snapThresho
 /// Automatically sets `scrollIsProgrammatic(sc)` during animation steps, clears `pinnedBottom`
 /// on `stickToBottom` scrollers, and cancels immediately if the user scrolls manually.
 pub def scrollToTopAnimated(sc: ScrollController, motion: Motion): Void = match @sc.tree {
-    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
+    Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
         Some(n) -> {
-            let curY = @n.scrollY;
+            let curY = nScrollY(n);
             if (reducedMotion() || curY <= 0.5) {
                 sc.animActive <- false;
                 sc.animGen <- @sc.animGen + 1;
@@ -302,38 +299,38 @@ pub def scrollToTopAnimated(sc: ScrollController, motion: Motion): Void = match 
                     None -> (),
                 };
                 sc.inProgrammatic <- true;
-                n.suppressAnchorOnce <- true;
-                if (@n.stickToBottom) { n.pinnedBottom <- false };
+                setNSuppressAnchorOnce(n, true);
+                if (nStickToBottom(n)) { setNPinnedBottom(n, false)};
                 scrollToY(sc, 0.0);
-                if (!(@t.layoutDirty)) { n.suppressAnchorOnce <- false };
+                if (!(@t.layoutDirty)) { setNSuppressAnchorOnce(n, false)};
                 sc.inProgrammatic <- false
             } else {
                 let prog = match @sc.anim {
-                    Some(existing) if (@sc.animNodeId == n.id && @sc.animNodeGen == @n.gen) -> existing,
+                    Some(existing) if (@sc.animNodeId == n.id && @sc.animNodeGen == nGen(n)) -> existing,
                     _ -> {
                         let p = withOwner(n.owner, () -> animValue(1.0));
                         sc.anim <- Some(p);
                         sc.animNodeId <- n.id;
-                        sc.animNodeGen <- @n.gen;
+                        sc.animNodeGen <- nGen(n);
                         withOwner(n.owner, () -> bindLive(() -> getAnim(p), (pv: Float) -> {
                             if (@sc.animActive) {
                                 let sy0 = @sc.startY;
                                 if (@sc.animToTop) {
                                     let targetY = maxFloat(0.0, sy0 * (1.0 - pv));
                                     sc.inProgrammatic <- true;
-                                    n.suppressAnchorOnce <- true;
+                                    setNSuppressAnchorOnce(n, true);
                                     scrollToY(sc, targetY);
-                                    if (!(@t.layoutDirty)) { n.suppressAnchorOnce <- false };
-                                    if (@n.stickToBottom) { n.pinnedBottom <- false };
+                                    if (!(@t.layoutDirty)) { setNSuppressAnchorOnce(n, false)};
+                                    if (nStickToBottom(n)) { setNPinnedBottom(n, false)};
                                     sc.inProgrammatic <- false
                                 } else {
-                                    let curMaxY = maxFloat(0.0, @n.contentH - (@n.innerRect).h);
+                                    let curMaxY = maxFloat(0.0, nContentH(n) - (nInnerRect(n)).h);
                                     if (curMaxY > sy0 + 0.5) {
                                         let targetY = sy0 + (curMaxY - sy0) * pv;
                                         sc.inProgrammatic <- true;
                                         scrollToY(sc, targetY);
                                         if (pv < 0.995) {
-                                            n.pinnedBottom <- false
+                                            setNPinnedBottom(n, false)
                                         };
                                         sc.inProgrammatic <- false
                                     }
@@ -346,7 +343,7 @@ pub def scrollToTopAnimated(sc: ScrollController, motion: Motion): Void = match 
                 let myGen = @sc.animGen + 1;
                 sc.animGen <- myGen;
                 sc.animToTop <- true;
-                if (@n.stickToBottom) { n.pinnedBottom <- false };
+                if (nStickToBottom(n)) { setNPinnedBottom(n, false)};
                 sc.startY <- curY;
                 sc.animActive <- true;
                 animSnap(prog, 0.0);
@@ -354,7 +351,7 @@ pub def scrollToTopAnimated(sc: ScrollController, motion: Motion): Void = match 
                     if (@sc.animActive && @sc.animGen == myGen) {
                         sc.animActive <- false;
                         sc.inProgrammatic <- true;
-                        if (@n.stickToBottom) { n.pinnedBottom <- false };
+                        if (nStickToBottom(n)) { setNPinnedBottom(n, false)};
                         scrollToY(sc, 0.0);
                         sc.inProgrammatic <- false
                     }
@@ -369,10 +366,10 @@ pub def scrollToTopAnimated(sc: ScrollController, motion: Motion): Void = match 
 /// Scroll `sc` so descendant `target` sits `topOffset` logical pixels below the viewport top.
 /// Returns `true` if both `sc` and `target` are alive and laid out.
 pub def scrollIntoView(sc: ScrollController, target: View, topOffset: Float): Bool = match @sc.tree {
-    Some(t) -> match treeGetGen(t, @sc.nodeId, @sc.nodeGen) {
-        Some(sn) -> match treeGet(target.tree, target.id) {
-            Some(itemN) if (@itemN.alive) -> {
-                let targetY = (nodeScreenLayoutRect(t, itemN)).y - (nodeScreenInnerRect(t, sn)).y + @sn.scrollY - topOffset;
+    Some(t) -> match treeNodeGen(t, @sc.nodeId, @sc.nodeGen) {
+        Some(sn) -> match treeNode(target.tree, target.id) {
+            Some(itemN) if (nAlive(itemN)) -> {
+                let targetY = (nodeScreenLayoutRect(t, itemN)).y - (nodeScreenInnerRect(t, sn)).y + nScrollY(sn) - topOffset;
                 scrollToY(sc, maxFloat(0.0, targetY));
                 true
             },
@@ -399,14 +396,14 @@ pub def focusController(): FocusController = FocusController {
 
 /// Focus the bound node (and schedule synchronous host IME focus if it is a text input).
 pub def focusInput(fc: FocusController): Void = match @fc.tree {
-    Some(t) -> match treeGetGen(t, @fc.nodeId, @fc.nodeGen) {
-        Some(n) if (@n.alive && @n.visible) -> {
+    Some(t) -> match treeNodeGen(t, @fc.nodeId, @fc.nodeGen) {
+        Some(n) if (nAlive(n) && nVisible(n)) -> {
             let prevFocus = @t.focusedId;
             t.focusedId <- n.id;
             t.imeStateGen <- @t.imeStateGen + 1;
             t.desktopSelMenuVisible <- false;
             t.caretToolbarVisible <- false;
-            if (@n.isTextInput) {
+            if (nIsTextInput(n)) {
                 t.pendingFocusIme <- true
             };
             if (prevFocus >= 0 && prevFocus != n.id) { markNodePaintDirty(t, prevFocus) };
@@ -419,18 +416,18 @@ pub def focusInput(fc: FocusController): Void = match @fc.tree {
 
 /// Focus the bound text input, place caret at the end of its text, and schedule synchronous host IME focus.
 pub def focusInputEnd(fc: FocusController): Void = match @fc.tree {
-    Some(t) -> match treeGetGen(t, @fc.nodeId, @fc.nodeGen) {
-        Some(n) if (@n.alive && @n.visible) -> {
+    Some(t) -> match treeNodeGen(t, @fc.nodeId, @fc.nodeGen) {
+        Some(n) if (nAlive(n) && nVisible(n)) -> {
             let prevFocus = @t.focusedId;
             t.focusedId <- n.id;
             t.imeStateGen <- @t.imeStateGen + 1;
             t.desktopSelMenuVisible <- false;
             t.caretToolbarVisible <- false;
-            if (@n.isTextInput) {
-                n.editState <- editMoveEnd(@n.editState, false);
-                if (@n.multiline) {
-                    if (@n.subtreeLayoutDirty || !(@n.layoutValid)) {
-                        n.caretScrollPending <- true
+            if (nIsTextInput(n)) {
+                setNEditState(n, editMoveEnd(nEditState(n), false));
+                if (nMultiline(n)) {
+                    if (nSubtreeLayoutDirty(n) || !(nLayoutValid(n))) {
+                        setNCaretScrollPending(n, true)
                     } else {
                         let _ = scrollTextInputCaretIntoView(t, n, 0.0);
                         ()
@@ -471,8 +468,8 @@ pub def popoverAnchor(): PopoverAnchor = PopoverAnchor {
 /// Read the live viewport `Rect` of a bound `PopoverAnchor`, or `None` when unbound / hidden / unmounted.
 pub def anchorRect(anchor: PopoverAnchor): Option Rect = match @anchor.tree {
     None -> None,
-    Some(t) -> match treeGetGen(t, @anchor.nodeId, @anchor.nodeGen) {
-        Some(n) if (@n.alive && @n.visible) -> {
+    Some(t) -> match treeNodeGen(t, @anchor.nodeId, @anchor.nodeGen) {
+        Some(n) if (nAlive(n) && nVisible(n)) -> {
             let r = nodeScreenLayoutRect(t, n);
             if (r.w > 0.0 || r.h > 0.0) Some(r) else None
         },
@@ -519,7 +516,7 @@ pub def withBuildScope(tree: UiTree, parentId: Int, owner: Owner, build: () -> a
 
 /// Mount the root application UI inside `tree`'s root node `0`.
 pub def mountView(tree: UiTree, build: () -> Void): View = {
-    match treeGet(tree, tree.rootId) {
+    match treeNode(tree, tree.rootId) {
         Some(root) -> {
             treeClearChildren(tree, tree.rootId);
             treeClearChildren(tree, tree.overlayRootId);
@@ -531,7 +528,17 @@ pub def mountView(tree: UiTree, build: () -> Void): View = {
 }
 
 /// Internal helper: allocate a new retained child under the current implicit parent.
+/// Allocate a static layout child sharing the enclosing dynamic-boundary `Owner` (0 extra `Owner` allocs).
 pub def allocNode(): View = {
+    let t = activeTree();
+    let pid = activeParent();
+    let own = sharedOwner();
+    let nid = treeAddStaticChild(t, pid, own);
+    View { tree: t, id: nid }
+}
+
+/// Allocate a dynamic boundary slot node with its own dedicated `Owner`.
+pub def allocOwnedNode(): View = {
     let t = activeTree();
     let pid = activeParent();
     let own = ownerChild();
@@ -540,9 +547,23 @@ pub def allocNode(): View = {
 }
 
 /// Mutate a node inside `v` and return `v` for `|>` chaining.
-pub def withNode(v: View, f: Node -> Void): View = {
-    match treeGet(v.tree, v.id) {
+/// Mutate a slim `TreeNode` inside `v` (internal Carafe zero-compat-allocation helper).
+pub def withTreeNode(v: View, f: TreeNode -> Void): View = {
+    match treeNode(v.tree, v.id) {
         Some(n) -> f(n),
+        None -> (),
+    };
+    v
+}
+
+/// Mutate a legacy compat `Node` inside `v` (Wave 0–4 compat bridge; flushes changes back to slim `TreeNode`).
+pub def withNode(v: View, f: Node -> Void): View = {
+    match treeNode(v.tree, v.id) {
+        Some(tn) -> {
+            let cn = compatWrapNode(v.tree, tn);
+            f(cn);
+            compatFlushNode(v.tree, cn)
+        },
         None -> (),
     };
     v
@@ -554,7 +575,7 @@ pub def withNode(v: View, f: Node -> Void): View = {
 
 /// Pipeable modifier to populate children of a container (`emptyBox() |> pad(16.0) |> body(() -> ...)`).
 pub def body(build: () -> Void): View -> View = (v: View) -> {
-    match treeGet(v.tree, v.id) {
+    match treeNode(v.tree, v.id) {
         Some(n) -> withBuildScope(v.tree, v.id, n.owner, build),
         None -> (),
     };
@@ -564,21 +585,21 @@ pub def body(build: () -> Void): View -> View = (v: View) -> {
 /// Vertical flex column container (`DirCol`).
 pub def col(build: () -> Void): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> n.dir <- DirCol);
+    let _ = withTreeNode(v, n -> setNDir(n, DirCol));
     v |> body(build)
 }
 
 /// Horizontal flex row container (`DirRow`).
 pub def row(build: () -> Void): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> n.dir <- DirRow);
+    let _ = withTreeNode(v, n -> setNDir(n, DirRow));
     v |> body(build)
 }
 
 /// Overlapping stack container (`DirStack`).
 pub def stack(build: () -> Void): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> n.dir <- DirStack);
+    let _ = withTreeNode(v, n -> setNDir(n, DirStack));
     v |> body(build)
 }
 
@@ -587,22 +608,22 @@ pub def emptyBox(): View = allocNode()
 
 /// Flexible spacer absorbing remaining main-axis space (`SizeGrow(1.0)`).
 pub def spacer(): View =
-    withNode(allocNode(), n -> {
-        n.width <- SizeGrow(1.0);
-        n.height <- SizeGrow(1.0)
+    withTreeNode(allocNode(), n -> {
+        setNWidth(n, SizeGrow(1.0));
+        setNHeight(n, SizeGrow(1.0))
     })
 
 /// Scrollable vertical container with bounded `SizeGrow(1.0)` & `minH = 0.0` (scroll-fault-safe by default).
 pub def scrollBox(build: () -> Void): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> {
-        n.dir <- DirCol;
-        n.scrollable <- true;
-        n.clip <- true;
-        n.width <- SizeGrow(1.0);
-        n.height <- SizeGrow(1.0);
-        n.minH <- 0.0;
-        n.align <- AlignStretch
+    let _ = withTreeNode(v, n -> {
+        setNDir(n, DirCol);
+        setNScrollable(n, true);
+        setNClip(n, true);
+        setNWidth(n, SizeGrow(1.0));
+        setNHeight(n, SizeGrow(1.0));
+        setNMinH(n, 0.0);
+        setNAlign(n, AlignStretch)
     });
     v |> body(build)
 }
@@ -610,12 +631,12 @@ pub def scrollBox(build: () -> Void): View = {
 /// Horizontally scrollable container (ideal for code blocks & Git diffs).
 pub def scrollBoxX(build: () -> Void): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> {
-        n.dir <- DirCol;
-        n.scrollXEnabled <- true;
-        n.clip <- true;
-        n.width <- SizeGrow(1.0);
-        n.align <- AlignStart
+    let _ = withTreeNode(v, n -> {
+        setNDir(n, DirCol);
+        setNScrollXEnabled(n, true);
+        setNClip(n, true);
+        setNWidth(n, SizeGrow(1.0));
+        setNAlign(n, AlignStart)
     });
     v |> body(build)
 }
@@ -623,14 +644,14 @@ pub def scrollBoxX(build: () -> Void): View = {
 /// Polymorphic text node: accepts static `String`/`Int`/`Float`/`Bool`, `Signal a`, `Memo a`, or `() -> a`!
 pub def (Live s a, Show a) => text(src: s): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> {
-        n.hasText <- true;
+    let _ = withTreeNode(v, n -> {
+        setNHasText(n, true);
         withOwner(n.owner, () -> bindLive(src, val -> {
             let sVal = show(val);
-            if (@n.text != sVal) {
-                n.text <- sVal;
-                n.wrapCacheValid <- false;
-                n.intrinsicValid <- false;
+            if (nText(n) != sVal) {
+                setNText(n, sVal);
+                setNWrapCacheValid(n, false);
+                setNIntrinsicValid(n, false);
                 markNodeLayoutDirty(v.tree, v.id)
             }
         }))
@@ -641,14 +662,14 @@ pub def (Live s a, Show a) => text(src: s): View = {
 /// Lightweight inline rich-text node supporting plain, bold, inline `code`, muted, accent, custom colors, and clickable links.
 pub def (Live s (List TextSpan)) => richText(src: s): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> {
-        n.hasRichText <- true;
-        n.wrap <- true;
+    let _ = withTreeNode(v, n -> {
+        setNHasRichText(n, true);
+        setNWrap(n, true);
         withOwner(n.owner, () -> bindLive(src, spans -> {
-            if (@n.richSpans != spans) {
-                n.richSpans <- spans;
-                n.richCacheValid <- false;
-                n.intrinsicValid <- false;
+            if (nRichSpans(n) != spans) {
+                setNRichSpans(n, spans);
+                setNRichCacheValid(n, false);
+                setNIntrinsicValid(n, false);
                 markNodeLayoutDirty(v.tree, v.id)
             }
         }))
@@ -659,10 +680,10 @@ pub def (Live s (List TextSpan)) => richText(src: s): View = {
 /// GPU image node (`OP_IMAGE`) loading an async URL or local file path (polymorphic over `Live s String`).
 pub def (Live s String) => image(src: s): View = {
     let v = allocNode();
-    let _ = withNode(v, n -> {
+    let _ = withTreeNode(v, n -> {
         withOwner(n.owner, () -> bindLive(src, url -> {
-            if (@n.imageUrl != url) {
-                n.imageUrl <- url;
+            if (nImageUrl(n) != url) {
+                setNImageUrl(n, url);
                 markNodePaintDirty(v.tree, v.id)
             }
         }))
@@ -676,7 +697,7 @@ pub def (Live s String) => image(src: s): View = {
 
 /// Conditionally mount/unmount a subtree when `cond` toggles (auto-disposes branch & child owners on unmount).
 pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
-    let slot = allocNode();
+    let slot = allocOwnedNode();
     let prev: Cell (Option Bool) = cell None;
     let branchOwn: Cell (Option Owner) = cell None;
     let disposeBranch = () -> match @branchOwn {
@@ -686,9 +707,9 @@ pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
         },
         None -> (),
     };
-    match treeGet(slot.tree, slot.id) {
+    match treeNode(slot.tree, slot.id) {
         Some(n) -> {
-            n.dir <- DirCol;
+            setNDir(n, DirCol);
             withOwner(n.owner, () -> {
                 onCleanup(disposeBranch);
                 bindLive(cond, flag -> {
@@ -700,7 +721,7 @@ pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
                         prev <- Some(flag);
                         treeClearChildren(slot.tree, slot.id);
                         disposeBranch();
-                        n.visible <- flag;
+                        setNVisible(n, flag);
                         if (flag) {
                             let subOwn = ownerNew();
                             branchOwn <- Some(subOwn);
@@ -718,7 +739,7 @@ pub def (Live s Bool) => when(cond: s, render: () -> Void): View = {
 
 /// Switch a subtree reactively whenever `src` changes value (deduplicated by `Eq`, disposes previous branch owner).
 pub def (Live s a, Eq a) => switchView(src: s, render: a -> Void): View = {
-    let slot = allocNode();
+    let slot = allocOwnedNode();
     let prev: Cell (Option a) = cell None;
     let branchOwn: Cell (Option Owner) = cell None;
     let disposeBranch = () -> match @branchOwn {
@@ -728,10 +749,10 @@ pub def (Live s a, Eq a) => switchView(src: s, render: a -> Void): View = {
         },
         None -> (),
     };
-    match treeGet(slot.tree, slot.id) {
+    match treeNode(slot.tree, slot.id) {
         Some(n) -> {
-            n.dir <- DirCol;
-            n.align <- AlignStretch;
+            setNDir(n, DirCol);
+            setNAlign(n, AlignStretch);
             withOwner(n.owner, () -> {
                 onCleanup(disposeBranch);
                 bindLive(src, val -> {
@@ -763,17 +784,17 @@ pub def (Live s (List a), Eq k, Hash k) => each(
     keyOf: a -> k,
     renderItem: Signal a -> Void
 ): View = {
-    let slot = allocNode();
+    let slot = allocOwnedNode();
     let cache: Cell (Map k (Int, Signal a)) = cell mapNew();
-    match treeGet(slot.tree, slot.id) {
+    match treeNode(slot.tree, slot.id) {
         Some(n) -> {
-            n.dir <- DirCol;
-            n.align <- AlignStretch;
+            setNDir(n, DirCol);
+            setNAlign(n, AlignStretch);
             withOwner(n.owner, () -> bindLive(items, list -> {
                 batch(() -> {
                     let oldMap = @cache;
                     let oldLen = mapLen(oldMap);
-                    let prevChildren = @n.children;
+                    let prevChildren = nChildren(n);
                     let prevLen = vecLen(prevChildren);
                     let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (prevLen > 8) prevLen + 4 else 8);
                     let nextOrder: Vec Int = vecNew();
@@ -805,10 +826,10 @@ pub def (Live s (List a), Eq k, Hash k) => each(
                                         structureChanged <- true;
                                         let itemOwn = ownerNew();
                                         let nid = treeAddChild(slot.tree, slot.id, itemOwn);
-                                        match treeGet(slot.tree, nid) {
+                                        match treeNode(slot.tree, nid) {
                                             Some(itemNode) -> {
-                                                itemNode.dir <- DirCol;
-                                                itemNode.align <- AlignStretch
+                                                setNDir(itemNode, DirCol);
+                                                setNAlign(itemNode, AlignStretch)
                                             },
                                             None -> (),
                                         };
@@ -862,17 +883,17 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => eachEq(
     keyOf: a -> k,
     renderItem: Signal a -> Void
 ): View = {
-    let slot = allocNode();
+    let slot = allocOwnedNode();
     let cache: Cell (Map k (Int, Signal a)) = cell mapNew();
-    match treeGet(slot.tree, slot.id) {
+    match treeNode(slot.tree, slot.id) {
         Some(n) -> {
-            n.dir <- DirCol;
-            n.align <- AlignStretch;
+            setNDir(n, DirCol);
+            setNAlign(n, AlignStretch);
             withOwner(n.owner, () -> bindLive(items, list -> {
                 batch(() -> {
                     let oldMap = @cache;
                     let oldLen = mapLen(oldMap);
-                    let prevChildren = @n.children;
+                    let prevChildren = nChildren(n);
                     let prevLen = vecLen(prevChildren);
                     let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (prevLen > 8) prevLen + 4 else 8);
                     let nextOrder: Vec Int = vecNew();
@@ -904,10 +925,10 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => eachEq(
                                         structureChanged <- true;
                                         let itemOwn = ownerNew();
                                         let nid = treeAddChild(slot.tree, slot.id, itemOwn);
-                                        match treeGet(slot.tree, nid) {
+                                        match treeNode(slot.tree, nid) {
                                             Some(itemNode) -> {
-                                                itemNode.dir <- DirCol;
-                                                itemNode.align <- AlignStretch
+                                                setNDir(itemNode, DirCol);
+                                                setNAlign(itemNode, AlignStretch)
                                             },
                                             None -> (),
                                         };
@@ -969,15 +990,15 @@ pub def (Live s (Vec a)) => virtualList(
     let dataGen: Cell Int = cell 0;
     let scView = scrollBox(() -> {
         let topPad: View = emptyBox() |> fillW;
-        let windowSlot = allocNode();
+        let windowSlot = allocOwnedNode();
         let botPad: View = emptyBox() |> fillW;
         let prevRange: Cell (Int, Int, Int, Int) = cell (-1, -1, -1, -1);
         let mountedRows: Cell (Map Int Int) = cell mapNew();
 
-        match treeGet(windowSlot.tree, windowSlot.id) {
+        match treeNode(windowSlot.tree, windowSlot.id) {
             Some(wn) -> {
-                wn.dir <- DirCol;
-                wn.align <- AlignStretch;
+                setNDir(wn, DirCol);
+                setNAlign(wn, AlignStretch);
                 withOwner(wn.owner, () -> {
                     bindLive(items, vec -> {
                         dataGen <- @dataGen + 1;
@@ -996,17 +1017,17 @@ pub def (Live s (Vec a)) => virtualList(
 
                         let topH = intToFloat(first) * rowH;
                         let botH = intToFloat(if (total > lastExcl) total - lastExcl else 0) * rowH;
-                        let _ = withNode(topPad, (n: Node) -> {
+                        let _ = withTreeNode(topPad, (n: TreeNode) -> {
                             let nextH = SizeFixed(topH);
-                            if (@n.height != nextH) {
-                                n.height <- nextH;
+                            if (nHeight(n) != nextH) {
+                                setNHeight(n, nextH);
                                 markNodeLayoutDirty(topPad.tree, topPad.id)
                             }
                         });
-                        let _ = withNode(botPad, (n: Node) -> {
+                        let _ = withTreeNode(botPad, (n: TreeNode) -> {
                             let nextH = SizeFixed(botH);
-                            if (@n.height != nextH) {
-                                n.height <- nextH;
+                            if (nHeight(n) != nextH) {
+                                setNHeight(n, nextH);
                                 markNodeLayoutDirty(botPad.tree, botPad.id)
                             }
                         });
@@ -1051,11 +1072,11 @@ pub def (Live s (Vec a)) => virtualList(
                                         Some(val) -> {
                                             let rOwn = ownerNew();
                                             let rId = treeAddChild(windowSlot.tree, windowSlot.id, rOwn);
-                                            match treeGet(windowSlot.tree, rId) {
+                                            match treeNode(windowSlot.tree, rId) {
                                                 Some(rn) -> {
-                                                    rn.dir <- DirCol;
-                                                    rn.align <- AlignStretch;
-                                                    rn.height <- SizeFixed(rowH)
+                                                    setNDir(rn, DirCol);
+                                                    setNAlign(rn, AlignStretch);
+                                                    setNHeight(rn, SizeFixed(rowH))
                                                 },
                                                 None -> (),
                                             };
@@ -1079,20 +1100,20 @@ pub def (Live s (Vec a)) => virtualList(
         ()
     });
     let lastBucket = cell (-1);
-    withNode(scView, (n: Node) -> {
-        n.isVirtualScroll <- true;
-        n.onScrollChange <- Some((_, sy) -> {
+    withTreeNode(scView, (n: TreeNode) -> {
+        setNIsVirtualScroll(n, true);
+        setNOnScrollChange(n, Some((_, sy) -> {
             let bucket = floatToInt(sy / rowH);
             if (bucket != @lastBucket) {
                 lastBucket <- bucket;
                 set(scrollYSig, sy)
             }
-        });
-        n.onInnerHeightChange <- Some(h -> {
+        }));
+        setNOnInnerHeightChange(n, Some(h -> {
             if (h > 1.0 && absFloat(peek(vpHSig) - h) > 0.5) {
                 set(vpHSig, h)
             }
-        })
+        }))
     })
 }
 
@@ -1106,7 +1127,7 @@ pub def (Live s Bool) => present(
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
-    let slot = allocNode();
+    let slot = allocOwnedNode();
     let mounted: Cell Bool = cell false;
     let wantOpen: Cell Bool = cell false;
     let first: Cell Bool = cell true;
@@ -1122,20 +1143,20 @@ pub def (Live s Bool) => present(
                 },
                 None -> (),
             };
-            match treeGet(slot.tree, slot.id) {
+            match treeNode(slot.tree, slot.id) {
                 Some(sn) -> {
-                    sn.visible <- false;
-                    sn.pointerEvents <- false
+                    setNVisible(sn, false);
+                    setNPointerEvents(sn, false)
                 },
                 None -> (),
             };
             markNodeLayoutDirty(slot.tree, slot.id)
         }
     };
-    match treeGet(slot.tree, slot.id) {
+    match treeNode(slot.tree, slot.id) {
         Some(n) -> {
-            n.dir <- DirCol;
-            n.align <- AlignStretch;
+            setNDir(n, DirCol);
+            setNAlign(n, AlignStretch);
             promoteNodeLayer(slot.tree, slot.id);
             withOwner(n.owner, () -> {
                 let prog = animValue(0.0);
@@ -1148,22 +1169,22 @@ pub def (Live s Bool) => present(
                     if (isFirst) {
                         if (flag) {
                             mounted <- true;
-                            n.visible <- true;
-                            n.pointerEvents <- true;
+                            setNVisible(n, true);
+                            setNPointerEvents(n, true);
                             animSnap(prog, 1.0);
                             let subOwn = ownerNew();
                             branchOwn <- Some(subOwn);
                             untracked(() -> withBuildScope(slot.tree, slot.id, subOwn, () -> render(prog)));
                             markNodeLayoutDirty(slot.tree, slot.id)
                         } else {
-                            n.visible <- false;
-                            n.pointerEvents <- false;
+                            setNVisible(n, false);
+                            setNPointerEvents(n, false);
                             animSnap(prog, 0.0)
                         }
                     } else if (flag != prevWant) {
                         if (flag) {
-                            n.visible <- true;
-                            n.pointerEvents <- true;
+                            setNVisible(n, true);
+                            setNPointerEvents(n, true);
                             if (!(@mounted)) {
                                 mounted <- true;
                                 animSnap(prog, 0.0);
@@ -1174,7 +1195,7 @@ pub def (Live s Bool) => present(
                             };
                             animTo(prog, 1.0, enter)
                         } else if (@mounted) {
-                            n.pointerEvents <- false;
+                            setNPointerEvents(n, false);
                             animToThen(prog, 0.0, exit, () -> {
                                 if (!(@wantOpen)) {
                                     unmount()
@@ -1199,7 +1220,7 @@ pub def (Live s Bool) => presentOverlay(
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
-    let anchor = allocNode();
+    let anchor = allocOwnedNode();
     let mountedId: Cell Int = cell (-1);
     let wantOpen: Cell Bool = cell false;
     let first: Cell Bool = cell true;
@@ -1208,9 +1229,9 @@ pub def (Live s Bool) => presentOverlay(
         let mid = @mountedId;
         if (mid >= 0) {
             treeDisposeNode(t, mid);
-            match treeGet(t, t.overlayRootId) {
+            match treeNode(t, t.overlayRootId) {
                 Some(ov) -> {
-                    let old = @ov.children;
+                    let old = nChildren(ov);
                     let kept: Vec Int = vecNew();
                     let n = vecLen(old);
                     let i = cell 0;
@@ -1221,7 +1242,7 @@ pub def (Live s Bool) => presentOverlay(
                         };
                         i <- @i + 1
                     };
-                    ov.children <- kept
+                    setNChildren(ov, kept)
                 },
                 None -> (),
             };
@@ -1230,9 +1251,9 @@ pub def (Live s Bool) => presentOverlay(
             markNodeLayoutDirty(t, t.overlayRootId)
         }
     };
-    match treeGet(t, anchor.id) {
+    match treeNode(t, anchor.id) {
         Some(an) -> {
-            an.visible <- false;
+            setNVisible(an, false);
             withOwner(an.owner, () -> {
                 let prog = animValue(0.0);
                 onCleanup(unmount);
@@ -1245,14 +1266,14 @@ pub def (Live s Bool) => presentOverlay(
                         if (isOpen) {
                             let ovOwn = ownerNew();
                             let nid = treeAddOverlayChild(t, ovOwn, false);
-                            match treeGet(t, nid) {
+                            match treeNode(t, nid) {
                                 Some(onode) -> {
-                                    onode.dir <- DirStack;
-                                    onode.width <- SizeGrow(1.0);
-                                    onode.height <- SizeGrow(1.0);
-                                    onode.align <- AlignMid;
-                                    onode.justify <- JustifyMid;
-                                    onode.pointerEvents <- true
+                                    setNDir(onode, DirStack);
+                                    setNWidth(onode, SizeGrow(1.0));
+                                    setNHeight(onode, SizeGrow(1.0));
+                                    setNAlign(onode, AlignMid);
+                                    setNJustify(onode, JustifyMid);
+                                    setNPointerEvents(onode, true)
                                 },
                                 None -> (),
                             };
@@ -1269,14 +1290,14 @@ pub def (Live s Bool) => presentOverlay(
                             if (@mountedId < 0) {
                                 let ovOwn = ownerNew();
                                 let nid = treeAddOverlayChild(t, ovOwn, false);
-                                match treeGet(t, nid) {
+                                match treeNode(t, nid) {
                                     Some(onode) -> {
-                                        onode.dir <- DirStack;
-                                        onode.width <- SizeGrow(1.0);
-                                        onode.height <- SizeGrow(1.0);
-                                        onode.align <- AlignMid;
-                                        onode.justify <- JustifyMid;
-                                        onode.pointerEvents <- true
+                                        setNDir(onode, DirStack);
+                                        setNWidth(onode, SizeGrow(1.0));
+                                        setNHeight(onode, SizeGrow(1.0));
+                                        setNAlign(onode, AlignMid);
+                                        setNJustify(onode, JustifyMid);
+                                        setNPointerEvents(onode, true)
                                     },
                                     None -> (),
                                 };
@@ -1287,8 +1308,8 @@ pub def (Live s Bool) => presentOverlay(
                                 markNodeLayoutDirty(t, t.overlayRootId)
                             } else {
                                 pushOverlayDismiss(t, @mountedId, onDismiss);
-                                match treeGet(t, @mountedId) {
-                                    Some(onode) -> onode.pointerEvents <- true,
+                                match treeNode(t, @mountedId) {
+                                    Some(onode) -> setNPointerEvents(onode, true),
                                     None -> (),
                                 }
                             };
@@ -1296,8 +1317,8 @@ pub def (Live s Bool) => presentOverlay(
                         } else if (@mountedId >= 0) {
                             let closingId = @mountedId;
                             removeOverlayDismiss(t, closingId);
-                            match treeGet(t, closingId) {
-                                Some(onode) -> onode.pointerEvents <- false,
+                            match treeNode(t, closingId) {
+                                Some(onode) -> setNPointerEvents(onode, false),
                                 None -> (),
                             };
                             animToThen(prog, 0.0, exit, () -> {
@@ -1325,7 +1346,7 @@ pub def (Live s Bool) => presentPassiveOverlay(
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
-    let anchor = allocNode();
+    let anchor = allocOwnedNode();
     let mountedId: Cell Int = cell (-1);
     let wantOpen: Cell Bool = cell false;
     let first: Cell Bool = cell true;
@@ -1334,9 +1355,9 @@ pub def (Live s Bool) => presentPassiveOverlay(
         let mid = @mountedId;
         if (mid >= 0) {
             treeDisposeNode(t, mid);
-            match treeGet(t, t.overlayRootId) {
+            match treeNode(t, t.overlayRootId) {
                 Some(ov) -> {
-                    let old = @ov.children;
+                    let old = nChildren(ov);
                     let kept: Vec Int = vecNew();
                     let n = vecLen(old);
                     let i = cell 0;
@@ -1347,7 +1368,7 @@ pub def (Live s Bool) => presentPassiveOverlay(
                         };
                         i <- @i + 1
                     };
-                    ov.children <- kept
+                    setNChildren(ov, kept)
                 },
                 None -> (),
             };
@@ -1355,9 +1376,9 @@ pub def (Live s Bool) => presentPassiveOverlay(
             markNodeLayoutDirty(t, t.overlayRootId)
         }
     };
-    match treeGet(t, anchor.id) {
+    match treeNode(t, anchor.id) {
         Some(an) -> {
-            an.visible <- false;
+            setNVisible(an, false);
             withOwner(an.owner, () -> {
                 let prog = animValue(0.0);
                 onCleanup(unmount);
@@ -1370,14 +1391,14 @@ pub def (Live s Bool) => presentPassiveOverlay(
                         if (isOpen) {
                             let ovOwn = ownerNew();
                             let nid = treeAddOverlayChild(t, ovOwn, true);
-                            match treeGet(t, nid) {
+                            match treeNode(t, nid) {
                                 Some(onode) -> {
-                                    onode.dir <- DirStack;
-                                    onode.width <- SizeGrow(1.0);
-                                    onode.height <- SizeGrow(1.0);
-                                    onode.align <- AlignMid;
-                                    onode.justify <- JustifyMid;
-                                    onode.pointerEvents <- false
+                                    setNDir(onode, DirStack);
+                                    setNWidth(onode, SizeGrow(1.0));
+                                    setNHeight(onode, SizeGrow(1.0));
+                                    setNAlign(onode, AlignMid);
+                                    setNJustify(onode, JustifyMid);
+                                    setNPointerEvents(onode, false)
                                 },
                                 None -> (),
                             };
@@ -1393,14 +1414,14 @@ pub def (Live s Bool) => presentPassiveOverlay(
                             if (@mountedId < 0) {
                                 let ovOwn = ownerNew();
                                 let nid = treeAddOverlayChild(t, ovOwn, true);
-                                match treeGet(t, nid) {
+                                match treeNode(t, nid) {
                                     Some(onode) -> {
-                                        onode.dir <- DirStack;
-                                        onode.width <- SizeGrow(1.0);
-                                        onode.height <- SizeGrow(1.0);
-                                        onode.align <- AlignMid;
-                                        onode.justify <- JustifyMid;
-                                        onode.pointerEvents <- false
+                                        setNDir(onode, DirStack);
+                                        setNWidth(onode, SizeGrow(1.0));
+                                        setNHeight(onode, SizeGrow(1.0));
+                                        setNAlign(onode, AlignMid);
+                                        setNJustify(onode, JustifyMid);
+                                        setNPointerEvents(onode, false)
                                     },
                                     None -> (),
                                 };
@@ -1435,7 +1456,7 @@ pub def (Live s Bool) => presentFloatingOverlay(
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
-    let anchor = allocNode();
+    let anchor = allocOwnedNode();
     let mountedId: Cell Int = cell (-1);
     let wantOpen: Cell Bool = cell false;
     let first: Cell Bool = cell true;
@@ -1444,9 +1465,9 @@ pub def (Live s Bool) => presentFloatingOverlay(
         let mid = @mountedId;
         if (mid >= 0) {
             treeDisposeNode(t, mid);
-            match treeGet(t, t.overlayRootId) {
+            match treeNode(t, t.overlayRootId) {
                 Some(ov) -> {
-                    let old = @ov.children;
+                    let old = nChildren(ov);
                     let kept: Vec Int = vecNew();
                     let n = vecLen(old);
                     let i = cell 0;
@@ -1457,7 +1478,7 @@ pub def (Live s Bool) => presentFloatingOverlay(
                         };
                         i <- @i + 1
                     };
-                    ov.children <- kept
+                    setNChildren(ov, kept)
                 },
                 None -> (),
             };
@@ -1465,9 +1486,9 @@ pub def (Live s Bool) => presentFloatingOverlay(
             markNodeLayoutDirty(t, t.overlayRootId)
         }
     };
-    match treeGet(t, anchor.id) {
+    match treeNode(t, anchor.id) {
         Some(an) -> {
-            an.visible <- false;
+            setNVisible(an, false);
             withOwner(an.owner, () -> {
                 let prog = animValue(0.0);
                 onCleanup(unmount);
@@ -1480,15 +1501,15 @@ pub def (Live s Bool) => presentFloatingOverlay(
                         if (isOpen) {
                             let ovOwn = ownerNew();
                             let nid = treeAddOverlayChild(t, ovOwn, true);
-                            match treeGet(t, nid) {
+                            match treeNode(t, nid) {
                                 Some(onode) -> {
-                                    onode.dir <- DirStack;
-                                    onode.width <- SizeGrow(1.0);
-                                    onode.height <- SizeGrow(1.0);
-                                    onode.align <- AlignMid;
-                                    onode.justify <- JustifyMid;
-                                    onode.pointerEvents <- true;
-                                    onode.pointerEventsSelf <- false
+                                    setNDir(onode, DirStack);
+                                    setNWidth(onode, SizeGrow(1.0));
+                                    setNHeight(onode, SizeGrow(1.0));
+                                    setNAlign(onode, AlignMid);
+                                    setNJustify(onode, JustifyMid);
+                                    setNPointerEvents(onode, true);
+                                    setNPointerEventsSelf(onode, false)
                                 },
                                 None -> (),
                             };
@@ -1504,15 +1525,15 @@ pub def (Live s Bool) => presentFloatingOverlay(
                             if (@mountedId < 0) {
                                 let ovOwn = ownerNew();
                                 let nid = treeAddOverlayChild(t, ovOwn, true);
-                                match treeGet(t, nid) {
+                                match treeNode(t, nid) {
                                     Some(onode) -> {
-                                        onode.dir <- DirStack;
-                                        onode.width <- SizeGrow(1.0);
-                                        onode.height <- SizeGrow(1.0);
-                                        onode.align <- AlignMid;
-                                        onode.justify <- JustifyMid;
-                                        onode.pointerEvents <- true;
-                                        onode.pointerEventsSelf <- false
+                                        setNDir(onode, DirStack);
+                                        setNWidth(onode, SizeGrow(1.0));
+                                        setNHeight(onode, SizeGrow(1.0));
+                                        setNAlign(onode, AlignMid);
+                                        setNJustify(onode, JustifyMid);
+                                        setNPointerEvents(onode, true);
+                                        setNPointerEventsSelf(onode, false)
                                     },
                                     None -> (),
                                 };
@@ -1523,8 +1544,8 @@ pub def (Live s Bool) => presentFloatingOverlay(
                             };
                             animTo(prog, 1.0, enter)
                         } else if (@mountedId >= 0) {
-                            match treeGet(t, @mountedId) {
-                                Some(onode) -> onode.pointerEvents <- false,
+                            match treeNode(t, @mountedId) {
+                                Some(onode) -> setNPointerEvents(onode, false),
                                 None -> (),
                             };
                             animToThen(prog, 0.0, exit, () -> {
@@ -1707,7 +1728,7 @@ pub def (Live s Bool) => presentOverlayWarm(
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
-    let anchor = allocNode();
+    let anchor = allocOwnedNode();
     let mountedId: Cell Int = cell (-1);
     let wantOpen: Cell Bool = cell false;
     let first: Cell Bool = cell true;
@@ -1716,9 +1737,9 @@ pub def (Live s Bool) => presentOverlayWarm(
         let mid = @mountedId;
         if (mid >= 0) {
             treeDisposeNode(t, mid);
-            match treeGet(t, t.overlayRootId) {
+            match treeNode(t, t.overlayRootId) {
                 Some(ov) -> {
-                    let old = @ov.children;
+                    let old = nChildren(ov);
                     let kept: Vec Int = vecNew();
                     let n = vecLen(old);
                     let i = cell 0;
@@ -1729,7 +1750,7 @@ pub def (Live s Bool) => presentOverlayWarm(
                         };
                         i <- @i + 1
                     };
-                    ov.children <- kept
+                    setNChildren(ov, kept)
                 },
                 None -> (),
             };
@@ -1738,9 +1759,9 @@ pub def (Live s Bool) => presentOverlayWarm(
             markNodeLayoutDirty(t, t.overlayRootId)
         }
     };
-    match treeGet(t, anchor.id) {
+    match treeNode(t, anchor.id) {
         Some(an) -> {
-            an.visible <- false;
+            setNVisible(an, false);
             withOwner(an.owner, () -> {
                 let prog = animValue(0.0);
                 onCleanup(disposeMounted);
@@ -1748,15 +1769,15 @@ pub def (Live s Bool) => presentOverlayWarm(
                 // Mount once into overlayRootId (initially hidden unless `open` starts true)
                 let ovOwn = ownerNew();
                 let nid = treeAddOverlayChild(t, ovOwn, false);
-                match treeGet(t, nid) {
+                match treeNode(t, nid) {
                     Some(onode) -> {
-                        onode.dir <- DirStack;
-                        onode.width <- SizeGrow(1.0);
-                        onode.height <- SizeGrow(1.0);
-                        onode.align <- AlignMid;
-                        onode.justify <- JustifyMid;
-                        onode.visible <- false;
-                        onode.pointerEvents <- false
+                        setNDir(onode, DirStack);
+                        setNWidth(onode, SizeGrow(1.0));
+                        setNHeight(onode, SizeGrow(1.0));
+                        setNAlign(onode, AlignMid);
+                        setNJustify(onode, JustifyMid);
+                        setNVisible(onode, false);
+                        setNPointerEvents(onode, false)
                     },
                     None -> (),
                 };
@@ -1772,10 +1793,10 @@ pub def (Live s Bool) => presentOverlayWarm(
                     if (mid >= 0) {
                         if (isFirst) {
                             if (isOpen) {
-                                match treeGet(t, mid) {
+                                match treeNode(t, mid) {
                                     Some(onode) -> {
-                                        onode.visible <- true;
-                                        onode.pointerEvents <- true
+                                        setNVisible(onode, true);
+                                        setNPointerEvents(onode, true)
                                     },
                                     None -> (),
                                 };
@@ -1788,13 +1809,13 @@ pub def (Live s Bool) => presentOverlayWarm(
                         } else if (isOpen != prevWant) {
                             if (isOpen) {
                                 pushOverlayDismiss(t, mid, onDismiss);
-                                let needsLayout = match treeGet(t, mid) {
+                                let needsLayout = match treeNode(t, mid) {
                                     Some(onode) -> {
-                                        let wasHidden = !(@onode.visible);
-                                        onode.visible <- true;
-                                        onode.pointerEvents <- true;
+                                        let wasHidden = !(nVisible(onode));
+                                        setNVisible(onode, true);
+                                        setNPointerEvents(onode, true);
                                         if (wasHidden) { animSnap(prog, 0.0) };
-                                        !(@onode.layoutValid) || @onode.subtreeLayoutDirty
+                                        !(nLayoutValid(onode)) || nSubtreeLayoutDirty(onode)
                                     },
                                     None -> false,
                                 };
@@ -1806,14 +1827,14 @@ pub def (Live s Bool) => presentOverlayWarm(
                                 animTo(prog, 1.0, enter)
                             } else {
                                 removeOverlayDismiss(t, mid);
-                                match treeGet(t, mid) {
-                                    Some(onode) -> onode.pointerEvents <- false,
+                                match treeNode(t, mid) {
+                                    Some(onode) -> setNPointerEvents(onode, false),
                                     None -> (),
                                 };
                                 animToThen(prog, 0.0, exit, () -> {
                                     if (!(@wantOpen)) {
-                                        match treeGet(t, mid) {
-                                            Some(onode) -> onode.visible <- false,
+                                        match treeNode(t, mid) {
+                                            Some(onode) -> setNVisible(onode, false),
                                             None -> (),
                                         };
                                         markNodePaintDirty(t, mid)
@@ -1833,7 +1854,7 @@ pub def (Live s Bool) => presentOverlayWarm(
 /// Mount a floating overlay (modal / popover / menu) into the top-level `overlayRootId`
 /// whenever `open` is `true`, wiring `Escape` dismissal automatically.
 pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> Void): View = {
-    let anchor = allocNode();
+    let anchor = allocOwnedNode();
     let mountedId: Cell Int = cell (-1);
     let t = anchor.tree;
     let unmount = () -> {
@@ -1841,9 +1862,9 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
         if (mid >= 0) {
             treeDisposeNode(t, mid);
             // Remove dead child from overlayRootId
-            match treeGet(t, t.overlayRootId) {
+            match treeNode(t, t.overlayRootId) {
                 Some(ov) -> {
-                    let old = @ov.children;
+                    let old = nChildren(ov);
                     let kept: Vec Int = vecNew();
                     let n = vecLen(old);
                     let i = cell 0;
@@ -1854,7 +1875,7 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
                         };
                         i <- @i + 1
                     };
-                    ov.children <- kept
+                    setNChildren(ov, kept)
                 },
                 None -> (),
             };
@@ -1863,22 +1884,22 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
             markNodeLayoutDirty(t, t.overlayRootId)
         }
     };
-    match treeGet(t, anchor.id) {
+    match treeNode(t, anchor.id) {
         Some(an) -> {
-            an.visible <- false;
+            setNVisible(an, false);
             withOwner(an.owner, () -> {
                 onCleanup(unmount);
                 bindLive(open, isOpen -> {
                     if (isOpen && @mountedId < 0) {
                         let ovOwn = ownerNew();
                         let nid = treeAddOverlayChild(t, ovOwn, false);
-                        match treeGet(t, nid) {
+                        match treeNode(t, nid) {
                             Some(onode) -> {
-                                onode.dir <- DirStack;
-                                onode.width <- SizeGrow(1.0);
-                                onode.height <- SizeGrow(1.0);
-                                onode.align <- AlignMid;
-                                onode.justify <- JustifyMid
+                                setNDir(onode, DirStack);
+                                setNWidth(onode, SizeGrow(1.0));
+                                setNHeight(onode, SizeGrow(1.0));
+                                setNAlign(onode, AlignMid);
+                                setNJustify(onode, JustifyMid)
                             },
                             None -> (),
                         };
@@ -1902,137 +1923,137 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
 // ============================================================================
 
 /// Expand to fill parent on both axes (`SizeGrow(1.0)`).
-pub def fill(v: View): View = withNode(v, n -> {
-    n.width <- SizeGrow(1.0);
-    n.height <- SizeGrow(1.0);
+pub def fill(v: View): View = withTreeNode(v, n -> {
+    setNWidth(n, SizeGrow(1.0));
+    setNHeight(n, SizeGrow(1.0));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Fill parent width (`SizeGrow(1.0)`).
-pub def fillW(v: View): View = withNode(v, n -> {
-    n.width <- SizeGrow(1.0);
+pub def fillW(v: View): View = withTreeNode(v, n -> {
+    setNWidth(n, SizeGrow(1.0));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Fill parent height (`SizeGrow(1.0)`).
-pub def fillH(v: View): View = withNode(v, n -> {
-    n.height <- SizeGrow(1.0);
+pub def fillH(v: View): View = withTreeNode(v, n -> {
+    setNHeight(n, SizeGrow(1.0));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Shrink-wrap vertical height to intrinsic wrapped content (`SizeFit`).
 /// Combine with `|> maxHeight(cap)` on a `scrollBox` or `|> minHeight(lo) |> maxHeight(hi)` on a
 /// multiline `textArea`/`plainTextArea` for exact intrinsic-up-to-cap auto-growing with bounded scroll.
-pub def fitH(v: View): View = withNode(v, n -> {
-    n.height <- SizeFit;
+pub def fitH(v: View): View = withTreeNode(v, n -> {
+    setNHeight(n, SizeFit);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Grow along parent axis with weight `w`.
-pub def grow(w: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.width <- SizeGrow(w);
-    n.height <- SizeGrow(w);
+pub def grow(w: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNWidth(n, SizeGrow(w));
+    setNHeight(n, SizeGrow(w));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Fixed width (polymorphic over `Live s Float`).
-pub def (Live s Float) => width(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => width(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, w -> {
         let next = SizeFixed(w);
-        if (@n.width != next) {
-            n.width <- next;
+        if (nWidth(n) != next) {
+            setNWidth(n, next);
             markNodeLayoutDirty(v.tree, v.id)
         }
     })))
 )
 
 /// Fixed height (polymorphic over `Live s Float`).
-pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => height(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, h -> {
         let next = SizeFixed(h);
-        if (@n.height != next) {
-            n.height <- next;
+        if (nHeight(n) != next) {
+            setNHeight(n, next);
             markNodeLayoutDirty(v.tree, v.id)
         }
     })))
 )
 
 /// Minimum width (polymorphic over `Live s Float`).
-pub def (Live s Float) => minWidth(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => minWidth(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, w -> {
-        if (@n.minW != w) {
-            n.minW <- w;
+        if (nMinW(n) != w) {
+            setNMinW(n, w);
             markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Minimum height (polymorphic over `Live s Float`).
-pub def (Live s Float) => minHeight(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => minHeight(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, h -> {
-        if (@n.minH != h) {
-            n.minH <- h;
+        if (nMinH(n) != h) {
+            setNMinH(n, h);
             markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Maximum width.
-pub def maxWidth(w: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.maxW <- w;
+pub def maxWidth(w: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNMaxW(n, w);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Maximum height.
-pub def maxHeight(h: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.maxH <- h;
+pub def maxHeight(h: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNMaxH(n, h);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Uniform padding on all 4 sides.
-pub def pad(p: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.pad <- edgesAll(p);
+pub def pad(p: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNPad(n, edgesAll(p));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Symmetric horizontal/vertical padding.
-pub def padXY(px: Float, py: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.pad <- edgesXY(px, py);
+pub def padXY(px: Float, py: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNPad(n, edgesXY(px, py));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Explicit TRBL padding.
-pub def padTRBL(t: Float, r: Float, b: Float, l: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.pad <- edgesTRBL(t, r, b, l);
+pub def padTRBL(t: Float, r: Float, b: Float, l: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNPad(n, edgesTRBL(t, r, b, l));
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Gap between flex children.
-pub def gap(g: Float): View -> View = (v: View) -> withNode(v, n -> {
-    n.gap <- g;
+pub def gap(g: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNGap(n, g);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Cross-axis alignment helpers.
-pub def alignStart(v: View): View = withNode(v, n -> { n.align <- AlignStart; markNodeLayoutDirty(v.tree, v.id) })
-pub def alignMid(v: View): View = withNode(v, n -> { n.align <- AlignMid; markNodeLayoutDirty(v.tree, v.id) })
-pub def alignEnd(v: View): View = withNode(v, n -> { n.align <- AlignEnd; markNodeLayoutDirty(v.tree, v.id) })
-pub def alignStretch(v: View): View = withNode(v, n -> { n.align <- AlignStretch; markNodeLayoutDirty(v.tree, v.id) })
+pub def alignStart(v: View): View = withTreeNode(v, n -> { setNAlign(n, AlignStart); markNodeLayoutDirty(v.tree, v.id) })
+pub def alignMid(v: View): View = withTreeNode(v, n -> { setNAlign(n, AlignMid); markNodeLayoutDirty(v.tree, v.id) })
+pub def alignEnd(v: View): View = withTreeNode(v, n -> { setNAlign(n, AlignEnd); markNodeLayoutDirty(v.tree, v.id) })
+pub def alignStretch(v: View): View = withTreeNode(v, n -> { setNAlign(n, AlignStretch); markNodeLayoutDirty(v.tree, v.id) })
 
 /// Main-axis justification helpers.
-pub def justifyStart(v: View): View = withNode(v, n -> { n.justify <- JustifyStart; markNodeLayoutDirty(v.tree, v.id) })
-pub def justifyMid(v: View): View = withNode(v, n -> { n.justify <- JustifyMid; markNodeLayoutDirty(v.tree, v.id) })
-pub def justifyEnd(v: View): View = withNode(v, n -> { n.justify <- JustifyEnd; markNodeLayoutDirty(v.tree, v.id) })
-pub def justifyBetween(v: View): View = withNode(v, n -> { n.justify <- JustifyBetween; markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyStart(v: View): View = withTreeNode(v, n -> { setNJustify(n, JustifyStart); markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyMid(v: View): View = withTreeNode(v, n -> { setNJustify(n, JustifyMid); markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyEnd(v: View): View = withTreeNode(v, n -> { setNJustify(n, JustifyEnd); markNodeLayoutDirty(v.tree, v.id) })
+pub def justifyBetween(v: View): View = withTreeNode(v, n -> { setNJustify(n, JustifyBetween); markNodeLayoutDirty(v.tree, v.id) })
 
 /// Enable clipping to node bounds.
-pub def clip(v: View): View = withNode(v, n -> { n.clip <- true; markNodePaintDirty(v.tree, v.id) })
+pub def clip(v: View): View = withTreeNode(v, n -> { setNClip(n, true); markNodePaintDirty(v.tree, v.id) })
 
 /// Bind a programmatic `ScrollController` to a `scrollBox`.
 pub def bindScroll(sc: ScrollController): View -> View = (v: View) -> {
-    let ng = match treeGet(v.tree, v.id) {
+    let ng = match treeNode(v.tree, v.id) {
         Some(n) -> {
-            let g = @n.gen;
+            let g = nGen(n);
             withOwner(n.owner, () -> onCleanup(() -> {
                 if (@sc.nodeId == v.id && @sc.nodeGen == g) {
                     sc.animActive <- false;
@@ -2057,8 +2078,8 @@ pub def bindScroll(sc: ScrollController): View -> View = (v: View) -> {
 pub def bindFocus(fc: FocusController): View -> View = (v: View) -> {
     fc.tree <- Some(v.tree);
     fc.nodeId <- v.id;
-    fc.nodeGen <- match treeGet(v.tree, v.id) {
-        Some(n) -> @n.gen,
+    fc.nodeGen <- match treeNode(v.tree, v.id) {
+        Some(n) -> nGen(n),
         None -> 0,
     };
     v
@@ -2066,15 +2087,15 @@ pub def bindFocus(fc: FocusController): View -> View = (v: View) -> {
 
 /// Automatically focus this node upon mount (placing caret at the end for text inputs and scheduling
 /// host IME focus right after the first layout pass, eliminating `setTimeout` focus workarounds).
-pub def autoFocus(v: View): View = withNode(v, (n: Node) -> {
+pub def autoFocus(v: View): View = withTreeNode(v, (n: TreeNode) -> {
     let t = v.tree;
     let prevFocus = @t.focusedId;
     t.focusedId <- n.id;
     t.imeStateGen <- @t.imeStateGen + 1;
     t.desktopSelMenuVisible <- false;
     t.caretToolbarVisible <- false;
-    if (@n.isTextInput) {
-        n.editState <- editMoveEnd(@n.editState, false);
+    if (nIsTextInput(n)) {
+        setNEditState(n, editMoveEnd(nEditState(n), false));
         t.pendingFocusIme <- true
     };
     if (prevFocus >= 0 && prevFocus != n.id) { markNodePaintDirty(t, prevFocus) };
@@ -2083,9 +2104,9 @@ pub def autoFocus(v: View): View = withNode(v, (n: Node) -> {
 
 /// Bind a `PopoverAnchor` handle to a trigger `View` so `presentAnchoredOverlay` positions relative to it.
 pub def bindAnchor(anchor: PopoverAnchor): View -> View = (v: View) -> {
-    let ng = match treeGet(v.tree, v.id) {
+    let ng = match treeNode(v.tree, v.id) {
         Some(n) -> {
-            let g = @n.gen;
+            let g = nGen(n);
             withOwner(n.owner, () -> onCleanup(() -> {
                 if (@anchor.nodeId == v.id && @anchor.nodeGen == g) {
                     anchor.nodeId <- -1;
@@ -2105,13 +2126,13 @@ pub def bindAnchor(anchor: PopoverAnchor): View -> View = (v: View) -> {
 /// Designate one keyed column inside a scrollBox as its source of anchor rows.
 /// Keep the first visible retained child at its viewport offset during layout.
 /// onRebase receives corrected offsets for virtualization without emulating input.
-pub def anchorScrollRows(onRebase: Float -> Void): View -> View = (v: View) -> withNode(v, rows -> {
-    match treeGet(v.tree, findScrollAncestorY(v.tree, @rows.parent)) {
+pub def anchorScrollRows(onRebase: Float -> Void): View -> View = (v: View) -> withTreeNode(v, rows -> {
+    match treeNode(v.tree, findScrollAncestorY(v.tree, nParent(rows))) {
         Some(sc) -> {
-            let g = @rows.gen;
-            sc.anchorRows <- Some((rows.id, g, onRebase));
-            withOwner(rows.owner, () -> onCleanup(() -> match @sc.anchorRows {
-                Some((id, gen, _)) if (id == rows.id && gen == g) -> sc.anchorRows <- None,
+            let g = nGen(rows);
+            setNAnchorRows(sc, Some((rows.id, g, onRebase)));
+            withOwner(rows.owner, () -> onCleanup(() -> match nAnchorRows(sc) {
+                Some((id, gen, _)) if (id == rows.id && gen == g) -> setNAnchorRows(sc, None),
                 _ -> (),
             }))
         },
@@ -2120,136 +2141,136 @@ pub def anchorScrollRows(onRebase: Float -> Void): View -> View = (v: View) -> w
 })
 
 /// Auto-stick a `scrollBox` to the bottom as new items arrive (ideal for chat feeds).
-pub def stickToBottom(v: View): View = withNode(v, n -> {
-    n.stickToBottom <- true;
-    n.pinnedBottom <- true;
+pub def stickToBottom(v: View): View = withTreeNode(v, n -> {
+    setNStickToBottom(n, true);
+    setNPinnedBottom(n, true);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Enable horizontal scrolling on a container.
-pub def scrollX(v: View): View = withNode(v, n -> {
-    n.scrollXEnabled <- true;
-    n.clip <- true;
+pub def scrollX(v: View): View = withTreeNode(v, n -> {
+    setNScrollXEnabled(n, true);
+    setNClip(n, true);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Observe scroll offset `(scrollX, scrollY)`.
-pub def onScroll(cb: (Float, Float) -> Void): View -> View = (v: View) -> withNode(v, n -> {
-    n.onScrollChange <- Some(cb)
+pub def onScroll(cb: (Float, Float) -> Void): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNOnScrollChange(n, Some(cb))
 })
 
 /// Observe an active user upward scroll or rubber-band pull past the top edge (`scrollY <= 0.5`).
-pub def onScrollTopPull(cb: () -> Void): View -> View = (v: View) -> withNode(v, n -> {
-    n.onTopPull <- Some(cb)
+pub def onScrollTopPull(cb: () -> Void): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNOnTopPull(n, Some(cb))
 })
 
 /// Set `ImageFit` mode on an `image(...)` node.
-pub def imageFit(fit: ImageFit): View -> View = (v: View) -> withNode(v, n -> {
-    n.imageFit <- imageFitCode(fit);
+pub def imageFit(fit: ImageFit): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNImageFit(n, imageFitCode(fit));
     markNodePaintDirty(v.tree, v.id)
 })
 
 /// Make a read-only `text(...)` node drag-selectable and copyable via `Cmd+C`.
-pub def selectable(v: View): View = withNode(v, (n: Node) -> {
-    n.selectable <- true;
-    n.focusable <- true;
-    n.cursor <- CursorText
+pub def selectable(v: View): View = withTreeNode(v, (n: TreeNode) -> {
+    setNSelectable(n, true);
+    setNFocusable(n, true);
+    setNCursor(n, CursorText)
 })
 
 /// Attach a semantic `TextBlockRole` (heading, list item, quote, code block, table cell) for rich HTML & Markdown copy.
-pub def textBlockRole(role: TextBlockRole): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.blockRole <- role
+pub def textBlockRole(role: TextBlockRole): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNBlockRole(n, role)
 })
 
 /// Attach custom selection edit menu actions onto a container or text node.
 /// Inherited automatically by all descendant `selectableText`, `richText`, `markdownView`, and code blocks.
-pub def selectionActions(actions: List SelectionAction): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.selectionActions <- actions
+pub def selectionActions(actions: List SelectionAction): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNSelectionActions(n, actions)
 })
 
 /// Attach reactive selection edit menu actions onto a container or text node (e.g. for live i18n label switches).
-pub def selectionActionsDyn(src: () -> List SelectionAction): View -> View = (v: View) -> withNode(v, (n: Node) ->
+pub def selectionActionsDyn(src: () -> List SelectionAction): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) ->
     withOwner(n.owner, () -> effect(() -> {
-        n.selectionActions <- src()
+        setNSelectionActions(n, src())
     }))
 )
 
 /// Reactive placeholder string for `textInput` / `textArea` (polymorphic over `Live s String`).
-pub def (Live s String) => placeholder(src: s): View -> View = (v: View) -> withNode(v, (n: Node) ->
+pub def (Live s String) => placeholder(src: s): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) ->
     withOwner(n.owner, () -> bindLive(src, ph -> {
-        if (@n.placeholder != ph) {
-            n.placeholder <- ph;
-            n.intrinsicValid <- false;
+        if (nPlaceholder(n) != ph) {
+            setNPlaceholder(n, ph);
+            setNIntrinsicValid(n, false);
             markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Customize the iOS lollipop grabber handle color for a selectable text or input node (polymorphic over `Live s Color`).
-pub def (Live s Color) => selectionHandleColor(src: s): View -> View = (v: View) -> withNode(v, (n: Node) ->
+pub def (Live s Color) => selectionHandleColor(src: s): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        if (@n.selectionHandleColor != col) {
-            n.selectionHandleColor <- col;
+        if (nSelectionHandleColor(n) != col) {
+            setNSelectionHandleColor(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Reactive visibility toggle (polymorphic over `Live s Bool`).
-pub def (Live s Bool) => visible(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Bool) => visible(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, vis -> {
-        if (@n.visible != vis) {
-            n.visible <- vis;
+        if (nVisible(n) != vis) {
+            setNVisible(n, vis);
             markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Solid flat background fill (polymorphic over `Live s Color`).
-pub def (Live s Color) => bg(src: s): View -> View = (v: View) -> withNode(v, n -> {
-    n.customBg <- true;
+pub def (Live s Color) => bg(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNCustomBg(n, true);
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, col -> {
-        if (@n.bg != col) {
-            n.bg <- col;
+        if (nBg(n) != col) {
+            setNBg(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Hover background fill (polymorphic over `Live s Color`).
-pub def (Live s Color) => hoverBg(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Color) => hoverBg(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        if (@n.hoverBg != col) {
-            n.hoverBg <- col;
+        if (nHoverBg(n) != col) {
+            setNHoverBg(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Active/pressed background fill (polymorphic over `Live s Color`).
-pub def (Live s Color) => activeBg(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Color) => activeBg(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, col -> {
-        if (@n.activeBg != col) {
-            n.activeBg <- col;
+        if (nActiveBg(n) != col) {
+            setNActiveBg(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Crisp uniform border with width & color (both polymorphic over `Live`).
-pub def (Live sw Float, Live sc Color) => border(wSrc: sw, colSrc: sc): View -> View = (v: View) -> withNode(v, n -> {
-    n.customBorderColor <- true;
+pub def (Live sw Float, Live sc Color) => border(wSrc: sw, colSrc: sc): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNCustomBorderColor(n, true);
     withOwner(n.owner, () -> {
         bindLive(wSrc, w -> {
             let nextB = edgesAll(w);
-            if (@n.borders != nextB) {
-                n.borders <- nextB;
+            if (nBorders(n) != nextB) {
+                setNBorders(n, nextB);
                 markNodePaintDirty(v.tree, v.id)
             }
         });
         animWithNodeBind(v.id, () -> bindLive(colSrc, col -> {
-            if (@n.borderColor != col) {
-                n.borderColor <- col;
+            if (nBorderColor(n) != col) {
+                setNBorderColor(n, col);
                 markNodePaintDirty(v.tree, v.id)
             }
         }))
@@ -2257,53 +2278,53 @@ pub def (Live sw Float, Live sc Color) => border(wSrc: sw, colSrc: sc): View -> 
 })
 
 /// Independent 4-side border widths (`top, right, bottom, left`) with color.
-pub def (Live s Color) => borderTRBL(t: Float, r: Float, b: Float, l: Float, src: s): View -> View = (v: View) -> withNode(v, n -> {
-    n.customBorderColor <- true;
+pub def (Live s Color) => borderTRBL(t: Float, r: Float, b: Float, l: Float, src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNCustomBorderColor(n, true);
     let nextB = edgesTRBL(t, r, b, l);
-    if (@n.borders != nextB) {
-        n.borders <- nextB;
+    if (nBorders(n) != nextB) {
+        setNBorders(n, nextB);
         markNodePaintDirty(v.tree, v.id)
     };
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, col -> {
-        if (@n.borderColor != col) {
-            n.borderColor <- col;
+        if (nBorderColor(n) != col) {
+            setNBorderColor(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Focused border color (polymorphic over `Live s Color`).
-pub def (Live s Color) => focusBorder(src: s): View -> View = (v: View) -> withNode(v, n -> {
-    n.customFocusBorderColor <- true;
+pub def (Live s Color) => focusBorder(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNCustomFocusBorderColor(n, true);
     withOwner(n.owner, () -> bindLive(src, col -> {
-        if (@n.focusBorderColor != col) {
-            n.focusBorderColor <- col;
+        if (nFocusBorderColor(n) != col) {
+            setNFocusBorderColor(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     }))
 })
 
 /// Highlight `focusBorder` when this node OR any descendant inside it is focused (CSS `:focus-within`).
-pub def focusWithin(v: View): View = withNode(v, n -> {
-    n.focusWithin <- true;
+pub def focusWithin(v: View): View = withTreeNode(v, n -> {
+    setNFocusWithin(n, true);
     markNodePaintDirty(v.tree, v.id)
 })
 
 /// Corner radius in logical pixels (polymorphic over `Live s Float`, paint-only).
-pub def (Live s Float) => radius(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => radius(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, r -> {
-        if (@n.radius != r) {
-            n.radius <- r;
+        if (nRadius(n) != r) {
+            setNRadius(n, r);
             markNodePaintDirty(v.tree, v.id)
         }
     })))
 )
 
 /// Paint outer shadows back to front without affecting layout or hit testing.
-pub def (Live s (List Shadow)) => shadows(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s (List Shadow)) => shadows(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, xs -> {
-        if (@n.shadows != xs) {
-            n.shadows <- xs;
+        if (nShadows(n) != xs) {
+            setNShadows(n, xs);
             markNodePaintDirty(v.tree, v.id)
         }
     }))
@@ -2312,12 +2333,12 @@ pub def (Live s (List Shadow)) => shadows(src: s): View -> View = (v: View) -> w
 /// Explicitly tag a backdrop node as an overlay slide scrim (`OP_QUAD` mode `-2.0`)
 /// so GPU shaders fade its alpha with slide progress while keeping it anchored in place,
 /// eliminating geometry heuristics.
-pub def overlayScrim(v: View): View = withNode(v, n -> n.isOverlayScrim <- true)
+pub def overlayScrim(v: View): View = withTreeNode(v, n -> setNIsOverlayScrim(n, true))
 
 /// Promote this node into an independent GPU Compositor Layer (`OP_LAYER_DEF`).
 /// Content is cached in its own retained VBO / pooled offscreen FBO texture; transforms and opacity
 /// updates composite with zero Base repaint and zero VBO re-upload.
-pub def layer(v: View): View = withNode(v, _ -> promoteNodeLayer(v.tree, v.id))
+pub def layer(v: View): View = withTreeNode(v, _ -> promoteNodeLayer(v.tree, v.id))
 
 /// Reveal retained content when its identity changes, optionally also on mount.
 /// Apply to a non-scrolling wrapper whose opacity and offsets this modifier owns.
@@ -2325,16 +2346,16 @@ pub def layer(v: View): View = withNode(v, _ -> promoteNodeLayer(v.tree, v.id))
 /// focus and scroll controllers survive. Equal keys never replay the transition.
 pub def (Live s a, Eq a) => contentTransition(
     key: s, onMount: Bool, motion: Motion, fromOpacity: Float, dx: Float, dy: Float
-): View -> View = (v: View) -> withNode(v, n -> withOwner(n.owner, () -> {
+): View -> View = (v: View) -> withTreeNode(v, n -> withOwner(n.owner, () -> {
     let prev: Cell (Option a) = cell None;
     let run: Cell (Option Owner) = cell None;
     let temporary = cell false;
     let alpha = clampFloat(0.0, 1.0, fromOpacity);
     let apply = (t: Float) -> {
         let remaining = 1.0 - clampFloat(0.0, 1.0, t);
-        n.opacity <- 1.0 - (1.0 - alpha) * remaining;
-        n.offsetX <- dx * remaining;
-        n.offsetY <- dy * remaining;
+        setNOpacity(n, 1.0 - (1.0 - alpha) * remaining);
+        setNOffsetX(n, dx * remaining);
+        setNOffsetY(n, dy * remaining);
         markLayerTransformDirty(v.tree, v.id)
     };
     let cancel = () -> match @run {
@@ -2357,9 +2378,9 @@ pub def (Live s a, Eq a) => contentTransition(
                 match @run { Some(_) -> finish(), None -> () }
             } else {
                 cancel();
-                if (!(@n.isLayer)) {
+                if (!(nIsLayer(n))) {
                     promoteNodeLayer(v.tree, v.id);
-                    temporary <- @n.isLayer
+                    temporary <- nIsLayer(n)
                 };
                 // A fresh child scope drops both the previous driver and its
                 // completion callback, even for multiple changes before vsync.
@@ -2377,78 +2398,78 @@ pub def (Live s a, Eq a) => contentTransition(
 
 /// Multiplicative subtree opacity in `[0.0, 1.0]` (polymorphic over `Live s Float`, paint-only).
 /// Dynamic bindings automatically promote the node into an independent GPU Compositor Layer.
-pub def (Live s Float) => opacity(src: s): View -> View = (v: View) -> withNode(v, n -> {
+pub def (Live s Float) => opacity(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
     if (liveIsDyn(src)) { promoteNodeLayer(v.tree, v.id) };
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, a -> {
         let clamped = clampFloat(0.0, 1.0, a);
-        if (@n.opacity != clamped) {
-            n.opacity <- clamped;
+        if (nOpacity(n) != clamped) {
+            setNOpacity(n, clamped);
             markLayerTransformDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Paint-only horizontal translation offset in logical pixels (zero layout reflow, GPU composited when dynamic).
-pub def (Live s Float) => offsetX(src: s): View -> View = (v: View) -> withNode(v, n -> {
+pub def (Live s Float) => offsetX(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
     if (liveIsDyn(src)) { promoteNodeLayer(v.tree, v.id) };
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, dx -> {
-        if (@n.offsetX != dx) {
-            n.offsetX <- dx;
+        if (nOffsetX(n) != dx) {
+            setNOffsetX(n, dx);
             markLayerTransformDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Paint-only vertical translation offset in logical pixels (zero layout reflow, GPU composited when dynamic).
-pub def (Live s Float) => offsetY(src: s): View -> View = (v: View) -> withNode(v, n -> {
+pub def (Live s Float) => offsetY(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
     if (liveIsDyn(src)) { promoteNodeLayer(v.tree, v.id) };
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, dy -> {
-        if (@n.offsetY != dy) {
-            n.offsetY <- dy;
+        if (nOffsetY(n) != dy) {
+            setNOffsetY(n, dy);
             markLayerTransformDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Paint-only 2D translation offset `Vec2` in logical pixels (zero layout reflow, GPU composited when dynamic).
-pub def (Live s Vec2) => offset(src: s): View -> View = (v: View) -> withNode(v, n -> {
+pub def (Live s Vec2) => offset(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
     if (liveIsDyn(src)) { promoteNodeLayer(v.tree, v.id) };
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, (pt: Vec2) -> {
-        if (@n.offsetX != pt.x || @n.offsetY != pt.y) {
-            n.offsetX <- pt.x;
-            n.offsetY <- pt.y;
+        if (nOffsetX(n) != pt.x || nOffsetY(n) != pt.y) {
+            setNOffsetX(n, pt.x);
+            setNOffsetY(n, pt.y);
             markLayerTransformDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Paint-only uniform scale around node center (zero layout reflow, zero glyph atlas thrash, GPU composited when dynamic).
-pub def (Live s Float) => scale(src: s): View -> View = (v: View) -> withNode(v, n -> {
+pub def (Live s Float) => scale(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
     if (liveIsDyn(src)) { promoteNodeLayer(v.tree, v.id) };
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, sc -> {
         let clamped = maxFloat(0.001, sc);
-        if (@n.scale != clamped) {
-            n.scale <- clamped;
+        if (nScale(n) != clamped) {
+            setNScale(n, clamped);
             markLayerTransformDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Enable or disable pointer hit-testing for this node and its subtree (polymorphic over `Live s Bool`).
-pub def (Live s Bool) => pointerEvents(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Bool) => pointerEvents(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, enabled -> {
-        n.pointerEvents <- enabled
+        setNPointerEvents(n, enabled)
     }))
 )
 
 /// Pass pointer hits through this container's own empty area while keeping interactive children clickable (`box-none`).
-pub def pointerPassThrough(v: View): View = withNode(v, n -> {
-    n.pointerEventsSelf <- false
+pub def pointerPassThrough(v: View): View = withTreeNode(v, n -> {
+    setNPointerEventsSelf(n, false)
 })
 
 /// Expand invisible pointer/touch hit-testing bounds outward by `(top, right, bottom, left)` logical pixels
 /// without altering layout or painted geometry.
-pub def hitSlop(t: Float, r: Float, b: Float, l: Float): View -> View = (v: View) -> withNode(v, _ -> {
+pub def hitSlop(t: Float, r: Float, b: Float, l: Float): View -> View = (v: View) -> withTreeNode(v, _ -> {
     setNodeHitSlop(v.tree, v.id, edgesTRBL(t, r, b, l))
 })
 
@@ -2457,45 +2478,45 @@ pub def hitSlopXY(x: Float, y: Float): View -> View = hitSlop(y, x, y, x)
 
 /// Guarantee a minimum invisible pointer/touch hit-target box `(minW, minH)` centered on this node's visual rect
 /// without inflating layout geometry (e.g. `minHitTarget(44.0, 44.0)` for iOS HIG touch ergonomics).
-pub def minHitTarget(minW: Float, minH: Float): View -> View = (v: View) -> withNode(v, _ -> {
+pub def minHitTarget(minW: Float, minH: Float): View -> View = (v: View) -> withTreeNode(v, _ -> {
     setNodeMinHitTarget(v.tree, v.id, minW, minH)
 })
 
 /// Text font size in logical pixels (polymorphic over `Live s Float`).
-pub def (Live s Float) => size(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => size(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, px -> {
-        let f = @n.font;
+        let f = nFont(n);
         if (f.size != px) {
-            n.font <- FontSpec { family: f.family, size: px, weight: f.weight };
-            n.wrapCacheValid <- false;
-            n.richCacheValid <- false;
-            n.intrinsicValid <- false;
+            setNFont(n, FontSpec { family: f.family, size: px, weight: f.weight });
+            setNWrapCacheValid(n, false);
+            setNRichCacheValid(n, false);
+            setNIntrinsicValid(n, false);
             markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Text line-height multiplier relative to font size (polymorphic over `Live s Float`; `<= 0.0` resets to framework default).
-pub def (Live s Float) => lineHeight(src: s): View -> View = (v: View) -> withNode(v, n ->
+pub def (Live s Float) => lineHeight(src: s): View -> View = (v: View) -> withTreeNode(v, n ->
     withOwner(n.owner, () -> bindLive(src, ratio -> {
         let next = if (ratio > 0.0) ratio else 0.0;
-        let diff = @n.lineHeightRatio - next;
+        let diff = nLineHeightRatio(n) - next;
         if (diff > 0.0001 || diff < -0.0001) {
-            n.lineHeightRatio <- next;
-            n.richCacheValid <- false;
-            n.intrinsicValid <- false;
+            setNLineHeightRatio(n, next);
+            setNRichCacheValid(n, false);
+            setNIntrinsicValid(n, false);
             markNodeLayoutDirty(v.tree, v.id)
         }
     }))
 )
 
 /// Text font weight (`400` normal, `500` medium, `600` semibold, `700` bold).
-pub def weight(w: Int): View -> View = (v: View) -> withNode(v, n -> {
-    let f = @n.font;
-    n.font <- FontSpec { family: f.family, size: f.size, weight: w };
-    n.wrapCacheValid <- false;
-    n.richCacheValid <- false;
-    n.intrinsicValid <- false;
+pub def weight(w: Int): View -> View = (v: View) -> withTreeNode(v, n -> {
+    let f = nFont(n);
+    setNFont(n, FontSpec { family: f.family, size: f.size, weight: w });
+    setNWrapCacheValid(n, false);
+    setNRichCacheValid(n, false);
+    setNIntrinsicValid(n, false);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
@@ -2503,13 +2524,13 @@ pub def weight(w: Int): View -> View = (v: View) -> withNode(v, n -> {
 pub def bold(v: View): View = v |> weight(600)
 
 /// Switch text to an explicit `FontFamily` slot (preserving size and weight).
-pub def fontFamily(fam: FontFamily): View -> View = (v: View) -> withNode(v, n -> {
-    let f = @n.font;
+pub def fontFamily(fam: FontFamily): View -> View = (v: View) -> withTreeNode(v, n -> {
+    let f = nFont(n);
     if (f.family != fam) {
-        n.font <- FontSpec { family: fam, size: f.size, weight: f.weight };
-        n.wrapCacheValid <- false;
-        n.richCacheValid <- false;
-        n.intrinsicValid <- false;
+        setNFont(n, FontSpec { family: fam, size: f.size, weight: f.weight });
+        setNWrapCacheValid(n, false);
+        setNRichCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
@@ -2522,169 +2543,169 @@ pub def prose(v: View): View = v |> fontFamily(FontProse)
 
 /// Enable tabular (monospaced) numerals (`tabular-nums`) for aligned timers, timestamps, and metrics.
 /// Keeps proportional sans-serif letters and punctuation while giving ASCII digits `0`–`9` equal width.
-pub def tabularNums(v: View): View = withNode(v, n -> {
-    let next = fontWithTabular(@n.font);
-    if (@n.font != next) {
-        n.font <- next;
-        n.wrapCacheValid <- false;
-        n.richCacheValid <- false;
-        n.intrinsicValid <- false;
+pub def tabularNums(v: View): View = withTreeNode(v, n -> {
+    let next = fontWithTabular(nFont(n));
+    if (nFont(n) != next) {
+        setNFont(n, next);
+        setNWrapCacheValid(n, false);
+        setNRichCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
 
 /// Configure how inline `SpanItalic` / `SpanBoldItalic` runs render inside a `richText` node.
-pub def emphasisMode(mode: EmphasisMode): View -> View = (v: View) -> withNode(v, n -> {
-    if (@n.richEmphasisMode != mode) {
-        n.richEmphasisMode <- mode;
-        n.richCacheValid <- false;
-        n.intrinsicValid <- false;
+pub def emphasisMode(mode: EmphasisMode): View -> View = (v: View) -> withTreeNode(v, n -> {
+    if (nRichEmphasisMode(n) != mode) {
+        setNRichEmphasisMode(n, mode);
+        setNRichCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
 
 /// Toggle bare (frameless, zero-pill-padding) rendering for inline `SpanCode` runs inside `richText`.
-pub def inlineCodeBare(bare: Bool): View -> View = (v: View) -> withNode(v, n -> {
-    if (@n.richCodeBare != bare) {
-        n.richCodeBare <- bare;
-        n.richCacheValid <- false;
-        n.intrinsicValid <- false;
+pub def inlineCodeBare(bare: Bool): View -> View = (v: View) -> withTreeNode(v, n -> {
+    if (nRichCodeBare(n) != bare) {
+        setNRichCodeBare(n, bare);
+        setNRichCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
 
 /// Set relative font scale (`0.0 < scale <= 1.5`, default `0.89`) for inline `SpanCode` runs inside `richText`.
-pub def inlineCodeScale(scale: Float): View -> View = (v: View) -> withNode(v, n -> {
+pub def inlineCodeScale(scale: Float): View -> View = (v: View) -> withTreeNode(v, n -> {
     let eff = if (scale > 0.0) scale else 0.89;
-    if (absFloat(@n.richCodeScale - eff) > 0.001) {
-        n.richCodeScale <- eff;
-        n.richCacheValid <- false;
-        n.intrinsicValid <- false;
+    if (absFloat(nRichCodeScale(n) - eff) > 0.001) {
+        setNRichCodeScale(n, eff);
+        setNRichCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
 
 /// Toggle automatic `1/8 em` CJK↔Latin autospace and `chws`/`allow-end`/`space-first` full-width punctuation
 /// spacing on a text, rich-text, or input node (enabled by default; automatically disabled on monospaced fonts).
-pub def autospace(enabled: Bool): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    if (@n.autospace != enabled) {
-        n.autospace <- enabled;
-        n.wrapCacheValid <- false;
-        n.richCacheValid <- false;
-        n.intrinsicValid <- false;
+pub def autospace(enabled: Bool): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    if (nAutospace(n) != enabled) {
+        setNAutospace(n, enabled);
+        setNWrapCacheValid(n, false);
+        setNRichCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
 
 /// Enable word/CJK line wrapping for text and rich-text nodes.
-pub def wrap(v: View): View = withNode(v, n -> {
-    n.wrap <- true;
-    n.wrapCacheValid <- false;
-    n.richCacheValid <- false;
-    n.intrinsicValid <- false;
+pub def wrap(v: View): View = withTreeNode(v, n -> {
+    setNWrap(n, true);
+    setNWrapCacheValid(n, false);
+    setNRichCacheValid(n, false);
+    setNIntrinsicValid(n, false);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Disable line wrapping for text and rich-text nodes (preserves explicit `\n` lines, ideal inside `scrollBoxX`).
-pub def noWrap(v: View): View = withNode(v, n -> {
-    n.wrap <- false;
-    n.wrapCacheValid <- false;
-    n.richCacheValid <- false;
-    n.intrinsicValid <- false;
+pub def noWrap(v: View): View = withTreeNode(v, n -> {
+    setNWrap(n, false);
+    setNWrapCacheValid(n, false);
+    setNRichCacheValid(n, false);
+    setNIntrinsicValid(n, false);
     markNodeLayoutDirty(v.tree, v.id)
 })
 
 /// Clamp a text node to at most `limit` visual lines (`limit > 0`; `<= 0` disables clamping),
 /// ellipsizing the final line (`…`) at the exact measured layout width on overflow.
-pub def maxLines(limit: Int): View -> View = (v: View) -> withNode(v, n -> {
+pub def maxLines(limit: Int): View -> View = (v: View) -> withTreeNode(v, n -> {
     let clamped = if (limit < 0) 0 else limit;
-    if (@n.maxLines != clamped) {
-        n.maxLines <- clamped;
-        n.wrapCacheValid <- false;
-        n.intrinsicValid <- false;
+    if (nMaxLines(n) != clamped) {
+        setNMaxLines(n, clamped);
+        setNWrapCacheValid(n, false);
+        setNIntrinsicValid(n, false);
         markNodeLayoutDirty(v.tree, v.id)
     }
 })
 
 /// Text foreground color (polymorphic over `Live s Color`).
-pub def (Live s Color) => ink(src: s): View -> View = (v: View) -> withNode(v, n -> {
-    n.customTextColor <- true;
+pub def (Live s Color) => ink(src: s): View -> View = (v: View) -> withTreeNode(v, n -> {
+    setNCustomTextColor(n, true);
     withOwner(n.owner, () -> animWithNodeBind(v.id, () -> bindLive(src, col -> {
-        if (@n.textColor != col) {
-            n.textColor <- col;
+        if (nTextColor(n) != col) {
+            setNTextColor(n, col);
             markNodePaintDirty(v.tree, v.id)
         }
     })))
 })
 
 /// Attach click handler and pointer cursor.
-pub def onClick(cb: () -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onClick <- Some(cb);
-    n.cursor <- CursorPointer;
-    n.focusable <- true
+pub def onClick(cb: () -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnClick(n, Some(cb));
+    setNCursor(n, CursorPointer);
+    setNFocusable(n, true)
 })
 
 /// Attach custom click handler for inline `SpanLink` / `SpanChip` elements inside `richText`.
 /// Return `true` if handled in-app; return `false` to fall back to `openUrl`.
-pub def onLinkClick(cb: String -> Bool): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onLinkClick <- Some(cb)
+pub def onLinkClick(cb: String -> Bool): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnLinkClick(n, Some(cb))
 })
 
 /// Custom GPU-painted canvas container (`OP_QUAD` / `OP_LINE` / `OP_TEXT` drawn directly inside laid-out `innerRect`).
 pub def canvas(draw: (Painter, Rect) -> Void): View = {
     let v = allocNode();
-    withNode(v, (n: Node) -> {
-        n.customPaint <- Some(draw);
-        n.clip <- true;
+    withTreeNode(v, (n: TreeNode) -> {
+        setNCustomPaint(n, Some(draw));
+        setNClip(n, true);
         markNodePaintDirty(v.tree, v.id)
     })
 }
 
 /// Attach a custom GPU paint callback `(Painter, Rect) -> Void` onto any `View`.
-pub def onPaint(draw: (Painter, Rect) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.customPaint <- Some(draw);
-    n.customPaintCacheable <- false;
+pub def onPaint(draw: (Painter, Rect) -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNCustomPaint(n, Some(draw));
+    setNCustomPaintCacheable(n, false);
     markNodePaintDirty(v.tree, v.id)
 })
 
 /// Attach a cacheable custom GPU paint callback `(Painter, Rect) -> Void` onto any `View`.
 /// Use when the callback's inputs trigger `markNodePaintDirty` on change (e.g. theme-reactive vector icons),
 /// preserving `PaintSegment` caching on the node and all enclosing ancestor containers.
-pub def onPaintCacheable(draw: (Painter, Rect) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.customPaint <- Some(draw);
-    n.customPaintCacheable <- true;
+pub def onPaintCacheable(draw: (Painter, Rect) -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNCustomPaint(n, Some(draw));
+    setNCustomPaintCacheable(n, true);
     markNodePaintDirty(v.tree, v.id)
 })
 
 /// Attach hover enter/leave handler.
-pub def onHover(cb: Bool -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onHoverChange <- Some(cb)
+pub def onHover(cb: Bool -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnHoverChange(n, Some(cb))
 })
 
 /// Attach local-coordinate pointer move / tap inspection handler `(localX, localY)`.
-pub def onPointerMove(cb: (Float, Float) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onPointerMove <- Some(cb)
+pub def onPointerMove(cb: (Float, Float) -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnPointerMove(n, Some(cb))
 })
 
 /// Attach pointer & touch 2D drag handlers (used by `splitPane`, sliders, and Lightbox pan surfaces).
-pub def onDrag(onStart: (Float, Float) -> Void, onMove: (Float, Float, Float, Float) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onDragStart <- Some(onStart);
-    n.onDrag <- Some(onMove)
+pub def onDrag(onStart: (Float, Float) -> Void, onMove: (Float, Float, Float, Float) -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnDragStart(n, Some(onStart));
+    setNOnDrag(n, Some(onMove))
 })
 
 /// Attach a two-finger touch pinch & desktop trackpad magnify handler (`PinchEvent`).
-pub def onPinch(cb: PinchEvent -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onPinch <- Some(cb)
+pub def onPinch(cb: PinchEvent -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnPinch(n, Some(cb))
 })
 
 /// Attach a local-coordinate double-tap (touch) / double-click (desktop) handler `(localX, localY)`.
-pub def onDoubleTap(cb: (Float, Float) -> Void): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onDoubleTap <- Some(cb)
+pub def onDoubleTap(cb: (Float, Float) -> Void): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnDoubleTap(n, Some(cb))
 })
 
 /// Attach a custom wheel/trackpad scroll handler `(localX, localY, dx, dy) -> consumed`.
-pub def onWheel(cb: (Float, Float, Float, Float) -> Bool): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onWheel <- Some(cb)
+pub def onWheel(cb: (Float, Float, Float, Float) -> Bool): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnWheel(n, Some(cb))
 })
 
 /// Attach a declarative edge-swipe gesture handler (`onEdgeSwipe`) with built-in arbitration
@@ -2699,18 +2720,18 @@ pub def (Live st Float, Live so Bool) => onEdgeSwipe(
     travel: st,
     open: so,
     cb: EdgeSwipeEvent -> Void
-): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.edgeSwipeActive <- true;
-    n.edgeSwipeBidirectional <- false;
-    n.edgeSwipeEdge <- edge;
-    n.edgeSwipeZone <- edgeWidth;
-    n.onEdgeSwipe <- Some(cb);
+): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNEdgeSwipeActive(n, true);
+    setNEdgeSwipeBidirectional(n, false);
+    setNEdgeSwipeEdge(n, edge);
+    setNEdgeSwipeZone(n, edgeWidth);
+    setNOnEdgeSwipe(n, Some(cb));
     withOwner(n.owner, () -> {
         bindLive(travel, tr -> {
-            n.edgeSwipeTravel <- tr
+            setNEdgeSwipeTravel(n, tr)
         });
         bindLive(open, isOpen -> {
-            n.edgeSwipeOpen <- isOpen
+            setNEdgeSwipeOpen(n, isOpen)
         })
     })
 })
@@ -2724,16 +2745,16 @@ pub def (Live st Float, Live so Bool) => onEdgeSwipe(
 pub def (Live st Float) => onHorizontalSwipe(
     travel: st,
     cb: EdgeSwipeEvent -> Void
-): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.edgeSwipeActive <- true;
-    n.edgeSwipeBidirectional <- true;
-    n.edgeSwipeEdge <- EdgeLeft;
-    n.edgeSwipeZone <- 0.0;
-    n.edgeSwipeOpen <- false;
-    n.onEdgeSwipe <- Some(cb);
+): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNEdgeSwipeActive(n, true);
+    setNEdgeSwipeBidirectional(n, true);
+    setNEdgeSwipeEdge(n, EdgeLeft);
+    setNEdgeSwipeZone(n, 0.0);
+    setNEdgeSwipeOpen(n, false);
+    setNOnEdgeSwipe(n, Some(cb));
     withOwner(n.owner, () -> {
         bindLive(travel, tr -> {
-            n.edgeSwipeTravel <- tr
+            setNEdgeSwipeTravel(n, tr)
         })
     })
 })
@@ -2746,7 +2767,7 @@ pub def onFileDrop(
     maxBytes: Int,
     onDragChange: Bool -> Void,
     onFile: PickedFile -> Void
-): View -> View = (v: View) -> withNode(v, (n: Node) -> {
+): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
     withOwner(n.owner, () -> {
         let _ = subscribeFileDrop(maxBytes, onDragChange, onFile);
         ()
@@ -2763,14 +2784,14 @@ pub def onFilePick(
     multiple: Bool,
     maxBytes: Int,
     onFile: PickedFile -> Void
-): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.filePickActive <- true;
-    n.filePickAccept <- accept;
-    n.filePickMultiple <- multiple;
-    n.filePickMaxBytes <- maxBytes;
-    n.onFilePick <- Some(onFile);
-    n.cursor <- CursorPointer;
-    n.focusable <- true
+): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNFilePickActive(n, true);
+    setNFilePickAccept(n, accept);
+    setNFilePickMultiple(n, multiple);
+    setNFilePickMaxBytes(n, maxBytes);
+    setNOnFilePick(n, Some(onFile));
+    setNCursor(n, CursorPointer);
+    setNFocusable(n, true)
 })
 
 /// Enable pasting clipboard images and local files onto this `View` (e.g. a composer `textArea`).
@@ -2781,33 +2802,33 @@ pub def onFilePick(
 pub def onFilePaste(
     maxBytes: Int,
     onFile: PickedFile -> Void
-): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.filePasteActive <- true;
-    n.filePasteMaxBytes <- maxBytes;
-    n.onFilePaste <- Some(onFile)
+): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNFilePasteActive(n, true);
+    setNFilePasteMaxBytes(n, maxBytes);
+    setNOnFilePaste(n, Some(onFile))
 })
 
 /// Attach keyboard handler `(key, shift, cmdOrCtrl) -> handled`.
-pub def onKey(cb: (String, Bool, Bool) -> Bool): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.onKeyDown <- Some(cb);
-    n.focusable <- true
+pub def onKey(cb: (String, Bool, Bool) -> Bool): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNOnKeyDown(n, Some(cb));
+    setNFocusable(n, true)
 })
 
 /// Set cursor shape explicitly (polymorphic over `Live s CursorKind`).
-pub def (Live s CursorKind) => cursor(src: s): View -> View = (v: View) -> withNode(v, (n: Node) ->
+pub def (Live s CursorKind) => cursor(src: s): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) ->
     withOwner(n.owner, () -> bindLive(src, c -> {
-        n.cursor <- c
+        setNCursor(n, c)
     }))
 )
 
 /// Attach a semantic accessibility label to a node (e.g. icon-only buttons).
-pub def (Live s String) => ariaLabel(src: s): View -> View = (v: View) -> withNode(v, (n: Node) ->
+pub def (Live s String) => ariaLabel(src: s): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) ->
     withOwner(n.owner, () -> bindLive(src, lbl -> {
-        n.ariaLabel <- lbl
+        setNAriaLabel(n, lbl)
     }))
 )
 
 /// Tag a node with a test/debug identifier for `Tester` queries.
-pub def testId(name: String): View -> View = (v: View) -> withNode(v, (n: Node) -> {
-    n.tag <- name
+pub def testId(name: String): View -> View = (v: View) -> withTreeNode(v, (n: TreeNode) -> {
+    setNTag(n, name)
 })
