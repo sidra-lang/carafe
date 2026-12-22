@@ -10,19 +10,24 @@ use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.math.{sqrt, exp}
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
-use carafe.signal.{Signal, signal, sameOwner, setEq, setDirtyHook, peek, effect, disposeOwner}
+use carafe.signal.{
+    Reactor, reactorNew, reactorId, reactorSetEnterHook, activeReactor, withActiveReactor,
+    Signal, signal, sameOwner, setEq, setDirtyHook, peek, effect, disposeOwner
+}
 use carafe.anim.{
+    AnimClock, animClockNew, withActiveAnimClock,
     CubicBezier, evalEase,
     evalSpring1, animInstallClock, animInstallBaseCheck, animInstallNodeVisibleCheck, animDisposeClock,
     animHasActive, animHasSleeping, animWakeVisible, animHasLayerSafeActive, animHasLayerTransition, animHasPendingAnchors, animAnchorPending,
     animTick, animTickEx, animMinStepMs, animLastTickEmitted, animResetClock, reducedMotion, setReducedMotion
 }
 use carafe.hmr.{
-    hmrClearEntries, hmrHasPending, hmrPendingGet, hmrLoadSnapshot,
-    hmrCollectMap, hmrEncodeJsonMap
+    HmrHub, hmrHubNew, hmrHubAdoptPending, hmrHubHasPending, hmrHubPendingGet, hmrHubLoadSnapshot,
+    hmrHubCollectMap, hmrHubClearEntries, activeHmrHub, defaultStagingHmrHub, withActiveHmrHub,
+    hmrEncodeJsonMap
 }
 use carafe.text.{FontMono, MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
-use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash, recordImageNaturalSize, clearImageNaturalSizes}
+use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash, recordPainterImageNaturalSize, clearPainterImageNaturalSizes}
 use carafe.flex.{
     shouldPinBottom,
     Node, UiTree, CompScrollSpec, OvSlideSpec,
@@ -33,6 +38,7 @@ use carafe.flex.{
 }
 use carafe.view.{mountView, setScrollRequestHook}
 use carafe.async.{
+    AsyncHub, asyncHubNew, withActiveAsyncHub,
     AsyncHost, PickedFile, PickedFileHandle, noopAsyncHost, installAsyncHost, disposeAsyncHost,
     setFontInvalidatorHook, scheduleRuntimeTimer, clearTimer,
     dispatchHttpResponse, dispatchSseEvent, dispatchSseChunk, dispatchSseError, dispatchTimer, dispatchClipboard,
@@ -82,6 +88,10 @@ pub data Runtime {
     painter: Painter,
     host: HostBridge,
     scroll: ScrollEngine,
+    reactor: Reactor,
+    animClock: AnimClock,
+    asyncHub: AsyncHub,
+    hmrHub: HmrHub,
     dirty: Cell Bool,
     lastFrame: Cell (Option FrameBuffers),
     baseRepaintCount: Cell Int,
@@ -140,19 +150,51 @@ def defaultNativeInputEditMenu: Cell Bool = cell false
 def lifecycleCallbacks: Cell (List (Bool -> Void)) = cell Nil
 def statusBarTapCallbacks: Cell (List (() -> Void)) = cell Nil
 
+/// Execute `body` with explicit isolated hubs bound as active compat contexts (`defer`-guarded).
+pub def withRuntimeContext(
+    reactor: Reactor,
+    animClock: AnimClock,
+    asyncHub: AsyncHub,
+    hmrHub: HmrHub,
+    body: () -> a
+): a =
+    withActiveReactor(reactor, () ->
+        withActiveAnimClock(animClock, () ->
+            withActiveAsyncHub(asyncHub, () ->
+                withActiveHmrHub(hmrHub, body)
+            )
+        )
+    )
+
+/// Execute `body` with `rt`'s isolated `Reactor`, `AnimClock`, `AsyncHub`, and `HmrHub` bound (`defer`-guarded).
+pub def withRuntime(rt: Runtime, body: () -> a): a =
+    withRuntimeContext(rt.reactor, rt.animClock, rt.asyncHub, rt.hmrHub, body)
+
+/// Return the isolated `Reactor` owned by `rt`.
+pub def runtimeReactor(rt: Runtime): Reactor = rt.reactor
+
+/// Return the isolated `AnimClock` owned by `rt`.
+pub def runtimeAnimClock(rt: Runtime): AnimClock = rt.animClock
+
+/// Return the isolated `AsyncHub` owned by `rt`.
+pub def runtimeAsyncHub(rt: Runtime): AsyncHub = rt.asyncHub
+
+/// Return the isolated `HmrHub` owned by `rt`.
+pub def runtimeHmrHub(rt: Runtime): HmrHub = rt.hmrHub
+
 /// Configure whether newly created runtimes delegate focused `TextInput` edit menus
 /// (Cut/Copy/Paste/Select/Select All) to a native platform interaction such as iOS `UIEditMenuInteraction`.
 pub def setNativeInputEditMenu(enabled: Bool): Void =
     defaultNativeInputEditMenu <- enabled
 
 /// Toggle native focused `TextInput` edit menu delegation on an existing `Runtime`.
-pub def runtimeSetNativeInputEditMenu(rt: Runtime, enabled: Bool): Void = {
+pub def runtimeSetNativeInputEditMenu(rt: Runtime, enabled: Bool): Void = withRuntime(rt, () -> {
     if (@rt.tree.nativeInputEditMenu != enabled) {
         rt.tree.nativeInputEditMenu <- enabled;
         markSelectionPaintDirty(rt.tree);
         rt.dirty <- true
     }
-}
+})
 
 /// Reactive signal of current platform safe-area insets.
 pub def safeAreaInsetsSignal(): Signal SafeAreaInsets = safeAreaCell
@@ -214,8 +256,8 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
     layoutTree(tree, w, h);
     let nCount = vecLen(tree.nodes);
     let scrollIdx = cell 0;
-    let focusTagOpt = hmrPendingGet("__carafe.focus.tag");
-    let focusSelOpt = hmrPendingGet("__carafe.focus.sel");
+    let focusTagOpt = hmrHubPendingGet(activeHmrHub(), "__carafe.focus.tag");
+    let focusSelOpt = hmrHubPendingGet(activeHmrHub(), "__carafe.focus.sel");
     let i = cell 0;
     while (@i < nCount) {
         match vecGet(tree.nodes, @i) {
@@ -229,7 +271,7 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
                         scrollIdx <- idx + 1;
                         "__carafe.scroll.idx." + intToStr(idx)
                     };
-                    match hmrPendingGet(key) {
+                    match hmrHubPendingGet(activeHmrHub(), key) {
                         Some(raw) -> {
                             let c1 = findCommaFrom(raw, 0);
                             if (c1 >= 0) {
@@ -302,61 +344,73 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
     tree.overlayPaintDirty <- true
 }
 
-/// Create and mount a Carafe `Runtime` with root builder `build`.
+/// Create and mount a Carafe `Runtime` with completely isolated per-instance hubs.
 pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): Runtime = {
+    let reactor = reactorNew();
+    let animClock = animClockNew();
+    let asyncHub = asyncHubNew();
+    let hmrHub = hmrHubNew();
+    reactorSetEnterHook(reactor, Some(fn -> {
+        withRuntimeContext(reactor, animClock, asyncHub, hmrHub, fn)
+    }));
+    let _ = hmrHubAdoptPending(hmrHub, defaultStagingHmrHub());
     let meas = measurerNew(host.measureText);
     let initBg = (peek(themeSignal())).canvas;
     let tree = treeNew(meas, w, h, initBg);
     tree.nativeInputEditMenu <- @defaultNativeInputEditMenu;
+    let painter = painterNew(w, h, initBg);
     let dirty = cell false;
-    lifecycleCallbacks <- Nil;
-    statusBarTapCallbacks <- Nil;
-    hmrClearEntries();
-    clearImageNaturalSizes();
-    installAsyncHost(host.asyncHost);
-    animInstallClock(host.nowMs);
-    animInstallBaseCheck(() -> @tree.rootPaintDirty);
-    animInstallNodeVisibleCheck(nid -> match treeGet(tree, nid) {
-        Some(n) -> nodeInVisibleViewport(tree, n),
-        None -> false,
-    });
-    setReducedMotion((host.reducedMotion)());
-    setSystemLocale((host.systemLocale)());
-    setDirtyHook(Some(() -> {
-        let wasDirty = @dirty;
-        dirty <- true;
-        tree.paintDirty <- true;
-        if (!wasDirty) {
-            (host.asyncHost.requestRedraw)()
+    withRuntimeContext(reactor, animClock, asyncHub, hmrHub, () -> {
+        clearPainterImageNaturalSizes(painter);
+        installAsyncHost(host.asyncHost);
+        animInstallClock(host.nowMs);
+        animInstallBaseCheck(() -> @tree.rootPaintDirty);
+        animInstallNodeVisibleCheck(nid -> match treeGet(tree, nid) {
+            Some(n) -> nodeInVisibleViewport(tree, n),
+            None -> false,
+        });
+        setReducedMotion((host.reducedMotion)());
+        setSystemLocale((host.systemLocale)());
+        setDirtyHook(Some(() -> {
+            let wasDirty = @dirty;
+            dirty <- true;
+            tree.paintDirty <- true;
+            if (!wasDirty) {
+                (host.asyncHost.requestRedraw)()
+            }
+        }));
+        let _ = mountView(tree, () -> {
+            effect(() -> {
+                let th = theme();
+                tree.bgColor <- th.canvas;
+                tree.scrollBarColor <- th.scrollThumb;
+                tree.paintDirty <- true;
+                tree.rootPaintDirty <- true;
+                tree.overlayPaintDirty <- true;
+                tree.globalPaintGen <- @tree.globalPaintGen + 1
+            });
+            effect(() -> {
+                let _ = uiLabels();
+                tree.paintDirty <- true;
+                tree.overlayPaintDirty <- true;
+                tree.globalPaintGen <- @tree.globalPaintGen + 1
+            });
+            build()
+        });
+        if (hmrHubHasPending(hmrHub)) {
+            restoreTreeHmrState(tree, w, h)
         }
-    }));
-    let _ = mountView(tree, () -> {
-        effect(() -> {
-            let th = theme();
-            tree.bgColor <- th.canvas;
-            tree.scrollBarColor <- th.scrollThumb;
-            tree.paintDirty <- true;
-            tree.rootPaintDirty <- true;
-            tree.overlayPaintDirty <- true;
-            tree.globalPaintGen <- @tree.globalPaintGen + 1
-        });
-        effect(() -> {
-            let _ = uiLabels();
-            tree.paintDirty <- true;
-            tree.overlayPaintDirty <- true;
-            tree.globalPaintGen <- @tree.globalPaintGen + 1
-        });
-        build()
     });
-    if (hmrHasPending()) {
-        restoreTreeHmrState(tree, w, h)
-    };
     dirty <- true;
     let rt = Runtime {
         tree: tree,
-        painter: painterNew(w, h, initBg),
+        painter: painter,
         host: host,
         scroll: scrollEngineNew(),
+        reactor: reactor,
+        animClock: animClock,
+        asyncHub: asyncHub,
+        hmrHub: hmrHub,
         dirty: dirty,
         lastFrame: cell None,
         baseRepaintCount: cell 0,
@@ -397,28 +451,30 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         cachedFilePickerId: cell (-1),
         cachedFilePickerNodeGen: cell 0,
     };
-    setScrollRequestHook(Some((n: Node) -> match treeGetGen(tree, n.id, @n.gen) {
-        Some(local) if (sameOwner(local.owner, n.owner)) -> supersedeScroll(rt, n),
-        _ -> (),
-    }));
-    setFontInvalidatorHook(Some(() -> runtimeInvalidateFonts(rt)));
+    withRuntime(rt, () -> {
+        setScrollRequestHook(Some((n: Node) -> match treeGetGen(tree, n.id, @n.gen) {
+            Some(local) if (sameOwner(local.owner, n.owner)) -> supersedeScroll(rt, n),
+            _ -> (),
+        }));
+        setFontInvalidatorHook(Some(() -> runtimeInvalidateFonts(rt)))
+    });
     activeOverlaySlideRt <- Some(rt);
     rt
 }
 
 /// Clear cached text measurements and mark all text/rich-text nodes dirty for re-layout & repaint
 /// (call when web fonts finish loading asynchronously or after dynamic font slot updates).
-pub def runtimeInvalidateFonts(rt: Runtime): Void = {
+pub def runtimeInvalidateFonts(rt: Runtime): Void = withRuntime(rt, () -> {
     treeInvalidateTextMetrics(rt.tree);
     rt.lastPresentHashValid <- false;
     rt.dirty <- true;
     ((rt.host).asyncHost.requestRedraw)()
-}
+})
 
 /// Snapshot all registered `hmr*` signals plus automatic framework state (theme, scroll offsets, focus)
 /// into a compact UTF-8 JSON string for stateful Hot Module Replacement.
-pub def runtimeSaveHmr(rt: Runtime): String = {
-    let m = hmrCollectMap();
+pub def runtimeSaveHmr(rt: Runtime): String = withRuntime(rt, () -> {
+    let m = hmrHubCollectMap(rt.hmrHub);
     mapInsert(m, "__carafe.dark", if ((peek(themeSignal())).isDark) "1" else "0");
     let t = rt.tree;
     let nCount = vecLen(t.nodes);
@@ -453,14 +509,15 @@ pub def runtimeSaveHmr(rt: Runtime): String = {
         }
     };
     hmrEncodeJsonMap(mapEntries(m))
-}
+})
 
 /// Load a previously saved HMR snapshot before calling `runtimeCreate`.
 /// Restores theme immediately and primes all `hmr*` signals, scroll positions, and focus.
 pub def runtimeRestoreHmr(snapshot: String): Bool = {
-    let ok = hmrLoadSnapshot(snapshot);
+    let staging = defaultStagingHmrHub();
+    let ok = hmrHubLoadSnapshot(staging, snapshot);
     if (ok) {
-        match hmrPendingGet("__carafe.dark") {
+        match hmrHubPendingGet(staging, "__carafe.dark") {
             Some(v) -> setDarkTheme(v == "1" || v == "true"),
             None -> (),
         }
@@ -470,7 +527,7 @@ pub def runtimeRestoreHmr(snapshot: String): Bool = {
 
 /// Cleanly tear down a live `Runtime` (disposing all effects, timers, SSE streams, and dirty hooks)
 /// prior to swapping in a new hot-reloaded module instance.
-pub def runtimeDispose(rt: Runtime): Void = {
+pub def runtimeDispose(rt: Runtime): Void = withRuntime(rt, () -> {
     cancelLongPressTimer(rt.scroll);
     cancelWheelSettleTimer(rt.scroll);
     cancelCaretSettleTimer(rt);
@@ -484,7 +541,10 @@ pub def runtimeDispose(rt: Runtime): Void = {
     rt.cachedFilePickerId <- -1;
     setDirtyHook(None);
     setScrollRequestHook(None);
-    activeOverlaySlideRt <- None;
+    match @activeOverlaySlideRt {
+        Some(cur) if (reactorId(cur.reactor) == reactorId(rt.reactor)) -> activeOverlaySlideRt <- None,
+        _ -> (),
+    };
     rt.ovSlideActive <- false;
     rt.ovSlideAnimActive <- false;
     rt.ovSlideOnDone <- None;
@@ -496,8 +556,8 @@ pub def runtimeDispose(rt: Runtime): Void = {
         Some(root) -> disposeOwner(root.owner),
         None -> (),
     };
-    hmrClearEntries()
-}
+    hmrHubClearEntries(rt.hmrHub)
+})
 
 def cancelLongPressTimer(se: ScrollEngine): Void = {
     let tid = @se.longPressTimerId;
@@ -1182,24 +1242,24 @@ def armCompForNode(
 }
 
 /// Update system/app reduced-motion preference dynamically on a running `Runtime`.
-pub def runtimeSetReducedMotion(rt: Runtime, enabled: Bool): Void = {
+pub def runtimeSetReducedMotion(rt: Runtime, enabled: Bool): Void = withRuntime(rt, () -> {
     setReducedMotion(enabled);
     if (enabled && animHasActive()) {
         rt.dirty <- true;
         (rt.host.asyncHost.requestRedraw)()
     }
-}
+})
 
 /// Update active host system locale tag dynamically on a running `Runtime`.
-pub def runtimeSetSystemLocale(rt: Runtime, tag: String): Void = {
+pub def runtimeSetSystemLocale(rt: Runtime, tag: String): Void = withRuntime(rt, () -> {
     setSystemLocale(tag);
     rt.dirty <- true;
     rt.tree.paintDirty <- true;
     (rt.host.asyncHost.requestRedraw)()
-}
+})
 
 /// Whether the runtime currently has active in-flight animations requiring vsync frames.
-pub def runtimeIsAnimating(rt: Runtime): Bool = animHasActive() || @rt.ovSlideAnimActive || selOverlayAnimNeedsStep(rt)
+pub def runtimeIsAnimating(rt: Runtime): Bool = withRuntime(rt, () -> animHasActive() || @rt.ovSlideAnimActive || selOverlayAnimNeedsStep(rt))
 
 // Interactive continuous gestures (scroll drag, horizontal/edge swipe, two-finger pinch,
 // custom `onDrag`) have no autonomous animation loop while fingers are down, yet still
@@ -1215,7 +1275,7 @@ def interactiveGestureActive(rt: Runtime): Bool =
 
 /// Minimum cadence interval (ms) across active animations & scroll physics (`0.0` for full vsync or idle;
 /// `> 0.0` ONLY when frame-rate-paced ambient `animLoopFps` drivers are running alone without scroll/drag).
-pub def runtimeAnimStepMs(rt: Runtime): Float = {
+pub def runtimeAnimStepMs(rt: Runtime): Float = withRuntime(rt, () -> {
     let dm = @rt.tree.dragMode;
     let handleAuto = ((dm == 5 || dm == 6 || dm == 7) && !(@rt.tree.longPressPendingMove))
         || (dm == 2 && isEdgeAutoScrollHot(rt.tree));
@@ -1227,7 +1287,7 @@ pub def runtimeAnimStepMs(rt: Runtime): Float = {
         else if (ms == 0.0 && !animHasActive() && animHasSleeping()) 1000.0
         else ms
     }
-}
+})
 
 // A slide takes the single uniform replay slot. Bake overlay scroll
 // once before translating it, or capture the current base transform
@@ -1246,7 +1306,7 @@ def prepareOverlaySlide(rt: Runtime): Void = {
 /// Drive zero-upload 120Hz GPU horizontal translation of the overlay layer (`overlayRootId`).
 /// When `active == true`, activates a VBO shield and translates the already-uploaded overlay VBO via
 /// GPU uniform (`clipW = -1.0`) with zero node rebuilds, zero layout, and zero VBO uploads.
-pub def runtimeSetOverlaySlide(rt: Runtime, active: Bool, dx: Float, scrimAlpha: Float): Void = {
+pub def runtimeSetOverlaySlide(rt: Runtime, active: Bool, dx: Float, scrimAlpha: Float): Void = withRuntime(rt, () -> {
     rt.ovSlideAnimActive <- false;
     rt.ovSlideOnDone <- None;
     rt.ovSlideVelPx <- 0.0;
@@ -1296,7 +1356,7 @@ pub def runtimeSetOverlaySlide(rt: Runtime, active: Bool, dx: Float, scrimAlpha:
             (rt.host.asyncHost.requestRedraw)()
         }
     }
-}
+})
 
 /// Animate the GPU overlay slide smoothly with an analytical critically-damped spring seeded with
 /// initial velocity `velPxPerSec` (`px/s`, e.g. real finger release speed).
@@ -1309,7 +1369,7 @@ pub def runtimeAnimateOverlaySlideWithVel(
     durationMs: Float,
     velPxPerSec: Float,
     onDone: () -> Void
-): Void = {
+): Void = withRuntime(rt, () -> {
     let clampedScrim = clampFloat(0.0, 1.0, toScrim);
     if (reducedMotion() || durationMs <= 0.0) {
         rt.ovSlideAnimActive <- false;
@@ -1369,7 +1429,7 @@ pub def runtimeAnimateOverlaySlideWithVel(
             (rt.host.asyncHost.requestRedraw)()
         }
     }
-}
+})
 
 /// Animate the GPU overlay slide smoothly using an analytical critically-damped spring.
 /// Automatically preserves continuous velocity from mid-flight interruptions or `onEdgeSwipe` release!
@@ -1379,12 +1439,12 @@ pub def runtimeAnimateOverlaySlide(
     toScrim: Float,
     durationMs: Float,
     onDone: () -> Void
-): Void = {
+): Void = withRuntime(rt, () -> {
     let autoVel = if (@rt.ovSlideAnimActive) @rt.ovSlideVelPx
         else if (@rt.inEdgeSwipeEnd) @rt.lastEdgeSwipeVx
         else 0.0;
     runtimeAnimateOverlaySlideWithVel(rt, toDx, toScrim, durationMs, autoVel, onDone)
-}
+})
 
 pub def runtimeOverlaySlideReplayCount(rt: Runtime): Int = @rt.ovSlideReplayCount
 
@@ -1429,13 +1489,13 @@ pub def blurActiveInput(): Void = match @activeOverlaySlideRt {
 }
 
 /// Reset animation clock timestamp after background/hidden tab resume so elapsed dt does not jump.
-pub def runtimeResetAnimClock(rt: Runtime): Void = {
+pub def runtimeResetAnimClock(rt: Runtime): Void = withRuntime(rt, () -> {
     animResetClock();
     rt.scroll.prevStepTs <- 0.0;
     rt.scroll.fallback.prevTs <- 0.0;
     rt.scroll.edgeAutoScrollPrevTs <- 0.0;
     rt.tree.caretPrevStepMs <- 0.0
-}
+})
 
 data CompStepOutcome {
     CompStepNone,
@@ -1553,7 +1613,7 @@ def applyCompScrollY(
 /// Advance one frame: steps pure-Sidra scroll physics (using zero-upload `host.presentScroll` when
 /// inside overscan), edge auto-scroll, and active animations via `host.nowMs`, then performs layout + GPU
 /// command emission ONLY when dirty or resized (`0%` idle work once settled).
-pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
+pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = withRuntime(rt, () -> {
     let now = (rt.host.nowMs)();
     let t = rt.tree;
     let se = rt.scroll;
@@ -1997,10 +2057,10 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
             didPresent
         }
     }
-}
+})
 
 /// Force a frame render even if clean.
-pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
+pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = withRuntime(rt, () -> {
     rt.lastPresentHashValid <- false;
     rt.dirty <- true;
     rt.tree.layoutDirty <- true;
@@ -2014,21 +2074,21 @@ pub def runtimeForceFrame(rt: Runtime, w: Float, h: Float): FrameBuffers = {
         Some(fb) -> fb,
         None -> painterFinish(painterNew(w, h, @rt.tree.bgColor)),
     }
-}
+})
 
-pub def runtimePointerMove(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimePointerMove(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     let eff = handlePointerMove(rt.tree, x, y);
     applyHostEffect(rt, eff)
-}
+})
 
-pub def runtimePointerDrag(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimePointerDrag(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     handlePointerDrag(rt.tree, x, y);
     if (@rt.tree.lastClickCount == 0) {
         scrollEngineResetDesktopClick(rt.scroll)
     }
-}
+})
 
-pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     cancelCaretSettleTimer(rt);
     stopScrollMomentum(rt, false);
     let se = rt.scroll;
@@ -2045,14 +2105,14 @@ pub def runtimePointerDown(rt: Runtime, x: Float, y: Float): Void = {
         scrollEngineResetDesktopClick(se)
     };
     applyHostEffect(rt, eff)
-}
+})
 
-pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimePointerUp(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     let eff = handlePointerUp(rt.tree, x, y);
     applyHostEffect(rt, eff)
-}
+})
 
-pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     if (@rt.tree.pinchActive) ()
     else {
     rt.tree.pinchSuppressTap <- false;
@@ -2144,9 +2204,9 @@ pub def runtimeTouchStart(rt: Runtime, x: Float, y: Float): Void = {
         se.longPressTimerId <- lpTid
     }
     }
-}
+})
 
-pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     if (!@rt.scroll.touchActive || @rt.tree.pinchActive || @rt.tree.pinchSuppressTap) ()
     else {
     let se = rt.scroll;
@@ -2218,9 +2278,9 @@ pub def runtimeTouchMove(rt: Runtime, x: Float, y: Float): Void = {
     }
     }
     }
-}
+})
 
-pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     if (@rt.tree.pinchActive || @rt.tree.pinchSuppressTap) {
         let se = rt.scroll;
         cancelLongPressTimer(se);
@@ -2334,10 +2394,10 @@ pub def runtimeTouchEnd(rt: Runtime, x: Float, y: Float): Void = {
     }
     }
     }
-}
+})
 
 /// Cancel an in-progress touch gesture (e.g. OS interruption / system gesture).
-pub def runtimeTouchCancel(rt: Runtime): Void = {
+pub def runtimeTouchCancel(rt: Runtime): Void = withRuntime(rt, () -> {
     if (@rt.tree.pinchActive) {
         handlePinchTouch(rt.tree, 3, 0.0, 0.0, 0.0, 0.0)
     };
@@ -2370,24 +2430,24 @@ pub def runtimeTouchCancel(rt: Runtime): Void = {
     t.selectionBarPressedIdx <- -1;
     t.longPressPendingMove <- false;
     clearDrag(t)
-}
+})
 
-pub def runtimeTouchLongPress(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimeTouchLongPress(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     cancelLongPressTimer(rt.scroll);
     flushCompScroll(rt, true, false);
     rt.scroll.longPressFired <- true;
     let eff = handleTouchLongPress(rt.tree, x, y);
     applyHostEffect(rt, eff)
-}
+})
 
-pub def runtimeTouchDoubleTap(rt: Runtime, x: Float, y: Float): Void = {
+pub def runtimeTouchDoubleTap(rt: Runtime, x: Float, y: Float): Void = withRuntime(rt, () -> {
     stopScrollMomentum(rt, false);
     let eff = handleTouchDoubleTap(rt.tree, x, y);
     applyHostEffect(rt, eff)
-}
+})
 
 /// Forward a two-finger touch pinch sample (`phase`: 0=start, 1=move, 2=end, 3=cancel) with raw finger coords.
-pub def runtimePinchTouch(rt: Runtime, phase: Int, x1: Float, y1: Float, x2: Float, y2: Float): Void = {
+pub def runtimePinchTouch(rt: Runtime, phase: Int, x1: Float, y1: Float, x2: Float, y2: Float): Void = withRuntime(rt, () -> {
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
     if (phase == 0 || (phase == 1 && !(@rt.tree.pinchActive))) {
@@ -2407,31 +2467,31 @@ pub def runtimePinchTouch(rt: Runtime, phase: Int, x1: Float, y1: Float, x2: Flo
     };
     handlePinchTouch(rt.tree, phase, x1, y1, x2, y2);
     (rt.host.asyncHost.requestRedraw)()
-}
+})
 
 /// Forward a desktop trackpad magnify / Ctrl+Wheel pinch zoom event (`phase`: 0=start, 1=move, 2=end, 3=cancel).
-pub def runtimePinchZoom(rt: Runtime, phase: Int, x: Float, y: Float, scaleDelta: Float): Void = {
+pub def runtimePinchZoom(rt: Runtime, phase: Int, x: Float, y: Float, scaleDelta: Float): Void = withRuntime(rt, () -> {
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
     stopScrollMomentum(rt, false);
     handlePinchZoom(rt.tree, phase, x, y, scaleDelta);
     (rt.host.asyncHost.requestRedraw)()
-}
+})
 
 /// Whether touch scroll or inertia is actively in flight (rather than a tap or handle drag).
 pub def runtimeTouchIsScroll(rt: Runtime): Bool =
-    @rt.tree.dragMode == 4 || scrollEngineHasActiveLoop(rt.scroll)
+    withRuntime(rt, () -> @rt.tree.dragMode == 4 || scrollEngineHasActiveLoop(rt.scroll))
 
 /// Active touch/pointer drag mode (`0=none, 4=touchScroll, 5=selStartHandle, 6=selEndHandle, 7=caretHandle, 8=selToolbarPress`).
 pub def runtimeTouchMode(rt: Runtime): Int = @rt.tree.dragMode
 
 /// Step edge auto-scroll during an active handle/caret drag near the top/bottom 44px hot zone of its scroll container.
 pub def runtimeEdgeAutoScroll(rt: Runtime, dtMs: Float): Bool =
-    handleEdgeAutoScroll(rt.tree, dtMs)
+    withRuntime(rt, () -> handleEdgeAutoScroll(rt.tree, dtMs))
 
 /// Inform runtime whether touch scroll / momentum inertia is actively running (hides floating edit menu until settled).
 pub def runtimeSetTouchScrolling(rt: Runtime, active: Bool): Void =
-    handleSetTouchScrolling(rt.tree, active)
+    withRuntime(rt, () -> handleSetTouchScrolling(rt.tree, active))
 
 /// Whether `nodeId` or any of its ancestors currently has a non-identity paint transform or fade (`opacity < 1`).
 /// When active (e.g. during a view `fadeSlideIn` transition), emitted `a_clip` rects are transformed
@@ -2461,7 +2521,7 @@ def hasAncestorTransformOrFade(t: UiTree, nodeId: Int): Bool = {
 /// Check if a desktop `wheel` event at `(x, y)` hits a GPU-compositor-eligible vertical `scrollBox`
 /// (excluding scrollable multiline `textArea`s, `virtualList`s, active selections, and transformed/faded ancestors).
 /// When `true`, caches the target container for `runtimeScrollInfo(rt, 200..212)`.
-pub def runtimeWheelTarget(rt: Runtime, x: Float, y: Float): Bool = {
+pub def runtimeWheelTarget(rt: Runtime, x: Float, y: Float): Bool = withRuntime(rt, () -> {
     let t = rt.tree;
     rt.cachedWheelScrollId <- -1;
     if (hasActiveOverlaySelection(t) || @t.dragMode == 2) false
@@ -2495,14 +2555,14 @@ pub def runtimeWheelTarget(rt: Runtime, x: Float, y: Float): Bool = {
             }
         }
     }
-}
+})
 
 /// Query vertical scroll container geometry for GPU uniform scroll (fields 0..12),
 /// primary unobstructed vertical scroll container (fields 100..112),
 /// or wheel-targeted vertical scroll container armed via `runtimeWheelTarget` (fields 200..212).
 /// Fields (mod 100): 0=valid(1/0), 1=clipX, 2=clipY, 3=clipW, 4=clipH, 5=scrollY, 6=maxScrollY,
 ///                   7=innerY, 8=innerH, 9=contentH, 10=overscanY, 11=nodeId, 12=inOverlay(1/0).
-pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
+pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = withRuntime(rt, () -> {
     let t = rt.tree;
     let hasActiveOverlaySel = match treeGet(t, @t.focusedId) {
         Some(fn) if (@fn.alive && @fn.visible && (@fn.selectable || @fn.isTextInput)) ->
@@ -2624,16 +2684,16 @@ pub def runtimeScrollInfo(rt: Runtime, field: Int): Float = {
         },
         _ -> 0.0,
     }
-}
+})
 
 /// Directly navigate a scroll container without a coordinate hit test.
-pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = {
+pub def runtimeScrollSetY(rt: Runtime, nodeId: Int, y: Float): Void = withRuntime(rt, () -> {
     match treeGet(rt.tree, nodeId) {
         Some(n) -> supersedeScroll(rt, n),
         None -> (),
     };
     writeScrollY(rt, nodeId, y)
-}
+})
 
 def writeScrollY(rt: Runtime, nodeId: Int, y: Float): Void = {
     let t = rt.tree;
@@ -2683,7 +2743,7 @@ def scheduleWheelSettle(rt: Runtime): Void = {
     }
 }
 
-pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = {
+pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = withRuntime(rt, () -> {
     discardSupersededScroll(rt);
     let se = rt.scroll;
     scrollEngineResetDesktopClick(se);
@@ -2742,34 +2802,34 @@ pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float
         };
         (rt.host.asyncHost.requestRedraw)()
     }
-}
+})
 
-pub def runtimeKeyDown(rt: Runtime, key: String, shift: Bool, cmd: Bool): Void = {
+pub def runtimeKeyDown(rt: Runtime, key: String, shift: Bool, cmd: Bool): Void = withRuntime(rt, () -> {
     scrollEngineResetDesktopClick(rt.scroll);
     cancelCaretSettleTimer(rt);
     let eff = handleKeyDown(rt.tree, key, shift, cmd);
     applyHostEffect(rt, eff);
     restartCaretBlinkTimer(rt)
-}
+})
 
-pub def runtimeTextInput(rt: Runtime, txt: String): Void = {
+pub def runtimeTextInput(rt: Runtime, txt: String): Void = withRuntime(rt, () -> {
     cancelCaretSettleTimer(rt);
     let eff = handleTextInput(rt.tree, txt);
     applyHostEffect(rt, eff)
-}
+})
 
-pub def runtimeImePreedit(rt: Runtime, preedit: String): Void = {
+pub def runtimeImePreedit(rt: Runtime, preedit: String): Void = withRuntime(rt, () -> {
     cancelCaretSettleTimer(rt);
     cancelCaretBlinkTimer(rt);
     rt.tree.caretBlinkOn <- true;
     handleImePreedit(rt.tree, preedit)
-}
+})
 
-pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
+pub def runtimeImeCommit(rt: Runtime, committed: String): Void = withRuntime(rt, () -> {
     cancelCaretSettleTimer(rt);
     let eff = handleImeCommit(rt.tree, committed);
     applyHostEffect(rt, eff)
-}
+})
 
 /// Query focused `TextInput` / `TextArea` metadata for hidden DOM `<textarea>` mirroring and native iOS `UITextInput`.
 /// Fields: 0=focused(1/0), 1=inputId(-1 if none), 2=selStartU16, 3=selEndU16,
@@ -2778,7 +2838,7 @@ pub def runtimeImeCommit(rt: Runtime, committed: String): Void = {
 ///         14..17=`innerRect` (x,y[centered for single-line],w,h), 18=`fontSizeTenthsPx`, 19=`familyId + weight*4`,
 ///         20=`editMenuState` (0=hidden, 1=caret menu, 2=selection menu), 21=`editMenuGen`.
 pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
-    if (field == 8) @(rt.tree.imeStateGen)
+    withRuntime(rt, () -> if (field == 8) @(rt.tree.imeStateGen)
     else if (field == 21) @(rt.tree.editMenuGen)
     else match treeGet(rt.tree, @rt.tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> {
@@ -2832,17 +2892,17 @@ pub def runtimeImeInfo(rt: Runtime, field: Int): Int =
             }
         },
         _ -> if (field == 1) -1 else 0,
-    }
+    })
 
 /// Return the raw UTF-8 text of the currently focused `TextInput` / `TextArea` (empty if none).
 pub def runtimeImeText(rt: Runtime): String =
-    match treeGet(rt.tree, @rt.tree.focusedId) {
+    withRuntime(rt, () -> match treeGet(rt.tree, @rt.tree.focusedId) {
         Some(n) if (@n.alive && @n.visible && @n.isTextInput) -> (@n.editState).text,
         _ -> "",
-    }
+    })
 
 /// Update caret / selection `(anchorU16, cursorU16)` on the focused `TextInput` / `TextArea` from UTF-16 offsets.
-pub def runtimeImeSetSelection(rt: Runtime, anchorU16: Int, cursorU16: Int): Void = {
+pub def runtimeImeSetSelection(rt: Runtime, anchorU16: Int, cursorU16: Int): Void = withRuntime(rt, () -> {
     handleImeSetSelection(rt.tree, anchorU16, cursorU16);
     if (@rt.tree.caretTrackpadActive) {
         cancelCaretBlinkTimer(rt);
@@ -2852,73 +2912,73 @@ pub def runtimeImeSetSelection(rt: Runtime, anchorU16: Int, cursorU16: Int): Voi
         cancelCaretSettleTimer(rt);
         restartCaretBlinkTimer(rt)
     }
-}
+})
 
 /// Query screen-space caret geometry (`field`: `0=x, 1=y, 2=height`) for UTF-16 offset `u16Pos`.
 pub def runtimeImeCaretRect(rt: Runtime, u16Pos: Int, field: Int): Float =
-    handleImeCaretRect(rt.tree, u16Pos, field)
+    withRuntime(rt, () -> handleImeCaretRect(rt.tree, u16Pos, field))
 
 /// Hit-test a logical screen point `(x, y)` on the focused `TextInput` / `TextArea` to a UTF-16 offset (`-1` if unfocused).
 pub def runtimeImePosAtPoint(rt: Runtime, x: Float, y: Float): Int =
-    handleImePosAtPoint(rt.tree, x, y)
+    withRuntime(rt, () -> handleImePosAtPoint(rt.tree, x, y))
 
 /// Move a UTF-16 offset vertically by `lines` visual lines on the focused multiline `TextArea` (`-1` if out of bounds).
 pub def runtimeImeMoveVertical(rt: Runtime, u16Pos: Int, lines: Int): Int =
-    handleImeMoveVertical(rt.tree, u16Pos, lines)
+    withRuntime(rt, () -> handleImeMoveVertical(rt.tree, u16Pos, lines))
 
-pub def runtimeBlur(rt: Runtime): Void = {
+pub def runtimeBlur(rt: Runtime): Void = withRuntime(rt, () -> {
     runtimeTouchCancel(rt);
     cancelCaretSettleTimer(rt);
     cancelCaretBlinkTimer(rt);
     dropCarriedVbo(rt);
     scrollEngineReset(rt.scroll);
     handleBlur(rt.tree)
-}
+})
 
 // Async & resource completion entry points (signal mutations automatically mark dirty via setDirtyHook)
-pub def runtimeOnHttpResponse(rt: Runtime, reqId: Int, status: Int, body: String): Void = {
+pub def runtimeOnHttpResponse(rt: Runtime, reqId: Int, status: Int, body: String): Void = withRuntime(rt, () -> {
     dispatchHttpResponse(reqId, status, body)
-}
+})
 
-pub def runtimeOnSseEvent(rt: Runtime, subId: Int, eventType: String, payload: String): Void = {
+pub def runtimeOnSseEvent(rt: Runtime, subId: Int, eventType: String, payload: String): Void = withRuntime(rt, () -> {
     dispatchSseEvent(subId, eventType, payload)
-}
+})
 
-pub def runtimeOnSseChunk(rt: Runtime, subId: Int, chunk: String): Void = {
+pub def runtimeOnSseChunk(rt: Runtime, subId: Int, chunk: String): Void = withRuntime(rt, () -> {
     dispatchSseChunk(subId, chunk)
-}
+})
 
-pub def runtimeOnSseError(rt: Runtime, subId: Int, err: String): Void = {
+pub def runtimeOnSseError(rt: Runtime, subId: Int, err: String): Void = withRuntime(rt, () -> {
     dispatchSseError(subId, err)
-}
+})
 
-pub def runtimeOnTimer(rt: Runtime, timerId: Int): Void = {
+pub def runtimeOnTimer(rt: Runtime, timerId: Int): Void = withRuntime(rt, () -> {
     dispatchTimer(timerId)
-}
+})
 
-pub def runtimeOnClipboard(rt: Runtime, text: String): Void = {
+pub def runtimeOnClipboard(rt: Runtime, text: String): Void = withRuntime(rt, () -> {
     dispatchClipboard(text);
     rt.dirty <- true
-}
+})
 
-pub def runtimeOnImageLoaded(rt: Runtime, url: String, w: Float, h: Float): Void = {
-    recordImageNaturalSize(url, w, h);
+pub def runtimeOnImageLoaded(rt: Runtime, url: String, w: Float, h: Float): Void = withRuntime(rt, () -> {
+    recordPainterImageNaturalSize(rt.painter, url, w, h);
     rt.lastPresentHashValid <- false;
     markPaintDirty(rt.tree);
     rt.dirty <- true
-}
+})
 
 // Edge-swipe arbitration entry points (0=yielded/none, 1=armed/undecided, 2=locked/close)
-pub def runtimeEdgeSwipeStart(rt: Runtime, x: Float, y: Float): Int = {
+pub def runtimeEdgeSwipeStart(rt: Runtime, x: Float, y: Float): Int = withRuntime(rt, () -> {
     rt.touchOwnsEdgeSwipe <- false;
     let mode = handleEdgeSwipeBegin(rt.tree, x, y);
     if (mode == 1 || mode == 2) {
         edgeSwipeResetSamples(rt.scroll, x, y, (rt.host.nowMs)())
     };
     mode
-}
+})
 
-pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int = {
+pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int = withRuntime(rt, () -> {
     let se = rt.scroll;
     let now = (rt.host.nowMs)();
     edgeSwipePushSample(se, x, y, now);
@@ -2931,9 +2991,9 @@ pub def runtimeEdgeSwipeMove(rt: Runtime, x: Float, y: Float): Int = {
         (rt.host.asyncHost.requestRedraw)()
     };
     state
-}
+})
 
-pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool = {
+pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool = withRuntime(rt, () -> {
     let effVx = if (absFloat(vx) > 0.0001) vx else edgeSwipeEstimateVx(rt.scroll, (rt.host.nowMs)());
     rt.lastEdgeSwipeVx <- clampFloat(-3500.0, 3500.0, effVx * 1000.0);
     rt.inEdgeSwipeEnd <- true;
@@ -2945,42 +3005,42 @@ pub def runtimeEdgeSwipeEnd(rt: Runtime, vx: Float, cancelled: Bool): Bool = {
         (rt.host.asyncHost.requestRedraw)()
     };
     consumed
-}
+})
 
 // Native file picker & drag-and-drop delivery entry points
 pub def runtimeOnFilePicked(
-    _rt: Runtime,
+    rt: Runtime,
     reqId: Int,
     name: String,
     mimeType: String,
     sizeBytes: Int,
     contentBase64: String,
     err: String
-): Void = dispatchFilePicked(reqId, PickedFile {
+): Void = withRuntime(rt, () -> dispatchFilePicked(reqId, PickedFile {
     name: name,
     mimeType: mimeType,
     sizeBytes: sizeBytes,
     contentBase64: contentBase64,
     error: err,
-})
+}))
 
-pub def runtimeOnFileDropState(_rt: Runtime, active: Bool): Void =
-    dispatchFileDropState(active)
+pub def runtimeOnFileDropState(rt: Runtime, active: Bool): Void =
+    withRuntime(rt, () -> dispatchFileDropState(active))
 
 pub def runtimeOnFileDropped(
-    _rt: Runtime,
+    rt: Runtime,
     name: String,
     mimeType: String,
     sizeBytes: Int,
     contentBase64: String,
     err: String
-): Void = dispatchFileDropped(PickedFile {
+): Void = withRuntime(rt, () -> dispatchFileDropped(PickedFile {
     name: name,
     mimeType: mimeType,
     sizeBytes: sizeBytes,
     contentBase64: contentBase64,
     error: err,
-})
+}))
 
 def isDescendantOrSelf(tree: UiTree, nodeId: Int, ancestorId: Int): Bool = {
     let cur = cell nodeId;
@@ -3042,7 +3102,7 @@ def findActiveFilePickerNode(rt: Runtime): Int = {
 
 /// Query geometry & config of the active unobscured `onFilePick` trigger button for native `<input type="file">` overlay.
 /// Fields: 0=valid(1/0), 1=x, 2=y, 3=w, 4=h, 5=nodeId, 6=multiple(1/0), 7=maxBytes.
-pub def runtimeFilePickerInfo(rt: Runtime, field: Int): Float = {
+pub def runtimeFilePickerInfo(rt: Runtime, field: Int): Float = withRuntime(rt, () -> {
     let nid = findActiveFilePickerNode(rt);
     if (nid < 0) 0.0
     else match treeGet(rt.tree, nid) {
@@ -3060,17 +3120,17 @@ pub def runtimeFilePickerInfo(rt: Runtime, field: Int): Float = {
         },
         None -> 0.0,
     }
-}
+})
 
 /// Query `accept` filter string of the active unobscured `onFilePick` trigger button.
-pub def runtimeFilePickerAccept(rt: Runtime): String = {
+pub def runtimeFilePickerAccept(rt: Runtime): String = withRuntime(rt, () -> {
     let nid = findActiveFilePickerNode(rt);
     if (nid < 0) ""
     else match treeGet(rt.tree, nid) {
         Some(n) -> @n.filePickAccept,
         None -> "",
     }
-}
+})
 
 /// Deliver a file chosen directly via an overlaid native `<input type="file">` for `nodeId`.
 pub def runtimeOnNodeFilePicked(
@@ -3081,7 +3141,7 @@ pub def runtimeOnNodeFilePicked(
     sizeBytes: Int,
     contentBase64: String,
     err: String
-): Void = match treeGet(rt.tree, nodeId) {
+): Void = withRuntime(rt, () -> match treeGet(rt.tree, nodeId) {
     Some(n) if (@n.alive && @n.filePickActive) -> match @n.onFilePick {
         Some(cb) -> {
             cb(PickedFile {
@@ -3096,7 +3156,7 @@ pub def runtimeOnNodeFilePicked(
         None -> (),
     },
     _ -> (),
-}
+})
 
 def isEffectivelyVisible(tree: UiTree, nodeId: Int): Bool = {
     let cur = cell nodeId;
@@ -3173,7 +3233,7 @@ def findActiveFilePasteNode(tree: UiTree): Int = {
 }
 
 /// Query active focused/unobscured `onFilePaste` target (`field`: 0=active(1/0), 1=nodeId, 2=maxBytes).
-pub def runtimeFilePasteInfo(rt: Runtime, field: Int): Int = {
+pub def runtimeFilePasteInfo(rt: Runtime, field: Int): Int = withRuntime(rt, () -> {
     let nid = findActiveFilePasteNode(rt.tree);
     if (nid < 0) {
         if (field == 1) -1 else 0
@@ -3185,10 +3245,10 @@ pub def runtimeFilePasteInfo(rt: Runtime, field: Int): Int = {
             else 0,
         None -> if (field == 1) -1 else 0,
     }
-}
+})
 
 /// Update platform safe-area insets from the host (e.g. UIKit `safeAreaInsets`).
-pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float, left: Float): Void = {
+pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float, left: Float): Void = withRuntime(rt, () -> {
     let t = maxFloat(0.0, top);
     let r = maxFloat(0.0, right);
     let b = maxFloat(0.0, bottom);
@@ -3200,25 +3260,25 @@ pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float,
     if (setEq(safeAreaCell, SafeAreaInsets { top: t, right: r, bottom: b, left: l })) {
         rt.dirty <- true
     }
-}
+})
 
 /// Update soft keyboard overlap height in logical points from the host.
-pub def runtimeSetKeyboardHeight(rt: Runtime, h: Float): Void = {
+pub def runtimeSetKeyboardHeight(rt: Runtime, h: Float): Void = withRuntime(rt, () -> {
     let clamped = if (h < 0.0) 0.0 else h;
     if (setEq(keyboardHeightCell, clamped)) {
         rt.dirty <- true
     }
-}
+})
 
 /// Update platform dark appearance flag from the host.
-pub def runtimeSetSystemDark(rt: Runtime, dark: Bool): Void = {
+pub def runtimeSetSystemDark(rt: Runtime, dark: Bool): Void = withRuntime(rt, () -> {
     if (setEq(systemDarkCell, dark)) {
         rt.dirty <- true
     }
-}
+})
 
 /// Dispatch an app lifecycle transition (`foreground = true` on resume, `false` on background).
-pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = {
+pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = withRuntime(rt, () -> {
     if (foreground) {
         runtimeResetAnimClock(rt)
     } else {
@@ -3233,10 +3293,10 @@ pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = {
         }
     };
     rt.dirty <- true
-}
+})
 
 /// Dispatch a native iOS status-bar tap (scroll-to-top gesture) to registered `onStatusBarTap` listeners.
-pub def runtimeOnStatusBarTap(rt: Runtime): Void = {
+pub def runtimeOnStatusBarTap(rt: Runtime): Void = withRuntime(rt, () -> {
     stopScrollMomentum(rt, false);
     let cur = cell @statusBarTapCallbacks;
     while (match @cur { Nil -> false, _ -> true }) {
@@ -3246,7 +3306,7 @@ pub def runtimeOnStatusBarTap(rt: Runtime): Void = {
         }
     };
     rt.dirty <- true
-}
+})
 
 /// Deliver a lightweight host-held `PickedFileHandle` to the Sidra `onFileHandle` listener.
 pub def runtimeOnFileHandle(
@@ -3258,7 +3318,7 @@ pub def runtimeOnFileHandle(
     mimeType: String,
     sizeBytes: Int,
     err: String
-): Bool = {
+): Bool = withRuntime(rt, () -> {
     let handled = dispatchFileHandle(kind, targetId, PickedFileHandle {
         handleId: handleId,
         handleName: name,
@@ -3268,15 +3328,15 @@ pub def runtimeOnFileHandle(
     });
     if (handled) { rt.dirty <- true };
     handled
-}
+})
 
 /// Dispatch an uncached `OP_IMAGE(url)` fetch request to the Sidra `onImageRequest` handler.
 /// Returns `true` if handled by Sidra, `false` to fall back to the platform default loader.
-pub def runtimeOnImageRequest(rt: Runtime, url: String): Bool = {
+pub def runtimeOnImageRequest(rt: Runtime, url: String): Bool = withRuntime(rt, () -> {
     let handled = dispatchImageRequest(url);
     if (handled) { rt.dirty <- true };
     handled
-}
+})
 
 /// Deliver a pasted file to `nodeId` (or the current active `onFilePaste` target if `nodeId < 0`).
 pub def runtimeOnFilePasted(
@@ -3287,7 +3347,7 @@ pub def runtimeOnFilePasted(
     sizeBytes: Int,
     contentBase64: String,
     err: String
-): Void = {
+): Void = withRuntime(rt, () -> {
     let tid = if (nodeId >= 0) nodeId else findActiveFilePasteNode(rt.tree);
     if (tid >= 0) {
         match treeGet(rt.tree, tid) {
@@ -3307,4 +3367,4 @@ pub def runtimeOnFilePasted(
             _ -> (),
         }
     }
-}
+})
