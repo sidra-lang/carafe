@@ -46,7 +46,7 @@ pub use markdown.ast.{
     Align, AlignLeft, AlignCenter, AlignRight,
     CalloutKind, CalloutNote, CalloutTip, CalloutImportant, CalloutWarning, CalloutCaution,
     calloutDefaultTitle,
-    Inline, Text, Code, Emphasis, Strong, Strike, Link, Image, SoftBreak, HardBreak,
+    Inline, Text, Code, Math, Emphasis, Strong, Strike, Link, Image, SoftBreak, HardBreak,
     ListItem, Block, Heading, Paragraph, Rule, Quote, Callout, ListBlock, Table, CodeBlock, Custom,
     Document, HeadingEntry, LinkEntry,
     Options, clampMaxDepth, defaultOptions, commonMarkOptions,
@@ -360,15 +360,17 @@ pub data MdHooks {
     resolveLink: Option ((String, String) -> Option TextSpan),
     onLinkClick: Option (String -> Bool),
     inlineCodeFg: Option (() -> Color),
+    resolveMath: Option (String -> List TextSpan),
 }
 
-/// Default extension hooks (no custom blocks or link resolvers; uses built-in flat code block).
+/// Default extension hooks (no custom blocks, link resolvers, or math formatters; uses built-in flat code block).
 pub def defaultMdHooks(): MdHooks = MdHooks {
     renderCustom: (_: String, _: String) -> false,
     renderCode: None,
     resolveLink: None,
     onLinkClick: None,
     inlineCodeFg: None,
+    resolveMath: None,
 }
 
 /// Fluent builder: attach a custom fenced/math block renderer to `MdHooks`.
@@ -378,6 +380,7 @@ pub def withCustomBlock(cb: (String, String) -> Bool): MdHooks -> MdHooks = (h: 
     resolveLink: h.resolveLink,
     onLinkClick: h.onLinkClick,
     inlineCodeFg: h.inlineCodeFg,
+    resolveMath: h.resolveMath,
 }
 
 /// Fluent builder: attach a custom code block renderer to `MdHooks`.
@@ -387,6 +390,7 @@ pub def withCodeBlock(cb: (String, String) -> Void): MdHooks -> MdHooks = (h: Md
     resolveLink: h.resolveLink,
     onLinkClick: h.onLinkClick,
     inlineCodeFg: h.inlineCodeFg,
+    resolveMath: h.resolveMath,
 }
 
 /// Fluent builder: attach a reactive inline link resolver `(label, url) -> Option TextSpan` (e.g. `SpanChip`).
@@ -396,6 +400,7 @@ pub def withLinkResolver(cb: (String, String) -> Option TextSpan): MdHooks -> Md
     resolveLink: Some(cb),
     onLinkClick: h.onLinkClick,
     inlineCodeFg: h.inlineCodeFg,
+    resolveMath: h.resolveMath,
 }
 
 /// Fluent builder: attach an inline link/chip click handler `url -> handled` to `MdHooks`.
@@ -405,6 +410,7 @@ pub def withLinkClick(cb: String -> Bool): MdHooks -> MdHooks = (h: MdHooks) -> 
     resolveLink: h.resolveLink,
     onLinkClick: Some(cb),
     inlineCodeFg: h.inlineCodeFg,
+    resolveMath: h.resolveMath,
 }
 
 /// Fluent builder: override inline `SpanCode` foreground ink color reactively with theme changes.
@@ -414,6 +420,17 @@ pub def withInlineCodeFg(cb: () -> Color): MdHooks -> MdHooks = (h: MdHooks) -> 
     resolveLink: h.resolveLink,
     onLinkClick: h.onLinkClick,
     inlineCodeFg: Some(cb),
+    resolveMath: h.resolveMath,
+}
+
+/// Fluent builder: attach an inline math formatter `latex -> List TextSpan` for `Inline.Math` nodes.
+pub def withInlineMath(cb: String -> List TextSpan): MdHooks -> MdHooks = (h: MdHooks) -> MdHooks {
+    renderCustom: h.renderCustom,
+    renderCode: h.renderCode,
+    resolveLink: h.resolveLink,
+    onLinkClick: h.onLinkClick,
+    inlineCodeFg: h.inlineCodeFg,
+    resolveMath: Some(cb),
 }
 
 // ============================================================================
@@ -457,6 +474,7 @@ def lowerInlinesInto(
     inItalic: Bool,
     inStrike: Bool,
     resolveLink: Option ((String, String) -> Option TextSpan),
+    resolveMath: Option (String -> List TextSpan),
     rev: Cell (List TextSpan)
 ): Void = {
     let cur = cell inlines;
@@ -473,9 +491,26 @@ def lowerInlinesInto(
                         if (strLen(c) > 0) {
                             rev <- Cons(spanCode(c), @rev)
                         },
-                    Emphasis(xs) -> lowerInlinesInto(xs, inBold, true, inStrike, resolveLink, rev),
-                    Strong(xs) -> lowerInlinesInto(xs, true, inItalic, inStrike, resolveLink, rev),
-                    Strike(xs) -> lowerInlinesInto(xs, inBold, inItalic, true, resolveLink, rev),
+                    Math(expr) -> match resolveMath {
+                        Some(f) -> {
+                            let curSp = cell f(expr);
+                            while (match @curSp { Nil -> false, _ -> true }) {
+                                match @curSp {
+                                    Cons(sp, sr) -> {
+                                        curSp <- sr;
+                                        rev <- Cons(sp, @rev)
+                                    },
+                                    Nil -> (),
+                                }
+                            }
+                        },
+                        None -> if (strLen(expr) > 0) {
+                            rev <- Cons(makeStyledSpan(expr, inBold, inItalic, inStrike), @rev)
+                        },
+                    },
+                    Emphasis(xs) -> lowerInlinesInto(xs, inBold, true, inStrike, resolveLink, resolveMath, rev),
+                    Strong(xs) -> lowerInlinesInto(xs, true, inItalic, inStrike, resolveLink, resolveMath, rev),
+                    Strike(xs) -> lowerInlinesInto(xs, inBold, inItalic, true, resolveLink, resolveMath, rev),
                     Link { label, url, title: _ } -> {
                         let lbl = strTrim(inlinesPlainText(label));
                         let cleanUrl = strTrim(url);
@@ -511,13 +546,23 @@ def lowerInlinesInto(
     }
 }
 
+/// Lower a `markdown` `List Inline` AST into Carafe `List TextSpan` using all `MdHooks` resolvers.
+pub def inlinesToSpansWithHooks(
+    inlines: List Inline,
+    hooks: MdHooks
+): List TextSpan = {
+    let rev: Cell (List TextSpan) = cell Nil;
+    lowerInlinesInto(inlines, false, false, false, hooks.resolveLink, hooks.resolveMath, rev);
+    listRev(@rev)
+}
+
 /// Lower a `markdown` `List Inline` AST into Carafe `List TextSpan` with an optional custom link resolver.
 pub def inlinesToSpansWith(
     inlines: List Inline,
     resolveLink: Option ((String, String) -> Option TextSpan)
 ): List TextSpan = {
     let rev: Cell (List TextSpan) = cell Nil;
-    lowerInlinesInto(inlines, false, false, false, resolveLink, rev);
+    lowerInlinesInto(inlines, false, false, false, resolveLink, None, rev);
     listRev(@rev)
 }
 
@@ -689,13 +734,13 @@ def mdInlinesBlockEx(
         };
         if (useLive) {
             let _ = mdRichTextLive(
-                () -> inlinesToSpansWith(inlines, hooks.resolveLink),
+                () -> inlinesToSpansWithHooks(inlines, hooks),
                 styleFn, hooks.onLinkClick, hooks.inlineCodeFg, muted, fontSize, fontWeight, role, tabular
             );
             ()
         } else {
             let _ = mdRichText(
-                inlinesToSpans(inlines),
+                inlinesToSpansWithHooks(inlines, hooks),
                 styleFn, hooks.onLinkClick, hooks.inlineCodeFg, muted, fontSize, fontWeight, role, tabular
             );
             ()
@@ -867,7 +912,7 @@ def measureMdInlinesCellWidth(
     codeScale: Float,
     tabular: Bool
 ): Float = {
-    let spans = inlinesToSpansWith(inlines, hooks.resolveLink);
+    let spans = inlinesToSpansWithHooks(inlines, hooks);
     let cur = cell spans;
     let curLineW = cell 0.0;
     let maxW = cell 0.0;
@@ -1479,6 +1524,11 @@ def emitInlinesHtml(inlines: List Inline, b: Bytes): Void = {
                         bytesPushStr(b, "<code>");
                         bytesPushStr(b, escapeHtmlText(c));
                         bytesPushStr(b, "</code>")
+                    },
+                    Math(expr) -> {
+                        bytesPushStr(b, "<span class=\"math-inline\">");
+                        bytesPushStr(b, escapeHtmlText(expr));
+                        bytesPushStr(b, "</span>")
                     },
                     Emphasis(xs) -> {
                         bytesPushStr(b, "<em>");
