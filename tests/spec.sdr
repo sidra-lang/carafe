@@ -10002,6 +10002,7 @@ def main(): Void = {
     testSelectionToolbarAndLoupeVisualFamily();
     testSelectionAcrossInlineChipOverscanAndCopy();
     testInlineAndDisplayMath();
+    testPromotedLayerScrollShiftZeroRepaint();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -13662,4 +13663,106 @@ def testInlineAndDisplayMath(): Void = {
     assert(strContains(htmlOut, "$28k"));
     runtimeDispose(t.rt);
     printLn("[PASS] inline & display math hooks, table cell inline math, currency safety & HTML export")
+}
+
+def testPromotedLayerScrollShiftZeroRepaint(): Void = {
+    let sc = scrollController();
+    let cardH = signal(320.0);
+    let t = testerNew(400.0, 300.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                let _ = emptyBox() |> fillW |> height(100.0);
+                let _ = col(() -> {
+                    let _ = text("Scroll Cached Promoted Card");
+                    let _ = emptyBox() |> fillW |> height(() -> get(cardH));
+                    ()
+                })
+                    |> fillW
+                    |> bg(rgb(245, 245, 248))
+                    |> opacity(0.85)
+                    |> layer
+                    |> testId("scroll-cached-card");
+                let _ = emptyBox() |> fillW |> height(2200.0);
+                ()
+            }) |> fillW |> alignStretch;
+            ()
+        }) |> fill |> bindScroll(sc) |> testId("scroll-shift-box");
+        ()
+    });
+    let _ = testerStep(t);
+    let (cardId, gen0) = match testerFindTag(t, "scroll-cached-card") {
+        Some(n) -> {
+            assert(@n.isLayer && @n.layerContentGen > 0);
+            (n.id, @n.layerContentGen)
+        },
+        None -> panic("missing scroll-cached-card"),
+    };
+    let lid = cardId + 16;
+
+    // Pure scroll shifts (e.g. accordion onCollapseTick calling scrollToY) must reuse the cached layer
+    // with 0 repaints and emit exact viewport-shifted `ty = -scrollY` in OP_LAYER_DEF.
+    for sy in [80.0, 160.0, 260.0, 40.0] {
+        scrollToY(sc, sy);
+        t.rt.tree.paintDirty <- true;
+        t.rt.tree.rootPaintDirty <- true;
+        t.rt.dirty <- true;
+        let _ = testerStep(t);
+        match testerFindTag(t, "scroll-cached-card") {
+            Some(n) -> assert(@n.layerContentGen == gen0),
+            None -> panic("card vanished"),
+        };
+        match @t.rt.lastFrame {
+            Some(fb) -> {
+                let found = cell false;
+                let cached = cell false;
+                let outTy = cell 0.0;
+                let outClipY = cell 0.0;
+                let outClipH = cell 0.0;
+                let oi = cell 0;
+                let fi = cell 0;
+                let ii = cell 0;
+                while (@oi < fb.opCount) {
+                    let op = arrayGet(fb.ops, @oi);
+                    if (op == opLayerDef()) {
+                        let l = i32ToInt(arrayGet(fb.i32s, @ii + 0));
+                        let fl = i32ToInt(arrayGet(fb.i32s, @ii + 5));
+                        let pOpN = i32ToInt(arrayGet(fb.i32s, @ii + 2));
+                        let pF32N = i32ToInt(arrayGet(fb.i32s, @ii + 3));
+                        let pI32N = i32ToInt(arrayGet(fb.i32s, @ii + 4));
+                        if (l == lid) {
+                            found <- true;
+                            cached <- (fl & layerFlagCached()) != 0;
+                            outTy <- f32ToFloat(arrayGet(fb.f32s, @fi + 5));
+                            outClipY <- f32ToFloat(arrayGet(fb.f32s, @fi + 11));
+                            outClipH <- f32ToFloat(arrayGet(fb.f32s, @fi + 13))
+                        };
+                        oi <- @oi + 1;
+                        fi <- @fi + 20;
+                        ii <- @ii + 6;
+                        if ((fl & layerFlagCached()) == 0) {
+                            oi <- @oi + pOpN;
+                            fi <- @fi + pF32N;
+                            ii <- @ii + pI32N
+                        }
+                    } else {
+                        oi <- fb.opCount
+                    }
+                };
+                assert(@found && @cached);
+                assert(absFloat(@outTy - (0.0 - sy)) < 0.01);
+                assert(absFloat(@outClipY) < 0.01 && absFloat(@outClipH - 300.0) < 0.01)
+            },
+            None -> panic("missing frame"),
+        }
+    };
+
+    // Genuine document-space resize invalidates the layer cache and cleanly re-bakes.
+    cardH := 420.0;
+    let _ = testerStep(t);
+    match testerFindTag(t, "scroll-cached-card") {
+        Some(n) -> assert(@n.layerContentGen > gen0),
+        None -> panic("card vanished after resize"),
+    };
+    runtimeDispose(t.rt);
+    printLn("[PASS] Promoted layer pure scroll-shift reuses cached VBO/FBO (0 repaint, exact ty & clip)")
 }
