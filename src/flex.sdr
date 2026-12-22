@@ -361,6 +361,13 @@ pub data Node {
     layerGlobalPaintGen: Cell Int,
     layerLastBounds: Cell Rect,
     layerTightBounds: Cell Rect,
+    layerDocBounds: Cell Rect,
+    layerBakeX: Cell Float,
+    layerBakeY: Cell Float,
+    layerBakeHasClip: Cell Bool,
+    layerBakeScrollClip: Cell Rect,
+    layerBakeDocY0: Cell Float,
+    layerBakeDocY1: Cell Float,
     layerEmpty: Cell Bool,
     layerHasScrollY: Cell Bool,
     layerChildLayers: Vec Int,
@@ -725,6 +732,13 @@ def makeNode(id: Int, parentId: Int, owner: Owner, initGen: Int): Node = Node {
     layerGlobalPaintGen: cell 0,
     layerLastBounds: cell rectZero(),
     layerTightBounds: cell rectZero(),
+    layerDocBounds: cell rectZero(),
+    layerBakeX: cell 0.0,
+    layerBakeY: cell 0.0,
+    layerBakeHasClip: cell false,
+    layerBakeScrollClip: cell rectZero(),
+    layerBakeDocY0: cell 0.0,
+    layerBakeDocY1: cell 0.0,
     layerEmpty: cell false,
     layerHasScrollY: cell false,
     layerChildLayers: vecNew(),
@@ -922,6 +936,13 @@ def resetNodeInPlace(n: Node, parentId: Int, owner: Owner, parentInOv: Bool): No
     n.layerGlobalPaintGen <- 0;
     n.layerLastBounds <- rz;
     n.layerTightBounds <- rz;
+    n.layerDocBounds <- rz;
+    n.layerBakeX <- 0.0;
+    n.layerBakeY <- 0.0;
+    n.layerBakeHasClip <- false;
+    n.layerBakeScrollClip <- rz;
+    n.layerBakeDocY0 <- 0.0;
+    n.layerBakeDocY1 <- 0.0;
     n.layerEmpty <- false;
     n.layerHasScrollY <- false;
     if (vecLen(n.layerChildLayers) > 0) { vecClear(n.layerChildLayers) };
@@ -7670,10 +7691,29 @@ def emitPromotedLayer(
             let refill = horizontal && (r.x + scrollX < oldWindow.x - 0.001
                 || r.x + scrollX + r.w > oldWindow.x + oldWindow.w + 0.001);
             let isAnim = wXf.tx != 0.0 || wXf.ty != 0.0 || wXf.scale != 1.0 || wOp < 0.999;
+            let isClippedScroll = !horizontal && xBand.w <= 0.0 && scrollOwner >= 0 && !rectIsEmpty(scrollClip);
+            let scrollMarginY = if (isClippedScroll) minFloat(1200.0, scrollClip.h * 3.0) else 0.0;
+            let boundsMatch = if (horizontal || xBand.w > 0.0) {
+                @n.layerLastBounds == r
+            } else {
+                @n.layerDocBounds == rawR && @n.layerBakeX == asx && (
+                    if (isClippedScroll) {
+                        let visY0 = maxFloat(rawR.y, bakeY + scrollClip.y);
+                        let visY1 = minFloat(rawR.y + rawR.h, bakeY + scrollClip.y + scrollClip.h);
+                        let scPrev = @n.layerBakeScrollClip;
+                        @n.layerBakeHasClip
+                            && scPrev.x == scrollClip.x
+                            && scPrev.w == scrollClip.w
+                            && (visY0 >= visY1 || (@n.layerBakeDocY0 <= visY0 && @n.layerBakeDocY1 >= visY1))
+                    } else {
+                        !(@n.layerBakeHasClip)
+                    }
+                )
+            };
             let contentDirty = forceFull
                 || @n.layerContentDirty
                 || @n.layerGlobalPaintGen != @tree.globalPaintGen
-                || @n.layerLastBounds != r
+                || !boundsMatch
                 || (!(@n.layerEmpty) && !painterHasLayerCached(p, lid, @n.layerContentGen));
             if (contentDirty) {
                 n.layerHasScrollY <- layerContainsDirectScrollY(tree, n.id, true)
@@ -7701,9 +7741,12 @@ def emitPromotedLayer(
                     let yBand = if (scrollOwner >= 0) scrollClip else vp;
                     painterSetLayerClip(p, rect(xBand.x, yBand.y, xBand.w, yBand.h));
                     if (scrollOwner >= 0) { setCullMarginY(p, minFloat(1200.0, scrollClip.h * 3.0)) }
-                } else if (scrollOwner >= 0 && !rectIsEmpty(scrollClip)) {
-                    pushClip(p, scrollClip);
-                    setCullMarginY(p, minFloat(1200.0, scrollClip.h * 3.0))
+                } else if (isClippedScroll) {
+                    // Expand the baked clip/cull band in doc space (via `painterSetLayerClip`,
+                    // NOT `pushClip`, which clamps to `@p.viewport`) so pure scroll shifts and
+                    // carriedVbo overscan reuse the cached VBO/FBO while `u_layerClip` clips live.
+                    painterSetLayerClip(p, rect(scrollClip.x, scrollClip.y - scrollMarginY, scrollClip.w, scrollClip.h + scrollMarginY * 2.0));
+                    setCullMarginY(p, 0.0)
                 };
                 let pushedLayerScroll = asx != 0.0 || bakeY != 0.0;
                 if (pushedLayerScroll) {
@@ -7728,12 +7771,21 @@ def emitPromotedLayer(
                 n.layerContentGen <- nextGen;
                 n.layerGlobalPaintGen <- @tree.globalPaintGen;
                 n.layerLastBounds <- r;
+                n.layerDocBounds <- rawR;
+                n.layerBakeX <- asx;
+                n.layerBakeY <- bakeY;
+                n.layerBakeHasClip <- isClippedScroll;
+                n.layerBakeScrollClip <- if (isClippedScroll) scrollClip else rectZero();
+                n.layerBakeDocY0 <- if (isClippedScroll) (bakeY + scrollClip.y - scrollMarginY) else 0.0;
+                n.layerBakeDocY1 <- if (isClippedScroll) (bakeY + scrollClip.y + scrollClip.h + scrollMarginY) else 0.0;
                 n.layerTightBounds <- tb;
                 n.layerEmpty <- !hasPrims
             } else if (!(@n.layerEmpty)) {
+                let txEmit = if (horizontal || xBand.w > 0.0) tx else (tx + wXf.scale * (@n.layerBakeX - asx));
+                let tyEmit = if (horizontal || xBand.w > 0.0) wXf.ty else (wXf.ty + wXf.scale * (@n.layerBakeY - bakeY));
                 painterEmitLayerCached(
                     p, lid, @n.layerContentGen, lFlags, @n.layerTightBounds,
-                    tx, wXf.ty, wXf.scale, opacity, clip,
+                    txEmit, tyEmit, wXf.scale, opacity, clip,
                     scClip, scDx, scTy
                 )
             };
