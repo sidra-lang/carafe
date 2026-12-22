@@ -323,6 +323,27 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(r.fboBakes, bakes0 + 2, "cached promoted FBO must never re-bake on transform/opacity animation");
     assert(r.fboLayerBlits >= blits0 + 4);
     assert.deepEqual(drawLog[0].scrollClip, [0, 60, 400, 500]);
+    // Consecutive dirty Base frames alongside an animated promoted layer must skip full-viewport Base FBO re-baking
+    const bakesStreak0 = r.fboBakes;
+    for (let k = 1; k <= 5; k++) {
+      r.present([6, 1, 6], 3, new Float32Array([
+        ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, k, 400, 600),
+        ...mkHdr(120, 500, 160, 40, 0, 16 - k * 2, 1, 0.5 + k * 0.08, 0, 0),
+      ]), 62, [0, 110 + k, 1, 22, 0, 4, 20, 201, 0, 0, 0, 17], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    }
+    assert.equal(r.fboBakes, bakesStreak0 + 1, "consecutive dirty Base frames must skip Base FBO re-baking after the first dirty frame");
+    // Once Base stops mutating, next frame re-enables Base FBO caching and stays at 0 re-bakes
+    r.present([6, 6], 2, new Float32Array([
+      ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
+      ...mkHdr(120, 500, 160, 40, 0, 6, 1, 0.85, 0, 0),
+    ]), 40, [0, 115, 0, 0, 0, 5, 20, 201, 0, 0, 0, 17], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    const bakesSettled = r.fboBakes;
+    assert.equal(bakesSettled, bakesStreak0 + 2, "settled Base frame resumes FBO bake once");
+    r.present([6, 6], 2, new Float32Array([
+      ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
+      ...mkHdr(120, 500, 160, 40, 0, 4, 1, 0.9, 0, 0),
+    ]), 40, [0, 115, 0, 0, 0, 5, 20, 201, 0, 0, 0, 17], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    assert.equal(r.fboBakes, bakesSettled, "settled Base stays cached with 0 extra FBO bakes");
     // Promoted overlay layer (lid=24, flags|=64) slides rigidly with overlay via presentCompScroll + diagonal OP_LINE uses mode=4 SDF
     r.present([6, 1, 6, 1, 6, 3], 6, new Float32Array([
       ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600),
