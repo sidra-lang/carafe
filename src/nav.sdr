@@ -23,7 +23,8 @@ use carafe.signal.{
 }
 use carafe.anim.reducedMotion
 use carafe.tree.{
-    UiTree, TreeNode, treeGet, treeGetGen, treeAddOverlayChildWithPriority, treeDisposeNode,
+    UiTree, TreeNode, treeGet, treeGetGen, treeAddChild, treeAddOverlayChildWithPriority, treeDisposeNode,
+    treeReparentOwnedChild,
     treeOverlayRootId, treeViewportW,
     treeOverlaySlideSetOwned, treeOverlaySlideAnimateOwned, treeOverlaySlideRelease,
     treeOverlaySlideLastVx, treeOverlaySlideInEdgeEnd,
@@ -143,6 +144,9 @@ pub opaque data NavController r {
     pendingPopStartScrim: Cell Float,
     pendingPopStartVel: Cell Float,
     hasPendingPopSeed: Cell Bool,
+    swipeActive: Cell Bool,
+    swipeMoveHook: Cell (Option (Float -> Void)),
+    swipeEndHook: Cell (Option ((Float, Bool, Bool) -> Bool)),
 }
 
 /// Create a `NavController` initialized with a single `root` route (`depth == 1`).
@@ -164,6 +168,9 @@ pub def navController(root: r): NavController r = {
         pendingPopStartScrim: cell 1.0,
         pendingPopStartVel: cell 0.0,
         hasPendingPopSeed: cell false,
+        swipeActive: cell false,
+        swipeMoveHook: cell None,
+        swipeEndHook: cell None,
     }
 }
 
@@ -296,6 +303,112 @@ pub def navDepthSignal(ctrl: NavController r): Signal Int = ctrl.depthSig
 /// Read-only reactive signal indicating whether `navPop` can succeed.
 pub def navCanPopSignal(ctrl: NavController r): Signal Bool = ctrl.canPopSig
 
+/// Snapshot the full route stack in root-to-top order (symmetric with `navReset`).
+pub def navStack(ctrl: NavController r): List r = {
+    let out: Cell (List r) = cell Nil;
+    let i = cell (vecLen(ctrl.items) - 1);
+    while (@i >= 0) {
+        match vecGet(ctrl.items, @i) {
+            Some(r) -> out <- Cons(r, @out),
+            None -> (),
+        };
+        i <- @i - 1
+    };
+    @out
+}
+
+def (Eq r) => navVecPrefixEq(a: Vec r, b: Vec r, count: Int): Bool = {
+    let i = cell 0;
+    let ok = cell true;
+    while (@i < count && @ok) {
+        match (vecGet(a, @i), vecGet(b, @i)) {
+            (Some(x), Some(y)) if (x == y) -> (),
+            _ -> ok <- false,
+        };
+        i <- @i + 1
+    };
+    @ok
+}
+
+/// Reconcile `ctrl` with an external root-to-top route stack using the minimal transition:
+/// - Identical stack: no-op (zero signal churn, zero rebuilds).
+/// - Single push (+1): delegates to `navPush` (preserves base slot & scroll offset).
+/// - Single pop (-1): delegates to `navPop` (preserves Depth-2 node ID & scroll offset).
+/// - Top route changed (same depth): delegates to `navReplace`.
+/// - Any other change (or empty list): delegates to `navReset`.
+pub def (Eq r) => navSyncStack(ctrl: NavController r, routes: List r): Void = {
+    let nextVec: Vec r = vecNew();
+    let cur = cell routes;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(r, rest) -> {
+                vecPush(nextVec, r);
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    let nextLen = vecLen(nextVec);
+    let curLen = vecLen(ctrl.items);
+    if (nextLen == 0) {
+        navReset(ctrl, Nil)
+    } else if (nextLen == curLen && navVecPrefixEq(ctrl.items, nextVec, curLen)) {
+        ()
+    } else if (nextLen == curLen + 1 && navVecPrefixEq(ctrl.items, nextVec, curLen)) {
+        match vecGet(nextVec, nextLen - 1) {
+            Some(rTop) -> navPush(ctrl, rTop),
+            None -> (),
+        }
+    } else if (nextLen == curLen - 1 && nextLen >= 1 && navVecPrefixEq(ctrl.items, nextVec, nextLen)) {
+        let _ = navPop(ctrl);
+        ()
+    } else if (nextLen == curLen && curLen >= 1 && navVecPrefixEq(ctrl.items, nextVec, curLen - 1)) {
+        match vecGet(nextVec, nextLen - 1) {
+            Some(rTop) -> navReplace(ctrl, rTop),
+            None -> (),
+        }
+    } else {
+        navReset(ctrl, routes)
+    }
+}
+
+/// Begin a programmatic interactive swipe-back gesture on `ctrl`.
+/// Returns `false` if `ctrl` cannot pop (`depth <= 1`).
+pub def navSwipeBegin(ctrl: NavController r): Bool =
+    if (navCanPop(ctrl)) {
+        ctrl.swipeActive <- true;
+        true
+    } else false
+
+/// Drive live 1:1 interactive swipe-back progress (`progressRaw` in `[0.0, 1.0]`).
+/// Uses the mounted `navigationStack`'s 120Hz GPU `overlaySlide` fast-path (zero Signal writes,
+/// zero relayout, zero rebuilds).
+pub def navSwipeMove(ctrl: NavController r, progressRaw: Float): Void = {
+    if (navCanPop(ctrl)) {
+        let p = clampFloat(0.0, 1.0, progressRaw);
+        ctrl.swipeActive <- true;
+        match @ctrl.swipeMoveHook {
+            Some(fn) -> fn(p),
+            None -> (),
+        }
+    }
+}
+
+/// Finish a programmatic interactive swipe-back gesture on `ctrl`.
+/// Completes the pop smoothly when `shouldComplete && !cancelled`; otherwise springs back to `0.0`.
+/// Returns `true` if a pop was triggered.
+pub def navSwipeEnd(ctrl: NavController r, progressRaw: Float, shouldComplete: Bool, cancelled: Bool): Bool = {
+    let p = clampFloat(0.0, 1.0, progressRaw);
+    let wasActive = @ctrl.swipeActive;
+    ctrl.swipeActive <- false;
+    if (wasActive && navCanPop(ctrl)) {
+        match @ctrl.swipeEndHook {
+            Some(fn) -> fn(p, shouldComplete, cancelled),
+            None -> if (shouldComplete && !cancelled) navPop(ctrl) else false,
+        }
+    } else false
+}
+
 def navRouteAt(ctrl: NavController r, idx: Int): Option r =
     if (idx >= 0 && idx < vecLen(ctrl.items)) vecGet(ctrl.items, idx) else None
 
@@ -375,10 +488,10 @@ def setSlotIsolated(tree: UiTree, slotId: Int, isolated: Bool): Void =
         None -> (),
     }
 
-def removeOverlaySlotRef(t: UiTree, childId: Int): Void =
-    match treeGet(t, treeOverlayRootId(t)) {
-        Some(ov) -> {
-            let old = nodeEnsureChildren(ov);
+def removeChildRef(t: UiTree, parentId: Int, childId: Int): Void =
+    match treeGet(t, parentId) {
+        Some(p) -> {
+            let old = nodeEnsureChildren(p);
             let kept: Vec Int = vecNew();
             let n = vecLen(old);
             let i = cell 0;
@@ -389,7 +502,7 @@ def removeOverlaySlotRef(t: UiTree, childId: Int): Void =
                 };
                 i <- @i + 1
             };
-            setNodeChildrenVec(ov, kept)
+            setNodeChildrenVec(p, kept)
         },
         None -> (),
     }
@@ -412,20 +525,47 @@ pub def (Eq r) => navigationStack(
     spec: NavSpec,
     renderRoute: r -> View / {Build, Env}
 ): View / {Build, Env} = {
-    let baseSlot = col(empty()) |> fill;
-    let hostRoot = stack([baseSlot]) |> fill |> testId("carafe-nav-stack");
+    let hostRoot = stack(empty()) |> fill |> testId("carafe-nav-stack");
     let t = hostRoot.tree;
     let capturedEnv = Env.frame();
+    let vpSig = viewportSignal();
+    let baseSlotId: Cell Int = cell (-1);
+    let baseSlotGen: Cell Int = cell 0;
+    let baseOwn: Cell (Option Owner) = cell None;
     let overlaySlotId: Cell Int = cell (-1);
     let overlaySlotGen: Cell Int = cell 0;
     let overlayOwn: Cell (Option Owner) = cell None;
-    let baseOwn: Cell (Option Owner) = cell None;
     let mountedBaseDepth: Cell Int = cell (-1);
     let mountedOvDepth: Cell Int = cell (-1);
     let swipeOpenSig: Signal Bool = signal(false);
     let swipeTravelSig: Signal Float = signal(320.0);
     let disposed: Cell Bool = cell false;
     let animGen: Cell Int = cell 0;
+
+    let unmountBaseSlot = () -> {
+        let bid = @baseSlotId;
+        let bgen = @baseSlotGen;
+        match @baseOwn {
+            Some(ow) -> {
+                baseOwn <- None;
+                disposeOwner(ow)
+            },
+            None -> (),
+        };
+        if (bid >= 0) {
+            match treeGetGen(t, bid, bgen) {
+                Some(_) -> {
+                    treeDisposeNode(t, bid);
+                    removeChildRef(t, hostRoot.id, bid);
+                    markNodeLayoutDirty(t, hostRoot.id)
+                },
+                None -> (),
+            };
+            baseSlotId <- -1;
+            baseSlotGen <- 0;
+            mountedBaseDepth <- -1
+        }
+    };
 
     let unmountOverlaySlot = () -> {
         let oid = @overlaySlotId;
@@ -441,7 +581,7 @@ pub def (Eq r) => navigationStack(
             match treeGetGen(t, oid, ogen) {
                 Some(_) -> {
                     treeDisposeNode(t, oid);
-                    removeOverlaySlotRef(t, oid);
+                    removeChildRef(t, treeOverlayRootId(t), oid);
                     markNodeLayoutDirty(t, treeOverlayRootId(t))
                 },
                 None -> (),
@@ -452,50 +592,117 @@ pub def (Eq r) => navigationStack(
         }
     };
 
-    let renderIntoBase = (depthIdx: Int, route: r) -> {
-        match @baseOwn {
-            Some(ow) -> {
-                baseOwn <- None;
-                disposeOwner(ow)
-            },
-            None -> (),
+    let doSwipeMove = (progress: Float) -> {
+        if (!(@disposed) && navCanPop(ctrl)) {
+            let p = clampFloat(0.0, 1.0, progress);
+            let curTravel = maxFloat(120.0, treeViewportW(t));
+            let dx = p * curTravel;
+            let scrim = clampFloat(0.0, 1.0, 1.0 - p);
+            treeOverlaySlideSetOwned(t, hostRoot.id, hostRoot.gen, true, dx, scrim)
+        }
+    };
+
+    let doSwipeEnd = (progress: Float, shouldComplete: Bool, cancelled: Bool) -> {
+        if (@disposed || !(navCanPop(ctrl))) {
+            false
+        } else {
+            let p = clampFloat(0.0, 1.0, progress);
+            let curTravel = maxFloat(120.0, treeViewportW(t));
+            let dxFloat = p * curTravel;
+            let vx = if (treeOverlaySlideInEdgeEnd(t)) treeOverlaySlideLastVx(t) else 0.0;
+            let popNow = !cancelled && shouldComplete;
+            if (popNow) {
+                ctrl.hasPendingPopSeed <- true;
+                ctrl.pendingPopStartDx <- dxFloat;
+                ctrl.pendingPopStartScrim <- clampFloat(0.0, 1.0, 1.0 - p);
+                ctrl.pendingPopStartVel <- vx;
+                navPop(ctrl)
+            } else {
+                let myGen = @animGen + 1;
+                animGen <- myGen;
+                treeOverlaySlideAnimateOwned(t, hostRoot.id, hostRoot.gen, 0.0, 1.0, spec.durationMs, vx, () -> {
+                    if (!(@disposed) && @animGen == myGen) {
+                        treeOverlaySlideRelease(t, hostRoot.id, hostRoot.gen)
+                    }
+                });
+                false
+            }
+        }
+    };
+
+    let buildRouteInSlot = (slotId: Int, slotGen: Int, subOwn: Owner, depthIdx: Int, route: r, inOverlay: Bool) -> {
+        let attachRoute = () -> {
+            let routeView = renderRoute(route);
+            if (spec.swipeBackEnabled && depthIdx > 0) {
+                let vpW = maxFloat(120.0, treeViewportW(t));
+                let _ = setEq(swipeTravelSig, vpW);
+                routeView |> onEdgeSwipe(
+                    EdgeLeft,
+                    spec.edgeZonePx,
+                    swipeTravelSig,
+                    swipeOpenSig,
+                    ev -> {
+                        if (!(@disposed) && navCanPop(ctrl)) {
+                            let curTravel = maxFloat(120.0, treeViewportW(t));
+                            match ev {
+                                SwipeMove { progress, deltaX: _ } -> navSwipeMove(ctrl, progress),
+                                SwipeEnd { progress, shouldComplete: _, cancelled } -> {
+                                    let p = clampFloat(0.0, 1.0, progress);
+                                    let dxInt = roundPx(p * curTravel);
+                                    let travelInt = if (roundPx(curTravel) > 0) roundPx(curTravel) else 1;
+                                    let progPerm = navSwipeProgressPermille(dxInt, travelInt);
+                                    let vx = if (treeOverlaySlideInEdgeEnd(t)) treeOverlaySlideLastVx(t) else 0.0;
+                                    let popNow = navShouldCompletePop(progPerm, roundPx(vx), cancelled);
+                                    let _ = navSwipeEnd(ctrl, p, popNow, cancelled);
+                                    ()
+                                },
+                            }
+                        }
+                    }
+                )
+            } else routeView
         };
-        match treeGetGen(t, baseSlot.id, baseSlot.gen) {
+        let _ = untracked(() ->
+            withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                withFocusScope(slotId, slotGen, () ->
+                    runBuildViewAndAttach(t, slotId, subOwn, inOverlay, false, attachRoute)
+                )
+            )
+        );
+        let savedY = navLoadScrollAt(ctrl, depthIdx);
+        if (savedY > 0.0) {
+            applySlotScrollY(t, slotId, savedY)
+        }
+    };
+
+    let renderIntoBase = (rootOwn: Owner, depthIdx: Int, route: r) -> {
+        unmountBaseSlot();
+        let nid = treeAddChild(t, hostRoot.id, rootOwn);
+        match treeGet(t, nid) {
             Some(bn) -> {
-                let prevChildren = nodeEnsureChildren(bn);
-                let n = vecLen(prevChildren);
-                let i = cell 0;
-                while (@i < n) {
-                    match vecGet(prevChildren, @i) {
-                        Some(cid) -> treeDisposeNode(t, cid),
-                        None -> (),
-                    };
-                    i <- @i + 1
-                };
-                setNodeChildrenVec(bn, vecNew());
+                let ngen = nodeGen(bn);
+                setNodeDir(bn, DirStack);
+                setNodeAlign(bn, AlignStretch);
+                setNodeWidth(bn, SizeGrow(1.0));
+                setNodeHeight(bn, SizeGrow(1.0));
+                setNodePointerEvents(bn, true);
+                setNodePointerEventsSelf(bn, true);
+                setNodeOverlayPriority(bn, 0);
+                baseSlotId <- nid;
+                baseSlotGen <- ngen;
+                mountedBaseDepth <- depthIdx;
                 let subOwn = ownerNew();
                 baseOwn <- Some(subOwn);
-                let _ = untracked(() ->
-                    withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                        withFocusScope(baseSlot.id, baseSlot.gen, () ->
-                            runBuildViewAndAttach(t, baseSlot.id, subOwn, false, false, () -> renderRoute(route))
-                        )
-                    )
-                );
-                mountedBaseDepth <- depthIdx;
-                let savedY = navLoadScrollAt(ctrl, depthIdx);
-                if (savedY > 0.0) {
-                    applySlotScrollY(t, baseSlot.id, savedY)
-                };
-                markNodeLayoutDirty(t, baseSlot.id)
+                buildRouteInSlot(nid, ngen, subOwn, depthIdx, route, false);
+                markNodeLayoutDirty(t, hostRoot.id)
             },
             None -> (),
         }
     };
 
-    let renderIntoOverlay = (ownerAnchor: Owner, depthIdx: Int, route: r, swipeEnabled: Bool) -> {
+    let renderIntoOverlay = (rootOwn: Owner, depthIdx: Int, route: r) -> {
         unmountOverlaySlot();
-        let nid = treeAddOverlayChildWithPriority(t, ownerAnchor, 10, false);
+        let nid = treeAddOverlayChildWithPriority(t, rootOwn, 10, false);
         match treeGet(t, nid) {
             Some(onode) -> {
                 let ngen = nodeGen(onode);
@@ -513,70 +720,72 @@ pub def (Eq r) => navigationStack(
                 mountedOvDepth <- depthIdx;
                 let subOwn = ownerNew();
                 overlayOwn <- Some(subOwn);
-                let attachRoute = () -> {
-                    let routeView = renderRoute(route);
-                    let wrapped = if (swipeEnabled) {
-                        let vpW = maxFloat(120.0, treeViewportW(t));
-                        let _ = setEq(swipeTravelSig, vpW);
-                        routeView |> onEdgeSwipe(
-                            EdgeLeft,
-                            spec.edgeZonePx,
-                            swipeTravelSig,
-                            swipeOpenSig,
-                            ev -> {
-                                if (!(@disposed) && navCanPop(ctrl)) {
-                                    let curTravel = maxFloat(120.0, treeViewportW(t));
-                                    match ev {
-                                        SwipeMove { progress, deltaX } -> {
-                                            let dx = maxFloat(0.0, deltaX);
-                                            let scrim = clampFloat(0.0, 1.0, 1.0 - progress);
-                                            treeOverlaySlideSetOwned(t, hostRoot.id, hostRoot.gen, true, dx, scrim)
-                                        },
-                                        SwipeEnd { progress, shouldComplete: _, cancelled } -> {
-                                            let dxFloat = maxFloat(0.0, clampFloat(0.0, 1.0, progress) * curTravel);
-                                            let dxInt = roundPx(dxFloat);
-                                            let travelInt = if (roundPx(curTravel) > 0) roundPx(curTravel) else 1;
-                                            let progPerm = navSwipeProgressPermille(dxInt, travelInt);
-                                            let vx = if (treeOverlaySlideInEdgeEnd(t)) treeOverlaySlideLastVx(t) else 0.0;
-                                            let popNow = navShouldCompletePop(progPerm, roundPx(vx), cancelled);
-                                            if (popNow) {
-                                                ctrl.hasPendingPopSeed <- true;
-                                                ctrl.pendingPopStartDx <- dxFloat;
-                                                ctrl.pendingPopStartScrim <- clampFloat(0.0, 1.0, 1.0 - progress);
-                                                ctrl.pendingPopStartVel <- vx;
-                                                let _ = navPop(ctrl);
-                                                ()
-                                            } else {
-                                                let myGen = @animGen + 1;
-                                                animGen <- myGen;
-                                                treeOverlaySlideAnimateOwned(t, hostRoot.id, hostRoot.gen, 0.0, 1.0, spec.durationMs, vx, () -> {
-                                                    if (!(@disposed) && @animGen == myGen) {
-                                                        treeOverlaySlideRelease(t, hostRoot.id, hostRoot.gen)
-                                                    }
-                                                })
-                                            }
-                                        },
-                                    }
-                                }
-                            }
-                        )
-                    } else routeView;
-                    wrapped
-                };
-                let _ = untracked(() ->
-                    withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                        withFocusScope(nid, ngen, () ->
-                            runBuildViewAndAttach(t, nid, subOwn, true, false, attachRoute)
-                        )
-                    )
-                );
-                let savedY = navLoadScrollAt(ctrl, depthIdx);
-                if (savedY > 0.0) {
-                    applySlotScrollY(t, nid, savedY)
-                };
+                buildRouteInSlot(nid, ngen, subOwn, depthIdx, route, true);
                 markNodeLayoutDirty(t, treeOverlayRootId(t))
             },
             None -> (),
+        }
+    };
+
+    // Promote the live `baseSlot` node directly into `overlayRootId` with ZERO node rebuild.
+    let promoteBaseToOverlay = (rootOwn: Owner) -> {
+        let bid = @baseSlotId;
+        let bgen = @baseSlotGen;
+        let bOwn = @baseOwn;
+        let bDepth = @mountedBaseDepth;
+        unmountOverlaySlot();
+        if (bid >= 0) {
+            match treeGetGen(t, bid, bgen) {
+                Some(bn) -> {
+                    setNodeOverlayPriority(bn, 10);
+                    let moved = treeReparentOwnedChild(t, treeOverlayRootId(t), bid, rootOwn);
+                    if (moved) {
+                        overlaySlotId <- bid;
+                        overlaySlotGen <- bgen;
+                        overlayOwn <- bOwn;
+                        mountedOvDepth <- bDepth;
+                        baseSlotId <- -1;
+                        baseSlotGen <- 0;
+                        baseOwn <- None;
+                        mountedBaseDepth <- -1;
+                        setNodePointerEvents(bn, true);
+                        setNodePointerEventsSelf(bn, true);
+                        setSlotIsolated(t, bid, false)
+                    }
+                },
+                None -> (),
+            }
+        }
+    };
+
+    // Demote the live `overlaySlot` node directly into `hostRoot` as `baseSlot` with ZERO node rebuild.
+    let demoteOverlayToBase = (rootOwn: Owner) -> {
+        let oid = @overlaySlotId;
+        let ogen = @overlaySlotGen;
+        let oOwn = @overlayOwn;
+        let oDepth = @mountedOvDepth;
+        unmountBaseSlot();
+        if (oid >= 0) {
+            match treeGetGen(t, oid, ogen) {
+                Some(onode) -> {
+                    setNodeOverlayPriority(onode, 0);
+                    let moved = treeReparentOwnedChild(t, hostRoot.id, oid, rootOwn);
+                    if (moved) {
+                        baseSlotId <- oid;
+                        baseSlotGen <- ogen;
+                        baseOwn <- oOwn;
+                        mountedBaseDepth <- oDepth;
+                        overlaySlotId <- -1;
+                        overlaySlotGen <- 0;
+                        overlayOwn <- None;
+                        mountedOvDepth <- -1;
+                        setNodePointerEvents(onode, true);
+                        setNodePointerEventsSelf(onode, true);
+                        setSlotIsolated(t, oid, true)
+                    }
+                },
+                None -> (),
+            }
         }
     };
 
@@ -584,6 +793,8 @@ pub def (Eq r) => navigationStack(
         Some(rn) -> {
             let rootOwn = nodeEnsureOwner(rn);
             withOwner(rootOwn, () -> {
+                ctrl.swipeMoveHook <- Some(doSwipeMove);
+                ctrl.swipeEndHook <- Some(doSwipeEnd);
                 let popEntryId = registerNavPopHandler(t, hostRoot.id, hostRoot.gen, () -> {
                     if (@disposed) false
                     else if (navCanPop(ctrl)) {
@@ -593,37 +804,61 @@ pub def (Eq r) => navigationStack(
                 onCleanup(() -> {
                     disposed <- true;
                     animGen <- @animGen + 1;
+                    ctrl.swipeActive <- false;
+                    ctrl.swipeMoveHook <- None;
+                    ctrl.swipeEndHook <- None;
                     unregisterNavPopHandler(t, popEntryId, hostRoot.id, hostRoot.gen);
                     treeOverlaySlideRelease(t, hostRoot.id, hostRoot.gen);
                     unmountOverlaySlot();
-                    match @baseOwn {
-                        Some(ow) -> {
-                            baseOwn <- None;
-                            disposeOwner(ow)
-                        },
-                        None -> (),
-                    }
+                    unmountBaseSlot()
                 });
 
                 // Initial mount
                 let initDepth = vecLen(ctrl.items);
                 if (initDepth <= 1) {
                     match navRouteAt(ctrl, 0) {
-                        Some(r0) -> renderIntoBase(0, r0),
+                        Some(r0) -> renderIntoBase(rootOwn, 0, r0),
                         None -> (),
                     };
-                    setSlotIsolated(t, baseSlot.id, false)
+                    if (@baseSlotId >= 0) { setSlotIsolated(t, @baseSlotId, false) }
                 } else {
                     match navRouteAt(ctrl, initDepth - 2) {
-                        Some(rPrev) -> renderIntoBase(initDepth - 2, rPrev),
+                        Some(rPrev) -> renderIntoBase(rootOwn, initDepth - 2, rPrev),
                         None -> (),
                     };
-                    setSlotIsolated(t, baseSlot.id, true);
+                    if (@baseSlotId >= 0) { setSlotIsolated(t, @baseSlotId, true) };
                     match navRouteAt(ctrl, initDepth - 1) {
-                        Some(rTop) -> renderIntoOverlay(rootOwn, initDepth - 1, rTop, spec.swipeBackEnabled),
+                        Some(rTop) -> renderIntoOverlay(rootOwn, initDepth - 1, rTop),
                         None -> (),
                     };
                     treeOverlaySlideRelease(t, hostRoot.id, hostRoot.gen)
+                };
+
+                let settleDepth2Plus = (curD: Int, forceReload: Bool) -> {
+                    let prevIdx = curD - 2;
+                    let topIdx = curD - 1;
+                    if (!forceReload && @mountedBaseDepth == topIdx && @baseSlotId >= 0) {
+                        // Zero-rebuild promotion (e.g. Depth 3 -> 2 pop keeps Depth-2 node ID & scroll alive!)
+                        promoteBaseToOverlay(rootOwn)
+                    } else if (!forceReload && @mountedOvDepth == prevIdx && @overlaySlotId >= 0) {
+                        // Zero-rebuild demotion (e.g. Depth 2 -> 3 push keeps Depth-2 node ID & scroll alive!)
+                        demoteOverlayToBase(rootOwn)
+                    };
+                    if (@mountedBaseDepth != prevIdx || forceReload) {
+                        match navRouteAt(ctrl, prevIdx) {
+                            Some(rPrev) -> renderIntoBase(rootOwn, prevIdx, rPrev),
+                            None -> (),
+                        }
+                    };
+                    if (@baseSlotId >= 0) { setSlotIsolated(t, @baseSlotId, true) };
+                    if (@mountedOvDepth != topIdx || forceReload) {
+                        match navRouteAt(ctrl, topIdx) {
+                            Some(rTop) -> renderIntoOverlay(rootOwn, topIdx, rTop),
+                            None -> (),
+                        }
+                    } else if (@overlaySlotId >= 0) {
+                        setSlotIsolated(t, @overlaySlotId, false)
+                    }
                 };
 
                 // Reactive stack updates (unified push & pop slide path)
@@ -635,7 +870,13 @@ pub def (Eq r) => navigationStack(
                     } else if (!(@disposed)) {
                         let ev = @ctrl.lastEvent;
                         let d = vecLen(ctrl.items);
-                        let useSlide = !(reducedMotion()) && spec.slideMode != NavCrossfade;
+                        let isCompact = (peek(vpSig)).sizeClass == Compact;
+                        let modeSlides = match spec.slideMode {
+                            NavAdaptive -> isCompact,
+                            NavPush -> true,
+                            NavCrossfade -> false,
+                        };
+                        let useSlide = !(reducedMotion()) && modeSlides;
                         let vpW = maxFloat(120.0, treeViewportW(t));
                         let myGen = @animGen + 1;
                         animGen <- myGen;
@@ -647,7 +888,7 @@ pub def (Eq r) => navigationStack(
                         ctrl.pendingPopStartDx <- 0.0;
                         ctrl.pendingPopStartScrim <- 1.0;
                         ctrl.pendingPopStartVel <- 0.0;
-                        if (ev == NavPopped && useSlide && @overlaySlotId >= 0) {
+                        if (ev == NavPopped && (useSlide || popHasSeed) && @overlaySlotId >= 0) {
                             // Isolate exiting overlay slot immediately; animate it off via unified GPU overlaySlide!
                             setSlotIsolated(t, @overlaySlotId, true);
                             ctrl.animating <- true;
@@ -662,32 +903,18 @@ pub def (Eq r) => navigationStack(
                                     unmountOverlaySlot();
                                     treeOverlaySlideRelease(t, hostRoot.id, hostRoot.gen);
                                     if (curD <= 1) {
-                                        setSlotIsolated(t, baseSlot.id, false);
-                                        match navRouteAt(ctrl, 0) {
-                                            Some(r0) -> {
-                                                if (@mountedBaseDepth != 0) {
-                                                    renderIntoBase(0, r0)
-                                                } else {
-                                                    let savedY = navLoadScrollAt(ctrl, 0);
-                                                    if (savedY > 0.0) { applySlotScrollY(t, baseSlot.id, savedY) }
-                                                }
-                                            },
-                                            None -> (),
-                                        }
-                                    } else {
-                                        let prevIdx = curD - 2;
-                                        let topIdx = curD - 1;
-                                        if (@mountedBaseDepth != prevIdx) {
-                                            match navRouteAt(ctrl, prevIdx) {
-                                                Some(rPrev) -> renderIntoBase(prevIdx, rPrev),
+                                        if (@mountedBaseDepth != 0) {
+                                            match navRouteAt(ctrl, 0) {
+                                                Some(r0) -> renderIntoBase(rootOwn, 0, r0),
                                                 None -> (),
                                             }
+                                        } else if (@baseSlotId >= 0) {
+                                            let savedY = navLoadScrollAt(ctrl, 0);
+                                            if (savedY > 0.0) { applySlotScrollY(t, @baseSlotId, savedY) }
                                         };
-                                        setSlotIsolated(t, baseSlot.id, true);
-                                        match navRouteAt(ctrl, topIdx) {
-                                            Some(rTop) -> renderIntoOverlay(rootOwn, topIdx, rTop, spec.swipeBackEnabled),
-                                            None -> (),
-                                        }
+                                        if (@baseSlotId >= 0) { setSlotIsolated(t, @baseSlotId, false) }
+                                    } else {
+                                        settleDepth2Plus(curD, false)
                                     }
                                 }
                             })
@@ -695,40 +922,27 @@ pub def (Eq r) => navigationStack(
                             ctrl.animating <- false;
                             unmountOverlaySlot();
                             treeOverlaySlideRelease(t, hostRoot.id, hostRoot.gen);
-                            setSlotIsolated(t, baseSlot.id, false);
-                            match navRouteAt(ctrl, 0) {
-                                Some(r0) -> {
-                                    if (@mountedBaseDepth != 0 || ev == NavReplaced || ev == NavResetEv) {
-                                        renderIntoBase(0, r0)
-                                    } else {
-                                        let savedY = navLoadScrollAt(ctrl, 0);
-                                        if (savedY > 0.0) { applySlotScrollY(t, baseSlot.id, savedY) }
-                                    }
-                                },
-                                None -> (),
-                            }
+                            if (@mountedBaseDepth != 0 || ev == NavReplaced || ev == NavResetEv) {
+                                match navRouteAt(ctrl, 0) {
+                                    Some(r0) -> renderIntoBase(rootOwn, 0, r0),
+                                    None -> (),
+                                }
+                            } else if (@baseSlotId >= 0) {
+                                let savedY = navLoadScrollAt(ctrl, 0);
+                                if (savedY > 0.0) { applySlotScrollY(t, @baseSlotId, savedY) }
+                            };
+                            if (@baseSlotId >= 0) { setSlotIsolated(t, @baseSlotId, false) }
                         } else {
                             let prevIdx = d - 2;
-                            let topIdx = d - 1;
                             if (ev == NavPushed) {
                                 // Save scroll offset of the route we are leaving
                                 if (@overlaySlotId >= 0 && @mountedOvDepth == prevIdx) {
                                     navSaveScrollAt(ctrl, prevIdx, readSlotScrollY(t, @overlaySlotId))
-                                } else if (@mountedBaseDepth == prevIdx) {
-                                    navSaveScrollAt(ctrl, prevIdx, readSlotScrollY(t, baseSlot.id))
+                                } else if (@baseSlotId >= 0 && @mountedBaseDepth == prevIdx) {
+                                    navSaveScrollAt(ctrl, prevIdx, readSlotScrollY(t, @baseSlotId))
                                 }
                             };
-                            if (@mountedBaseDepth != prevIdx || ev == NavResetEv) {
-                                match navRouteAt(ctrl, prevIdx) {
-                                    Some(rPrev) -> renderIntoBase(prevIdx, rPrev),
-                                    None -> (),
-                                }
-                            };
-                            setSlotIsolated(t, baseSlot.id, true);
-                            match navRouteAt(ctrl, topIdx) {
-                                Some(rTop) -> renderIntoOverlay(rootOwn, topIdx, rTop, spec.swipeBackEnabled),
-                                None -> (),
-                            };
+                            settleDepth2Plus(d, ev == NavResetEv || ev == NavReplaced);
                             if (ev == NavPushed && useSlide) {
                                 ctrl.animating <- true;
                                 treeOverlaySlideSetOwned(t, hostRoot.id, hostRoot.gen, true, vpW, 0.0);

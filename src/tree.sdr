@@ -19,7 +19,7 @@ use carafe.geom.{
 use carafe.async.PickedFile
 use carafe.color.{Color, colorFromRaw, transparent}
 use carafe.viewport.{SafeEdges, Viewport}
-use carafe.signal.{Owner, Signal, sameOwner, ownerNew, ownerChildOf, disposeOwner, notifyDirty}
+use carafe.signal.{Owner, Signal, sameOwner, ownerNew, ownerChildOf, disposeOwner, notifyDirty, signal, get, setEq}
 use carafe.text.{
     FontSpec, EmphasisMode, EmphItalic, fontSans, TextMeasurer, measurerClear,
     VisualLine, TextEdit, editNew, TextSpan, SpanStyle
@@ -841,6 +841,9 @@ pub opaque data UiTree {
     scrollBarColor: Cell Color,
     onOverlayDismiss: Cell (Option (() -> Void)),
     overlayDismissStack: Cell (Vec (Int, Int, () -> Void)),
+    overlayDismissActive: Signal Bool,
+    overlayUnownedActive: Signal Bool,
+    overlayHostOwnedNodes: Cell (Vec Int),
     responderSeq: Cell Int,
     scopedShortcuts: Cell (Vec (Int, Int, Int, String, Bool, Bool, () -> Bool)),
     navPopStack: Cell (Vec (Int, Int, Int, () -> Bool)),
@@ -1818,7 +1821,10 @@ pub def setTreeScrollBarColor(tree: UiTree, v: Color): Void = tree.scrollBarColo
 pub def treeOnOverlayDismiss(tree: UiTree): Option (() -> Void) = @tree.onOverlayDismiss
 pub def setTreeOnOverlayDismiss(tree: UiTree, v: Option (() -> Void)): Void = tree.onOverlayDismiss <- v
 pub def treeOverlayDismissStack(tree: UiTree): Vec (Int, Int, () -> Void) = @tree.overlayDismissStack
-pub def setTreeOverlayDismissStack(tree: UiTree, v: Vec (Int, Int, () -> Void)): Void = tree.overlayDismissStack <- v
+pub def setTreeOverlayDismissStack(tree: UiTree, v: Vec (Int, Int, () -> Void)): Void = {
+    tree.overlayDismissStack <- v;
+    syncOverlayDismissActive(tree)
+}
 pub def treeNextResponderId(tree: UiTree): Int = {
     let id = @tree.responderSeq;
     tree.responderSeq <- id + 1;
@@ -2324,6 +2330,9 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         scrollBarColor: cell colorFromRaw(0x94A3B888),
         onOverlayDismiss: cell None,
         overlayDismissStack: cell vecNew(),
+        overlayDismissActive: signal(false),
+        overlayUnownedActive: signal(false),
+        overlayHostOwnedNodes: cell vecNew(),
         responderSeq: cell 1,
         scopedShortcuts: cell vecNew(),
         navPopStack: cell vecNew(),
@@ -3077,6 +3086,76 @@ pub def hasInteractiveOverlay(tree: UiTree): Bool = match treeGet(tree, tree.ove
     None -> false,
 }
 
+def overlayNodeIsHostOwned(tree: UiTree, nodeId: Int): Bool = {
+    let owned = @tree.overlayHostOwnedNodes;
+    let n = vecLen(owned);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        match vecGet(owned, @i) {
+            Some(id) if (id == nodeId) -> found <- true,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+def syncOverlayDismissActive(tree: UiTree): Void = {
+    let stk = @tree.overlayDismissStack;
+    let n = vecLen(stk);
+    let anyActive = n > 0;
+    let anyUnowned = cell false;
+    let i = cell 0;
+    while (@i < n && !(@anyUnowned)) {
+        match vecGet(stk, @i) {
+            Some((id, _, _)) if (!(overlayNodeIsHostOwned(tree, id))) -> anyUnowned <- true,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    let _ = setEq(tree.overlayDismissActive, anyActive);
+    let _ = setEq(tree.overlayUnownedActive, @anyUnowned);
+    ()
+}
+
+/// Mark or unmark an overlay node as owned by a legacy `OverlayHost` slot
+/// so `hasActiveOverlay()` preserves strict multi-host isolation.
+pub def setOverlayNodeHostOwned(tree: UiTree, nodeId: Int, owned: Bool): Void = {
+    let cur = @tree.overlayHostOwnedNodes;
+    let already = overlayNodeIsHostOwned(tree, nodeId);
+    if (owned && !already) {
+        vecPush(cur, nodeId);
+        syncOverlayDismissActive(tree)
+    } else if (!owned && already) {
+        let next: Vec Int = vecNew();
+        let n = vecLen(cur);
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(cur, @i) {
+                Some(id) if (id != nodeId) -> vecPush(next, id),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        tree.overlayHostOwnedNodes <- next;
+        syncOverlayDismissActive(tree)
+    }
+}
+
+/// Whether `tree` currently has any active dismissible overlay (legacy `OverlayHost`,
+/// Wave 2A `popover`/`modal`/`adaptiveSheet`, `presentOverlay`, `presentOverlayWarm`, or `overlay`).
+/// Passive/floating toasts do not count. Subscribes reactively inside an `effect` or `memo`.
+pub def treeHasActiveOverlay(tree: UiTree): Bool = {
+    let _ = get(tree.overlayDismissActive);
+    vecLen(@tree.overlayDismissStack) > 0
+}
+
+/// Whether `tree` has any active dismissible overlay not owned by a legacy `OverlayHost`.
+/// Subscribes reactively inside an `effect` or `memo`.
+pub def treeHasUnownedActiveOverlay(tree: UiTree): Bool =
+    get(tree.overlayUnownedActive)
+
 /// Sync `tree.onOverlayDismiss` to the topmost callback in `tree.overlayDismissStack`.
 pub def syncTopOverlayDismiss(tree: UiTree): Void = {
     let stk = @tree.overlayDismissStack;
@@ -3088,7 +3167,8 @@ pub def syncTopOverlayDismiss(tree: UiTree): Void = {
         }
     } else {
         tree.onOverlayDismiss <- None
-    }
+    };
+    syncOverlayDismissActive(tree)
 }
 
 /// Register (or update) an overlay dismiss callback keyed by `nodeId`, ordered stably by `(priority, insertionOrder)`.
@@ -3459,6 +3539,56 @@ pub def treeReparentChild(tree: UiTree, parentId: Int, childId: Int): Bool = {
                         propagateSlopMarginUp(tree, parentId, cSlop)
                     };
                     markNodeLayoutDirty(tree, parentId);
+                    true
+                }
+            },
+            _ -> false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Move a live slot container `childId` (verified to be owned by `expectedOwner`) under `parentId`
+/// without disposing or rebuilding any descendant nodes, Owners, ScrollControllers, or focus state.
+/// Propagates `inOverlay`/`overlayTop`, maintains priority ordering under `overlayRootId`,
+/// and marks layout/paint dirty when crossing between base and overlay layers.
+pub def treeReparentOwnedChild(tree: UiTree, parentId: Int, childId: Int, expectedOwner: Owner): Bool = {
+    if (childId >= 0 && parentId >= 0 && childId != parentId) {
+        match (treeGet(tree, parentId), treeGet(tree, childId)) {
+            (Some(p), Some(c)) if (@p.alive && @c.alive && sameOwner(nodeOwner(c), expectedOwner)) -> {
+                let oldPid = nodeParent(c);
+                if (oldPid == parentId) {
+                    true
+                } else if (isAncestorOrSelf(tree, childId, parentId)) {
+                    false
+                } else {
+                    let prevInOv = nodeInOverlay(c);
+                    if (oldPid >= 0) {
+                        detachFromParent(tree, oldPid, childId);
+                        markNodeLayoutDirty(tree, oldPid)
+                    };
+                    setNodeParent(c, parentId);
+                    let nextInOv = if (parentId == tree.overlayRootId) true else nodeInOverlay(p);
+                    let nextOvTop = if (parentId == tree.overlayRootId) nodeOverlayTop(c) else nodeOverlayTop(p);
+                    if (nodeInOverlay(c) != nextInOv || nodeOverlayTop(c) != nextOvTop) {
+                        propagateOverlayFlags(tree, childId, nextInOv, nextOvTop)
+                    };
+                    vecPush(nodeEnsureChildren(p), childId);
+                    if (parentId == tree.overlayRootId) {
+                        placeOverlayChildByPriority(tree, childId, nodeEffectiveOverlayPriority(c))
+                    };
+                    let cSlop = nodeSubtreeSlopMargin(c);
+                    if (cSlop > 0.0) {
+                        propagateSlopMarginUp(tree, parentId, cSlop)
+                    };
+                    markNodeLayoutDirty(tree, parentId);
+                    markNodeLayoutDirty(tree, childId);
+                    if (prevInOv != nextInOv) {
+                        markPaintDirty(tree);
+                        markOverlayPaintDirty(tree);
+                        markNodePaintDirty(tree, childId)
+                    };
                     true
                 }
             },
