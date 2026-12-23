@@ -1,0 +1,254 @@
+// Carafe Layer 5 (`carafe.focus`):
+// Unified per-`UiTree` Responder / Shortcut / Dismiss responsibility chain.
+//
+// Priority order (strictly LIFO within each tier, zero global mutable singletons):
+//   1. Top active interactive Overlay (Esc / Back)
+//   2. Focused Input / active text selection (Esc clears selection / blurs; input handles keys)
+//   3. Registered scoped shortcuts (LIFO; automatically unregistered on `Owner` disposal)
+//   4. Active `NavigationStack` pop handler (Esc / Back pops topmost non-root route)
+//
+// All registrations are guarded by `(ownerId, ownerGen)` on the owning `UiTree` so stale
+// handles or cross-instance disposals never remove another instance's binding.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use carafe.signal.{Owner, withOwner, onCleanup}
+use carafe.tree.{
+    UiTree, treeGetGen, treeNextResponderId,
+    treeScopedShortcuts, setTreeScopedShortcuts,
+    treeNavPopStack, setTreeNavPopStack,
+    treeOnOverlayDismiss, nodeEffectiveInteractive, nodeEnsureOwner
+}
+use carafe.view.View
+use carafe.dsl.Build
+
+/// Key chord descriptor matched by scoped shortcuts inside `carafe.focus`.
+pub data KeyChord {
+    key: String,
+    shift: Bool,
+    cmd: Bool,
+} : Eq
+
+/// Build a plain `KeyChord` without modifiers.
+pub def keyChord(key: String): KeyChord = KeyChord { key: key, shift: false, cmd: false }
+
+/// Build a `Cmd`/`Ctrl`-modified `KeyChord`.
+pub def cmdKey(key: String): KeyChord = KeyChord { key: key, shift: false, cmd: true }
+
+/// Build a `Shift`-modified `KeyChord`.
+pub def shiftKey(key: String): KeyChord = KeyChord { key: key, shift: true, cmd: false }
+
+/// Outcome returned by the unified Responder chain when dispatching a key or back action.
+pub data DispatchOutcome {
+    ConsumedOverlay,
+    ConsumedFocusOrSelection,
+    ConsumedShortcut,
+    ConsumedNavPop,
+    NotHandled,
+} : Eq
+
+/// Register a scoped keyboard shortcut directly on `tree` tied to `(ownerId, ownerGen)`.
+/// Automatically unregisters on the current reactive `Owner` cleanup.
+pub def registerScopedShortcut(
+    tree: UiTree,
+    ownerId: Int,
+    ownerGen: Int,
+    chord: KeyChord,
+    handler: () -> Bool
+): Int = {
+    let entryId = treeNextResponderId(tree);
+    let old = treeScopedShortcuts(tree);
+    let next: Vec (Int, Int, Int, String, Bool, Bool, () -> Bool) = vecNew();
+    let n = vecLen(old);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(old, @i) {
+            Some(e) -> vecPush(next, e),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    vecPush(next, (entryId, ownerId, ownerGen, chord.key, chord.shift, chord.cmd, handler));
+    setTreeScopedShortcuts(tree, next);
+    entryId
+}
+
+/// Remove a previously registered scoped shortcut by `(entryId, ownerId, ownerGen)`.
+pub def unregisterScopedShortcut(tree: UiTree, entryId: Int, ownerId: Int, ownerGen: Int): Void = {
+    let old = treeScopedShortcuts(tree);
+    let n = vecLen(old);
+    if (n > 0) {
+        let next: Vec (Int, Int, Int, String, Bool, Bool, () -> Bool) = vecNew();
+        let changed = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(old, @i) {
+                Some((eid, oid, ogen, k, sh, cm, h)) -> {
+                    if (eid == entryId && oid == ownerId && ogen == ownerGen) {
+                        changed <- true
+                    } else {
+                        vecPush(next, (eid, oid, ogen, k, sh, cm, h))
+                    }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@changed) {
+            setTreeScopedShortcuts(tree, next)
+        }
+    }
+}
+
+/// Register a `NavigationStack` pop handler on `tree` tied to `(ownerId, ownerGen)` (LIFO).
+pub def registerNavPopHandler(
+    tree: UiTree,
+    ownerId: Int,
+    ownerGen: Int,
+    popFn: () -> Bool
+): Int = {
+    let entryId = treeNextResponderId(tree);
+    let old = treeNavPopStack(tree);
+    let next: Vec (Int, Int, Int, () -> Bool) = vecNew();
+    let n = vecLen(old);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(old, @i) {
+            Some(e) -> vecPush(next, e),
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    vecPush(next, (entryId, ownerId, ownerGen, popFn));
+    setTreeNavPopStack(tree, next);
+    entryId
+}
+
+/// Unregister a previously registered `NavigationStack` pop handler by `(entryId, ownerId, ownerGen)`.
+pub def unregisterNavPopHandler(tree: UiTree, entryId: Int, ownerId: Int, ownerGen: Int): Void = {
+    let old = treeNavPopStack(tree);
+    let n = vecLen(old);
+    if (n > 0) {
+        let next: Vec (Int, Int, Int, () -> Bool) = vecNew();
+        let changed = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(old, @i) {
+                Some((eid, oid, ogen, f)) -> {
+                    if (eid == entryId && oid == ownerId && ogen == ownerGen) {
+                        changed <- true
+                    } else {
+                        vecPush(next, (eid, oid, ogen, f))
+                    }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@changed) {
+            setTreeNavPopStack(tree, next)
+        }
+    }
+}
+
+def shortcutOwnerActive(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
+    if (ownerId < 0) true
+    else match treeGetGen(tree, ownerId, ownerGen) {
+        Some(n) -> nodeEffectiveInteractive(tree, n),
+        None -> false,
+    }
+
+/// Dispatch `(key, shift, cmd)` against registered scoped shortcuts in LIFO order.
+/// Only dispatches to entries whose owner node is alive, matching generation, visible, and non-inert.
+/// Returns `true` if a shortcut consumed the event.
+pub def dispatchScopedShortcut(tree: UiTree, key: String, shift: Bool, cmd: Bool): Bool = {
+    let stk = treeScopedShortcuts(tree);
+    let n = vecLen(stk);
+    let i = cell (n - 1);
+    let handled = cell false;
+    while (@i >= 0 && !(@handled)) {
+        match vecGet(stk, @i) {
+            Some((_, oid, ogen, k, sh, cm, h)) -> {
+                if (k == key && sh == shift && cm == cmd && shortcutOwnerActive(tree, oid, ogen)) {
+                    if (h()) {
+                        handled <- true
+                    }
+                }
+            },
+            None -> (),
+        };
+        i <- @i - 1
+    };
+    @handled
+}
+
+/// Dispatch a back / pop request to the topmost interactive `NavigationStack` handler in LIFO order.
+/// Returns `true` if a stack popped a route.
+pub def dispatchNavPop(tree: UiTree): Bool = {
+    let stk = treeNavPopStack(tree);
+    let n = vecLen(stk);
+    let i = cell (n - 1);
+    let popped = cell false;
+    while (@i >= 0 && !(@popped)) {
+        match vecGet(stk, @i) {
+            Some((_, oid, ogen, f)) -> {
+                if (shortcutOwnerActive(tree, oid, ogen) && f()) {
+                    popped <- true
+                }
+            },
+            None -> (),
+        };
+        i <- @i - 1
+    };
+    @popped
+}
+
+/// Attempt to dismiss the topmost active overlay on `tree`. Returns `true` if dismissed.
+pub def dispatchTopOverlayDismiss(tree: UiTree): Bool = match treeOnOverlayDismiss(tree) {
+    Some(dismiss) -> {
+        dismiss();
+        true
+    },
+    None -> false,
+}
+
+/// Declarative scoped shortcut registration bound to `view`'s own `Owner` (auto-cleanup on dispose).
+pub def withShortcut(chord: KeyChord, handler: () -> Bool, view: View): View / Build = {
+    let t = Build.tree();
+    let eid = registerScopedShortcut(t, view.id, view.gen, chord, handler);
+    match treeGetGen(t, view.id, view.gen) {
+        Some(n) -> withOwner(nodeEnsureOwner(n), () -> onCleanup(() -> unregisterScopedShortcut(t, eid, view.id, view.gen))),
+        None -> onCleanup(() -> unregisterScopedShortcut(t, eid, view.id, view.gen)),
+    };
+    view
+}
+
+/// Pipeable declarative shortcut modifier bound to the target `View`'s `(id, gen)` and `Owner`.
+/// Unregisters automatically when the node/scope disposes, and ignores events while hidden or `inert`.
+pub def scopedShortcut(chord: KeyChord, handler: () -> Bool): View -> View = (v: View) -> {
+    let t = v.tree;
+    let oid = v.id;
+    let ogen = v.gen;
+    let eid = registerScopedShortcut(t, oid, ogen, chord, handler);
+    match treeGetGen(t, oid, ogen) {
+        Some(n) -> withOwner(nodeEnsureOwner(n), () -> onCleanup(() -> unregisterScopedShortcut(t, eid, oid, ogen))),
+        None -> onCleanup(() -> unregisterScopedShortcut(t, eid, oid, ogen)),
+    };
+    v
+}
+
+/// Bind a tree-scoped shortcut to the current reactive `Owner` (without tying to a specific child view).
+pub def onScopedShortcut(chord: KeyChord, handler: () -> Bool): Void / Build = {
+    let t = Build.tree();
+    let eid = registerScopedShortcut(t, -1, 0, chord, handler);
+    onCleanup(() -> unregisterScopedShortcut(t, eid, -1, 0))
+}
+
+/// Dispatch a platform back / `popstate` action strictly following the unified Responder priority:
+/// `[Top Active Overlay] -> [Scoped Escape Shortcut] -> [Active NavigationStack Pop]`.
+/// (Input/selection clearing is handled in `carafe.headless.handleKeyDown` for keyboard `Escape`.)
+pub def dispatchBackAction(tree: UiTree): DispatchOutcome =
+    if (dispatchTopOverlayDismiss(tree)) ConsumedOverlay
+    else if (dispatchScopedShortcut(tree, "Escape", false, false)) ConsumedShortcut
+    else if (dispatchNavPop(tree)) ConsumedNavPop
+    else NotHandled
