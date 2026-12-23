@@ -1779,6 +1779,7 @@ def removeOverlayChildRef(t: UiTree, childId: Int): Void =
 data OverlayMotionBind {
     setPanel: View -> Void,
     setScrim: View -> Void,
+    syncOffsetY: Float -> Void,
 }
 
 /// Lifecycle-Aware Animated Slot hosted directly under `overlayRootId` (zero base-tree repaints).
@@ -1921,6 +1922,10 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
         setScrim: (sv: View) -> {
             scrimCell <- Some((sv.id, sv.gen));
             applyScrimOpacity(if (@animActiveCell) @curScrimOpCell else if (@wantOpen) 1.0 else 0.0)
+        },
+        syncOffsetY: (oy: Float) -> {
+            let (co, cdx, _, csc) = @curTransformCell;
+            curTransformCell <- (co, cdx, oy, csc)
         },
     };
 
@@ -2183,7 +2188,9 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                             match @layerCell {
                                 Some(al) -> {
                                     let startT = @curTransformCell;
-                                    let endT = layerMotionEndpoint(spec.exitStyle);
+                                    let (eo, ex, ey, es) = layerMotionEndpoint(spec.exitStyle);
+                                    let (_, _, sy0, _) = startT;
+                                    let endT = if (sy0 > 1.0 && ey > 0.0) (eo, ex, maxFloat(ey, sy0 + maxFloat(64.0, ey * 2.0)), es) else (eo, ex, ey, es);
                                     if (reducedMotion() || spec.exit == Instant || !(autoLayerTryBegin(al))) {
                                         animSnap(prog, 0.0);
                                         unmount()
@@ -2618,8 +2625,12 @@ pub def (Live s Bool) => adaptiveSheet(
     let sheetFracSig: Signal Float = signal(initFrac);
     let dragOffY: Signal Float = signal(0.0);
     let lastDragDy: Cell Float = cell 0.0;
+    let lastSampleY: Cell Float = cell 0.0;
+    let lastSampleMs: Cell Float = cell 0.0;
+    let dragVelY: Cell Float = cell 0.0;
     let resetDrag = () -> {
         lastDragDy <- 0.0;
+        dragVelY <- 0.0;
         let _ = setEq(dragOffY, 0.0);
         ()
     };
@@ -2629,7 +2640,7 @@ pub def (Live s Bool) => adaptiveSheet(
         SheetPopover,
         false,
         spec.transition,
-        Some(() -> { resetDrag(); onClose() }),
+        Some(() -> onClose()),
         (_prog, close, bind) -> {
             let t = Build.tree();
             let vpSig = viewportSignal();
@@ -2638,6 +2649,8 @@ pub def (Live s Bool) => adaptiveSheet(
                 if (isCompact) {
                     let vpH = maxFloat(240.0, treeViewportH(t));
                     let vpW = maxFloat(240.0, treeViewportW(t));
+                    let saBot = maxFloat(0.0, treeSafeAreaBottom(t));
+                    let handleH = if (spec.showHandle) 24.0 else 0.0;
                     let th = useTheme();
                     let scrim = match spec.scrimColor { Some(c) -> c, None -> th.floating.scrim };
                     let bd0 = dslEmptyBox() |> fill |> bg(scrim);
@@ -2656,47 +2669,10 @@ pub def (Live s Bool) => adaptiveSheet(
                             |> height(24.0)
                             |> alignMid
                             |> justifyMid
-                            |> onDrag(
-                                (_sx, _sy) -> { lastDragDy <- 0.0; () },
-                                (_sx, sy, _x, y) -> {
-                                    let dy = y - sy;
-                                    lastDragDy <- dy;
-                                    let _ = setEq(dragOffY, maxFloat(-60.0, dy));
-                                    ()
-                                }
-                            )
-                            |> onDragCancel(resetDrag)
-                            |> onDragEnd((_ex, _ey) -> {
-                                let releaseDy = @lastDragDy;
-                                resetDrag();
-                                let curH = maxFloat(240.0, treeViewportH(t)) * peek(sheetFracSig);
-                                let effVpH = maxFloat(240.0, treeViewportH(t));
-                                let projectedH = projectLanding(curH - releaseDy, 0.0 - releaseDy * 3.0);
-                                if (releaseDy > effVpH * 0.22 || projectedH < effVpH * 0.14) {
-                                    close()
-                                } else {
-                                    let pxDetents: Vec Float = vecNew();
-                                    let n = vecLen(detentVec);
-                                    let i = cell 0;
-                                    while (@i < n) {
-                                        match vecGet(detentVec, @i) {
-                                            Some(fr) -> vecPush(pxDetents, effVpH * fr),
-                                            None -> (),
-                                        };
-                                        i <- @i + 1
-                                    };
-                                    match snapDetent(curH - releaseDy, 0.0 - releaseDy * 3.0, pxDetents) {
-                                        Some(best) -> match vecGet(detentVec, best) {
-                                            Some(fr) -> { let _ = setEq(sheetFracSig, fr); () },
-                                            None -> (),
-                                        },
-                                        None -> (),
-                                    }
-                                }
-                            })
                             |> testId("carafe-sheet-handle")
                     } else dslEmpty();
-                    let body = dslCol([content(close, vpW - 24.0, vpH * peek(sheetFracSig) - 36.0)])
+                    let availBodyH = maxFloat(80.0, vpH * peek(sheetFracSig) - handleH - 16.0 - saBot);
+                    let body = dslCol([content(close, vpW - 24.0, availBodyH)])
                         |> fillW
                         |> grow(1.0)
                         |> minHeight(0.0)
@@ -2711,11 +2687,76 @@ pub def (Live s Bool) => adaptiveSheet(
                         |> alignStretch
                         |> themeFloatingSurface
                         |> clip
-                        |> onClick(() -> ());
+                        |> onClick(() -> ())
+                        |> onDrag(
+                            (_sx, sy) -> {
+                                lastDragDy <- 0.0;
+                                dragVelY <- 0.0;
+                                lastSampleY <- sy;
+                                lastSampleMs <- animNowMs();
+                                ()
+                            },
+                            (_sx, sy, _x, y) -> {
+                                let dy = y - sy;
+                                let now = animNowMs();
+                                let dtMs = now - @lastSampleMs;
+                                if (dtMs >= 4.0) {
+                                    let instV = (y - @lastSampleY) * 1000.0 / dtMs;
+                                    dragVelY <- @dragVelY * 0.35 + instV * 0.65;
+                                    lastSampleY <- y;
+                                    lastSampleMs <- now
+                                };
+                                lastDragDy <- dy;
+                                let clampedDy = maxFloat(-60.0, dy);
+                                let _ = setEq(dragOffY, clampedDy);
+                                (bind.syncOffsetY)(clampedDy);
+                                ()
+                            }
+                        )
+                        |> onDragCancel(() -> {
+                            resetDrag();
+                            (bind.syncOffsetY)(0.0)
+                        })
+                        |> onDragEnd((_ex, _ey) -> {
+                            let releaseDy = @lastDragDy;
+                            let velDown = @dragVelY;
+                            let effVpH = maxFloat(240.0, treeViewportH(t));
+                            let curH = effVpH * peek(sheetFracSig);
+                            let heightVel = if (velDown != 0.0) (0.0 - velDown) else (0.0 - releaseDy * 3.0);
+                            let projectedH = projectLanding(curH - releaseDy, heightVel);
+                            let dismissDist = minFloat(110.0, curH * 0.25);
+                            let shouldDismiss = releaseDy > dismissDist
+                                || (velDown > 450.0 && releaseDy > 24.0)
+                                || (releaseDy > 24.0 && projectedH < effVpH * 0.14);
+                            if (shouldDismiss) {
+                                (bind.syncOffsetY)(maxFloat(0.0, releaseDy));
+                                close()
+                            } else {
+                                resetDrag();
+                                (bind.syncOffsetY)(0.0);
+                                let pxDetents: Vec Float = vecNew();
+                                let n = vecLen(detentVec);
+                                let i = cell 0;
+                                while (@i < n) {
+                                    match vecGet(detentVec, @i) {
+                                        Some(fr) -> vecPush(pxDetents, effVpH * fr),
+                                        None -> (),
+                                    };
+                                    i <- @i + 1
+                                };
+                                match snapDetent(curH - releaseDy, heightVel, pxDetents) {
+                                    Some(best) -> match vecGet(detentVec, best) {
+                                        Some(fr) -> { let _ = setEq(sheetFracSig, fr); () },
+                                        None -> (),
+                                    },
+                                    None -> (),
+                                }
+                            }
+                        });
                     let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
                     (bind.setPanel)(panel);
                     onCleanup(resetDrag);
-                    dslStack([bd, dslCol([panel]) |> fill |> alignStretch |> justifyEnd]) |> fill
+                    dslStack([bd, dslCol([panel]) |> fill |> alignStretch |> justifyEnd |> pointerPassThrough]) |> fill
                 } else {
                     buildAnchoredPopoverSurfaceDsl(
                         t, anchor, spec.desktopAlign, spec.desktopWidth, spec.flipThreshold,

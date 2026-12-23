@@ -11,8 +11,8 @@
 
 use std.option.{Option, Some, None}
 use carafe.geom.{
-    Vec2, vec2, DirCol, DirStack, AlignStretch,
-    maxFloat, clampFloat
+    Vec2, vec2, DirCol, DirStack, AlignStretch, SizeFit, SizeFixed, SizeGrow,
+    maxFloat, clampFloat, absFloat
 }
 use carafe.reactive.{Env, withEnvFrameInReactor}
 use carafe.signal.{
@@ -26,7 +26,9 @@ use carafe.tree.{
     UiTree, TreeNode, treeGet, treeGetGen, treeClearChildren, treeFocusedId, setTreeFocusedId,
     treeImeStateGen, setTreeImeStateGen,
     nodeEnsureOwner, nodeGen, nodeInOverlay, nodeOverlayTop, nodeIsLayer, nodeIsInSubtree,
-    setNodeDir, setNodeAlign, setNodeVisible, setNodeTransparentSlot, setNodeInert, setNodePointerEvents,
+    nodeLayoutValid, nodeLayoutRect,
+    setNodeDir, setNodeAlign, setNodeWidth, setNodeHeight, setNodeClip,
+    setNodeVisible, setNodeTransparentSlot, setNodeInert, setNodePointerEvents,
     setNodeOpacity, setNodeOffsetX, setNodeOffsetY, setNodeScale,
     promoteNodeLayer, demoteNodeLayer, markLayerTransformDirty, markNodeLayoutDirty
 }
@@ -562,6 +564,7 @@ pub def (Live s Bool) => crossfadeReveal(
         (Some(rn), Some(cn), Some(on)) -> {
             setNodeDir(rn, DirStack);
             setNodeAlign(rn, AlignStretch);
+            setNodeClip(rn, true);
             setNodeDir(cn, DirCol);
             setNodeAlign(cn, AlignStretch);
             setNodeTransparentSlot(cn, true);
@@ -692,6 +695,308 @@ pub def (Live s Bool) => crossfadeReveal(
     };
     root
 }
+
+/// Clipped, height-interpolated bidirectional collapsible/accordion transition for variable-height
+/// lists and document flows, with per-frame progress (`(expanding, u)`) and settle (`isOpen`) hooks.
+/// - Smoothly interpolates container height between the collapsed branch (`closedH`) and expanded
+///   branch (`openH`) along `spec.enter` / `spec.exit` while strictly clipping (`nodeClip = true`)
+///   both branches so subsequent list items track the live height with ZERO overlap on expand and
+///   ZERO white void on collapse.
+/// - Keeps both branches mounted in `SizeFit` inside a clipped `DirStack` during motion (zero text
+///   rewrap; O(1) `fitHCacheVal` hit per frame) on managed `AutoLayer`s, with exiting `inert`/focus
+///   lockout and jump-free mid-transition reversal.
+/// - At rest or on unmount, unmounts the inactive branch (`Owner` disposed), restores `DirCol` +
+///   `SizeFit`, and demotes both `AutoLayer`s back to Base Layer 0 (0 leaked layers).
+pub def (Live s Bool) => collapsibleRevealWith(
+    open: s,
+    spec: TransitionSpec,
+    onStep: (Bool, Float) -> Void,
+    onSettled: Bool -> Void,
+    collapsed: () -> View / {Build, Env},
+    expanded: () -> View / {Build, Env}
+): View / {Build, Env} = {
+    let closedSlot = col(empty());
+    let openSlot = col(empty());
+    let root = col([closedSlot, openSlot]);
+    let capturedEnv = Env.frame();
+    let closedAl = autoLayerNew(closedSlot);
+    let openAl = autoLayerNew(openSlot);
+    let closedMounted: Cell Bool = cell false;
+    let openMounted: Cell Bool = cell false;
+    let closedOwn: Cell (Option Owner) = cell None;
+    let openOwn: Cell (Option Owner) = cell None;
+    let runOwn: Cell (Option Owner) = cell None;
+    let runGen: Cell Int = cell 0;
+    let first: Cell Bool = cell true;
+    let wantOpen: Cell Bool = cell false;
+    let measuredClosedH: Cell Float = cell 0.0;
+    let measuredOpenH: Cell Float = cell 0.0;
+    let lastFixedH: Cell Float = cell (-1.0);
+    let curHeight: Cell Float = cell 0.0;
+
+    let cancelRun = () -> match @runOwn {
+        Some(ro) -> {
+            runOwn <- None;
+            disposeOwner(ro)
+        },
+        None -> (),
+    };
+
+    let sampleSlotH = (slot: View, fallback: Cell Float) ->
+        match treeGetGen(slot.tree, slot.id, slot.gen) {
+            Some(sn) if (nodeLayoutValid(sn)) -> {
+                let h = maxFloat(0.0, (nodeLayoutRect(sn)).h);
+                if (h > 0.5) { fallback <- h };
+                h
+            },
+            _ -> @fallback,
+        };
+
+    let unmountSlot = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner)) -> {
+        if (@mountedCell) {
+            mountedCell <- false;
+            treeClearChildren(slot.tree, slot.id);
+            match @ownCell {
+                Some(ow) -> {
+                    ownCell <- None;
+                    disposeOwner(ow)
+                },
+                None -> (),
+            };
+            match treeGetGen(slot.tree, slot.id, slot.gen) {
+                Some(sn) -> {
+                    setNodeVisible(sn, false);
+                    setNodeInert(sn, true)
+                },
+                None -> (),
+            };
+            markNodeLayoutDirty(slot.tree, slot.id)
+        }
+    };
+
+    let ensureMounted = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner), renderFn: () -> View / {Build, Env}) -> {
+        if (!(@mountedCell)) {
+            match treeGetGen(slot.tree, slot.id, slot.gen) {
+                Some(sn) -> {
+                    mountedCell <- true;
+                    let subOwn = ownerNew();
+                    ownCell <- Some(subOwn);
+                    let inOv = nodeInOverlay(sn);
+                    let ovTop = nodeOverlayTop(sn);
+                    let attached = untracked(() ->
+                        withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                            runBuildViewAndAttach(slot.tree, slot.id, subOwn, inOv, ovTop, renderFn)
+                        )
+                    );
+                    setNodeVisible(sn, attached);
+                    markNodeLayoutDirty(slot.tree, slot.id)
+                },
+                None -> (),
+            }
+        }
+    };
+
+    let setSlotInteractive = (slot: View, enabled: Bool) ->
+        match treeGetGen(slot.tree, slot.id, slot.gen) {
+            Some(sn) -> setNodeInert(sn, !enabled),
+            None -> (),
+        };
+
+    let _ = match (
+        treeGetGen(root.tree, root.id, root.gen),
+        treeGetGen(closedSlot.tree, closedSlot.id, closedSlot.gen),
+        treeGetGen(openSlot.tree, openSlot.id, openSlot.gen)
+    ) {
+        (Some(rn), Some(cn), Some(on)) -> {
+            setNodeDir(rn, DirCol);
+            setNodeAlign(rn, AlignStretch);
+            setNodeWidth(rn, SizeGrow(1.0));
+            setNodeHeight(rn, SizeFit);
+            setNodeClip(rn, true);
+            setNodeDir(cn, DirCol);
+            setNodeAlign(cn, AlignStretch);
+            setNodeWidth(cn, SizeGrow(1.0));
+            setNodeTransparentSlot(cn, true);
+            setNodeDir(on, DirCol);
+            setNodeAlign(on, AlignStretch);
+            setNodeWidth(on, SizeGrow(1.0));
+            setNodeTransparentSlot(on, true);
+
+            let restoreRest = () -> {
+                setNodeDir(rn, DirCol);
+                setNodeHeight(rn, SizeFit);
+                lastFixedH <- -1.0;
+                markNodeLayoutDirty(root.tree, root.id)
+            };
+
+            let setAnimatedHeight = (h: Float) -> {
+                let clamped = maxFloat(0.0, h);
+                curHeight <- clamped;
+                if (@lastFixedH < 0.0 || absFloat(@lastFixedH - clamped) > 0.25) {
+                    setNodeDir(rn, DirStack);
+                    setNodeHeight(rn, SizeFixed(clamped));
+                    lastFixedH <- clamped;
+                    markNodeLayoutDirty(root.tree, root.id)
+                }
+            };
+
+            let rootOwn = nodeEnsureOwner(rn);
+            withOwner(rootOwn, () -> {
+                onCleanup(() -> {
+                    runGen <- @runGen + 1;
+                    cancelRun();
+                    unmountSlot(closedSlot, closedMounted, closedOwn);
+                    unmountSlot(openSlot, openMounted, openOwn);
+                    autoLayerEnd(closedAl);
+                    autoLayerEnd(openAl)
+                });
+                bindLive(open, flag -> {
+                    let isFirst = @first;
+                    first <- false;
+                    let prevWant = @wantOpen;
+                    wantOpen <- flag;
+                    if (isFirst) {
+                        if (flag) {
+                            ensureMounted(openSlot, openMounted, openOwn, expanded);
+                            setSlotInteractive(openSlot, true);
+                            autoLayerResetTransform(openAl);
+                            unmountSlot(closedSlot, closedMounted, closedOwn)
+                        } else {
+                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
+                            setSlotInteractive(closedSlot, true);
+                            autoLayerResetTransform(closedAl);
+                            unmountSlot(openSlot, openMounted, openOwn)
+                        };
+                        restoreRest()
+                    } else if (flag != prevWant) {
+                        let myGen = @runGen + 1;
+                        runGen <- myGen;
+                        cancelRun();
+                        // Snapshot current measured heights before mutating branch mounts.
+                        if (@closedMounted) { let _ = sampleSlotH(closedSlot, measuredClosedH); () };
+                        if (@openMounted) { let _ = sampleSlotH(openSlot, measuredOpenH); () };
+                        let liveRootH = if (nodeLayoutValid(rn)) maxFloat(0.0, (nodeLayoutRect(rn)).h) else 0.0;
+                        let startH = if (@lastFixedH >= 0.0) @curHeight
+                            else if (liveRootH > 0.5) liveRootH
+                            else if (flag) @measuredClosedH
+                            else @measuredOpenH;
+
+                        let activeMotion = if (flag) spec.enter else spec.exit;
+                        if (reducedMotion() || activeMotion == Instant) {
+                            if (flag) {
+                                ensureMounted(openSlot, openMounted, openOwn, expanded);
+                                setSlotInteractive(openSlot, true);
+                                autoLayerResetTransform(openAl);
+                                unmountSlot(closedSlot, closedMounted, closedOwn)
+                            } else {
+                                ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
+                                setSlotInteractive(closedSlot, true);
+                                autoLayerResetTransform(closedAl);
+                                unmountSlot(openSlot, openMounted, openOwn)
+                            };
+                            autoLayerEnd(closedAl);
+                            autoLayerEnd(openAl);
+                            restoreRest();
+                            onSettled(flag)
+                        } else {
+                            let wasClosedUnmounted = !(@closedMounted);
+                            let wasOpenUnmounted = !(@openMounted);
+                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
+                            ensureMounted(openSlot, openMounted, openOwn, expanded);
+                            if (flag) {
+                                setSlotInteractive(openSlot, true);
+                                if (spec.disablePointerOnExit) {
+                                    setSlotInteractive(closedSlot, false);
+                                    clearFocusInSubtree(closedSlot.tree, closedSlot.id)
+                                }
+                            } else {
+                                setSlotInteractive(closedSlot, true);
+                                if (spec.disablePointerOnExit) {
+                                    setSlotInteractive(openSlot, false);
+                                    clearFocusInSubtree(openSlot.tree, openSlot.id)
+                                }
+                            };
+                            setAnimatedHeight(startH);
+                            let closedOk = autoLayerTryBegin(closedAl);
+                            let openOk = autoLayerTryBegin(openAl);
+                            let openStart = if (wasOpenUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(openAl);
+                            let openEnd = if (flag) (1.0, 0.0, 0.0, 1.0) else styleEndpoint(spec.exitStyle);
+                            let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedAl);
+                            let closedEnd = if (flag) styleEndpoint(spec.exitStyle) else (1.0, 0.0, 0.0, 1.0);
+                            let applyFrame = (uRaw: Float) -> {
+                                let u = clampFloat(0.0, 1.0, uRaw);
+                                let chNow = sampleSlotH(closedSlot, measuredClosedH);
+                                let ohNow = sampleSlotH(openSlot, measuredOpenH);
+                                let targetEndH = if (flag) {
+                                    if (ohNow > 0.5) ohNow else startH
+                                } else {
+                                    if (chNow > 0.5) chNow else if (@measuredClosedH > 0.5) @measuredClosedH else 0.0
+                                };
+                                let nextH = if (u <= 0.0001) startH else startH + (targetEndH - startH) * u;
+                                setAnimatedHeight(nextH);
+                                if (closedOk && openOk) {
+                                    if (flag) {
+                                        // Expand: fade summary out smoothly in first half, reveal clipped body cleanly.
+                                        let uClosedOut = clampFloat(0.0, 1.0, u * 1.65);
+                                        autoLayerLerp(closedAl, closedStart, closedEnd, uClosedOut);
+                                        autoLayerLerp(openAl, openStart, openEnd, u)
+                                    } else {
+                                        // Collapse: keep clipped body visible while height shrinks (zero white void),
+                                        // crossfading smoothly into the collapsed summary as height converges.
+                                        let uOpenOut = u * u;
+                                        let uClosedIn = clampFloat(0.0, 1.0, (u - 0.12) / 0.88);
+                                        autoLayerLerp(openAl, openStart, openEnd, uOpenOut);
+                                        autoLayerLerp(closedAl, closedStart, closedEnd, uClosedIn)
+                                    }
+                                };
+                                onStep(flag, u)
+                            };
+                            applyFrame(0.0);
+                            let ro = withOwner(rootOwn, () -> ownerChild());
+                            runOwn <- Some(ro);
+                            withOwner(ro, () -> {
+                                let seg = animValue(0.0);
+                                bindLive(() -> getAnim(seg), u -> {
+                                    if (@runGen == myGen) { applyFrame(u) }
+                                });
+                                animToThen(seg, 1.0, activeMotion, () -> {
+                                    if (@runGen == myGen) {
+                                        cancelRun();
+                                        if (@wantOpen) {
+                                            let _ = sampleSlotH(openSlot, measuredOpenH);
+                                            autoLayerResetTransform(openAl);
+                                            unmountSlot(closedSlot, closedMounted, closedOwn)
+                                        } else {
+                                            let _ = sampleSlotH(closedSlot, measuredClosedH);
+                                            autoLayerResetTransform(closedAl);
+                                            unmountSlot(openSlot, openMounted, openOwn)
+                                        };
+                                        autoLayerEnd(closedAl);
+                                        autoLayerEnd(openAl);
+                                        restoreRest();
+                                        onSettled(@wantOpen)
+                                    }
+                                })
+                            })
+                        }
+                    }
+                })
+            })
+        },
+        _ -> (),
+    };
+    root
+}
+
+/// Clipped, height-interpolated bidirectional collapsible/accordion transition for variable-height
+/// lists and document flows (convenience wrapper over `collapsibleRevealWith` with no-op hooks).
+pub def (Live s Bool) => collapsibleReveal(
+    open: s,
+    spec: TransitionSpec,
+    collapsed: () -> View / {Build, Env},
+    expanded: () -> View / {Build, Env}
+): View / {Build, Env} =
+    collapsibleRevealWith(open, spec, (_, _) -> (), _ -> (), collapsed, expanded)
 
 /// One-shot entrance transition modifier backed by managed `AutoLayer`.
 /// Promotes `v` on mount, animates strictly via `markLayerTransformDirty` (zero Base repaint),
