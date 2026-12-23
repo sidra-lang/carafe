@@ -173,7 +173,7 @@ pub def provideEnvInReactor(
     mapInsert(key.bindings, nextId, reader);
     // Attach cleanup only if an active disposal Owner exists so deferred
     // subtrees capturing `nextFrame` keep resolving while mounted.
-    match @r.owner {
+    match materializeActiveOwner(r) {
         Some(o) -> if (!(@o.disposed)) {
             vecPush(o.cleanups, () -> { let _ = mapRemove(key.bindings, nextId); () })
         },
@@ -239,6 +239,7 @@ data EffectNode {
     deps: Vec SubList,
     envFrame: EnvFrame,
     scope: Option ScopeSnapshot,
+    owner: Option Owner,
 }
 
 /// Monomorphic subscriber list shared by `Signal a` and referenced by `EffectNode.deps`
@@ -279,6 +280,7 @@ pub opaque data Reactor {
     nextId: Cell Int,
     observer: Cell (Option EffectNode),
     owner: Cell (Option Owner),
+    lazyOwner: Cell (Option (() -> Owner)),
     batchDepth: Cell Int,
     batchDirty: Cell Bool,
     flushing: Cell Bool,
@@ -317,6 +319,7 @@ pub def reactorNew(): Reactor = {
         nextId: cell 1,
         observer: cell None,
         owner: cell None,
+        lazyOwner: cell None,
         batchDepth: cell 0,
         batchDirty: cell false,
         flushing: cell false,
@@ -487,10 +490,22 @@ pub def sameOwner(a: Owner, b: Owner): Bool = a.reactorId == b.reactorId && a.id
 /// Number of live child scopes currently retained on `owner`.
 pub def ownerChildCount(owner: Owner): Int = vecLen(owner.children)
 
+/// Materialize a pending lazy container `Owner` before attaching effects, cleanups, or child scopes.
+/// Static layout nodes calling `reactorSharedOwner` bypass this so they allocate zero `Owner`s.
+def materializeActiveOwner(r: Reactor): Option Owner = match @r.lazyOwner {
+    Some(mk) -> {
+        r.lazyOwner <- None;
+        let o = mk();
+        r.owner <- Some(o);
+        Some(o)
+    },
+    None -> @r.owner,
+}
+
 /// Create a child disposal scope attached to the active `Owner` on `r`.
 pub def reactorOwnerChild(r: Reactor): Owner = {
     let o = reactorOwnerNew(r);
-    match @r.owner {
+    match materializeActiveOwner(r) {
         Some(parent) -> if (!(@parent.disposed)) {
             o.parent <- Some(parent);
             vecPush(parent.children, o)
@@ -500,11 +515,46 @@ pub def reactorOwnerChild(r: Reactor): Owner = {
     o
 }
 
+/// Create a child disposal scope explicitly attached to `parent` (even if `parent` is not currently active).
+/// Disposing `parent` disposes the returned child; disposing the child detaches it from `parent`.
+pub def reactorOwnerChildOf(r: Reactor, parent: Owner): Owner = {
+    let o = reactorOwnerNew(r);
+    if (!(@parent.disposed)) {
+        o.parent <- Some(parent);
+        vecPush(parent.children, o)
+    };
+    o
+}
+
 /// Run `body` with `owner` active on `r` (abort-safe via `defer`).
 pub def reactorWithOwner(r: Reactor, owner: Owner, body: () -> a / e): a / e = {
     let prev = @r.owner;
+    let prevLazy = @r.lazyOwner;
     r.owner <- Some(owner);
-    defer { r.owner <- prev };
+    r.lazyOwner <- None;
+    defer {
+        r.lazyOwner <- prevLazy;
+        r.owner <- prev
+    };
+    body()
+}
+
+/// Run `body` with `fallbackOwner` as the borrowed parent for static children, while deferring
+/// allocation of the node's own child `Owner` until `effect` / `onCleanup` / `ownerChild` executes.
+pub def reactorWithLazyOwner(
+    r: Reactor,
+    fallbackOwner: Owner,
+    ensureOwner: () -> Owner,
+    body: () -> a / e
+): a / e = {
+    let prev = @r.owner;
+    let prevLazy = @r.lazyOwner;
+    r.owner <- Some(fallbackOwner);
+    r.lazyOwner <- Some(ensureOwner);
+    defer {
+        r.lazyOwner <- prevLazy;
+        r.owner <- prev
+    };
     body()
 }
 
@@ -523,7 +573,7 @@ pub def reactorWithObserver(r: Reactor, obs: Observer, body: () -> a / e): a / e
 }
 
 /// Register a teardown callback on the active `Owner` on `r`.
-pub def reactorOnCleanup(r: Reactor, cb: () -> Void): Void = match @r.owner {
+pub def reactorOnCleanup(r: Reactor, cb: () -> Void): Void = match materializeActiveOwner(r) {
     Some(o) -> if (!(@o.disposed)) { vecPush(o.cleanups, cb) },
     None -> (),
 }
@@ -726,11 +776,17 @@ def runEffectNode(r: Reactor, e: EffectNode): Void = {
             Some(fn) -> {
                 unlinkEffectDeps(e);
                 let prev = @r.observer;
+                let prevOwner = @r.owner;
+                let prevLazy = @r.lazyOwner;
                 r.observer <- Some(e);
+                r.owner <- e.owner;
+                r.lazyOwner <- None;
                 let prevEnv = @r.envFrame;
                 r.envFrame <- e.envFrame;
                 defer {
                     r.envFrame <- prevEnv;
+                    r.lazyOwner <- prevLazy;
+                    r.owner <- prevOwner;
                     r.observer <- prev
                 };
                 reactorWithScope(r, e.scope, () -> withEnvFrameInReactor(r, e.envFrame, fn))
@@ -933,6 +989,7 @@ pub def (Eq a) => reactorSetEq(r: Reactor, sig: Signal a, nextVal: a): Bool = {
 
 /// Create a reactive effect on `r` bound to its active `Owner`.
 pub def reactorEffect(r: Reactor, run: () -> Void): Void = {
+    let ownerOpt = materializeActiveOwner(r);
     let node = EffectNode {
         id: freshGlobalEffectId(),
         alive: cell true,
@@ -941,8 +998,9 @@ pub def reactorEffect(r: Reactor, run: () -> Void): Void = {
         deps: vecNew(),
         envFrame: @r.envFrame,
         scope: reactorCaptureScope(r),
+        owner: ownerOpt,
     };
-    match @r.owner {
+    match ownerOpt {
         Some(o) -> if (!(@o.disposed)) { vecPush(o.effects, node) },
         None -> (),
     };
@@ -1058,8 +1116,13 @@ pub def sharedOwnerEff(): Owner / Reactive =
 pub def withOwnerEff(owner: Owner, body: () -> a / {Reactive | e}): a / {Reactive | e} = {
     let r = Reactive.reactor();
     let prev = @r.owner;
+    let prevLazy = @r.lazyOwner;
     r.owner <- Some(owner);
-    defer { r.owner <- prev };
+    r.lazyOwner <- None;
+    defer {
+        r.lazyOwner <- prevLazy;
+        r.owner <- prev
+    };
     body()
 }
 
