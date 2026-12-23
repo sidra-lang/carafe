@@ -10,7 +10,10 @@ use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.math.{sqrt, exp}
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat}
 use carafe.color.Color
-use carafe.signal.{Signal, signal, sameOwner, setEq, setDirtyHook, peek, effect, withOwner, disposeOwner}
+use carafe.reactive.{Env, emptyEnvFrame, withEnvFrameInReactor, provideEnvInReactor}
+use carafe.signal.{Signal, compatReactor, signal, sameOwner, setEq, setDirtyHook, peek, effect, withOwner, disposeOwner}
+pub use carafe.viewport.{SafeAreaInsets, Viewport, SizeClass, SafeEdges}
+use carafe.viewport.{safeAreaZero, viewportNew, viewportKey}
 use carafe.anim.{
     CubicBezier, evalEase,
     evalSpring1, animInstallClock, animInstallBaseCheck, animInstallNodeVisibleCheck, animDisposeClock,
@@ -31,7 +34,8 @@ use carafe.flex.{
     markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty,
     nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorY, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection
 }
-use carafe.view.{mountView, setScrollRequestHook}
+use carafe.view.{View, mountView, setScrollRequestHook}
+use carafe.dsl.{Build, mount as dslMount}
 use carafe.async.{
     AsyncHost, PickedFile, PickedFileHandle, noopAsyncHost, installAsyncHost, disposeAsyncHost,
     setFontInvalidatorHook, scheduleRuntimeTimer, clearTimer,
@@ -85,6 +89,7 @@ pub data Runtime {
     painter: Painter,
     host: HostBridge,
     scroll: ScrollEngine,
+    viewportSig: Signal Viewport,
     dirty: Cell Bool,
     lastFrame: Cell (Option FrameBuffers),
     baseRepaintCount: Cell Int,
@@ -128,15 +133,7 @@ pub data Runtime {
 
 def activeOverlaySlideRt: Cell (Option Runtime) = cell None
 
-/// Platform safe-area insets in logical points (e.g. iOS notch/Dynamic Island and home indicator).
-pub data SafeAreaInsets {
-    top: Float,
-    right: Float,
-    bottom: Float,
-    left: Float,
-} : Eq
-
-def safeAreaCell: Signal SafeAreaInsets = signal(SafeAreaInsets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 })
+def safeAreaCell: Signal SafeAreaInsets = signal(safeAreaZero())
 def keyboardHeightCell: Signal Float = signal(0.0)
 def systemDarkCell: Signal Bool = signal(false)
 def defaultNativeInputEditMenu: Cell Bool = cell false
@@ -305,11 +302,12 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
     setTreeOverlayPaintDirty(tree, true)
 }
 
-/// Create and mount a Carafe `Runtime` with root builder `build`.
-pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): Runtime = {
+def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> Void / Env): Runtime = {
     let meas = measurerNew(host.measureText);
-    let initBg = (peek(themeSignal())).canvas;
+    let initTheme = peek(themeSignal());
+    let initBg = initTheme.canvas;
     let tree = treeNew(meas, w, h, initBg);
+    let viewportSig = signal(viewportNew(w, h, safeAreaZero(), 0.0, initTheme.isDark));
     setTreeNativeInputEditMenu(tree, @defaultNativeInputEditMenu);
     let dirty = cell false;
     lifecycleCallbacks <- Nil;
@@ -341,6 +339,8 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
                 let th = theme();
                 setTreeBgColor(tree, th.canvas);
                 setTreeScrollBarColor(tree, th.scrollThumb);
+                let curVp = peek(viewportSig);
+                let _ = setEq(viewportSig, viewportNew(curVp.width, curVp.height, curVp.safeArea, curVp.keyboardH, th.isDark));
                 setTreePaintDirty(tree, true);
                 setTreeRootPaintDirty(tree, true);
                 setTreeOverlayPaintDirty(tree, true);
@@ -351,11 +351,13 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
                 setTreePaintDirty(tree, true);
                 setTreeOverlayPaintDirty(tree, true);
                 setTreeGlobalPaintGen(tree, treeGlobalPaintGen(tree) + 1)
-            })
+            });
+            withEnvFrameInReactor(compatReactor(), emptyEnvFrame(), () ->
+                provideEnvInReactor(compatReactor(), viewportKey, () -> viewportSig, () -> mountFn(tree))
+            )
         }),
         None -> (),
     };
-    let _ = mountView(tree, build);
     if (hmrHasPending()) {
         restoreTreeHmrState(tree, w, h)
     };
@@ -365,6 +367,7 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
         painter: painterNew(w, h, initBg),
         host: host,
         scroll: scrollEngineNew(),
+        viewportSig: viewportSig,
         dirty: dirty,
         lastFrame: cell None,
         baseRepaintCount: cell 0,
@@ -412,6 +415,28 @@ pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): 
     setFontInvalidatorHook(Some(() -> runtimeInvalidateFonts(rt)));
     activeOverlaySlideRt <- Some(rt);
     rt
+}
+
+/// Create and mount a Carafe `Runtime` with legacy closure root builder `build`.
+pub def runtimeCreate(w: Float, h: Float, host: HostBridge, build: () -> Void): Runtime =
+    runtimeCreateWith(w, h, host, tree -> { let _ = mountView(tree, build); () })
+
+/// Create and mount a Carafe `Runtime` with a vNext expression-DSL root builder (`carafe.dsl`).
+pub def runtimeCreateDsl(w: Float, h: Float, host: HostBridge, build: () -> View / {Build, Env}): Runtime =
+    runtimeCreateWith(w, h, host, tree -> { let _ = dslMount(tree, build); () })
+
+/// Per-`Runtime` reactive `Signal Viewport` (injected into L1 `Env` at mount).
+pub def runtimeViewportSignal(rt: Runtime): Signal Viewport = rt.viewportSig
+
+/// Current `Viewport` snapshot of `rt` (without tracking a reactive dependency).
+pub def runtimeViewport(rt: Runtime): Viewport = peek(rt.viewportSig)
+
+def syncRuntimeViewportSize(rt: Runtime, w: Float, h: Float): Void = {
+    let cur = peek(rt.viewportSig);
+    let next = viewportNew(w, h, cur.safeArea, cur.keyboardH, cur.isDark);
+    if (setEq(rt.viewportSig, next)) {
+        rt.dirty <- true
+    }
 }
 
 /// Clear cached text measurements and mark all text/rich-text nodes dirty for re-layout & repaint
@@ -1568,6 +1593,9 @@ pub def runtimeStepFrame(rt: Runtime, w: Float, h: Float): Bool = {
     discardSupersededScroll(rt);
     // Resize follows the same refill and rebase path as content reflow.
     let resized = treeViewportW(t) != w || treeViewportH(t) != h;
+    if (resized) {
+        syncRuntimeViewportSize(rt, w, h)
+    };
 
     // 1. Edge auto-scroll during active desktop drag-select (mode 2 in hot zone) or touch handle drag (modes 5/6/7)
     let dm = treeDragMode(t);
@@ -3201,11 +3229,16 @@ pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float,
     let r = maxFloat(0.0, right);
     let b = maxFloat(0.0, bottom);
     let l = maxFloat(0.0, left);
+    let nextSa = SafeAreaInsets { top: t, right: r, bottom: b, left: l };
     setTreeSafeAreaTop(rt.tree, t);
     setTreeSafeAreaRight(rt.tree, r);
     setTreeSafeAreaBottom(rt.tree, b);
     setTreeSafeAreaLeft(rt.tree, l);
-    if (setEq(safeAreaCell, SafeAreaInsets { top: t, right: r, bottom: b, left: l })) {
+    let cur = peek(rt.viewportSig);
+    if (setEq(rt.viewportSig, viewportNew(cur.width, cur.height, nextSa, cur.keyboardH, cur.isDark))) {
+        rt.dirty <- true
+    };
+    if (setEq(safeAreaCell, nextSa)) {
         rt.dirty <- true
     }
 }
@@ -3213,6 +3246,10 @@ pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float,
 /// Update soft keyboard overlap height in logical points from the host.
 pub def runtimeSetKeyboardHeight(rt: Runtime, h: Float): Void = {
     let clamped = if (h < 0.0) 0.0 else h;
+    let cur = peek(rt.viewportSig);
+    if (setEq(rt.viewportSig, viewportNew(cur.width, cur.height, cur.safeArea, clamped, cur.isDark))) {
+        rt.dirty <- true
+    };
     if (setEq(keyboardHeightCell, clamped)) {
         rt.dirty <- true
     }
@@ -3220,6 +3257,10 @@ pub def runtimeSetKeyboardHeight(rt: Runtime, h: Float): Void = {
 
 /// Update platform dark appearance flag from the host.
 pub def runtimeSetSystemDark(rt: Runtime, dark: Bool): Void = {
+    let cur = peek(rt.viewportSig);
+    if (setEq(rt.viewportSig, viewportNew(cur.width, cur.height, cur.safeArea, cur.keyboardH, dark))) {
+        rt.dirty <- true
+    };
     if (setEq(systemDarkCell, dark)) {
         rt.dirty <- true
     }

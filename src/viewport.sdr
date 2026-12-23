@@ -1,0 +1,202 @@
+// Carafe Layer 1 (`carafe.viewport`):
+// First-class reactive `Viewport`, responsive `SizeClass` breakpoints, `SafeAreaInsets`,
+// and `SafeEdges` inset selectors integrated with L1 `effect Env`.
+// Pure Sidra — zero host FFI, zero global mutable viewport state.
+
+use std.option.{Option, Some, None}
+use carafe.geom.{Edges, edgesZero, maxFloat}
+use carafe.reactive.{
+    Env, EnvKey, envKeyNew, useEnv, readEnvInFrame, provideEnvInReactor, reactorEnvFrame
+}
+use carafe.signal.{Signal, compatReactor, signal, get, peek}
+
+/// Platform safe-area insets in logical points (e.g. iOS notch/Dynamic Island and home indicator).
+pub data SafeAreaInsets {
+    top: Float,
+    right: Float,
+    bottom: Float,
+    left: Float,
+} : Eq
+
+/// Zero safe-area insets.
+pub def safeAreaZero(): SafeAreaInsets = SafeAreaInsets {
+    top: 0.0,
+    right: 0.0,
+    bottom: 0.0,
+    left: 0.0,
+}
+
+/// Responsive horizontal breakpoint class:
+/// - `Compact`: width < 760
+/// - `Regular`: 760 <= width < 1200
+/// - `Expanded`: width >= 1200
+pub data SizeClass {
+    Compact,
+    Regular,
+    Expanded,
+} : Eq
+
+/// Edge selector for declarative `safeArea(edges)` layout inset modifiers.
+pub data SafeEdges {
+    SafeNone,
+    SafeTop,
+    SafeBottom,
+    SafeHoriz,
+    SafeAll,
+    SafeCustom(Bool, Bool, Bool, Bool),
+} : Eq
+
+/// Reactive snapshot of the active viewport, safe-area insets, keyboard overlap, and dark mode.
+pub data Viewport {
+    width: Float,
+    height: Float,
+    sizeClass: SizeClass,
+    safeArea: SafeAreaInsets,
+    keyboardH: Float,
+    isDark: Bool,
+} : Eq
+
+/// Classify an integer logical width into a canonical breakpoint bucket:
+/// `0` = Compact (`< 760`), `1` = Regular (`760..1199`), `2` = Expanded (`>= 1200`).
+pub verified def sizeClassBucket(widthPx: Int): Int
+    ensures b -> b >= 0 && b <= 2
+        && (widthPx < 760 ==> b == 0)
+        && (widthPx >= 760 && widthPx < 1200 ==> b == 1)
+        && (widthPx >= 1200 ==> b == 2)
+= if (widthPx < 760) 0 else if (widthPx < 1200) 1 else 2
+
+/// Classify a logical width into `SizeClass` using canonical breakpoints
+/// (`Compact < 760`, `Regular 760..1199`, `Expanded >= 1200`).
+pub def sizeClassForWidth(w: Float): SizeClass =
+    if (w < 760.0) Compact
+    else if (w < 1200.0) Regular
+    else Expanded
+
+/// Non-negative saturating integer inset addition (overflow-free, SMT-proved monotonicity).
+pub verified def addInsetInt(base: Int, inset: Int): Int
+    requires base >= 0 && inset >= 0
+    ensures r -> r >= base && r >= inset
+= if (inset > 9223372036854775807 - base) 9223372036854775807 else base + inset
+
+/// Resolve non-negative integer bottom inset with optional keyboard overlap and extra spacing (overflow-free).
+/// When `keyboardH == 0`, `extraBottom` is ignored; when `keyboardH > 0`, takes `max(safeBottom, keyboardH + extraBottom)`.
+pub verified def resolveBottomInsetInt(basePad: Int, safeBottom: Int, keyboardH: Int, extraBottom: Int): Int
+    requires basePad >= 0 && safeBottom >= 0 && keyboardH >= 0 && extraBottom >= 0
+    ensures r -> r >= basePad && r >= safeBottom && r >= keyboardH
+= {
+    let kbPart = if (keyboardH > 0) addInsetInt(keyboardH, extraBottom) else 0;
+    let eff = if (safeBottom >= kbPart) safeBottom else kbPart;
+    addInsetInt(basePad, eff)
+}
+
+/// Resolve boolean `(top, right, bottom, left)` edge masks for `SafeEdges`.
+pub def safeEdgeFlags(edges: SafeEdges): (Bool, Bool, Bool, Bool) = match edges {
+    SafeNone -> (false, false, false, false),
+    SafeTop -> (true, false, false, false),
+    SafeBottom -> (false, false, true, false),
+    SafeHoriz -> (false, true, false, true),
+    SafeAll -> (true, true, true, true),
+    SafeCustom(t, r, b, l) -> (t, r, b, l),
+}
+
+/// Resolve concrete `Edges` contributed by `insets` under the `SafeEdges` mask.
+pub def resolveSafeEdges(edges: SafeEdges, insets: SafeAreaInsets): Edges = {
+    let (useT, useR, useB, useL) = safeEdgeFlags(edges);
+    Edges {
+        top: if (useT) maxFloat(0.0, insets.top) else 0.0,
+        right: if (useR) maxFloat(0.0, insets.right) else 0.0,
+        bottom: if (useB) maxFloat(0.0, insets.bottom) else 0.0,
+        left: if (useL) maxFloat(0.0, insets.left) else 0.0,
+    }
+}
+
+/// Default zero `Viewport` snapshot.
+pub def defaultViewport(): Viewport = Viewport {
+    width: 0.0,
+    height: 0.0,
+    sizeClass: Compact,
+    safeArea: safeAreaZero(),
+    keyboardH: 0.0,
+    isDark: false,
+}
+
+/// Build a normalized `Viewport` snapshot, clamping negative dimensions/insets to `0.0`.
+pub def viewportNew(
+    width: Float,
+    height: Float,
+    safeArea: SafeAreaInsets,
+    keyboardH: Float,
+    isDark: Bool
+): Viewport = {
+    let w = maxFloat(0.0, width);
+    let h = maxFloat(0.0, height);
+    let sa = SafeAreaInsets {
+        top: maxFloat(0.0, safeArea.top),
+        right: maxFloat(0.0, safeArea.right),
+        bottom: maxFloat(0.0, safeArea.bottom),
+        left: maxFloat(0.0, safeArea.left),
+    };
+    let kh = maxFloat(0.0, keyboardH);
+    Viewport {
+        width: w,
+        height: h,
+        sizeClass: sizeClassForWidth(w),
+        safeArea: sa,
+        keyboardH: kh,
+        isDark: isDark,
+    }
+}
+
+/// Combine optional `SafeEdges` and optional `keyboardAvoiding` extra bottom spacing against `vp`.
+pub def resolveViewportInsets(
+    safeOpt: Option SafeEdges,
+    kbdExtraOpt: Option Float,
+    vp: Viewport
+): Edges = {
+    let safeE = match safeOpt {
+        Some(se) -> resolveSafeEdges(se, vp.safeArea),
+        None -> edgesZero(),
+    };
+    let kbB = match kbdExtraOpt {
+        Some(extra) -> if (vp.keyboardH > 0.0) vp.keyboardH + maxFloat(0.0, extra) else 0.0,
+        None -> 0.0,
+    };
+    Edges {
+        top: safeE.top,
+        right: safeE.right,
+        bottom: maxFloat(safeE.bottom, kbB),
+        left: safeE.left,
+    }
+}
+
+// ============================================================================
+// L1 `effect Env` Integration
+// ============================================================================
+
+def fallbackViewportSig: Signal Viewport = signal(defaultViewport())
+
+/// Typed L1 `EnvKey` holding the active `Runtime`'s reactive `Signal Viewport`.
+pub def viewportKey: EnvKey (Signal Viewport) =
+    envKeyNew(compatReactor(), () -> fallbackViewportSig)
+
+/// Provide a scoped `Signal Viewport` in the active L1 `EnvFrame` (abort-safe via `defer`).
+pub def provideViewport(sig: Signal Viewport, body: () -> a / {Env | e}): a / {Env | e} =
+    provideEnvInReactor(compatReactor(), viewportKey, () -> sig, body)
+
+/// Read the active reactive `Signal Viewport` from L1 `effect Env`.
+pub def viewportSignal(): Signal Viewport / Env = useEnv(viewportKey)
+
+/// Read the active `Viewport` reactively from L1 `effect Env` (subscribes inside reactive scopes).
+pub def viewport(): Viewport / Env = get(useEnv(viewportKey))
+
+/// Read the active `Viewport` from L1 `effect Env` without registering a reactive dependency.
+pub def peekViewport(): Viewport / Env = peek(useEnv(viewportKey))
+
+/// Read the active `SizeClass` reactively from L1 `effect Env`.
+pub def sizeClass(): SizeClass / Env = (get(useEnv(viewportKey))).sizeClass
+
+/// Read the active `Signal Viewport` from the reactor's single-source-of-truth `EnvFrame`
+/// (shared with L1 `effect Env` via `withEnvFrameInReactor`). Used by `View -> View` modifiers
+/// that must work seamlessly in both vNext `/ {Build, Env}` and legacy `mountView` builders.
+pub def currentViewportSignal(): Signal Viewport =
+    readEnvInFrame(reactorEnvFrame(compatReactor()), viewportKey)

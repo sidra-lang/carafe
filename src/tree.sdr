@@ -18,6 +18,7 @@ use carafe.geom.{
 }
 use carafe.async.PickedFile
 use carafe.color.{Color, colorFromRaw, transparent}
+use carafe.viewport.SafeEdges
 use carafe.signal.{Owner, ownerNew, ownerChildOf, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, EmphasisMode, EmphItalic, fontSans, TextMeasurer, measurerClear,
@@ -275,6 +276,9 @@ pub verified def bumpTreeGen(prevGen: Int): Int
 // ── Slim-Facet Storage: 3 Coarse Records + 7 Lazy Option Facets ────────────
 
 data LayoutStyle {
+    parent: Int,
+    inOverlay: Bool,
+    overlayTop: Bool,
     visible: Bool,
     dir: Direction,
     width: AxisSize,
@@ -291,6 +295,9 @@ data LayoutStyle {
 }
 
 def defaultLayoutStyle: LayoutStyle = LayoutStyle {
+    parent: -1,
+    inOverlay: false,
+    overlayTop: false,
     visible: true,
     dir: DirCol,
     width: SizeFit,
@@ -693,6 +700,10 @@ data MetaFacet {
     minHitW: Cell Float,
     minHitH: Cell Float,
     ownOwner: Cell (Option Owner),
+    insetPad: Cell Edges,
+    insetSafeEdges: Cell (Option SafeEdges),
+    insetKbdExtra: Cell (Option Float),
+    insetBound: Cell Bool,
 }
 
 def makeMetaFacet(): MetaFacet = MetaFacet {
@@ -702,6 +713,10 @@ def makeMetaFacet(): MetaFacet = MetaFacet {
     minHitW: cell 0.0,
     minHitH: cell 0.0,
     ownOwner: cell None,
+    insetPad: cell edgesZero(),
+    insetSafeEdges: cell None,
+    insetKbdExtra: cell None,
+    insetBound: cell false,
 }
 
 data FacetBag {
@@ -727,14 +742,12 @@ def makeFacetBag(): FacetBag = FacetBag {
 /// Single-source-of-truth Slim-Facet retained UI node.
 /// Static nodes allocate only 6 `Cell`s (vs ~180 legacy `Cell`s) and share their parent `Owner`;
 /// `children` and all 7 specialized facets stay `None` (`ref.null` in WasmGC) until needed.
-/// `gen`, `parent`, `inOverlay`, and `overlayTop` are immutable after creation; slot recycling
+/// `gen` is immutable after creation; `parent`, `inOverlay`, and `overlayTop` live in `layout`
+/// (zero extra `Cell`s) so expression-built detached nodes reparent safely. Slot recycling
 /// constructs a brand new `TreeNode` with bumped `gen` and fresh `Cell`s.
 pub opaque data TreeNode {
     id: Int,
     gen: Int,
-    parent: Int,
-    inOverlay: Bool,
-    overlayTop: Bool,
     owner: Owner,
     alive: Cell Bool,
     layout: Cell LayoutStyle,
@@ -996,9 +1009,12 @@ def ensureMetaFacet(n: TreeNode): MetaFacet = {
 
 pub def nodeIdOf(n: TreeNode): Int = n.id
 pub def nodeGen(n: TreeNode): Int = n.gen
-pub def nodeParent(n: TreeNode): Int = n.parent
-pub def nodeInOverlay(n: TreeNode): Bool = n.inOverlay
-pub def nodeOverlayTop(n: TreeNode): Bool = n.overlayTop
+pub def nodeParent(n: TreeNode): Int = (@n.layout).parent
+pub def setNodeParent(n: TreeNode, v: Int): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, parent: v } }
+pub def nodeInOverlay(n: TreeNode): Bool = (@n.layout).inOverlay
+pub def setNodeInOverlay(n: TreeNode, v: Bool): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, inOverlay: v } }
+pub def nodeOverlayTop(n: TreeNode): Bool = (@n.layout).overlayTop
+pub def setNodeOverlayTop(n: TreeNode, v: Bool): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, overlayTop: v } }
 pub def nodeOwner(n: TreeNode): Owner = n.owner
 pub def nodeAlive(n: TreeNode): Bool = @n.alive
 pub def setNodeAlive(n: TreeNode, v: Bool): Void = n.alive <- v
@@ -1507,6 +1523,39 @@ pub def nodeMinHitH(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.
 pub def setNodeMinHitH(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.meta { Some(f) -> f.minHitH <- 0.0, None -> () }, None -> () } else { let f = ensureMetaFacet(n); f.minHitH <- v }
 pub def nodeOwnOwner(n: TreeNode): Option Owner = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.ownOwner, None -> None }, None -> None }
 pub def setNodeOwnOwner(n: TreeNode, v: Option Owner): Void = { let f = ensureMetaFacet(n); f.ownOwner <- v }
+pub def nodeInsetPad(n: TreeNode): Edges = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.insetPad, None -> edgesZero() }, None -> edgesZero() }
+pub def setNodeInsetPad(n: TreeNode, v: Edges): Void = { let f = ensureMetaFacet(n); f.insetPad <- v }
+pub def nodeSafeEdges(n: TreeNode): Option SafeEdges = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.insetSafeEdges, None -> None }, None -> None }
+pub def setNodeSafeEdges(n: TreeNode, v: Option SafeEdges): Void = { let f = ensureMetaFacet(n); f.insetSafeEdges <- v }
+pub def nodeKbdExtra(n: TreeNode): Option Float = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.insetKbdExtra, None -> None }, None -> None }
+pub def setNodeKbdExtra(n: TreeNode, v: Option Float): Void = { let f = ensureMetaFacet(n); f.insetKbdExtra <- v }
+pub def nodeInsetBound(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.insetBound, None -> false }, None -> false }
+pub def setNodeInsetBound(n: TreeNode, v: Bool): Void = { let f = ensureMetaFacet(n); f.insetBound <- v }
+
+/// Effective layout padding: base `pad` plus any reactive `safeArea`/`keyboardAvoiding` inset.
+/// Zero overhead for nodes without a `MetaFacet`.
+pub def nodeEffectivePad(n: TreeNode): Edges = {
+    let base = (@n.layout).pad;
+    match @n.facets {
+        None -> base,
+        Some(b) -> match @b.meta {
+            None -> base,
+            Some(f) -> {
+                let ins = @f.insetPad;
+                if (ins.top == 0.0 && ins.right == 0.0 && ins.bottom == 0.0 && ins.left == 0.0) {
+                    base
+                } else {
+                    Edges {
+                        top: base.top + ins.top,
+                        right: base.right + ins.right,
+                        bottom: base.bottom + ins.bottom,
+                        left: base.left + ins.left,
+                    }
+                }
+            },
+        },
+    }
+}
 
 // ── UiTree Accessors ───────────────────────────────────────────────────────
 pub def treeNodes(tree: UiTree): Vec TreeNode = tree.nodes
@@ -1806,12 +1855,9 @@ def makeTreeNode(id: Int, parentId: Int, owner: Owner, gen: Int, inOverlay: Bool
     TreeNode {
         id: id,
         gen: gen,
-        parent: parentId,
-        inOverlay: inOverlay,
-        overlayTop: overlayTop,
         owner: owner,
         alive: cell true,
-        layout: cell defaultLayoutStyle,
+        layout: cell LayoutStyle { ..defaultLayoutStyle, parent: parentId, inOverlay: inOverlay, overlayTop: overlayTop },
         visual: cell defaultVisualStyle,
         box: cell defaultComputedBox,
         children: cell None,
@@ -2027,7 +2073,7 @@ pub def propagateSlopMarginUp(tree: UiTree, startId: Int, margin: Float): Void =
                         cur <- -1
                     } else {
                         setNodeSubtreeSlopMargin(an, margin);
-                        cur <- an.parent
+                        cur <- nodeParent(an)
                     }
                 },
                 None -> cur <- -1,
@@ -2047,7 +2093,7 @@ pub def findScrollAncestorX(tree: UiTree, id: Int): Int = {
                 if (nodeScrollXEnabled(n) && nodeContentW(n) > nodeInnerRect(n).w + 0.5) {
                     found <- n.id
                 } else {
-                    cur <- n.parent
+                    cur <- nodeParent(n)
                 }
             },
             None -> cur <- -1,
@@ -2074,13 +2120,13 @@ def findIsolatedLayerBoundary(tree: UiTree, id: Int): Option (TreeNode, TreeNode
         match treeGet(tree, @cur) {
             Some(n) -> {
                 if (nodeIsLayer(n) && n.id != tree.rootId && n.id != tree.overlayRootId) {
-                    let pid = n.parent;
+                    let pid = nodeParent(n);
                     match treeGet(tree, pid) {
                         Some(p) if (isLayoutBoundary(p) || (id != n.id && isSelfSizedNode(n))) -> found <- Some((n, p)),
                         _ -> cur <- pid,
                     }
                 } else {
-                    cur <- n.parent
+                    cur <- nodeParent(n)
                 }
             },
             None -> cur <- -1,
@@ -2099,7 +2145,7 @@ pub def findEnclosingPromotedLayer(tree: UiTree, id: Int): Option TreeNode = {
                 if (nodeIsLayer(n) && n.id != tree.rootId && n.id != tree.overlayRootId) {
                     found <- Some(n)
                 } else {
-                    cur <- n.parent
+                    cur <- nodeParent(n)
                 }
             },
             None -> cur <- -1,
@@ -2124,7 +2170,7 @@ pub def markLayoutDirty(tree: UiTree): Void = {
 /// Mark a single node and its ancestor chain layout-dirty so clean sibling subtrees are skipped in O(1).
 pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
     let isOv = match treeGet(tree, id) {
-        Some(n) -> n.inOverlay,
+        Some(n) -> nodeInOverlay(n),
         None -> false,
     };
     match findIsolatedLayerBoundary(tree, id) {
@@ -2141,7 +2187,7 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
                         if (n.id == layerNode.id) {
                             cur <- -1
                         } else {
-                            cur <- n.parent
+                            cur <- nodeParent(n)
                         }
                     },
                     None -> cur <- -1,
@@ -2156,7 +2202,7 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
                             up <- -1
                         } else {
                             setNodeSubtreeLayoutDirty(an, true);
-                            up <- an.parent
+                            up <- nodeParent(an)
                         }
                     },
                     None -> up <- -1,
@@ -2182,7 +2228,7 @@ pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
                             cur <- -1
                         } else {
                             n.box <- ComputedBox { ..b, subtreeLayoutDirty: true, subtreePaintDirty: true, fitCached: false, fitHGen: 0 };
-                            cur <- n.parent
+                            cur <- nodeParent(n)
                         }
                     },
                     None -> cur <- -1,
@@ -2231,7 +2277,7 @@ pub def ancestorScrollOffset(tree: UiTree, id: Int): (Float, Float) = {
     let sx = cell 0.0;
     let sy = cell 0.0;
     let cur = cell match treeGet(tree, id) {
-        Some(n) -> n.parent,
+        Some(n) -> nodeParent(n),
         None -> -1,
     };
     while (@cur >= 0) {
@@ -2239,7 +2285,7 @@ pub def ancestorScrollOffset(tree: UiTree, id: Int): (Float, Float) = {
             Some(anc) -> {
                 if (nodeScrollXEnabled(anc)) { sx <- @sx + nodeScrollX(anc) };
                 if (nodeScrollable(anc)) { sy <- @sy + nodeScrollY(anc) };
-                cur <- anc.parent
+                cur <- nodeParent(anc)
             },
             None -> cur <- -1,
         }
@@ -2276,11 +2322,11 @@ pub def nodeInVisibleViewport(tree: UiTree, n: TreeNode): Bool = {
         true
     } else {
         let chain: Vec Int = vecNew();
-        let cur = cell n.parent;
+        let cur = cell nodeParent(n);
         while (@cur >= 0) {
             vecPush(chain, @cur);
             match treeGet(tree, @cur) {
-                Some(a) -> cur <- a.parent,
+                Some(a) -> cur <- nodeParent(a),
                 None -> cur <- -1,
             }
         };
@@ -2407,7 +2453,7 @@ pub def markNodePaintDirty(tree: UiTree, id: Int): Void = {
                     Some(n) -> {
                         setNodeSubtreePaintDirty(n, true);
                         if (nodeHasLayerFacet(n)) { setNodePaintCache(n, None) };
-                        if (n.id == layerNode.id) { cur <- -1 } else { cur <- n.parent }
+                        if (n.id == layerNode.id) { cur <- -1 } else { cur <- nodeParent(n) }
                     },
                     None -> cur <- -1,
                 }
@@ -2423,13 +2469,13 @@ pub def markNodePaintDirty(tree: UiTree, id: Int): Void = {
                     Some(n) -> {
                         setNodeSubtreePaintDirty(n, true);
                         if (nodeHasLayerFacet(n)) { setNodePaintCache(n, None) };
-                        cur <- n.parent
+                        cur <- nodeParent(n)
                     },
                     None -> cur <- -1,
                 }
             };
             match treeGet(tree, id) {
-                Some(n) if (n.inOverlay) -> tree.overlayPaintDirty <- true,
+                Some(n) if (nodeInOverlay(n)) -> tree.overlayPaintDirty <- true,
                 _ -> tree.rootPaintDirty <- true,
             };
             notifyDirty()
@@ -2578,7 +2624,7 @@ pub def treeAddOverlayChild(tree: UiTree, owner: Owner, isTop: Bool): Int = {
                     while (@i < n - 1 && @firstTop < 0) {
                         match vecGet(chs, @i) {
                             Some(cid) -> match treeGet(tree, cid) {
-                                Some(cn) if (cn.overlayTop) -> firstTop <- @i,
+                                Some(cn) if (nodeOverlayTop(cn)) -> firstTop <- @i,
                                 _ -> (),
                             },
                             None -> (),
@@ -2612,7 +2658,7 @@ pub def treeAddOverlayChild(tree: UiTree, owner: Owner, isTop: Bool): Int = {
 /// Whether `nodeId` is occluded by a visible interactive overlay layer stacked above it.
 pub def isNodeOccludedByOverlay(tree: UiTree, nodeId: Int): Bool = match treeGet(tree, nodeId) {
     None -> false,
-    Some(n) -> if (!(n.inOverlay)) {
+    Some(n) -> if (!(nodeInOverlay(n))) {
         hasInteractiveOverlay(tree)
     } else match treeGet(tree, tree.overlayRootId) {
         None -> false,
@@ -2622,10 +2668,10 @@ pub def isNodeOccludedByOverlay(tree: UiTree, nodeId: Int): Bool = match treeGet
             while (@cur >= 0 && @topOv < 0) {
                 match treeGet(tree, @cur) {
                     Some(cn) -> {
-                        if (cn.parent == tree.overlayRootId) {
+                        if (nodeParent(cn) == tree.overlayRootId) {
                             topOv <- @cur
                         } else {
-                            cur <- cn.parent
+                            cur <- nodeParent(cn)
                         }
                     },
                     None -> cur <- -1,
@@ -2663,10 +2709,112 @@ pub def isNodeOccludedByOverlay(tree: UiTree, nodeId: Int): Bool = match treeGet
 /// Allocate a new retained child node under `parentId` sharing `owner` (recycles slots with fresh `TreeNode` & bumped `gen`).
 pub def treeAddChild(tree: UiTree, parentId: Int, owner: Owner): Int = {
     let parentInOv = match treeGet(tree, parentId) {
-        Some(p) -> p.inOverlay,
+        Some(p) -> nodeInOverlay(p),
         None -> false,
     };
     treeAllocNode(tree, parentId, owner, parentInOv, false)
+}
+
+/// Allocate a detached retained node (`parent = -1`) for expression-list DSL construction.
+/// The enclosing container attaches it later via `treeReparentChild`.
+pub def treeAllocDetachedNode(tree: UiTree, owner: Owner, inOverlay: Bool, overlayTop: Bool): Int =
+    treeAllocNode(tree, -1, owner, inOverlay, overlayTop)
+
+def propagateOverlayFlags(tree: UiTree, nodeId: Int, inOv: Bool, ovTop: Bool): Void =
+    match treeGet(tree, nodeId) {
+        Some(n) -> {
+            if (nodeInOverlay(n) != inOv || nodeOverlayTop(n) != ovTop) {
+                let l = @n.layout;
+                n.layout <- LayoutStyle { ..l, inOverlay: inOv, overlayTop: ovTop };
+                match @n.children {
+                    Some(chs) -> {
+                        let len = vecLen(chs);
+                        let i = cell 0;
+                        while (@i < len) {
+                            match vecGet(chs, @i) {
+                                Some(cid) -> propagateOverlayFlags(tree, cid, inOv, ovTop),
+                                None -> (),
+                            };
+                            i <- @i + 1
+                        }
+                    },
+                    None -> (),
+                }
+            }
+        },
+        None -> (),
+    }
+
+def detachFromParent(tree: UiTree, oldParentId: Int, childId: Int): Void =
+    match treeGet(tree, oldParentId) {
+        Some(op) -> match @op.children {
+            Some(chs) -> {
+                let len = vecLen(chs);
+                let kept: Vec Int = vecNew();
+                let i = cell 0;
+                while (@i < len) {
+                    match vecGet(chs, @i) {
+                        Some(cid) if (cid != childId) -> vecPush(kept, cid),
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                };
+                setNodeChildrenVec(op, kept)
+            },
+            None -> (),
+        },
+        None -> (),
+    }
+
+def isAncestorOrSelf(tree: UiTree, maybeAncestor: Int, nodeId: Int): Bool = {
+    let cur = cell nodeId;
+    let hit = cell false;
+    while (@cur >= 0 && !(@hit)) {
+        if (@cur == maybeAncestor) {
+            hit <- true
+        } else {
+            match treeGet(tree, @cur) {
+                Some(n) -> cur <- nodeParent(n),
+                None -> cur <- -1,
+            }
+        }
+    };
+    @hit
+}
+
+/// Attach or move `childId` under `parentId` (no-op for empty sentinel `< 0`, self, or cycles).
+/// Propagates `inOverlay`/`overlayTop` and `subtreeSlopMargin` when needed.
+pub def treeReparentChild(tree: UiTree, parentId: Int, childId: Int): Void = {
+    if (childId >= 0 && parentId >= 0 && childId != parentId) {
+        match (treeGet(tree, parentId), treeGet(tree, childId)) {
+            (Some(p), Some(c)) if (@p.alive && @c.alive) -> {
+                let oldPid = nodeParent(c);
+                if (oldPid == parentId) {
+                    ()
+                } else if (oldPid >= 0 && isAncestorOrSelf(tree, childId, parentId)) {
+                    ()
+                } else {
+                    if (oldPid >= 0) {
+                        detachFromParent(tree, oldPid, childId);
+                        markNodeLayoutDirty(tree, oldPid)
+                    };
+                    setNodeParent(c, parentId);
+                    let pInOv = nodeInOverlay(p);
+                    let pOvTop = nodeOverlayTop(p);
+                    if (nodeInOverlay(c) != pInOv || nodeOverlayTop(c) != pOvTop) {
+                        propagateOverlayFlags(tree, childId, pInOv, pOvTop)
+                    };
+                    vecPush(nodeEnsureChildren(p), childId);
+                    let cSlop = nodeSubtreeSlopMargin(c);
+                    if (cSlop > 0.0) {
+                        propagateSlopMarginUp(tree, parentId, cSlop)
+                    };
+                    markNodeLayoutDirty(tree, parentId)
+                }
+            },
+            _ -> (),
+        }
+    }
 }
 
 /// Recursively dispose a node subtree: disposes any per-node lazy `ownOwner` (leak-free on local

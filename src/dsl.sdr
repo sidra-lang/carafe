@@ -1,0 +1,543 @@
+// Carafe vNext Layer 2 (`carafe.dsl`):
+// Expression-list declarative view DSL powered by Sidra v0.8.0 L1 `effect Build` and `effect Env`.
+// Zero dependency on legacy global `ctxTree` / `ctxParents` stacks; zero L3 or CPS promotion.
+// Shares the exact same `View` handle, layout engine, and `|>` modifiers as `carafe.view`.
+
+use std.option.{Option, Some, None}
+use std.show.{Show, show}
+use std.hash.Hash
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapEntries, mapLen}
+use carafe.geom.{
+    Rect, AxisSize, SizeGrow,
+    Direction, DirCol, DirRow, DirStack,
+    Align, AlignStart, AlignStretch,
+    maxFloat
+}
+use carafe.reactive.{Env, withEnvFrameInReactor}
+use carafe.signal.{
+    Signal, Live, Owner, compatReactor, signal, get, set, setEq, batch, untracked, bindLive,
+    ownerNew, withOwner, onCleanup, disposeOwner
+}
+use carafe.text.TextSpan
+use carafe.paint.Painter
+use carafe.tree.{
+    UiTree, TreeNode, treeGet, treeAllocDetachedNode, treeAddChild, treeReparentChild,
+    treeDisposeNode, treeClearChildren, treeSetChildren, treeRootId, treeOverlayRootId,
+    nodeChildrenOpt, nodeEnsureOwner, nodeOwnOwner, clearNodeOwnOwner,
+    nodeInOverlay, nodeOverlayTop, nodeOwner, nodeText, nodeRichSpans, nodeImageUrl,
+    setNodeDir, setNodeAlign, setNodeWidth, setNodeHeight, setNodeMinH,
+    setNodeScrollable, setNodeScrollXEnabled, setNodeClip,
+    setNodeHasText, setNodeText, setNodeWrapCacheValid, setNodeIntrinsicValid,
+    setNodeHasRichText, setNodeWrap, setNodeRichSpans, setNodeRichCacheValid,
+    setNodeImageUrl, setNodeCustomPaint, setNodeVisible,
+    markNodeLayoutDirty, markNodePaintDirty
+}
+use carafe.view.{View, withNode, bindNodeLive}
+pub use carafe.view.{safeArea, keyboardAvoiding}
+pub use carafe.viewport.{
+    SizeClass, Compact, Regular, Expanded,
+    SafeEdges, SafeNone, SafeTop, SafeBottom, SafeHoriz, SafeAll, SafeCustom,
+    SafeAreaInsets, Viewport,
+    viewportSignal, viewport, peekViewport, sizeClass, provideViewport
+}
+
+// ============================================================================
+// L1 `effect Build` & `effect Emit` (Zero Global Parent Stack, Zero L3)
+// ============================================================================
+
+/// L1 tail-resumptive effect supplying the active view-build tree, owner, and overlay flags.
+/// Completely replaces global `ctxTree` / `ctxParents` stacks on vNext expression-DSL paths.
+pub effect Build {
+    def tree(): UiTree,
+    def currentOwner(): Owner,
+    def inOverlay(): Bool,
+    def overlayTop(): Bool,
+}
+
+/// L1 tail-resumptive effect for imperative item emission inside `buildList`.
+pub effect Emit a {
+    def emit(item: a): Void,
+}
+
+/// Append one item to the enclosing `buildList` accumulator.
+pub def emit(item: a): Void / Emit a = Emit.emit(item)
+
+/// Collect items emitted via `emit(...)` inside a statement-style `for` / `if` block into a `List a`.
+/// Pure L1 tail-resumptive handler (zero L3 / zero CPS promotion).
+pub def buildList(body: () -> Void / {Emit a | e}): List a / e = {
+    let acc: Vec a = vecNew();
+    match body() {
+        effect Emit.emit(item) -> {
+            vecPush(acc, item);
+            resume(())
+        },
+    };
+    let out: Cell (List a) = cell Nil;
+    let i = cell (vecLen(acc) - 1);
+    while (@i >= 0) {
+        match vecGet(acc, @i) {
+            Some(x) -> out <- Cons(x, @out),
+            None -> (),
+        };
+        i <- @i - 1
+    };
+    @out
+}
+
+/// Execute `body` with an L1 `Build` handler bound to `(tree, owner, inOverlay, overlayTop)`.
+/// Also binds `owner` as the active reactive `Owner` so direct `effect`/`onCleanup` calls inside
+/// `body` attach to `owner` rather than any caller's scope.
+pub def runBuild(
+    tree: UiTree,
+    owner: Owner,
+    inOverlay: Bool,
+    overlayTop: Bool,
+    body: () -> a / {Build | e}
+): a / e =
+    withOwner(owner, () -> match body() {
+        effect Build.tree() -> resume(tree),
+        effect Build.currentOwner() -> resume(owner),
+        effect Build.inOverlay() -> resume(inOverlay),
+        effect Build.overlayTop() -> resume(overlayTop),
+    })
+
+/// Mount a root vNext `View` expression into `tree`'s root node using L1 `Build` + `Env`.
+/// Disposes any previously mounted root children and root lazy owner before building.
+pub def mount(tree: UiTree, build: () -> View / {Build, Env}): View / Env = {
+    match treeGet(tree, treeRootId(tree)) {
+        Some(root) -> {
+            treeClearChildren(tree, treeRootId(tree));
+            treeClearChildren(tree, treeOverlayRootId(tree));
+            match nodeOwnOwner(root) {
+                Some(ow) -> {
+                    disposeOwner(ow);
+                    clearNodeOwnOwner(root)
+                },
+                None -> (),
+            };
+            let child = runBuild(tree, nodeOwner(root), false, false, build);
+            if (child.id >= 0) {
+                treeReparentChild(tree, treeRootId(tree), child.id)
+            }
+        },
+        None -> (),
+    };
+    View { tree: tree, id: treeRootId(tree) }
+}
+
+// ============================================================================
+// `Children` Concept & Zero-Placeholder `empty()`
+// ============================================================================
+
+/// Polymorphic child collection accepted by expression-list containers (`col`/`row`/`stack`/etc.).
+pub concept Children c {
+    def attachChildren(parent: View, children: c): Void / Build,
+}
+
+instance Children View {
+    def attachChildren(parent: View, child: View): Void / Build = {
+        if (child.id >= 0) {
+            treeReparentChild(parent.tree, parent.id, child.id)
+        }
+    }
+}
+
+instance Children (Option View) {
+    def attachChildren(parent: View, child: Option View): Void / Build = match child {
+        Some(v) -> attachChildren(parent, v),
+        None -> (),
+    }
+}
+
+instance Children (List View) {
+    def attachChildren(parent: View, children: List View): Void / Build = {
+        let cur = cell children;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(v, rest) -> {
+                    attachChildren(parent, v);
+                    cur <- rest
+                },
+                Nil -> (),
+            }
+        }
+    }
+}
+
+def allocDetached(): View / Build = {
+    let t = Build.tree();
+    let ow = Build.currentOwner();
+    let inOv = Build.inOverlay();
+    let ovTop = Build.overlayTop();
+    let nid = treeAllocDetachedNode(t, ow, inOv, ovTop);
+    View { tree: t, id: nid }
+}
+
+/// Zero-allocation empty placeholder `View` (`id = -1`).
+/// Passing `empty()` into `col([...])`/`row([...])`/`stack([...])` creates zero arena nodes,
+/// adds zero child entries, and contributes zero flex gap.
+pub def empty(): View / Build = View { tree: Build.tree(), id: -1 }
+
+/// Whether `v` is the zero-allocation `empty()` placeholder.
+pub def isEmptyView(v: View): Bool = v.id < 0
+
+// ============================================================================
+// Expression-List Containers & Leaf Builders
+// ============================================================================
+
+/// Empty leaf box (dividers, color swatches, spacers with explicit sizes).
+pub def emptyBox(): View / Build = allocDetached()
+
+/// Flexible spacer absorbing remaining main-axis space (`SizeGrow(1.0)`).
+pub def spacer(): View / Build =
+    withNode(allocDetached(), n -> {
+        setNodeWidth(n, SizeGrow(1.0));
+        setNodeHeight(n, SizeGrow(1.0))
+    })
+
+/// Vertical flex column container accepting `View`, `Option View`, or `List View`.
+pub def (Children c) => col(children: c): View / Build = {
+    let v = allocDetached();
+    let _ = withNode(v, n -> setNodeDir(n, DirCol));
+    attachChildren(v, children);
+    v
+}
+
+/// Horizontal flex row container accepting `View`, `Option View`, or `List View`.
+pub def (Children c) => row(children: c): View / Build = {
+    let v = allocDetached();
+    let _ = withNode(v, n -> setNodeDir(n, DirRow));
+    attachChildren(v, children);
+    v
+}
+
+/// Overlapping stack container accepting `View`, `Option View`, or `List View`.
+pub def (Children c) => stack(children: c): View / Build = {
+    let v = allocDetached();
+    let _ = withNode(v, n -> setNodeDir(n, DirStack));
+    attachChildren(v, children);
+    v
+}
+
+/// Scrollable vertical container accepting `Children`.
+pub def (Children c) => scrollBox(children: c): View / Build = {
+    let v = allocDetached();
+    let _ = withNode(v, n -> {
+        setNodeDir(n, DirCol);
+        setNodeScrollable(n, true);
+        setNodeClip(n, true);
+        setNodeWidth(n, SizeGrow(1.0));
+        setNodeHeight(n, SizeGrow(1.0));
+        setNodeMinH(n, 0.0);
+        setNodeAlign(n, AlignStretch)
+    });
+    attachChildren(v, children);
+    v
+}
+
+/// Horizontally scrollable container accepting `Children`.
+pub def (Children c) => scrollBoxX(children: c): View / Build = {
+    let v = allocDetached();
+    let _ = withNode(v, n -> {
+        setNodeDir(n, DirCol);
+        setNodeScrollXEnabled(n, true);
+        setNodeClip(n, true);
+        setNodeWidth(n, SizeGrow(1.0));
+        setNodeAlign(n, AlignStart)
+    });
+    attachChildren(v, children);
+    v
+}
+
+/// Polymorphic text node accepting static values, `Signal a`, `Memo a`, or `() -> a`.
+pub def (Live s a, Show a) => text(src: s): View / Build = {
+    let v = allocDetached();
+    withNode(v, n -> {
+        setNodeHasText(n, true);
+        bindNodeLive(n, src, val -> {
+            let sVal = show(val);
+            if (nodeText(n) != sVal) {
+                setNodeText(n, sVal);
+                setNodeWrapCacheValid(n, false);
+                setNodeIntrinsicValid(n, false);
+                markNodeLayoutDirty(v.tree, v.id)
+            }
+        })
+    })
+}
+
+/// Inline rich-text node supporting spans and clickable links.
+pub def (Live s (List TextSpan)) => richText(src: s): View / Build = {
+    let v = allocDetached();
+    withNode(v, n -> {
+        setNodeHasRichText(n, true);
+        setNodeWrap(n, true);
+        bindNodeLive(n, src, spans -> {
+            if (nodeRichSpans(n) != spans) {
+                setNodeRichSpans(n, spans);
+                setNodeRichCacheValid(n, false);
+                setNodeIntrinsicValid(n, false);
+                markNodeLayoutDirty(v.tree, v.id)
+            }
+        })
+    })
+}
+
+/// GPU image node (`OP_IMAGE`).
+pub def (Live s String) => image(src: s): View / Build = {
+    let v = allocDetached();
+    withNode(v, n -> {
+        bindNodeLive(n, src, url -> {
+            if (nodeImageUrl(n) != url) {
+                setNodeImageUrl(n, url);
+                markNodePaintDirty(v.tree, v.id)
+            }
+        })
+    })
+}
+
+/// Custom GPU-painted canvas node.
+pub def canvas(draw: (Painter, Rect) -> Void): View / Build = {
+    let v = allocDetached();
+    withNode(v, n -> {
+        setNodeCustomPaint(n, Some(draw));
+        setNodeClip(n, true);
+        markNodePaintDirty(v.tree, v.id)
+    })
+}
+
+// ============================================================================
+// Expression-Style Reactive Control Flow (`render` returns `View` directly!)
+// ============================================================================
+
+/// Conditionally mount/unmount a `View` branch when `cond` toggles.
+/// Captures the enclosing L1 `EnvFrame` and disposes the branch `Owner` cleanly on toggle/unmount.
+pub def (Live s Bool) => when(cond: s, render: () -> View / {Build, Env}): View / {Build, Env} = {
+    let slot = allocDetached();
+    let capturedEnv = Env.frame();
+    let prev: Cell (Option Bool) = cell None;
+    let branchOwn: Cell (Option Owner) = cell None;
+    let disposeBranch = () -> match @branchOwn {
+        Some(bo) -> {
+            branchOwn <- None;
+            disposeOwner(bo)
+        },
+        None -> (),
+    };
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            setNodeDir(n, DirCol);
+            withOwner(nodeEnsureOwner(n), () -> {
+                onCleanup(disposeBranch);
+                bindLive(cond, flag -> {
+                    let changed = match @prev {
+                        Some(p) -> p != flag,
+                        None -> true,
+                    };
+                    if (changed) {
+                        prev <- Some(flag);
+                        treeClearChildren(slot.tree, slot.id);
+                        disposeBranch();
+                        setNodeVisible(n, flag);
+                        if (flag) {
+                            let subOwn = ownerNew();
+                            branchOwn <- Some(subOwn);
+                            let inOv = nodeInOverlay(n);
+                            let ovTop = nodeOverlayTop(n);
+                            let child = untracked(() ->
+                                withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                                    runBuild(slot.tree, subOwn, inOv, ovTop, render)
+                                )
+                            );
+                            if (child.id >= 0) {
+                                treeReparentChild(slot.tree, slot.id, child.id)
+                            }
+                        };
+                        markNodeLayoutDirty(slot.tree, slot.id)
+                    }
+                })
+            })
+        },
+        None -> (),
+    };
+    slot
+}
+
+/// Switch a `View` branch reactively whenever `src` changes value (deduplicated by `Eq`).
+/// Captures the enclosing L1 `EnvFrame` and disposes the previous branch `Owner`.
+pub def (Live s a, Eq a) => switchView(src: s, render: a -> View / {Build, Env}): View / {Build, Env} = {
+    let slot = allocDetached();
+    let capturedEnv = Env.frame();
+    let prev: Cell (Option a) = cell None;
+    let branchOwn: Cell (Option Owner) = cell None;
+    let disposeBranch = () -> match @branchOwn {
+        Some(bo) -> {
+            branchOwn <- None;
+            disposeOwner(bo)
+        },
+        None -> (),
+    };
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            setNodeDir(n, DirCol);
+            setNodeAlign(n, AlignStretch);
+            withOwner(nodeEnsureOwner(n), () -> {
+                onCleanup(disposeBranch);
+                bindLive(src, val -> {
+                    let changed = match @prev {
+                        Some(p) -> p != val,
+                        None -> true,
+                    };
+                    if (changed) {
+                        prev <- Some(val);
+                        treeClearChildren(slot.tree, slot.id);
+                        disposeBranch();
+                        let subOwn = ownerNew();
+                        branchOwn <- Some(subOwn);
+                        let inOv = nodeInOverlay(n);
+                        let ovTop = nodeOverlayTop(n);
+                        let child = untracked(() ->
+                            withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                                runBuild(slot.tree, subOwn, inOv, ovTop, () -> render(val))
+                            )
+                        );
+                        if (child.id >= 0) {
+                            treeReparentChild(slot.tree, slot.id, child.id)
+                        };
+                        markNodeLayoutDirty(slot.tree, slot.id)
+                    }
+                })
+            })
+        },
+        None -> (),
+    };
+    slot
+}
+
+def (Live s (List a), Eq k, Hash k) => eachImpl(
+    items: s,
+    keyOf: a -> k,
+    updateSig: (Signal a, a) -> Void,
+    renderItem: Signal a -> View / {Build, Env}
+): View / {Build, Env} = {
+    let slot = allocDetached();
+    let capturedEnv = Env.frame();
+    let cache: Cell (Map k (Int, Signal a)) = cell mapNew();
+    match treeGet(slot.tree, slot.id) {
+        Some(n) -> {
+            setNodeDir(n, DirCol);
+            setNodeAlign(n, AlignStretch);
+            let slotOwn = nodeEnsureOwner(n);
+            withOwner(slotOwn, () -> bindLive(items, list -> batch(() -> {
+                let oldMap = @cache;
+                let oldLen = mapLen(oldMap);
+                let prevChildrenOpt = nodeChildrenOpt(n);
+                let prevLen = match prevChildrenOpt { Some(pc) -> vecLen(pc), None -> 0 };
+                let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (prevLen > 8) prevLen + 4 else 8);
+                let nextOrder: Vec Int = vecNew();
+                let structureChanged = cell false;
+                let reusedCount = cell 0;
+                let cur = cell list;
+                while (match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons(item, rest) -> {
+                            cur <- rest;
+                            let k = keyOf(item);
+                            match mapGet(oldMap, k) {
+                                Some((nid, itemSig)) -> {
+                                    updateSig(itemSig, item);
+                                    mapInsert(nextMap, k, (nid, itemSig));
+                                    reusedCount <- @reusedCount + 1;
+                                    let idx = vecLen(nextOrder);
+                                    if (!(@structureChanged)) {
+                                        if (idx >= prevLen) {
+                                            structureChanged <- true
+                                        } else match prevChildrenOpt {
+                                            Some(pc) -> match vecGet(pc, idx) {
+                                                Some(pid) if (pid == nid) -> (),
+                                                _ -> structureChanged <- true,
+                                            },
+                                            None -> structureChanged <- true,
+                                        }
+                                    };
+                                    vecPush(nextOrder, nid)
+                                },
+                                None -> {
+                                    structureChanged <- true;
+                                    let nid = treeAddChild(slot.tree, slot.id, slotOwn);
+                                    let itemSig = signal(item);
+                                    match treeGet(slot.tree, nid) {
+                                        Some(itemNode) -> {
+                                            let itemOwn = nodeEnsureOwner(itemNode);
+                                            setNodeDir(itemNode, DirCol);
+                                            setNodeAlign(itemNode, AlignStretch);
+                                            let inOv = nodeInOverlay(itemNode);
+                                            let ovTop = nodeOverlayTop(itemNode);
+                                            let child = untracked(() ->
+                                                withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                                                    runBuild(slot.tree, itemOwn, inOv, ovTop, () -> renderItem(itemSig))
+                                                )
+                                            );
+                                            if (child.id >= 0) {
+                                                treeReparentChild(slot.tree, nid, child.id)
+                                            }
+                                        },
+                                        None -> (),
+                                    };
+                                    mapInsert(nextMap, k, (nid, itemSig));
+                                    vecPush(nextOrder, nid)
+                                },
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                if (@reusedCount < oldLen) {
+                    let oldEntries = mapEntries(oldMap);
+                    let ne = vecLen(oldEntries);
+                    let ei = cell 0;
+                    while (@ei < ne) {
+                        match vecGet(oldEntries, @ei) {
+                            Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
+                                Some(_) -> (),
+                                None -> {
+                                    structureChanged <- true;
+                                    treeDisposeNode(slot.tree, oldId)
+                                },
+                            },
+                            None -> (),
+                        };
+                        ei <- @ei + 1
+                    }
+                };
+                if (vecLen(nextOrder) != prevLen) {
+                    structureChanged <- true
+                };
+                cache <- nextMap;
+                if (@structureChanged) {
+                    treeSetChildren(slot.tree, slot.id, nextOrder)
+                }
+            })))
+        },
+        None -> (),
+    };
+    slot
+}
+
+/// Keyed reactive list whose `renderItem` callback returns a `View` directly.
+pub def (Live s (List a), Eq k, Hash k) => each(
+    items: s,
+    keyOf: a -> k,
+    renderItem: Signal a -> View / {Build, Env}
+): View / {Build, Env} =
+    eachImpl(items, keyOf, (sig, v) -> set(sig, v), renderItem)
+
+/// Equality-guarded keyed reactive list whose `renderItem` callback returns a `View` directly.
+/// Unchanged surviving items (`Eq a`) skip firing `itemSig`.
+pub def (Live s (List a), Eq a, Eq k, Hash k) => eachEq(
+    items: s,
+    keyOf: a -> k,
+    renderItem: Signal a -> View / {Build, Env}
+): View / {Build, Env} =
+    eachImpl(items, keyOf, (sig, v) -> { let _ = setEq(sig, v); () }, renderItem)
