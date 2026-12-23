@@ -1,0 +1,132 @@
+// Bounded symbolic protocol verification harness for `carafe.list`'s single-source-of-truth
+// control-plane state machine (`RevealCtrlState`), consumed directly by `virtualListImpl`.
+//
+// `ProtoState` wraps `RevealCtrlState` with transition-history witness fields so
+// `protocolInvariant` asserts exact observable postconditions for every transition
+// (any no-op mutation of `revealCtrlStart`, `revealCtrlStepScroll`, `revealCtrlStepResize`,
+// `revealCtrlStepMeasure`, or `revealCtrlStepDataset` is immediately refuted).
+//
+// Run via:
+//   sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol.sdr --protocol --steps 6
+
+use carafe.list.{
+    RevealCtrlState,
+    revealCtrlInit, revealCtrlStart, revealCtrlStepScroll,
+    revealCtrlStepResize, revealCtrlStepMeasure, revealCtrlStepDataset
+}
+
+data ProtoState {
+    ctrl: RevealCtrlState,
+    lastOp: Int,
+    lastFlag: Bool,
+    lastFlag2: Bool,
+    lastInt: Int,
+    prevActive: Bool,
+    prevRem: Int,
+    prevWidthReset: Bool,
+    prevMeasuredCount: Int,
+    prevEpoch: Int,
+} : Eq
+
+def wrap(
+    prev: RevealCtrlState,
+    next: RevealCtrlState,
+    op: Int,
+    flag: Bool,
+    flag2: Bool,
+    iv: Int
+): ProtoState = ProtoState {
+    ctrl: next,
+    lastOp: op,
+    lastFlag: flag,
+    lastFlag2: flag2,
+    lastInt: iv,
+    prevActive: prev.pendingActive,
+    prevRem: prev.pendingRem,
+    prevWidthReset: prev.widthResetPending,
+    prevMeasuredCount: prev.measuredCount,
+    prevEpoch: prev.epoch,
+}
+
+def protocolInit(): ProtoState = ProtoState {
+    ctrl: revealCtrlInit(),
+    lastOp: 0,
+    lastFlag: false,
+    lastFlag2: false,
+    lastInt: 0,
+    prevActive: false,
+    prevRem: 0,
+    prevWidthReset: false,
+    prevMeasuredCount: 0,
+    prevEpoch: 0,
+}
+
+def protocolStep_start(p: ProtoState, idx: Int, isBottom: Bool, alreadyMeasured: Bool): ProtoState
+    requires idx >= 0 && idx <= 1000
+=
+    wrap(p.ctrl, revealCtrlStart(p.ctrl, idx, isBottom, alreadyMeasured), 1, isBottom, alreadyMeasured, idx)
+
+def protocolStep_scroll(p: ProtoState, externalMove: Bool): ProtoState =
+    wrap(p.ctrl, revealCtrlStepScroll(p.ctrl, externalMove), 2, externalMove, false, 0)
+
+def protocolStep_resize(p: ProtoState, widthChanged: Bool): ProtoState =
+    wrap(p.ctrl, revealCtrlStepResize(p.ctrl, widthChanged), 3, widthChanged, false, 0)
+
+def protocolStep_measure(
+    p: ProtoState,
+    targetIsMeasured: Bool,
+    needsAdjust: Bool,
+    newMeasuredCount: Int
+): ProtoState
+    requires newMeasuredCount >= 0 && newMeasuredCount <= 1000
+=
+    wrap(p.ctrl, revealCtrlStepMeasure(p.ctrl, targetIsMeasured, needsAdjust, newMeasuredCount), 4, targetIsMeasured, needsAdjust, newMeasuredCount)
+
+def protocolStep_dataset(
+    p: ProtoState,
+    newTotal: Int,
+    targetNewIdx: Int,
+    newMeasuredCount: Int
+): ProtoState
+    requires newTotal >= 0 && newTotal <= 1000
+    requires targetNewIdx >= -1 && targetNewIdx <= 1000
+    requires newMeasuredCount >= 0 && newMeasuredCount <= 1000
+=
+    wrap(p.ctrl, revealCtrlStepDataset(p.ctrl, newTotal, targetNewIdx, newMeasuredCount), 5, newTotal > 0 && targetNewIdx >= 0 && targetNewIdx < newTotal, false, newMeasuredCount)
+
+def protocolInvariant(p: ProtoState): Bool = {
+    let c = p.ctrl;
+    let structOk = c.pendingRem >= 0 && c.pendingRem <= 4
+        && c.measuredCount >= 0 && c.epoch >= 0
+        && (c.pendingActive || c.pendingRem == 0)
+        && (!c.pendingActive || c.pendingIdx >= 0)
+        && (!c.widthResetPending || (c.measuredCount == 0 && !c.targetMeasured));
+    let opOk = if (p.lastOp == 0) {
+        !c.pendingActive && c.pendingRem == 0 && !c.widthResetPending && c.measuredCount == 0 && c.epoch == 0
+    } else if (p.lastOp == 1) {
+        c.pendingActive && c.pendingIdx == p.lastInt && c.pendingBottom == p.lastFlag
+        && c.pendingRem == 4 && c.targetMeasured == p.lastFlag2 && !c.widthResetPending
+    } else if (p.lastOp == 2) {
+        if (p.lastFlag) (!c.pendingActive && c.pendingRem == 0)
+        else (c.pendingActive == p.prevActive && c.pendingRem == p.prevRem)
+    } else if (p.lastOp == 3) {
+        if (p.lastFlag) {
+            c.widthResetPending && c.measuredCount == 0 && !c.targetMeasured
+            && c.pendingActive == p.prevActive && c.pendingRem == p.prevRem
+        } else {
+            !c.widthResetPending && c.measuredCount == p.prevMeasuredCount
+            && c.pendingActive == p.prevActive && c.pendingRem == p.prevRem
+        }
+    } else if (p.lastOp == 4) {
+        !c.widthResetPending && c.measuredCount == p.lastInt
+        && (if (!p.prevActive) !c.pendingActive
+            else if (p.prevWidthReset) (c.pendingActive && c.pendingRem == p.prevRem && !c.targetMeasured)
+            else if ((p.lastFlag2 || !p.lastFlag) && p.prevRem > 0) (c.pendingActive && c.pendingRem == p.prevRem - 1)
+            else (!c.pendingActive && c.pendingRem == 0))
+    } else if (p.lastOp == 5) {
+        c.epoch == p.prevEpoch + 1 && !c.widthResetPending && c.measuredCount == p.lastInt
+        && (if (p.lastFlag) (c.pendingActive == p.prevActive && c.pendingRem == p.prevRem)
+            else (!c.pendingActive && c.pendingRem == 0))
+    } else true;
+    structOk && opOk
+}

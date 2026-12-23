@@ -10,9 +10,7 @@ verify:
 	sidra verify
 
 verify-protocol:
-	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol_scroll.sdr --protocol --steps 2
-	sidra verify --pkg carafe=./src --timeout 45000 verify/list_protocol_reveal.sdr --protocol --steps 2
-	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol_cache.sdr --protocol --steps 3
+	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol.sdr --protocol --steps 6
 
 test:
 	sidra test
