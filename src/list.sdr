@@ -33,7 +33,7 @@ use carafe.tree.{
     nodeChildrenOpt
 }
 use carafe.flex.shouldPinBottom
-use carafe.view.{View, ScrollController, withNode, bindScroll}
+use carafe.view.{View, ScrollController, scrollCancelAnim, notifyScrollRequest, withNode, bindScroll}
 use carafe.dsl.{Build, empty, emptyBox, col, scrollBox, runBuildViewAndAttach}
 
 /// Sizing strategy for `virtualList`.
@@ -235,19 +235,57 @@ def applyScrollYAtomic(scNode: TreeNode, tree: UiTree, targetY: Float, totalH: F
     clamped
 }
 
+/// Opaque controller bound to a `carafe.list.virtualListWithController` instance for
+/// single-source-of-truth key-based prefix lookup, jump, and reveal.
+pub opaque data VirtualListController k {
+    bindGen: Cell Int,
+    offsetFn: Cell (Option (k -> Option Float)),
+    scrollFn: Cell (Option ((k, Float) -> Bool)),
+    revealFn: Cell (Option ((k, Float) -> Bool)),
+}
+
+/// Create an unbound `VirtualListController`.
+pub def virtualListController(): VirtualListController k = VirtualListController {
+    bindGen: cell 0,
+    offsetFn: cell None,
+    scrollFn: cell None,
+    revealFn: cell None,
+}
+
+/// Return the live prefix-sum Y offset of the first occurrence of `targetKey` from Carafe's
+/// authoritative measured/estimated height table, or `None` if unbound or absent.
+pub def keyOffsetY(ctrl: VirtualListController k, targetKey: k): Option Float =
+    match @ctrl.offsetFn {
+        Some(f) -> f(targetKey),
+        None -> None,
+    }
+
+/// Scroll directly to the first occurrence of `targetKey`, aligning its top `topOffset` px below
+/// the viewport top, mounting it immediately into the active window, and converging across up to
+/// 4 post-layout measurement passes. Returns `false` (no-op) when unbound or `targetKey` is absent.
+pub def scrollToKey(ctrl: VirtualListController k, targetKey: k, topOffset: Float): Bool =
+    match @ctrl.scrollFn {
+        Some(f) -> f(targetKey, topOffset),
+        None -> false,
+    }
+
+/// Reveal the first occurrence of `targetKey` with minimal scrolling inside `[marginPx, vpH - marginPx]`.
+/// Keeps the scroll position unchanged if already fully visible. Returns `false` if unbound or absent.
+pub def revealKey(ctrl: VirtualListController k, targetKey: k, marginPx: Float): Bool =
+    match @ctrl.revealFn {
+        Some(f) -> f(targetKey, marginPx),
+        None -> false,
+    }
+
 // ============================================================================
 // Unified `virtualList` Primitive
 // ============================================================================
 
-/// Unified fixed-height and variable-height keyed virtualized scrollable list.
-/// - Reuses mounted item nodes strictly by `key` across scrolls and data updates.
-/// - Disposes item `Owner`s and subscriptions 100% on viewport exit, removal, clear, or unmount.
-/// - Supports `shortPassThroughMax` for zero virtualization overhead on small lists.
-/// - Supports `anchorBottom` with atomic `anchorRebase` (bottom pinning + zero-jump history prepend/growth).
-pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
+def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
     src: s,
     key: a -> k,
     spec: VirtualListSpec a,
+    listCtrlOpt: Option (VirtualListController k),
     renderItem: Signal a -> View / {Build, Env}
 ): View / {Build, Env} = {
     let capturedEnv = Env.frame();
@@ -285,7 +323,9 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
     let hasInitialData: Cell Bool = cell false;
     let inMeasure: Cell Bool = cell false;
     let inReconcile: Cell Bool = cell false;
+    let inScrollToKey: Cell Bool = cell false;
     let forceRebuildWindow: Cell Bool = cell false;
+    let pendingReveal: Cell (Option (k, Int, Float, Int)) = cell None;
 
     let getMeasuredHeight = (k: k, occ: Int) -> match mapGet(@measuredHeights, k) {
         Some(vs) -> match vecGet(vs, occ) {
@@ -505,6 +545,9 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
             };
 
             let syncScrollPosition = (sy: Float) -> {
+                if (!(@inScrollToKey) && !(@inMeasure) && absFloat(sy - @lastScrollY) > 1.0) {
+                    pendingReveal <- None
+                };
                 let vpH = @lastVpH;
                 lastScrollY <- sy;
                 let total = vecLen(itemsVec);
@@ -515,6 +558,71 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                     }
                 }
             };
+
+            let firstIndexOfKey = (targetKey: k) ->
+                match mapGet(@keyIndexMap, targetKey) {
+                    Some(idxs) -> vecGet(idxs, 0),
+                    None -> None,
+                };
+
+            let currentVpH = () -> {
+                let ih = (nodeInnerRect(sn)).h;
+                if (ih > 1.0) ih else @lastVpH
+            };
+
+            let jumpToKeyWithOffset = (targetKey: k, topOffset: Float) ->
+                match firstIndexOfKey(targetKey) {
+                    None -> false,
+                    Some(idx) -> {
+                        match spec.controller {
+                            Some(sc) -> scrollCancelAnim(sc),
+                            None -> (),
+                        };
+                        notifyScrollRequest(sn);
+                        let vpH = currentVpH();
+                        if (vpH > 1.0) { lastVpH <- vpH };
+                        let effTopOff = maxFloat(0.0, topOffset);
+                        let totH = @totalHCell;
+                        let maxY = maxFloat(0.0, totH - vpH);
+                        let targetY = clampFloat(0.0, maxY, prefixAt(prefixVec, idx) - effTopOff);
+                        let prevIn = @inScrollToKey;
+                        inScrollToKey <- true;
+                        pendingReveal <- Some((targetKey, 0, effTopOff, 4));
+                        if (spec.anchorBottom) {
+                            setNodePinnedBottom(sn, shouldPinBottom(sn, maxY - targetY))
+                        };
+                        setNodeSuppressAnchorOnce(sn, true);
+                        setNodeScrollY(sn, targetY);
+                        lastScrollY <- targetY;
+                        notifyNodeScrollObservers(sn, 0.0, targetY);
+                        markNodeLayoutDirty(scViewBound.tree, nodeIdOf(sn));
+                        reconcileWindow(targetY, vpH, false);
+                        inScrollToKey <- prevIn;
+                        true
+                    },
+                };
+
+            let revealKeyInView = (targetKey: k, marginPx: Float) ->
+                match firstIndexOfKey(targetKey) {
+                    None -> false,
+                    Some(idx) -> {
+                        let vpH = currentVpH();
+                        let m = maxFloat(0.0, marginPx);
+                        let itemTop = prefixAt(prefixVec, idx);
+                        let itemH = heightAt(heightsVec, idx);
+                        let itemBot = itemTop + itemH;
+                        let curSy = nodeScrollY(sn);
+                        if (itemTop >= curSy + m && itemBot <= curSy + vpH - m) {
+                            true
+                        } else if (itemTop < curSy + m) {
+                            jumpToKeyWithOffset(targetKey, m)
+                        } else {
+                            let avail = maxFloat(0.0, vpH - 2.0 * m);
+                            let desiredTopOff = if (itemH > avail) m else vpH - m - itemH;
+                            jumpToKeyWithOffset(targetKey, desiredTopOff)
+                        }
+                    },
+                };
 
             let onMeasuredLayout = (innerW: Float, innerH: Float) -> {
                 if (!(@inMeasure)) {
@@ -585,16 +693,45 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                         }
                     };
 
+                    let revealHandled = cell false;
+                    match @pendingReveal {
+                        Some((rk, _rOcc, rTopOff, rem)) -> match firstIndexOfKey(rk) {
+                            None -> {
+                                pendingReveal <- None
+                            },
+                            Some(rIdx) -> {
+                                let newTotH = @totalHCell;
+                                let maxY = maxFloat(0.0, newTotH - vpH);
+                                let exactY = clampFloat(0.0, maxY, prefixAt(prefixVec, rIdx) - rTopOff);
+                                if (absFloat(exactY - nodeScrollY(sn)) > 0.5 && rem > 0) {
+                                    let prevIn = @inScrollToKey;
+                                    inScrollToKey <- true;
+                                    let applied = applyScrollYAtomic(sn, scViewBound.tree, exactY, newTotH, vpH, spec.anchorBottom);
+                                    lastScrollY <- applied;
+                                    inScrollToKey <- prevIn;
+                                    pendingReveal <- Some((rk, 0, rTopOff, rem - 1));
+                                    revealHandled <- true
+                                } else {
+                                    pendingReveal <- None;
+                                    revealHandled <- true
+                                }
+                            },
+                        },
+                        None -> (),
+                    };
+
                     if (@anyHeightChanged) {
                         refreshSpacers(@lastRange);
-                        let newTotH = @totalHCell;
-                        if (pinnedNow) {
-                            let newMaxY = maxFloat(0.0, newTotH - vpH);
-                            let applied = applyScrollYAtomic(sn, scViewBound.tree, newMaxY, newTotH, vpH, true);
-                            lastScrollY <- applied
-                        } else if (absFloat(@scrollDelta) > 0.5) {
-                            let applied = applyScrollYAtomic(sn, scViewBound.tree, curSy + @scrollDelta, newTotH, vpH, spec.anchorBottom);
-                            lastScrollY <- applied
+                        if (!(@revealHandled)) {
+                            let newTotH = @totalHCell;
+                            if (pinnedNow) {
+                                let newMaxY = maxFloat(0.0, newTotH - vpH);
+                                let applied = applyScrollYAtomic(sn, scViewBound.tree, newMaxY, newTotH, vpH, true);
+                                lastScrollY <- applied
+                            } else if (absFloat(@scrollDelta) > 0.5) {
+                                let applied = applyScrollYAtomic(sn, scViewBound.tree, curSy + @scrollDelta, newTotH, vpH, spec.anchorBottom);
+                                lastScrollY <- applied
+                            }
                         }
                     };
 
@@ -618,8 +755,32 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
             setNodeOnScrollObserver(sn, Some((_, sy) -> syncScrollPosition(sy)));
             setNodeOnAfterLayout(sn, Some((iw, ih) -> onMeasuredLayout(iw, ih)));
 
+            let boundCtrlGen = match listCtrlOpt {
+                Some(lc) -> {
+                    let g = @lc.bindGen + 1;
+                    lc.bindGen <- g;
+                    lc.offsetFn <- Some((tk: k) -> match firstIndexOfKey(tk) {
+                        Some(idx) -> Some(prefixAt(prefixVec, idx)),
+                        None -> None,
+                    });
+                    lc.scrollFn <- Some(jumpToKeyWithOffset);
+                    lc.revealFn <- Some(revealKeyInView);
+                    g
+                },
+                None -> -1,
+            };
+
             withOwner(winOwn, () -> {
                 onCleanup(() -> {
+                    match listCtrlOpt {
+                        Some(lc) if (@lc.bindGen == boundCtrlGen) -> {
+                            lc.offsetFn <- None;
+                            lc.scrollFn <- None;
+                            lc.revealFn <- None
+                        },
+                        _ -> (),
+                    };
+                    pendingReveal <- None;
                     setNodeOnScrollObserver(sn, None);
                     setNodeOnAfterLayout(sn, None);
                     match nodeAnchorRows(sn) {
@@ -743,3 +904,27 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
     };
     scViewBound
 }
+
+/// Unified fixed-height and variable-height keyed virtualized scrollable list.
+/// - Reuses mounted item nodes strictly by `key` across scrolls and data updates.
+/// - Disposes item `Owner`s and subscriptions 100% on viewport exit, removal, clear, or unmount.
+/// - Supports `shortPassThroughMax` for zero virtualization overhead on small lists.
+/// - Supports `anchorBottom` with atomic `anchorRebase` (bottom pinning + zero-jump history prepend/growth).
+pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
+    src: s,
+    key: a -> k,
+    spec: VirtualListSpec a,
+    renderItem: Signal a -> View / {Build, Env}
+): View / {Build, Env} =
+    virtualListImpl(src, key, spec, None, renderItem)
+
+/// Variant of `virtualList` bound to a `VirtualListController` for authoritative key-based
+/// prefix lookup (`keyOffsetY`), jump (`scrollToKey`), and minimal-scroll reveal (`revealKey`).
+pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualListWithController(
+    src: s,
+    key: a -> k,
+    spec: VirtualListSpec a,
+    listCtrl: VirtualListController k,
+    renderItem: Signal a -> View / {Build, Env}
+): View / {Build, Env} =
+    virtualListImpl(src, key, spec, Some(listCtrl), renderItem)

@@ -12,6 +12,7 @@
 use std.control.{(|>)}
 use std.bytes
 use std.list
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapContains}
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.str.{intToStr, strContains, strStartsWith}
@@ -46,7 +47,7 @@ use carafe.{
     animValue, animate, animateWith, animLoop, animLoopFps, animResetClock,
     getAnim, peekAnim, animVelocity, isAnimating, animTo, animToThen, animSnap, animFling,
     projectLanding, snapDetent,
-    scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
+    ScrollController, scrollController, scrollToY, scrollToTop, scrollToBottom, scrollOffsetY,
     scrollMaxY, scrollIsAtBottom, scrollIsPinnedBottom, scrollToTopAnimated, scrollToBottomAnimated, scrollCancelAnim,
     scrollIsAnimating, scrollIsProgrammatic, scrollIntoView,
     focusController, bindFocus, autoFocus, focusInput, focusInputEnd,
@@ -145,6 +146,7 @@ use carafe.paint.painterSegCacheHits
 use carafe.flex.{treeHasSelection, hitTest}
 use carafe.dsl
 use carafe.list
+use carafe.list.{VirtualListController}
 use carafe.motion
 use carafe.{
     OverlayPriority, NavigationOverlay, SheetPopover, AlertModal, Toast, overlayPriorityRank,
@@ -176,7 +178,7 @@ use carafe.{
     Viewport, safeAreaZero, viewportNew, sizeClassForWidth, sizeClassBucket, addInsetInt, resolveBottomInsetInt,
     resolveSafeEdges, resolveViewportInsets, provideViewport, viewportSignal, viewport, peekViewport, sizeClass,
     safeArea, keyboardAvoiding, buildList, emit, isEmptyView,
-    testerNewDsl, testerSetSafeArea, testerSetKeyboardHeight, testerSetSystemDark, testerResizeStep, testerViewport,
+    Tester, testerNewDsl, testerSetSafeArea, testerSetKeyboardHeight, testerSetSystemDark, testerResizeStep, testerViewport,
     testerOnImageLoaded, testerImageNaturalSize,
     TextRange, textRangeEmpty, inputIsComposing, inputSelection, runtimeBlur,
     runtimeViewportSignal
@@ -10143,6 +10145,7 @@ def main(): Void = {
     testPromotedLayerScrollShiftZeroRepaint();
     testWave2BThemeKitAndImeSignals();
     testWave2BR1Regressions();
+    testVirtualListScrollToKey();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -17912,4 +17915,157 @@ def testWave2BR1Regressions(): Void = {
     assert((testerBounds(mhFloorT, "r2-minhit")).w <= 70.1);
 
     printLn("[PASS] Wave 2B R1+R2 regressions (disabled field/shell inert & Tab skip, reentrant IME rebind, Base-layer dimOpacity, Markdown owner scope, iconButton shrink, minHit floor, fieldMaxH)")
+}
+
+def makeKeyedRows(prefix: String, count: Int, tallStart: Int, tallEnd: Int): List (String, Float) = {
+    let acc: Cell (List (String, Float)) = cell Nil;
+    let i = cell count;
+    while (@i >= 1) {
+        let idx = @i;
+        let realH = if (idx >= tallStart && idx <= tallEnd) 1100.0 else 64.0;
+        acc <- Cons((prefix + ":" + intToStr(idx), realH), @acc);
+        i <- idx - 1
+    };
+    @acc
+}
+
+def buildVlkFixture(rowsSig: Signal (List (String, Float)), scCtrl: ScrollController, listCtrl: VirtualListController String, mountedRef: Map String Bool): Tester =
+    testerNewDsl(1280.0, 800.0, () ->
+        list.virtualListWithController(
+            rowsSig,
+            pair -> match pair { (k, _) -> k },
+            VirtualListSpec {
+                sizing: VariableHeight {
+                    estimate: _ -> 80.0,
+                    overscanPx: 400.0,
+                    widthResetDelta: 24.0,
+                },
+                gap: 0.0,
+                anchorBottom: true,
+                shortPassThroughMax: 10,
+                controller: Some(scCtrl),
+            },
+            listCtrl,
+            itemSig -> {
+                let (rk, _rh) = peek(itemSig);
+                mapInsert(mountedRef, rk, true);
+                onCleanup(() -> { let _ = mapRemove(mountedRef, rk); () });
+                dsl.emptyBox()
+                    |> fillW
+                    |> height(() -> match get(itemSig) { (_, h) -> h })
+                    |> testId("vlk-" + rk)
+            }
+        ) |> fill |> testId("vlk-scroller")
+    )
+
+def testVirtualListScrollToKey(): Void = {
+    // 1. Tall rows BEFORE target (5..14), measured by scrolling to top, then scrolled to bottom so they exit window
+    let rows1 = signal(makeKeyedRows("main", 280, 5, 14));
+    let sc1 = scrollController();
+    let lc1 = list.virtualListController();
+    let mounted1: Map String Bool = mapNew();
+    let t1 = buildVlkFixture(rows1, sc1, lc1, mounted1);
+    let _ = testerStep(t1);
+    scrollToTop(sc1);
+    let _ = testerStep(t1);
+    let _ = testerStep(t1);
+    assert(mapContains(mounted1, "main:5"));
+    scrollToBottom(sc1);
+    let _ = testerStep(t1);
+    let _ = testerStep(t1);
+    assert(!mapContains(mounted1, "main:5"));
+    assert(!mapContains(mounted1, "main:155"));
+    // Expected offset of main:155 = 4*64 + 10*1100 + 140*80 (unmeasured 15..154 use est 80.0 unless visited)
+    let offBefore = match list.keyOffsetY(lc1, "main:155") { Some(y) -> y, None -> -1.0 };
+    assert(offBefore > 20000.0);
+    // Missing key graceful no-op
+    let syBeforeMiss = scrollOffsetY(sc1);
+    assert(!list.scrollToKey(lc1, "main:999", 52.0));
+    assert(!list.revealKey(lc1, "main:999", 16.0));
+    assert(match list.keyOffsetY(lc1, "main:999") { None -> true, Some(_) -> false });
+    assert(absFloat(scrollOffsetY(sc1) - syBeforeMiss) < 0.01);
+    // Jump to unmounted main:155 with tall measured rows before it
+    assert(list.scrollToKey(lc1, "main:155", 52.0));
+    assert(mapContains(mounted1, "main:155"));
+    let _ = testerStep(t1);
+    let _ = testerStep(t1);
+    let b155 = testerBounds(t1, "vlk-main:155");
+    assert(mapContains(mounted1, "main:155"));
+    assert(absFloat(b155.y - 52.0) < 2.0);
+    // revealKey is a no-op when target is already fully visible inside margins
+    let syVis = scrollOffsetY(sc1);
+    assert(list.revealKey(lc1, "main:155", 16.0));
+    assert(absFloat(scrollOffsetY(sc1) - syVis) < 0.01);
+
+    // 2. Tall tail AFTER target (267..280), jumping from bottom
+    let rows2 = signal(makeKeyedRows("main", 280, 267, 280));
+    let sc2 = scrollController();
+    let lc2 = list.virtualListController();
+    let mounted2: Map String Bool = mapNew();
+    let t2 = buildVlkFixture(rows2, sc2, lc2, mounted2);
+    let _ = testerStep(t2);
+    let _ = testerStep(t2);
+    assert(!mapContains(mounted2, "main:155"));
+    assert(list.scrollToKey(lc2, "main:155", 52.0));
+    assert(mapContains(mounted2, "main:155"));
+    let _ = testerStep(t2);
+    let _ = testerStep(t2);
+    let bTail155 = testerBounds(t2, "vlk-main:155");
+    assert(mapContains(mounted2, "main:155"));
+    assert(absFloat(bTail155.y - 52.0) < 2.0);
+
+    // 3. Same scroller prefix/space round-trip (main -> work -> main) with tall rows 5..14
+    let rows3 = signal(makeKeyedRows("main", 280, 5, 14));
+    let sc3 = scrollController();
+    let lc3 = list.virtualListController();
+    let mounted3: Map String Bool = mapNew();
+    let t3 = buildVlkFixture(rows3, sc3, lc3, mounted3);
+    let _ = testerStep(t3);
+    let scNodeId3 = match testerFindTag(t3, "vlk-scroller") { Some(n) -> (nodeIdOf(n), nodeGen(n)), None -> (-1, -1) };
+    scrollToTop(sc3);
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    scrollToBottom(sc3);
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    // Switch to work (same 280 rows, different key prefix) and back to main
+    rows3 := makeKeyedRows("work", 280, 1, 0);
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    assert(mapContains(mounted3, "work:280"));
+    rows3 := makeKeyedRows("main", 280, 5, 14);
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    let scNodeId3After = match testerFindTag(t3, "vlk-scroller") { Some(n) -> (nodeIdOf(n), nodeGen(n)), None -> (-2, -2) };
+    assert(scNodeId3After == scNodeId3);
+    assert(!mapContains(mounted3, "main:155"));
+    assert(list.scrollToKey(lc3, "main:155", 52.0));
+    assert(mapContains(mounted3, "main:155"));
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    let bRt155 = testerBounds(t3, "vlk-main:155");
+    assert(absFloat(bRt155.y - 52.0) < 2.0);
+
+    // 4. Width change crossing widthResetDelta (1280 -> 1268 -> 1256 -> 1244 -> 1280) resets cache then scrolls accurately
+    let _ = testerResizeStep(t3, 1268.0, 800.0);
+    let _ = testerResizeStep(t3, 1256.0, 800.0);
+    let _ = testerResizeStep(t3, 1244.0, 800.0);
+    let _ = testerResizeStep(t3, 1280.0, 800.0);
+    scrollToBottom(sc3);
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    assert(list.scrollToKey(lc3, "main:155", 52.0));
+    let _ = testerStep(t3);
+    let _ = testerStep(t3);
+    let bW155 = testerBounds(t3, "vlk-main:155");
+    assert(mapContains(mounted3, "main:155"));
+    assert(absFloat(bW155.y - 52.0) < 2.0);
+
+    // 5. Unmount clears controller binding cleanly (returns false/None)
+    runtimeDispose(t3.rt);
+    assert(!list.scrollToKey(lc3, "main:155", 52.0));
+    assert(!list.revealKey(lc3, "main:155", 16.0));
+    assert(match list.keyOffsetY(lc3, "main:155") { None -> true, Some(_) -> false });
+
+    printLn("[PASS] virtualList scrollToKey/revealKey/keyOffsetY (tall-before, tall-tail, space round-trip, width reset, missing no-op, unmount cleanup)")
 }
