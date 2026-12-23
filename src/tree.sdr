@@ -19,7 +19,8 @@ use carafe.geom.{
 use carafe.async.PickedFile
 use carafe.color.{Color, colorFromRaw, transparent}
 use carafe.viewport.{SafeEdges, Viewport}
-use carafe.signal.{Owner, Signal, sameOwner, ownerNew, ownerChildOf, disposeOwner, notifyDirty, signal, get, setEq}
+use carafe.reactive.{EnvKey, envKeyNew, readEnvInFrame, reactorEnvFrame}
+use carafe.signal.{Owner, Signal, compatReactor, sameOwner, ownerNew, ownerChildOf, disposeOwner, notifyDirty, signal, get, peek, setEq}
 use carafe.text.{
     FontSpec, EmphasisMode, EmphItalic, fontSans, TextMeasurer, measurerClear,
     VisualLine, TextEdit, editNew, TextSpan, SpanStyle
@@ -841,9 +842,12 @@ pub opaque data UiTree {
     scrollBarColor: Cell Color,
     onOverlayDismiss: Cell (Option (() -> Void)),
     overlayDismissStack: Cell (Vec (Int, Int, () -> Void)),
+    overlayDismissGens: Cell (Vec (Int, Int)),
     overlayDismissActive: Signal Bool,
     overlayUnownedActive: Signal Bool,
-    overlayHostOwnedNodes: Cell (Vec Int),
+    overlayHostOwnedNodes: Cell (Vec (Int, Int, Int)),
+    overlayHostActiveSigs: Cell (Vec (Int, Signal Bool)),
+    overlayModalNodes: Cell (Vec (Int, Int)),
     responderSeq: Cell Int,
     scopedShortcuts: Cell (Vec (Int, Int, Int, String, Bool, Bool, () -> Bool)),
     navPopStack: Cell (Vec (Int, Int, Int, () -> Bool)),
@@ -2273,7 +2277,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
     overlay.layout <- LayoutStyle { ..ol, dir: DirStack, width: SizeFixed(w), height: SizeFixed(h) };
     vecPush(nodes, overlay);
 
-    UiTree {
+    let tree = UiTree {
         nodes: nodes,
         freeIds: vecNew(),
         rootId: 0,
@@ -2330,9 +2334,12 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         scrollBarColor: cell colorFromRaw(0x94A3B888),
         onOverlayDismiss: cell None,
         overlayDismissStack: cell vecNew(),
+        overlayDismissGens: cell vecNew(),
         overlayDismissActive: signal(false),
         overlayUnownedActive: signal(false),
         overlayHostOwnedNodes: cell vecNew(),
+        overlayHostActiveSigs: cell vecNew(),
+        overlayModalNodes: cell vecNew(),
         responderSeq: cell 1,
         scopedShortcuts: cell vecNew(),
         navPopStack: cell vecNew(),
@@ -2444,7 +2451,9 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         edgeSwipeStartY: cell 0.0,
         edgeSwipeLastDx: cell 0.0,
         edgeSwipeLastProgress: cell 0.0,
-    }
+    };
+    fallbackOverlayTree <- Some(tree);
+    tree
 }
 
 /// Fetch node by raw integer ID (bounds-checked with SMT-proved `arenaSlotValid`).
@@ -3086,14 +3095,41 @@ pub def hasInteractiveOverlay(tree: UiTree): Bool = match treeGet(tree, tree.ove
     None -> false,
 }
 
-def overlayNodeIsHostOwned(tree: UiTree, nodeId: Int): Bool = {
-    let owned = @tree.overlayHostOwnedNodes;
-    let n = vecLen(owned);
+/// L1 `EnvKey` holding the active `OverlayHost` id (`0` when no host encloses the scope).
+pub def activeOverlayHostIdKey: EnvKey Int =
+    envKeyNew(compatReactor(), () -> 0)
+
+/// L1 `EnvKey` holding the active `UiTree` bound by `mountView` (survives deferred `effect` re-runs).
+pub def activeOverlayTreeKey: EnvKey (Option UiTree) =
+    envKeyNew(compatReactor(), () -> None)
+
+def fallbackOverlayTree: Cell (Option UiTree) = cell None
+
+/// Active enclosing `OverlayHost` id from L1 `Env` (`0` outside any `OverlayHost`).
+pub def currentOverlayHostId(): Int =
+    readEnvInFrame(reactorEnvFrame(compatReactor()), activeOverlayHostIdKey)
+
+/// Persistent active `UiTree` from L1 `Env` (bound by `mountView`).
+pub def currentOverlayTree(): Option UiTree =
+    readEnvInFrame(reactorEnvFrame(compatReactor()), activeOverlayTreeKey)
+
+/// Fallback `UiTree` for single-tree scopes (e.g. `dslMount` without `OverlayHost`).
+pub def getFallbackOverlayTree(): Option UiTree = @fallbackOverlayTree
+
+def overlayNodeLiveGen(tree: UiTree, nodeId: Int): Int =
+    match treeGet(tree, nodeId) {
+        Some(n) if (@n.alive) -> n.gen,
+        _ -> -1,
+    }
+
+def overlayDismissGenFor(tree: UiTree, nodeId: Int): Int = {
+    let gs = @tree.overlayDismissGens;
+    let n = vecLen(gs);
     let i = cell 0;
-    let found = cell false;
-    while (@i < n && !(@found)) {
-        match vecGet(owned, @i) {
-            Some(id) if (id == nodeId) -> found <- true,
+    let found = cell (-1);
+    while (@i < n && @found < 0) {
+        match vecGet(gs, @i) {
+            Some((id, g)) if (id == nodeId) -> found <- g,
             _ -> (),
         };
         i <- @i + 1
@@ -3101,77 +3137,284 @@ def overlayNodeIsHostOwned(tree: UiTree, nodeId: Int): Bool = {
     @found
 }
 
-def syncOverlayDismissActive(tree: UiTree): Void = {
-    let stk = @tree.overlayDismissStack;
-    let n = vecLen(stk);
-    let anyActive = n > 0;
-    let anyUnowned = cell false;
+def overlayDismissEntryLive(tree: UiTree, nodeId: Int): Bool = {
+    let recGen = overlayDismissGenFor(tree, nodeId);
+    if (recGen > 0) {
+        match treeGetGen(tree, nodeId, recGen) {
+            Some(_) -> true,
+            None -> false,
+        }
+    } else {
+        match treeGet(tree, nodeId) {
+            Some(n) -> @n.alive,
+            None -> false,
+        }
+    }
+}
+
+def overlayHostIdForNode(tree: UiTree, nodeId: Int): Int = {
+    let owned = @tree.overlayHostOwnedNodes;
+    let n = vecLen(owned);
     let i = cell 0;
-    while (@i < n && !(@anyUnowned)) {
-        match vecGet(stk, @i) {
-            Some((id, _, _)) if (!(overlayNodeIsHostOwned(tree, id))) -> anyUnowned <- true,
+    let found = cell 0;
+    while (@i < n && @found == 0) {
+        match vecGet(owned, @i) {
+            Some((id, g, hid)) if (id == nodeId) -> {
+                match treeGetGen(tree, id, g) {
+                    Some(_) -> found <- hid,
+                    None -> (),
+                }
+            },
             _ -> (),
         };
         i <- @i + 1
     };
-    let _ = setEq(tree.overlayDismissActive, anyActive);
-    let _ = setEq(tree.overlayUnownedActive, @anyUnowned);
-    ()
+    @found
 }
 
-/// Mark or unmark an overlay node as owned by a legacy `OverlayHost` slot
-/// so `hasActiveOverlay()` preserves strict multi-host isolation.
-pub def setOverlayNodeHostOwned(tree: UiTree, nodeId: Int, owned: Bool): Void = {
-    let cur = @tree.overlayHostOwnedNodes;
-    let already = overlayNodeIsHostOwned(tree, nodeId);
-    if (owned && !already) {
-        vecPush(cur, nodeId);
-        syncOverlayDismissActive(tree)
-    } else if (!owned && already) {
-        let next: Vec Int = vecNew();
+def overlayHostActiveSignal(tree: UiTree, hostId: Int): Signal Bool = {
+    let sigs = @tree.overlayHostActiveSigs;
+    let n = vecLen(sigs);
+    let i = cell 0;
+    let found: Cell (Option (Signal Bool)) = cell None;
+    while (@i < n && match @found { None -> true, Some(_) -> false }) {
+        match vecGet(sigs, @i) {
+            Some((hid, sig)) if (hid == hostId) -> found <- Some(sig),
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    match @found {
+        Some(sig) -> sig,
+        None -> {
+            let sig = signal(false);
+            vecPush(sigs, (hostId, sig));
+            sig
+        },
+    }
+}
+
+def overlayNodeIsModal(tree: UiTree, nodeId: Int, gen: Int): Bool = {
+    let ms = @tree.overlayModalNodes;
+    let n = vecLen(ms);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        match vecGet(ms, @i) {
+            Some((id, g)) if (id == nodeId && g == gen) -> found <- true,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Record or clear whether an overlay container `(nodeId, gen)` is a real `modal`
+/// (used so `popover` auto-lift only nests above modals, not arbitrary custom overlays).
+pub def setOverlayNodeModal(tree: UiTree, nodeId: Int, gen: Int, isModal: Bool): Void = {
+    let cur = @tree.overlayModalNodes;
+    let already = overlayNodeIsModal(tree, nodeId, gen);
+    if (isModal && !already && gen > 0) {
+        vecPush(cur, (nodeId, gen))
+    } else if (!isModal && already) {
+        let next: Vec (Int, Int) = vecNew();
         let n = vecLen(cur);
         let i = cell 0;
         while (@i < n) {
             match vecGet(cur, @i) {
-                Some(id) if (id != nodeId) -> vecPush(next, id),
+                Some((id, g)) if (!(id == nodeId && g == gen)) -> vecPush(next, (id, g)),
                 _ -> (),
             };
             i <- @i + 1
         };
-        tree.overlayHostOwnedNodes <- next;
-        syncOverlayDismissActive(tree)
+        tree.overlayModalNodes <- next
     }
 }
+
+def syncOverlayDismissActive(tree: UiTree): Void = {
+    let stk = @tree.overlayDismissStack;
+    let n = vecLen(stk);
+    let anyActive = cell false;
+    let anyUnowned = cell false;
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(stk, @i) {
+            Some((id, _, _)) if (overlayDismissEntryLive(tree, id)) -> {
+                anyActive <- true;
+                if (overlayHostIdForNode(tree, id) == 0) {
+                    anyUnowned <- true
+                }
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    let _ = setEq(tree.overlayDismissActive, @anyActive);
+    let _ = setEq(tree.overlayUnownedActive, @anyUnowned);
+    let sigs = @tree.overlayHostActiveSigs;
+    let sn = vecLen(sigs);
+    let j = cell 0;
+    while (@j < sn) {
+        match vecGet(sigs, @j) {
+            Some((hid, sig)) -> {
+                let hit = cell false;
+                let k = cell 0;
+                while (@k < n && !(@hit)) {
+                    match vecGet(stk, @k) {
+                        Some((id, _, _)) if (overlayDismissEntryLive(tree, id) && overlayHostIdForNode(tree, id) == hid) ->
+                            hit <- true,
+                        _ -> (),
+                    };
+                    k <- @k + 1
+                };
+                let _ = setEq(sig, @hit);
+                ()
+            },
+            None -> (),
+        };
+        j <- @j + 1
+    }
+}
+
+/// Associate an overlay container `nodeId` with its owning `OverlayHost` id (`0` = no host)
+/// so `hasActiveOverlay()` keeps strict isolation across nested `OverlayHost`s.
+pub def setOverlayNodeHostId(tree: UiTree, nodeId: Int, hostId: Int): Void = {
+    let cur = @tree.overlayHostOwnedNodes;
+    let next: Vec (Int, Int, Int) = vecNew();
+    let n = vecLen(cur);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(cur, @i) {
+            Some((id, g, hid)) if (id != nodeId) -> vecPush(next, (id, g, hid)),
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    if (hostId > 0) {
+        let g = overlayNodeLiveGen(tree, nodeId);
+        if (g > 0) {
+            vecPush(next, (nodeId, g, hostId))
+        }
+    };
+    tree.overlayHostOwnedNodes <- next;
+    syncOverlayDismissActive(tree)
+}
+
+/// Legacy helper: mark/unmark node as owned by a generic host id (`1` if true, `0` if false).
+pub def setOverlayNodeHostOwned(tree: UiTree, nodeId: Int, owned: Bool): Void =
+    setOverlayNodeHostId(tree, nodeId, if (owned) 1 else 0)
 
 /// Whether `tree` currently has any active dismissible overlay (legacy `OverlayHost`,
 /// Wave 2A `popover`/`modal`/`adaptiveSheet`, `presentOverlay`, `presentOverlayWarm`, or `overlay`).
 /// Passive/floating toasts do not count. Subscribes reactively inside an `effect` or `memo`.
 pub def treeHasActiveOverlay(tree: UiTree): Bool = {
     let _ = get(tree.overlayDismissActive);
-    vecLen(@tree.overlayDismissStack) > 0
+    let stk = @tree.overlayDismissStack;
+    let n = vecLen(stk);
+    let found = cell false;
+    let i = cell 0;
+    while (@i < n && !(@found)) {
+        match vecGet(stk, @i) {
+            Some((id, _, _)) if (overlayDismissEntryLive(tree, id)) -> found <- true,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
 }
 
-/// Whether `tree` has any active dismissible overlay not owned by a legacy `OverlayHost`.
+/// Whether `tree` has any active dismissible overlay not owned by any `OverlayHost` (`hostId == 0`).
 /// Subscribes reactively inside an `effect` or `memo`.
 pub def treeHasUnownedActiveOverlay(tree: UiTree): Bool =
     get(tree.overlayUnownedActive)
 
-/// Sync `tree.onOverlayDismiss` to the topmost callback in `tree.overlayDismissStack`.
+/// Whether `tree` has any active dismissible overlay belonging specifically to `hostId`.
+/// Subscribes reactively inside an `effect` or `memo`.
+pub def treeHasActiveOverlayForHost(tree: UiTree, hostId: Int): Bool =
+    if (hostId <= 0) treeHasUnownedActiveOverlay(tree)
+    else get(overlayHostActiveSignal(tree, hostId))
+
+/// Sync `tree.onOverlayDismiss` to the topmost live callback in `tree.overlayDismissStack`.
 pub def syncTopOverlayDismiss(tree: UiTree): Void = {
     let stk = @tree.overlayDismissStack;
     let n = vecLen(stk);
-    if (n > 0) {
-        match vecGet(stk, n - 1) {
-            Some((_, _, cb)) -> tree.onOverlayDismiss <- Some(cb),
-            None -> tree.onOverlayDismiss <- None,
-        }
-    } else {
-        tree.onOverlayDismiss <- None
+    let found: Cell (Option (() -> Void)) = cell None;
+    let i = cell (n - 1);
+    while (@i >= 0 && match @found { None -> true, Some(_) -> false }) {
+        match vecGet(stk, @i) {
+            Some((id, _, cb)) if (overlayDismissEntryLive(tree, id)) -> found <- Some(cb),
+            _ -> (),
+        };
+        i <- @i - 1
     };
+    tree.onOverlayDismiss <- @found;
     syncOverlayDismissActive(tree)
 }
 
-/// Register (or update) an overlay dismiss callback keyed by `nodeId`, ordered stably by `(priority, insertionOrder)`.
+def promoteOverlayChildToPriorityTop(tree: UiTree, childId: Int, priority: Int): Void = {
+    match treeGet(tree, tree.overlayRootId) {
+        Some(ov) -> match @ov.children {
+            Some(chs) -> {
+                let n = vecLen(chs);
+                let present = cell false;
+                let idx = cell (-1);
+                let i = cell 0;
+                while (@i < n) {
+                    match vecGet(chs, @i) {
+                        Some(cid) if (cid == childId) -> { present <- true; idx <- @i },
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                };
+                if (@present) {
+                    let targetIdx = cell 0;
+                    let j = cell 0;
+                    while (@j < n) {
+                        match vecGet(chs, @j) {
+                            Some(cid) if (cid != childId) -> match treeGet(tree, cid) {
+                                Some(cn) if (nodeEffectiveOverlayPriority(cn) <= priority) ->
+                                    targetIdx <- @targetIdx + 1,
+                                _ -> (),
+                            },
+                            _ -> (),
+                        };
+                        j <- @j + 1
+                    };
+                    if (@idx != @targetIdx) {
+                        let reordered: Vec Int = vecNew();
+                        let k = cell 0;
+                        let inserted = cell false;
+                        while (@k < n) {
+                            match vecGet(chs, @k) {
+                                Some(cid) if (cid != childId) -> {
+                                    if (!(@inserted) && vecLen(reordered) == @targetIdx) {
+                                        vecPush(reordered, childId);
+                                        inserted <- true
+                                    };
+                                    vecPush(reordered, cid)
+                                },
+                                _ -> (),
+                            };
+                            k <- @k + 1
+                        };
+                        if (!(@inserted)) {
+                            vecPush(reordered, childId)
+                        };
+                        ov.children <- Some(reordered);
+                        markOverlayPaintDirty(tree);
+                        markNodeLayoutDirty(tree, tree.overlayRootId)
+                    }
+                }
+            },
+            None -> (),
+        },
+        None -> (),
+    }
+}
+
+/// Register (or update) an overlay dismiss callback keyed by `nodeId`, ordered stably by `(priority, activationOrder)`.
+/// Also promotes the container under `overlayRootId` to the top of its priority tier so visual Z-order
+/// and `Escape` dismissal order always share a single source of truth.
 pub def pushOverlayDismissWithPriority(tree: UiTree, nodeId: Int, priority: Int, cb: () -> Void): Void = {
     let old = @tree.overlayDismissStack;
     let next: Vec (Int, Int, () -> Void) = vecNew();
@@ -3195,6 +3438,23 @@ pub def pushOverlayDismissWithPriority(tree: UiTree, nodeId: Int, priority: Int,
         vecPush(next, (nodeId, priority, cb))
     };
     tree.overlayDismissStack <- next;
+    let g = overlayNodeLiveGen(tree, nodeId);
+    let oldGs = @tree.overlayDismissGens;
+    let nextGs: Vec (Int, Int) = vecNew();
+    let gn = vecLen(oldGs);
+    let gi = cell 0;
+    while (@gi < gn) {
+        match vecGet(oldGs, @gi) {
+            Some((id, eg)) if (id != nodeId) -> vecPush(nextGs, (id, eg)),
+            _ -> (),
+        };
+        gi <- @gi + 1
+    };
+    if (g > 0) {
+        vecPush(nextGs, (nodeId, g))
+    };
+    tree.overlayDismissGens <- nextGs;
+    promoteOverlayChildToPriorityTop(tree, nodeId, priority);
     syncTopOverlayDismiss(tree)
 }
 
@@ -3211,20 +3471,113 @@ pub def pushOverlayDismiss(tree: UiTree, nodeId: Int, cb: () -> Void): Void = {
 pub def removeOverlayDismiss(tree: UiTree, nodeId: Int): Void = {
     let old = @tree.overlayDismissStack;
     let n = vecLen(old);
+    let changed = cell false;
     if (n > 0) {
         let next: Vec (Int, Int, () -> Void) = vecNew();
         let i = cell 0;
         while (@i < n) {
             match vecGet(old, @i) {
                 Some((id, p, f)) if (id != nodeId) -> vecPush(next, (id, p, f)),
-                _ -> (),
+                Some(_) -> changed <- true,
+                None -> (),
             };
             i <- @i + 1
         };
-        tree.overlayDismissStack <- next;
+        tree.overlayDismissStack <- next
+    };
+    let oldGs = @tree.overlayDismissGens;
+    let gn = vecLen(oldGs);
+    if (gn > 0) {
+        let nextGs: Vec (Int, Int) = vecNew();
+        let gi = cell 0;
+        while (@gi < gn) {
+            match vecGet(oldGs, @gi) {
+                Some((id, g)) if (id != nodeId) -> vecPush(nextGs, (id, g)),
+                Some(_) -> changed <- true,
+                None -> (),
+            };
+            gi <- @gi + 1
+        };
+        tree.overlayDismissGens <- nextGs
+    };
+    if (@changed) {
         syncTopOverlayDismiss(tree)
     }
 }
+
+def cleanupOverlayTrackingForNode(tree: UiTree, nodeId: Int): Void = {
+    let hasD = vecLen(@tree.overlayDismissStack) > 0 || vecLen(@tree.overlayDismissGens) > 0;
+    let hasH = vecLen(@tree.overlayHostOwnedNodes) > 0;
+    let hasM = vecLen(@tree.overlayModalNodes) > 0;
+    if (hasD) {
+        removeOverlayDismiss(tree, nodeId)
+    };
+    if (hasH) {
+        let cur = @tree.overlayHostOwnedNodes;
+        let next: Vec (Int, Int, Int) = vecNew();
+        let n = vecLen(cur);
+        let changed = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(cur, @i) {
+                Some((id, g, hid)) if (id != nodeId) -> vecPush(next, (id, g, hid)),
+                Some(_) -> changed <- true,
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@changed) {
+            tree.overlayHostOwnedNodes <- next;
+            syncOverlayDismissActive(tree)
+        }
+    };
+    if (hasM) {
+        let cur = @tree.overlayModalNodes;
+        let next: Vec (Int, Int) = vecNew();
+        let n = vecLen(cur);
+        let changed = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(cur, @i) {
+                Some((id, g)) if (id != nodeId) -> vecPush(next, (id, g)),
+                Some(_) -> changed <- true,
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@changed) {
+            tree.overlayModalNodes <- next
+        }
+    }
+}
+
+/// Highest effective overlay priority among alive, visible, interactive **modal** containers in `[minPrio, maxExclusive)`.
+/// Returns `-1` when no matching modal is currently active (ignores custom non-modal overlays).
+pub def treeTopActiveModalPriority(tree: UiTree, minPrio: Int, maxExclusive: Int): Int =
+    match treeGet(tree, tree.overlayRootId) {
+        Some(ov) -> {
+            let len = nodeChildCount(ov);
+            let best = cell (-1);
+            let i = cell 0;
+            while (@i < len) {
+                match nodeChildAt(ov, @i) {
+                    Some(cid) -> match treeGet(tree, cid) {
+                        Some(cn) if (nodeEffectiveInteractive(tree, cn) && nodePointerEvents(cn) && overlayNodeIsModal(tree, cid, nodeGen(cn))) -> {
+                            let p = nodeEffectiveOverlayPriority(cn);
+                            if (p >= minPrio && p < maxExclusive && p > @best) {
+                                best <- p
+                            }
+                        },
+                        _ -> (),
+                    },
+                    None -> (),
+                };
+                i <- @i + 1
+            };
+            @best
+        },
+        None -> -1,
+    }
 
 /// Highest effective overlay priority among alive, visible, interactive overlay children in `[minPrio, maxExclusive)`.
 /// Returns `-1` when no matching overlay child is currently active.
@@ -3623,6 +3976,13 @@ pub def treeAttachDetachedView(
 pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
     Some(n) -> if (@n.alive) {
         n.alive <- false;
+        cleanupOverlayTrackingForNode(tree, id);
+        if (id == tree.rootId) {
+            match @fallbackOverlayTree {
+                Some(ft) if (sameTree(ft, tree)) -> fallbackOverlayTree <- None,
+                _ -> (),
+            }
+        };
         let b = @n.box;
         n.box <- ComputedBox { ..b, layoutValid: false, fitCached: false, subtreePaintDirty: true };
         if (nodeScrollXEnabled(n)) { vecPush(tree.disposedLayers, thumbLayerId(id)) };

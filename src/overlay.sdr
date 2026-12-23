@@ -16,7 +16,7 @@ use carafe.geom.{
     CursorPointer, CursorNotAllowed, minFloat, maxFloat, clampFloat
 }
 use carafe.color.{Color, colorA, transparent, withAlpha}
-use carafe.reactive.{Env, EnvKey, envKeyNew, readEnvInFrame, provideEnvInReactor, withEnvFrameInReactor}
+use carafe.reactive.{Env, EnvKey, envKeyNew, readEnvInFrame, reactorEnvFrame, provideEnvInReactor, withEnvFrameInReactor}
 use carafe.signal.{
     Signal, Live, ScopeSnapshot, Owner, compatReactor, signal, get, peek, setEq, (:=), effect, bindLive, untracked,
     ownerNew, ownerChild, withOwner, onCleanup, disposeOwner,
@@ -64,8 +64,9 @@ use carafe.tree.{
     setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth,
     treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen,
     registerPostLayoutHook, unregisterPostLayoutHook,
-    treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, pushOverlayDismissWithPriority,
-    treeHasActiveOverlay, treeHasUnownedActiveOverlay, setOverlayNodeHostOwned,
+    treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority,
+    activeOverlayHostIdKey, currentOverlayHostId, currentOverlayTree, getFallbackOverlayTree, sameTree,
+    treeHasActiveOverlay, treeHasActiveOverlayForHost, treeHasUnownedActiveOverlay, setOverlayNodeHostId, setOverlayNodeModal,
     treeOverlayRootId, treeSafeAreaBottom, treeSafeAreaLeft, treeSafeAreaRight, treeSafeAreaTop,
     treeViewportH, treeViewportW
 }
@@ -333,20 +334,40 @@ def openModalIn(
 /// Wave 2A `popover`/`modal`/`adaptiveSheet`, `presentOverlay`, `presentOverlayWarm`, or `overlay`).
 /// Non-blocking floating toasts do not count. Preserves strict multi-host isolation across nested
 /// `OverlayHost`s and subscribes reactively when called inside an `effect` or `memo`.
-pub def hasActiveOverlay(): Bool = match resolveOverlayHost() {
-    Some(h) -> {
-        let hasModal = match get(h.activeModal) { Some(_) -> true, None -> false };
-        let hasAnchored = match get(h.activeAnchored) { Some(_) -> true, None -> false };
-        let hasTreeUnowned = match @h.tree {
-            Some(t) -> treeHasUnownedActiveOverlay(t),
+pub def hasActiveOverlay(): Bool = {
+    let scopedTree = match currentOverlayTree() {
+        Some(t) -> Some(t),
+        None -> currentBuildTree(),
+    };
+    let matchTree = match scopedTree {
+        Some(t) -> Some(t),
+        None -> getFallbackOverlayTree(),
+    };
+    let hostOpt = match @ctxOverlayHost {
+        Some(h) -> Some(h),
+        None -> match @activeDefaultHost {
+            Some(h) -> match (matchTree, @h.tree) {
+                (Some(mt), Some(ht)) if (!(sameTree(mt, ht))) -> None,
+                _ -> Some(h),
+            },
+            None -> None,
+        },
+    };
+    match hostOpt {
+        Some(h) -> {
+            let hasModal = match get(h.activeModal) { Some(_) -> true, None -> false };
+            let hasAnchored = match get(h.activeAnchored) { Some(_) -> true, None -> false };
+            let hasTreeOwned = match @h.tree {
+                Some(t) -> treeHasActiveOverlayForHost(t, h.hostId),
+                None -> false,
+            };
+            hasModal || hasAnchored || hasTreeOwned
+        },
+        None -> match matchTree {
+            Some(t) -> treeHasActiveOverlay(t),
             None -> false,
-        };
-        hasModal || hasAnchored || hasTreeUnowned
-    },
-    None -> match currentBuildTree() {
-        Some(t) -> treeHasActiveOverlay(t),
-        None -> false,
-    },
+        },
+    }
 }
 
 /// Dismiss the topmost active overlay (anchored menu/popover or modal/confirm dialog)
@@ -620,8 +641,10 @@ pub def modalPortal(
 def mountKeyedOverlaySlot(
     t: UiTree,
     slotOwner: Owner,
+    hostId: Int,
     isTop: Bool,
     passThrough: Bool,
+    isModal: Bool,
     keyFn: () -> Int,
     dismissFor: Int -> Option (() -> Void),
     renderFor: Int -> Void
@@ -650,7 +673,7 @@ def mountKeyedOverlaySlot(
                 None -> (),
             };
             removeOverlayDismiss(t, mid);
-            setOverlayNodeHostOwned(t, mid, false);
+            setOverlayNodeHostId(t, mid, 0);
             mountedId <- -1;
             mountedKey <- 0;
             markNodeLayoutDirty(t, treeOverlayRootId(t))
@@ -675,9 +698,12 @@ def mountKeyedOverlaySlot(
                         setNodePointerEventsSelf(onode, !passThrough);
                         mountedId <- nid;
                         mountedKey <- nextKey;
+                        if (isModal) {
+                            setOverlayNodeModal(t, nid, nodeGen(onode), true)
+                        };
                         match dismissFor(nextKey) {
                             Some(cb) -> {
-                                setOverlayNodeHostOwned(t, nid, true);
+                                setOverlayNodeHostId(t, nid, hostId);
                                 pushOverlayDismiss(t, nid, cb)
                             },
                             None -> (),
@@ -737,8 +763,10 @@ pub def overlayHostWith(
         }))
     });
 
-    // Run application body with `h` active in scoped context.
-    let res = body();
+    // Run application body with `h` active in scoped context + L1 `Env`.
+    let res = withEnvFrameInReactor(compatReactor(), reactorEnvFrame(compatReactor()), () ->
+        provideEnvInReactor(compatReactor(), activeOverlayHostIdKey, () -> h.hostId, body)
+    );
 
     // Mount all three overlay slots directly under `overlayRootId` (never mutating base tree).
     let t = hostAnchor.tree;
@@ -750,6 +778,8 @@ pub def overlayHostWith(
         mountKeyedOverlaySlot(
             t,
             hostOwn,
+            h.hostId,
+            false,
             false,
             false,
             () -> match get(h.activeAnchored) { Some(e) -> e.rev, None -> 0 },
@@ -779,8 +809,10 @@ pub def overlayHostWith(
         mountKeyedOverlaySlot(
             t,
             hostOwn,
+            h.hostId,
             false,
             false,
+            true,
             () -> match get(h.activeModal) { Some(e) -> e.rev, None -> 0 },
             (rev: Int) -> Some(() -> dismissModalIn(h, rev)),
             (rev: Int) -> match peek(h.activeModal) {
@@ -815,8 +847,10 @@ pub def overlayHostWith(
         mountKeyedOverlaySlot(
             t,
             hostOwn,
+            h.hostId,
             true,
             true,
+            false,
             () -> match get(h.activeToast) { Some(item) -> item.toastId, None -> 0 },
             (_tid: Int) -> None,
             (tid: Int) -> match peek(h.activeToast) {
@@ -1703,13 +1737,14 @@ def clearBackgroundFocusOutside(t: UiTree, overlayId: Int): Void = {
 }
 
 /// Resolve effective Z-order priority for a new overlay slot.
-/// When a `SheetPopover` opens while an `AlertModal` is active, it automatically nests cleanly
+/// When a `SheetPopover` opens while a real `AlertModal` is active, it automatically nests cleanly
 /// above that modal (`topModalPrio + 1`, clamped `< Toast = 40`) without dismissing the modal.
+/// Custom non-modal overlays in `[30, 40)` do not trigger popover auto-lift.
 def resolveEffectiveOverlayPriority(tree: UiTree, base: OverlayPriority): Int = {
     let baseRank = overlayPriorityRank(base);
     match base {
         SheetPopover -> {
-            let topModal = treeTopActiveOverlayPriority(tree, overlayPriorityRank(AlertModal), overlayPriorityRank(Toast));
+            let topModal = treeTopActiveModalPriority(tree, overlayPriorityRank(AlertModal), overlayPriorityRank(Toast));
             if (topModal >= overlayPriorityRank(AlertModal)) {
                 if (topModal < 39) topModal + 1 else 39
             } else {
@@ -1755,6 +1790,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     let anchor = dslEmptyBox();
     let t = anchor.tree;
     let capturedEnv = Env.frame();
+    let ownerHostId = currentOverlayHostId();
     let parentOvOpt = readEnvInFrame(capturedEnv, activeOverlayParentKey);
     let isTop = priority == Toast;
     let mountedId: Cell Int = cell (-1);
@@ -1878,6 +1914,11 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                 setNodePointerEventsSelf(onode, !passThrough);
                 setNodeInert(onode, false);
                 setNodeOverlayPriority(onode, effPrio);
+                setOverlayNodeHostId(t, nid, ownerHostId);
+                match priority {
+                    AlertModal -> setOverlayNodeModal(t, nid, ngen, true),
+                    _ -> (),
+                };
                 match parentOvOpt {
                     Some((pId, pGen, pChildren)) -> {
                         setNodeLogicalOverlayParent(onode, pId, pGen);
@@ -2212,6 +2253,8 @@ pub def modalSpec(title: String): ModalSpec = ModalSpec {
 /// focus lockout, seamless mid-exit reversal, and supports nested secondary `popover`s above it).
 /// Supports centered card (default), top-aligned sheet (`alignTop`), edge-to-edge full-screen
 /// (`fullScreen` / `fullScreenOnCompact`), custom `contentPadding`, and `keyboardAvoiding`.
+/// Note: `(close, contentW, contentH)` receives the open-time viewport snapshot; use fill/grow
+/// layouts (or `viewportSignal()`) for content that adapts dynamically to resize or keyboard changes.
 pub def (Live s Bool) => modal(
     open: s,
     spec: ModalSpec,
@@ -2226,17 +2269,28 @@ pub def (Live s Bool) => modal(
         Some(onClose),
         (_prog, close) -> {
             let t = Build.tree();
+            let vpSig = viewportSignal();
             let effPad = maxFloat(0.0, spec.contentPadding);
             let hasHeader = strLen(spec.title) > 0 || spec.showClose;
             let buildSurface = (isFull: Bool) -> {
                 let vpW = maxFloat(1.0, treeViewportW(t));
                 let vpH = maxFloat(1.0, treeViewportH(t));
+                let computeMaxH = (vp: carafe.viewport.Viewport) -> {
+                    let h = maxFloat(1.0, vp.height);
+                    if (isFull) h
+                    else {
+                        let topRes = if (spec.alignTop) maxFloat(16.0, vp.safeArea.top + 12.0) else 24.0;
+                        let botInset = maxFloat(vp.safeArea.bottom, if (spec.keyboardAvoiding) vp.keyboardH else 0.0);
+                        let botRes = if (spec.keyboardAvoiding && botInset > 0.0) botInset else 24.0;
+                        maxFloat(80.0, h - topRes - botRes)
+                    }
+                };
                 let maxW = if (isFull) vpW else maxFloat(240.0, vpW - 32.0);
                 let maxH = if (isFull) vpH else maxFloat(160.0, vpH - 48.0);
                 let panelW = if (isFull) vpW else minFloat(maxFloat(240.0, spec.maxWidth), maxW);
-                let headerH = if (hasHeader) 72.0 else effPad * 2.0;
+                let initMaxH = computeMaxH(peek(vpSig));
                 let bodyW = maxFloat(0.0, panelW - effPad * 2.0);
-                let bodyH = maxFloat(80.0, maxH - headerH);
+                let bodyH = maxFloat(80.0, maxH - (if (isFull && !hasHeader) effPad * 2.0 else 72.0));
                 let th = useTheme();
                 let scrim = match spec.scrimColor { Some(c) -> c, None -> th.floating.scrim };
                 let bd0 = dslEmptyBox() |> fill |> bg(scrim);
@@ -2297,13 +2351,31 @@ pub def (Live s Bool) => modal(
                         |> onClick(() -> ());
                     if (spec.keyboardAvoiding) p0 |> keyboardAvoiding(0.0) else p0
                 } else {
-                    dslCol([header, body])
+                    let p0 = dslCol([header, body])
                         |> width(panelW)
-                        |> maxHeight(maxH)
+                        |> maxHeight(if (spec.keyboardAvoiding) initMaxH else maxH)
                         |> alignStretch
                         |> themeFloatingSurface
                         |> clip
-                        |> onClick(() -> ())
+                        |> onClick(() -> ());
+                    if (spec.keyboardAvoiding) {
+                        let _ = match treeGetGen(t, p0.id, p0.gen) {
+                            Some(pn) -> withOwner(nodeEnsureOwner(pn), () -> {
+                                effect(() -> {
+                                    let nh = computeMaxH(get(vpSig));
+                                    match treeGetGen(t, p0.id, p0.gen) {
+                                        Some(cur) -> {
+                                            setNodeMaxH(cur, nh);
+                                            markNodeLayoutDirty(t, p0.id)
+                                        },
+                                        None -> (),
+                                    }
+                                })
+                            }),
+                            None -> (),
+                        };
+                        p0
+                    } else p0
                 };
                 let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
                 if (isFull) {
@@ -2315,14 +2387,13 @@ pub def (Live s Bool) => modal(
                     } else {
                         pos0 |> justifyMid
                     };
-                    let pos = if (spec.keyboardAvoiding) pos1 |> keyboardAvoiding(0.0) else pos1;
+                    let pos = (if (spec.keyboardAvoiding) pos1 |> keyboardAvoiding(0.0) else pos1) |> pointerPassThrough;
                     dslStack([bd, pos]) |> fill |> alignStretch
                 }
             };
             if (spec.fullScreen) {
                 buildSurface(true)
             } else if (spec.fullScreenOnCompact) {
-                let vpSig = viewportSignal();
                 dslSwitchView(() -> (get(vpSig)).sizeClass == Compact, isCompact -> buildSurface(isCompact)) |> fill
             } else {
                 buildSurface(false)
