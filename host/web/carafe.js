@@ -2114,7 +2114,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   addEvt(canvas, "mousedown", (ev) => ev.preventDefault());
   addEvt(canvas, "contextmenu", (ev) => ev.preventDefault());
 
-  let api = null, rafScheduled = false, rafId = 0, paceTimer = 0;
+  let api = null, rafScheduled = false, rafId = 0, paceTimer = 0, paceStepMs = 0;
   let displayFrameMs = 16.67, lastRafTs = 0, inStepFrame = false;
   let isHidden = typeof document !== "undefined" && !!document.hidden;
   let metricsDirty = false, pendingDrag = null, pointerDown = false, touchActive = false, touchSeq = 0, inTouchEndGesture = false;
@@ -2211,19 +2211,26 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   const cancelFrameWake = () => {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
+    if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; paceStepMs = 0; }
     rafScheduled = false; lastRafTs = 0;
   };
 
   const scheduleRedraw = (allowPace = false) => {
     if (disposed || !api || isHidden) return;
-    if (!allowPace && paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
-    if (rafScheduled || (allowPace && paceTimer)) return;
-    if (allowPace && typeof api.carafe_anim_step_ms === "function") {
+    if (rafScheduled) return;
+    const canPace = allowPace && typeof api.carafe_anim_step_ms === "function";
+    if (!canPace) {
+      if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; paceStepMs = 0; }
+    } else {
       const stepMs = Number(api.carafe_anim_step_ms()) || 0;
+      if (paceTimer) {
+        if (stepMs > displayFrameMs * 1.2 && stepMs >= paceStepMs) return;
+        clearTimeout(paceTimer); paceTimer = 0; paceStepMs = 0;
+      }
       if (stepMs > displayFrameMs * 1.2) {
         const waitMs = Math.max(1, Math.round(stepMs - 0.55 * displayFrameMs));
-        paceTimer = setTimeout(() => { paceTimer = 0; scheduleRedraw(false); }, waitMs);
+        paceStepMs = stepMs;
+        paceTimer = setTimeout(() => { paceTimer = 0; paceStepMs = 0; scheduleRedraw(false); }, waitMs);
         return;
       }
     }

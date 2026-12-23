@@ -49,7 +49,7 @@ use carafe.viewport.{Compact, SafeBottom, viewportSignal}
 use carafe.scroll.{snapDetent, projectLanding}
 use carafe.motion.{
     AutoLayer, TransitionSpec, slideUpTransition, scaleTransition,
-    autoLayerNew, autoLayerTryBegin, autoLayerSnapshot, autoLayerLerp, layerMotionEndpoint,
+    autoLayerNew, autoLayerTryBegin, autoLayerApply, layerMotionEndpoint,
     autoLayerResetTransform, autoLayerEnd, clearFocusInSubtree
 }
 use carafe.focus.withFocusScope
@@ -57,18 +57,18 @@ use carafe.icon.{IconSpec, icon, iconSize, iconClose}
 use carafe.theme.{KitTheme, useTheme, peekTheme}
 use carafe.app.{safeAreaInsetsSignal, keyboardHeightSignal}
 use carafe.tree.{
-    nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeOwner, nodeIsInLogicalSubtree,
+    nodeEffectiveVisible, nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeIsTextInput, nodeOwner, nodeIsInLogicalSubtree, nodeSelectable,
     setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeInert, setNodeJustify,
     setNodeHasIcon, setNodeIconFlags, setNodeIconPath, setNodeIconStrokeWidth, setNodeIconViewBox,
-    setNodeLogicalOverlayParent, setNodeMaxH, setNodePad,
+    setNodeLogicalOverlayParent, setNodeMaxH, setNodeOpacity, setNodePad,
     setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth,
     treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen,
     registerPostLayoutHook, unregisterPostLayoutHook,
-    treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority,
+    treeGet, treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority,
     activeOverlayHostIdKey, currentOverlayHostId, currentOverlayTree, getFallbackOverlayTree, sameTree,
     treeHasActiveOverlay, treeHasActiveOverlayForHost, treeHasUnownedActiveOverlay, setOverlayNodeHostId, setOverlayNodeModal,
     treeOverlayRootId, treeSafeAreaBottom, treeSafeAreaLeft, treeSafeAreaRight, treeSafeAreaTop,
-    treeViewportH, treeViewportW, markSelectionPaintDirty
+    treeViewportH, treeViewportW, markNodePaintDirty, markSelectionPaintDirty
 }
 
 // ============================================================================
@@ -1776,9 +1776,17 @@ def removeOverlayChildRef(t: UiTree, childId: Int): Void =
         None -> (),
     }
 
+data OverlayMotionBind {
+    setPanel: View -> Void,
+    setScrim: View -> Void,
+}
+
 /// Lifecycle-Aware Animated Slot hosted directly under `overlayRootId` (zero base-tree repaints).
 /// - Tracks explicit `closing` state; during exit animation immediately removes Escape dismiss entry,
 ///   locks `pointerEvents = false` + `inert = true`, and clears focus inside the exiting subtree.
+/// - Preserves single-node non-editable selectable background focus/selection across open -> close.
+/// - Keeps `AutoLayer` strictly on the floating `panel` node (never the full-viewport container),
+///   while fading any `scrim` node by pure opacity so scrim stays full-viewport without a full-screen FBO.
 /// - Seamlessly reverses transform & progress if reopened mid-exit (zero unmount, zero flicker).
 /// - Disposes `branchOwn` and demotes `AutoLayer` cleanly once exit finishes or parent unmounts.
 def (Live s Bool) => mountAnimatedOverlaySlot(
@@ -1787,7 +1795,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     passThrough: Bool,
     spec: TransitionSpec,
     onDismiss: Option (() -> Void),
-    render: (Anim Float, () -> Void) -> View / {Build, Env}
+    render: (Anim Float, () -> Void, OverlayMotionBind) -> View / {Build, Env}
 ): View / {Build, Env} = {
     let anchor = dslEmptyBox();
     let t = anchor.tree;
@@ -1797,6 +1805,8 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     let isTop = priority == Toast;
     let mountedId: Cell Int = cell (-1);
     let mountedGen: Cell Int = cell 0;
+    let savedFocusId: Cell Int = cell (-1);
+    let savedFocusGen: Cell Int = cell 0;
     let activePrio: Cell Int = cell overlayPriorityRank(priority);
     let closing: Cell Bool = cell false;
     let wantOpen: Cell Bool = cell false;
@@ -1805,8 +1815,114 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     let runOwn: Cell (Option Owner) = cell None;
     let branchOwn: Cell (Option Owner) = cell None;
     let layerCell: Cell (Option AutoLayer) = cell None;
+    let scrimCell: Cell (Option (Int, Int)) = cell None;
+    let animActiveCell: Cell Bool = cell false;
+    let curTransformCell: Cell (Float, Float, Float, Float) = cell (1.0, 0.0, 0.0, 1.0);
+    let curScrimOpCell: Cell Float = cell 1.0;
     let childSyncsCell: Cell (Vec (Bool -> Void)) = cell vecNew();
     let prog = animValue(0.0);
+
+    let saveAndClearBackgroundFocus = (overlayId: Int, preserveSaved: Bool) -> {
+        let fid = treeFocusedId(t);
+        if (fid >= 0 && !(nodeIsInLogicalSubtree(t, fid, overlayId))) {
+            if (!preserveSaved || @savedFocusId < 0) {
+                match treeGet(t, fid) {
+                    Some(fn) -> {
+                        savedFocusId <- fid;
+                        savedFocusGen <- nodeGen(fn)
+                    },
+                    None -> (),
+                }
+            };
+            setTreeFocusedId(t, -1);
+            setTreeImeStateGen(t, treeImeStateGen(t) + 1)
+        }
+    };
+
+    let restoreSavedFocus = (exitingId: Int) -> {
+        let sid = @savedFocusId;
+        let sgen = @savedFocusGen;
+        savedFocusId <- -1;
+        savedFocusGen <- 0;
+        if (sid >= 0) {
+            let curFid = treeFocusedId(t);
+            if (curFid < 0 || (exitingId >= 0 && nodeIsInLogicalSubtree(t, curFid, exitingId))) {
+                match treeGetGen(t, sid, sgen) {
+                    Some(sn) if (nodeEffectiveVisible(t, sn) && nodeSelectable(sn) && !(nodeIsTextInput(sn))) -> {
+                        setTreeFocusedId(t, sid);
+                        setTreeImeStateGen(t, treeImeStateGen(t) + 1);
+                        markSelectionPaintDirty(t)
+                    },
+                    _ -> (),
+                }
+            }
+        }
+    };
+
+    let applyScrimOpacity = (op: Float) -> {
+        let clamped = clampFloat(0.0, 1.0, op);
+        curScrimOpCell <- clamped;
+        match @scrimCell {
+            Some((sid, sgen)) -> match treeGetGen(t, sid, sgen) {
+                Some(sn) -> {
+                    setNodeOpacity(sn, clamped);
+                    markNodePaintDirty(t, sid)
+                },
+                None -> (),
+            },
+            None -> (),
+        }
+    };
+
+    let applyPanelAndScrim = (fromT: (Float, Float, Float, Float), toT: (Float, Float, Float, Float), u: Float) -> {
+        let clampedU = clampFloat(0.0, 1.0, u);
+        let (fo, fx, fy, fs) = fromT;
+        let (to0, tx, ty, ts) = toT;
+        let op = clampFloat(0.0, 1.0, fo + (to0 - fo) * clampedU);
+        let dx = fx + (tx - fx) * clampedU;
+        let dy = fy + (ty - fy) * clampedU;
+        let sc = maxFloat(0.001, fs + (ts - fs) * clampedU);
+        curTransformCell <- (op, dx, dy, sc);
+        match @layerCell {
+            Some(al) -> autoLayerApply(al, op, dx, dy, sc),
+            None -> (),
+        };
+        applyScrimOpacity(op)
+    };
+
+    let resetPanelAndScrim = () -> {
+        animActiveCell <- false;
+        curTransformCell <- (1.0, 0.0, 0.0, 1.0);
+        match @layerCell {
+            Some(al) -> {
+                autoLayerResetTransform(al);
+                autoLayerEnd(al)
+            },
+            None -> (),
+        };
+        applyScrimOpacity(1.0)
+    };
+
+    let motionBind = OverlayMotionBind {
+        setPanel: (pv: View) -> {
+            match @layerCell {
+                Some(old) -> autoLayerEnd(old),
+                None -> (),
+            };
+            let al = autoLayerNew(pv);
+            layerCell <- Some(al);
+            if (@animActiveCell && !(reducedMotion())) {
+                if (autoLayerTryBegin(al)) {
+                    let (o, dx, dy, sc) = @curTransformCell;
+                    autoLayerApply(al, o, dx, dy, sc)
+                }
+            }
+        },
+        setScrim: (sv: View) -> {
+            scrimCell <- Some((sv.id, sv.gen));
+            applyScrimOpacity(if (@animActiveCell) @curScrimOpCell else if (@wantOpen) 1.0 else 0.0)
+        },
+    };
 
     let cancelRun = () -> match @runOwn {
         Some(ro) -> {
@@ -1855,7 +1971,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                 setNodePointerEventsSelf(onode, !passThrough);
                 setNodeInert(onode, false);
                 if (!passThrough) {
-                    clearBackgroundFocusOutside(t, mid)
+                    saveAndClearBackgroundFocus(mid, true)
                 };
                 match onDismiss {
                     Some(cb) -> pushOverlayDismissWithPriority(t, mid, @activePrio, cb),
@@ -1874,6 +1990,8 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
         closing <- false;
         cascadeChildren(true);
         childSyncsCell <- vecNew();
+        animActiveCell <- false;
+        scrimCell <- None;
         if (mid >= 0) {
             match @layerCell {
                 Some(al) -> {
@@ -1892,15 +2010,21 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
             match treeGetGen(t, mid, mgen) {
                 Some(_) -> {
                     removeOverlayDismiss(t, mid);
+                    restoreSavedFocus(mid);
                     treeDisposeNode(t, mid);
                     removeOverlayChildRef(t, mid);
                     markNodeLayoutDirty(t, treeOverlayRootId(t))
                 },
-                None -> removeOverlayDismiss(t, mid),
+                None -> {
+                    removeOverlayDismiss(t, mid);
+                    restoreSavedFocus(-1)
+                },
             };
             markSelectionPaintDirty(t);
             mountedId <- -1;
             mountedGen <- 0
+        } else {
+            restoreSavedFocus(-1)
         }
     };
 
@@ -1949,10 +2073,13 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                 let myChildSyncs: Vec (Bool -> Void) = vecNew();
                 childSyncsCell <- myChildSyncs;
                 if (!passThrough) {
-                    clearBackgroundFocusOutside(t, nid)
+                    saveAndClearBackgroundFocus(nid, false)
                 };
-                let al = autoLayerNew(View { tree: t, id: nid, gen: ngen });
-                layerCell <- Some(al);
+                layerCell <- None;
+                scrimCell <- None;
+                animActiveCell <- false;
+                curScrimOpCell <- initialProgress;
+                curTransformCell <- if (initialProgress <= 0.0) layerMotionEndpoint(spec.enterStyle) else (1.0, 0.0, 0.0, 1.0);
                 match onDismiss {
                     Some(cb) -> pushOverlayDismissWithPriority(t, nid, effPrio, cb),
                     None -> (),
@@ -1968,7 +2095,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                     withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
                         provideEnvInReactor(compatReactor(), activeOverlayParentKey, () -> Some((nid, ngen, myChildSyncs)), () ->
                             withFocusScope(nid, ngen, () ->
-                                runBuildViewAndAttach(t, nid, subOwn, true, isTop, () -> render(prog, closeFn))
+                                runBuildViewAndAttach(t, nid, subOwn, true, isTop, () -> render(prog, closeFn, motionBind))
                             )
                         )
                     )
@@ -2015,22 +2142,22 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                             };
                             match @layerCell {
                                 Some(al) -> {
-                                    let startT = if (wasUnmounted) layerMotionEndpoint(spec.enterStyle) else autoLayerSnapshot(al);
+                                    let startT = if (wasUnmounted) layerMotionEndpoint(spec.enterStyle) else @curTransformCell;
                                     let endT = (1.0, 0.0, 0.0, 1.0);
                                     if (reducedMotion() || spec.enter == Instant || !(autoLayerTryBegin(al))) {
                                         animSnap(prog, 1.0);
-                                        autoLayerResetTransform(al);
-                                        autoLayerEnd(al)
+                                        resetPanelAndScrim()
                                     } else {
                                         let curP = if (wasUnmounted) 0.0 else clampFloat(0.0, 1.0, peekAnim(prog));
-                                        autoLayerLerp(al, startT, endT, 0.0);
+                                        animActiveCell <- true;
+                                        applyPanelAndScrim(startT, endT, 0.0);
                                         let ro = withOwner(anOwn, () -> ownerChild());
                                         runOwn <- Some(ro);
                                         withOwner(ro, () -> {
                                             let seg = animValue(0.0);
                                             bindLive(() -> getAnim(seg), u -> {
                                                 if (@runGen == myGen) {
-                                                    autoLayerLerp(al, startT, endT, u);
+                                                    applyPanelAndScrim(startT, endT, u);
                                                     animSnap(prog, curP + (1.0 - curP) * clampFloat(0.0, 1.0, u))
                                                 }
                                             });
@@ -2038,14 +2165,16 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                                                 if (@runGen == myGen && @wantOpen) {
                                                     cancelRun();
                                                     animSnap(prog, 1.0);
-                                                    autoLayerResetTransform(al);
-                                                    autoLayerEnd(al)
+                                                    resetPanelAndScrim()
                                                 }
                                             })
                                         })
                                     }
                                 },
-                                None -> animSnap(prog, 1.0),
+                                None -> {
+                                    animSnap(prog, 1.0);
+                                    applyScrimOpacity(1.0)
+                                },
                             }
                         } else if (@mountedId >= 0) {
                             let mid = @mountedId;
@@ -2053,21 +2182,22 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                             lockSlotForExit(mid, mgen);
                             match @layerCell {
                                 Some(al) -> {
-                                    let startT = autoLayerSnapshot(al);
+                                    let startT = @curTransformCell;
                                     let endT = layerMotionEndpoint(spec.exitStyle);
                                     if (reducedMotion() || spec.exit == Instant || !(autoLayerTryBegin(al))) {
                                         animSnap(prog, 0.0);
                                         unmount()
                                     } else {
                                         let curP = clampFloat(0.0, 1.0, peekAnim(prog));
-                                        autoLayerLerp(al, startT, endT, 0.0);
+                                        animActiveCell <- true;
+                                        applyPanelAndScrim(startT, endT, 0.0);
                                         let ro = withOwner(anOwn, () -> ownerChild());
                                         runOwn <- Some(ro);
                                         withOwner(ro, () -> {
                                             let seg = animValue(0.0);
                                             bindLive(() -> getAnim(seg), u -> {
                                                 if (@runGen == myGen) {
-                                                    autoLayerLerp(al, startT, endT, u);
+                                                    applyPanelAndScrim(startT, endT, u);
                                                     animSnap(prog, curP * (1.0 - clampFloat(0.0, 1.0, u)))
                                                 }
                                             });
@@ -2133,6 +2263,7 @@ def buildAnchoredPopoverSurfaceDsl(
     panelTestId: String,
     scrimTestId: String,
     close: () -> Void,
+    bind: OverlayMotionBind,
     content: Float -> View / {Build, Env}
 ): View / {Build, Env} = {
     let (leftX0, topPad0, rightPad0, botPad0, flipAbove0, panelW0, availH0) =
@@ -2152,6 +2283,7 @@ def buildAnchoredPopoverSurfaceDsl(
         |> clip
         |> onClick(() -> ());
     let panel = if (strLen(panelTestId) > 0) panel0 |> testId(panelTestId) else panel0;
+    (bind.setPanel)(panel);
     let placed0 = dslCol([panel])
         |> fill
         |> alignStart
@@ -2189,7 +2321,9 @@ def buildAnchoredPopoverSurfaceDsl(
         None -> (),
     };
     let scrimLayer = if (colorA(scrimColor) > 0) {
-        dslEmptyBox() |> fill |> bg(scrimColor) |> pointerEvents(false)
+        let s = dslEmptyBox() |> fill |> bg(scrimColor) |> pointerEvents(false);
+        (bind.setScrim)(s);
+        s
     } else {
         dslEmpty()
     };
@@ -2212,10 +2346,10 @@ pub def (Live s Bool) => popover(
         false,
         spec.transition,
         Some(onClose),
-        (_prog, close) -> buildAnchoredPopoverSurfaceDsl(
+        (_prog, close, bind) -> buildAnchoredPopoverSurfaceDsl(
             Build.tree(), anchor, spec.align, spec.panelWidth, spec.flipThreshold,
             spec.gapY, spec.margin, spec.scrimColor, spec.panelTestId, spec.scrimTestId,
-            close, availH -> content(close, availH)
+            close, bind, availH -> content(close, availH)
         )
     )
 
@@ -2273,7 +2407,7 @@ pub def (Live s Bool) => modal(
         false,
         spec.transition,
         Some(onClose),
-        (_prog, close) -> {
+        (_prog, close, bind) -> {
             let t = Build.tree();
             let vpSig = viewportSignal();
             let effPad = maxFloat(0.0, spec.contentPadding);
@@ -2306,6 +2440,7 @@ pub def (Live s Bool) => modal(
                 let bd0 = dslEmptyBox() |> fill |> bg(scrim);
                 let bd1 = if (spec.dismissOnBackdrop) bd0 |> onClick(close) else bd0;
                 let bd = if (strLen(spec.backdropTestId) > 0) bd1 |> testId(spec.backdropTestId) else bd1;
+                (bind.setScrim)(bd);
                 let header = if (hasHeader) {
                     let closeBtn = if (spec.showClose) {
                         let icSpec = iconClose();
@@ -2388,6 +2523,7 @@ pub def (Live s Bool) => modal(
                     } else p0
                 };
                 let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
+                (bind.setPanel)(panel);
                 if (isFull) {
                     dslStack([bd, panel]) |> fill |> alignStretch
                 } else {
@@ -2494,7 +2630,7 @@ pub def (Live s Bool) => adaptiveSheet(
         false,
         spec.transition,
         Some(() -> { resetDrag(); onClose() }),
-        (_prog, close) -> {
+        (_prog, close, bind) -> {
             let t = Build.tree();
             let vpSig = viewportSignal();
             dslSwitchView(() -> (get(vpSig)).sizeClass == Compact, isCompact -> {
@@ -2507,6 +2643,7 @@ pub def (Live s Bool) => adaptiveSheet(
                     let bd0 = dslEmptyBox() |> fill |> bg(scrim);
                     let bd1 = if (spec.dismissOnBackdrop) bd0 |> onClick(close) else bd0;
                     let bd = if (strLen(spec.scrimTestId) > 0) bd1 |> testId(spec.scrimTestId) else bd1;
+                    (bind.setScrim)(bd);
                     let handle = if (spec.showHandle) {
                         dslCol([
                             dslEmptyBox()
@@ -2576,13 +2713,14 @@ pub def (Live s Bool) => adaptiveSheet(
                         |> clip
                         |> onClick(() -> ());
                     let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
+                    (bind.setPanel)(panel);
                     onCleanup(resetDrag);
                     dslStack([bd, dslCol([panel]) |> fill |> alignStretch |> justifyEnd]) |> fill
                 } else {
                     buildAnchoredPopoverSurfaceDsl(
                         t, anchor, spec.desktopAlign, spec.desktopWidth, spec.flipThreshold,
                         spec.gapY, spec.margin, transparent(), spec.panelTestId, spec.scrimTestId,
-                        close, availH -> content(close, spec.desktopWidth, availH)
+                        close, bind, availH -> content(close, spec.desktopWidth, availH)
                     )
                 }
             }) |> fill
@@ -2755,7 +2893,7 @@ pub def toastHost(
         true,
         slideUpTransition(16.0, springSnappy(), easeOut(140.0)),
         None,
-        (_prog, _close) -> {
+        (_prog, _close, bind) -> {
             let dismiss = () -> dismissToastInCtrl(ctrl);
             let pill = dslSwitchView(ctrl.activeIdSig, _tid -> match peek(ctrl.activeItem) {
                 Some(item) -> match renderToast {
@@ -2764,6 +2902,7 @@ pub def toastHost(
                 },
                 None -> dslEmpty(),
             });
+            (bind.setPanel)(pill);
             dslCol([pill])
                 |> fill
                 |> alignMid
