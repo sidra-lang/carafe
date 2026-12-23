@@ -29,7 +29,8 @@ use carafe.tree.{
     setNodePinnedBottom, nodeStickToBottom, setNodeStickToBottom, setNodeIsVirtualScroll,
     setNodeDir, setNodeAlign, setNodeGap, setNodeHeight, setNodeVisible, setNodeTransparentSlot,
     setNodeAnchorRows, nodeAnchorRows, setNodeOnScrollObserver, setNodeOnAfterLayout,
-    notifyNodeScrollObservers, notifyNodeSnapshot, markNodeLayoutDirty
+    setNodeSuppressAnchorOnce, notifyNodeScrollObservers, notifyNodeSnapshot, markNodeLayoutDirty,
+    nodeChildrenOpt
 }
 use carafe.flex.shouldPinBottom
 use carafe.view.{View, ScrollController, withNode, bindScroll}
@@ -223,6 +224,7 @@ def applyScrollYAtomic(scNode: TreeNode, tree: UiTree, targetY: Float, totalH: F
     let clamped = clampFloat(0.0, maxY, targetY);
     let prev = nodeScrollY(scNode);
     if (absFloat(clamped - prev) > 0.001) {
+        setNodeSuppressAnchorOnce(scNode, true);
         setNodeScrollY(scNode, clamped);
         if (anchorBottom) {
             setNodePinnedBottom(scNode, shouldPinBottom(scNode, maxY - clamped))
@@ -273,6 +275,7 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
     vecPush(prefixVec, 0.0);
     let measuredHeights: Cell (Map k Float) = cell mapNew();
     let mounted: Cell (Map k (Int, Signal a)) = cell mapNew();
+    let prevOwnedIds: Cell (Vec Int) = cell vecNew();
     let totalHCell: Cell Float = cell 0.0;
     let lastRange: Cell WindowRange = cell WindowRange { first: -1, lastExcl: -1 };
     let lastScrollY: Cell Float = cell 0.0;
@@ -357,18 +360,27 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                         refreshSpacers(range);
                         batch(() -> {
                             let oldMap = @mounted;
-                            let oldLen = mapLen(oldMap);
+                            let oldOwned = @prevOwnedIds;
+                            let oldOwnedLen = vecLen(oldOwned);
+                            let prevChildrenOpt = nodeChildrenOpt(wn);
+                            let prevLen = match prevChildrenOpt { Some(pc) -> vecLen(pc), None -> 0 };
                             let winLen = range.lastExcl - range.first;
                             let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (winLen > 8) winLen + 4 else 8);
+                            let keptIds: Map Int Bool = mapWithCapacity(if (winLen > 8) winLen + 4 else 8);
                             let nextOrder: Vec Int = vecNew();
-                            let reusedCount = cell 0;
                             let structureChanged = cell rangeChanged;
+                            let reusedCount = cell 0;
                             let idx = cell range.first;
                             while (@idx < range.lastExcl) {
                                 let ci = @idx;
                                 match (vecGet(itemsVec, ci), vecGet(keysVec, ci)) {
                                     (Some(item), Some(k)) -> {
-                                        match mapGet(oldMap, k) {
+                                        let alreadyClaimed = match mapGet(nextMap, k) {
+                                            Some(_) -> true,
+                                            None -> false,
+                                        };
+                                        let reusedOpt = if (alreadyClaimed) None else mapGet(oldMap, k);
+                                        match reusedOpt {
                                             Some((nid, itemSig)) -> {
                                                 let _ = setEq(itemSig, item);
                                                 if (!isVar) {
@@ -384,7 +396,20 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                                                     }
                                                 };
                                                 mapInsert(nextMap, k, (nid, itemSig));
+                                                mapInsert(keptIds, nid, true);
                                                 reusedCount <- @reusedCount + 1;
+                                                let pos = vecLen(nextOrder);
+                                                if (!(@structureChanged)) {
+                                                    if (pos >= prevLen) {
+                                                        structureChanged <- true
+                                                    } else match prevChildrenOpt {
+                                                        Some(pc) -> match vecGet(pc, pos) {
+                                                            Some(pid) if (pid == nid) -> (),
+                                                            _ -> structureChanged <- true,
+                                                        },
+                                                        None -> structureChanged <- true,
+                                                    }
+                                                };
                                                 vecPush(nextOrder, nid)
                                             },
                                             None -> {
@@ -411,7 +436,10 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                                                     },
                                                     None -> (),
                                                 };
-                                                mapInsert(nextMap, k, (nid, itemSig));
+                                                if (!alreadyClaimed) {
+                                                    mapInsert(nextMap, k, (nid, itemSig))
+                                                };
+                                                mapInsert(keptIds, nid, true);
                                                 vecPush(nextOrder, nid)
                                             },
                                         }
@@ -420,13 +448,11 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                                 };
                                 idx <- ci + 1
                             };
-                            if (@reusedCount < oldLen) {
-                                let oldEntries = mapEntries(oldMap);
-                                let ne = vecLen(oldEntries);
+                            if (@reusedCount < oldOwnedLen) {
                                 let ei = cell 0;
-                                while (@ei < ne) {
-                                    match vecGet(oldEntries, @ei) {
-                                        Some((ok, (oldId, _))) -> match mapGet(nextMap, ok) {
+                                while (@ei < oldOwnedLen) {
+                                    match vecGet(oldOwned, @ei) {
+                                        Some(oldId) -> match mapGet(keptIds, oldId) {
                                             Some(_) -> (),
                                             None -> {
                                                 structureChanged <- true;
@@ -438,10 +464,11 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                                     ei <- @ei + 1
                                 }
                             };
-                            if (vecLen(nextOrder) != oldLen) {
+                            if (vecLen(nextOrder) != prevLen) {
                                 structureChanged <- true
                             };
                             mounted <- nextMap;
+                            prevOwnedIds <- nextOrder;
                             if (@structureChanged) {
                                 treeSetChildren(windowSlot.tree, windowSlot.id, nextOrder);
                                 markNodeLayoutDirty(windowSlot.tree, windowSlot.id)
@@ -474,9 +501,9 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                     let vpH = @lastVpH;
                     let total = vecLen(itemsVec);
 
-                    // Variable-height width reset: invalidate measured cache when width shifts past threshold.
+                    // Variable-height width reset: compare against cached baseline width (not previous frame width).
                     let widthChanged = isVar && innerW > 1.0 && @lastMeasureW >= 0.0 && absFloat(innerW - @lastMeasureW) > widthResetDelta;
-                    if (isVar && innerW > 1.0) {
+                    if (isVar && innerW > 1.0 && (@lastMeasureW < 0.0 || widthChanged)) {
                         lastMeasureW <- innerW
                     };
                     if (widthChanged) {
@@ -500,34 +527,31 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                     let anyHeightChanged = cell widthChanged;
                     if (isVar && total > 0 && !widthChanged) {
                         let range = @lastRange;
-                        let curMap = @mounted;
+                        let ownedIds = @prevOwnedIds;
                         let mi = cell range.first;
                         while (@mi < range.lastExcl && @mi < total) {
                             let ci = @mi;
-                            match vecGet(keysVec, ci) {
-                                Some(k) -> match mapGet(curMap, k) {
-                                    Some((nid, _)) -> match treeGet(windowSlot.tree, nid) {
-                                        Some(rn) if (nodeLayoutValid(rn)) -> {
-                                            let realH = maxFloat(0.0, (nodeLayoutRect(rn)).h);
-                                            if (realH > 0.0) {
-                                                let oldH = heightAt(heightsVec, ci);
-                                                if (absFloat(realH - oldH) > 0.5) {
-                                                    let itemTop = prefixAt(prefixVec, ci);
-                                                    let dh = realH - oldH;
-                                                    if (!pinnedNow && itemTop < curSy - 0.5) {
-                                                        scrollDelta <- @scrollDelta + dh
-                                                    };
-                                                    mapInsert(@measuredHeights, k, realH);
-                                                    vecSet(heightsVec, ci, realH);
-                                                    anyHeightChanged <- true
-                                                }
+                            match (vecGet(keysVec, ci), vecGet(ownedIds, ci - range.first)) {
+                                (Some(k), Some(nid)) -> match treeGet(windowSlot.tree, nid) {
+                                    Some(rn) if (nodeLayoutValid(rn)) -> {
+                                        let realH = maxFloat(0.0, (nodeLayoutRect(rn)).h);
+                                        if (realH > 0.0) {
+                                            let oldH = heightAt(heightsVec, ci);
+                                            if (absFloat(realH - oldH) > 0.5) {
+                                                let itemTop = prefixAt(prefixVec, ci);
+                                                let dh = realH - oldH;
+                                                if (!pinnedNow && itemTop < curSy - 0.5) {
+                                                    scrollDelta <- @scrollDelta + dh
+                                                };
+                                                mapInsert(@measuredHeights, k, realH);
+                                                vecSet(heightsVec, ci, realH);
+                                                anyHeightChanged <- true
                                             }
-                                        },
-                                        _ -> (),
+                                        }
                                     },
-                                    None -> (),
+                                    _ -> (),
                                 },
-                                None -> (),
+                                _ -> (),
                             };
                             mi <- ci + 1
                         };
@@ -578,8 +602,10 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                         _ -> (),
                     };
                     mounted <- mapNew();
+                    prevOwnedIds <- vecNew();
                     keyIndexMap <- mapNew();
                     measuredHeights <- mapNew();
+                    lastMeasureW <- -1.0;
                     vecClear(itemsVec);
                     vecClear(keysVec);
                     vecClear(heightsVec);
@@ -659,6 +685,7 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                     };
 
                     if (absFloat(targetSy - nodeScrollY(sn)) > 0.001) {
+                        setNodeSuppressAnchorOnce(sn, true);
                         setNodeScrollY(sn, targetSy);
                         notifyNodeScrollObservers(sn, 0.0, targetSy)
                     };
