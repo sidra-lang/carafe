@@ -1,0 +1,745 @@
+// Carafe Layer 3 (`carafe.list`):
+// Unified fixed-height & variable-height `virtualList` built on Wave 1A's expression DSL (`Build` / `Env`).
+// Features:
+//   - `FixedHeight(Float)` and `VariableHeight { estimate, overscanPx, widthResetDelta }`
+//   - Prefix-sum offset table + O(log N) binary-search visible window
+//   - Measured row height cache with automatic width-change invalidation
+//   - `shortPassThroughMax`: zero-virtualization direct pass-through for short lists
+//   - `anchorBottom` + atomic `anchorRebase` (pinned-tail follow + zero-jump history prepend/growth)
+//   - Strict key-based node reuse and 100% `Owner` disposal on exit / remove / clear / unmount
+//   - SMT-verified integer window-range contract (`computeWindowRange`)
+
+use std.option.{Option, Some, None}
+use std.hash.Hash
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet, vecClear}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapEntries, mapLen}
+use carafe.geom.{
+    AxisSize, SizeFixed, Direction, DirCol, AlignStretch,
+    minFloat, maxFloat, clampFloat, absFloat
+}
+use carafe.reactive.{Env, withEnvFrameInReactor}
+use carafe.signal.{
+    Signal, Live, Owner, compatReactor, signal, get, peek, set, setEq, effect, batch, untracked,
+    bindLive, withOwner, onCleanup
+}
+use carafe.tree.{
+    UiTree, TreeNode, treeGet, treeGetGen, treeAddChild, treeDisposeNode, treeSetChildren,
+    nodeEnsureOwner, nodeGen, nodeIdOf, nodeInOverlay, nodeOverlayTop, nodeLayoutRect, nodeInnerRect,
+    nodeLayoutValid, nodeHeight, nodeScrollY, setNodeScrollY, nodeContentH, nodePinnedBottom,
+    setNodePinnedBottom, nodeStickToBottom, setNodeStickToBottom, setNodeIsVirtualScroll,
+    setNodeDir, setNodeAlign, setNodeGap, setNodeHeight, setNodeVisible, setNodeTransparentSlot,
+    setNodeAnchorRows, nodeAnchorRows, setNodeOnScrollObserver, setNodeOnAfterLayout,
+    setNodeSuppressAnchorOnce, notifyNodeScrollObservers, notifyNodeSnapshot, markNodeLayoutDirty,
+    nodeChildrenOpt
+}
+use carafe.flex.shouldPinBottom
+use carafe.view.{View, ScrollController, withNode, bindScroll}
+use carafe.dsl.{Build, empty, emptyBox, col, scrollBox, runBuildViewAndAttach}
+
+/// Sizing strategy for `virtualList`.
+pub data VirtualSizing a {
+    FixedHeight(Float),
+    VariableHeight {
+        estimate: a -> Float,
+        overscanPx: Float,
+        widthResetDelta: Float,
+    },
+}
+
+/// Configuration record for `virtualList`.
+pub data VirtualListSpec a {
+    sizing: VirtualSizing a,
+    gap: Float,
+    anchorBottom: Bool,
+    shortPassThroughMax: Int,
+    controller: Option ScrollController,
+}
+
+/// Half-open window slice `[first, lastExcl)` guaranteed to lie inside `[0, total]`.
+pub data WindowRange {
+    first: Int,
+    lastExcl: Int,
+} : Eq
+
+/// Smart constructor for a fixed-height `VirtualListSpec`.
+pub def fixedVirtualListSpec(rowHeight: Float): VirtualListSpec a = VirtualListSpec {
+    sizing: FixedHeight(maxFloat(1.0, rowHeight)),
+    gap: 0.0,
+    anchorBottom: false,
+    shortPassThroughMax: 0,
+    controller: None,
+}
+
+/// Smart constructor for a variable-height `VirtualListSpec`.
+pub def variableVirtualListSpec(estimate: a -> Float): VirtualListSpec a = VirtualListSpec {
+    sizing: VariableHeight {
+        estimate: estimate,
+        overscanPx: 400.0,
+        widthResetDelta: 1.0,
+    },
+    gap: 0.0,
+    anchorBottom: false,
+    shortPassThroughMax: 0,
+    controller: None,
+}
+
+// ============================================================================
+// SMT-Verified Window Slice Contracts (`sidra verify`)
+// ============================================================================
+
+/// Compute a safe, overflow-free half-open window range `[first, lastExcl)` bounded by `[0, total]`.
+/// Statically verified by Z3: `0 <= r.first <= r.lastExcl <= total`.
+pub verified def computeWindowRange(total: Int, first: Int, count: Int): WindowRange
+    requires total >= 0
+    ensures r -> r.first >= 0 && r.first <= r.lastExcl && r.lastExcl <= total
+= {
+    let lo = if (first < 0) 0 else if (first > total) total else first;
+    let safeCount = if (count < 0) 0 else count;
+    let hi = if (safeCount >= total - lo) total else lo + safeCount;
+    WindowRange { first: lo, lastExcl: hi }
+}
+
+/// Clamp an item index into `[0, total - 1]` when `total > 0`, or `0` when `total == 0`.
+pub verified def clampItemIndex(total: Int, idx: Int): Int
+    requires total >= 0
+    ensures r -> (total == 0 ==> r == 0) && (total > 0 ==> (r >= 0 && r < total))
+=
+    if (total <= 0) 0
+    else if (idx < 0) 0
+    else if (idx >= total) total - 1
+    else idx
+
+// ============================================================================
+// Prefix-Sum Offset Helpers (O(N) Rebuild, O(log N) Visible Range Search)
+// ============================================================================
+
+def prefixAt(prefix: Vec Float, idx: Int): Float =
+    match vecGet(prefix, idx) {
+        Some(v) -> v,
+        None -> 0.0,
+    }
+
+def heightAt(heights: Vec Float, idx: Int): Float =
+    match vecGet(heights, idx) {
+        Some(v) -> v,
+        None -> 0.0,
+    }
+
+def rebuildPrefixSums(prefix: Vec Float, heights: Vec Float, gap: Float): Float = {
+    vecClear(prefix);
+    vecPush(prefix, 0.0);
+    let n = vecLen(heights);
+    let acc = cell 0.0;
+    let i = cell 0;
+    while (@i < n) {
+        let h = maxFloat(0.0, heightAt(heights, @i));
+        let nextAcc = @acc + h + (if (@i + 1 < n) gap else 0.0);
+        acc <- nextAcc;
+        vecPush(prefix, nextAcc);
+        i <- @i + 1
+    };
+    @acc
+}
+
+/// Find smallest index `i in [0, total - 1]` with `prefix[i + 1] > targetY`.
+def findFirstVisible(prefix: Vec Float, total: Int, targetY: Float): Int = {
+    if (total <= 0) 0
+    else if (targetY <= 0.0) 0
+    else {
+        let lo = cell 0;
+        let hi = cell total;
+        while (@lo < @hi) {
+            let mid = @lo + (@hi - @lo) / 2;
+            if (prefixAt(prefix, mid + 1) <= targetY) {
+                lo <- mid + 1
+            } else {
+                hi <- mid
+            }
+        };
+        clampItemIndex(total, @lo)
+    }
+}
+
+/// Find smallest exclusive index `j in [first, total]` with `prefix[j] >= targetBottomY`.
+def findLastVisibleExcl(prefix: Vec Float, total: Int, first: Int, targetBottomY: Float): Int = {
+    if (total <= 0) 0
+    else if (first >= total) total
+    else {
+        let lo = cell first;
+        let hi = cell total;
+        while (@lo < @hi) {
+            let mid = @lo + (@hi - @lo) / 2;
+            if (prefixAt(prefix, mid) < targetBottomY) {
+                lo <- mid + 1
+            } else {
+                hi <- mid
+            }
+        };
+        if (@lo <= first) {
+            if (first < total) first + 1 else total
+        } else {
+            @lo
+        }
+    }
+}
+
+def computeFixedRange(total: Int, sy: Float, vpH: Float, rowH: Float, gap: Float, overscanRows: Int): WindowRange = {
+    if (total <= 0) computeWindowRange(0, 0, 0)
+    else {
+        let stride = maxFloat(1.0, rowH + gap);
+        let safeY = maxFloat(0.0, sy);
+        let safeVpH = maxFloat(1.0, vpH);
+        let rawFirst = floatToInt(safeY / stride) - overscanRows;
+        let visCount = floatToInt(safeVpH / stride) + overscanRows * 2 + 2;
+        computeWindowRange(total, rawFirst, visCount)
+    }
+}
+
+def computeVarRange(prefix: Vec Float, total: Int, sy: Float, vpH: Float, overscanPx: Float): WindowRange = {
+    if (total <= 0) computeWindowRange(0, 0, 0)
+    else {
+        let safeY = maxFloat(0.0, sy);
+        let safeVpH = maxFloat(1.0, vpH);
+        let ov = maxFloat(0.0, overscanPx);
+        let first = findFirstVisible(prefix, total, maxFloat(0.0, safeY - ov));
+        let lastExcl = findLastVisibleExcl(prefix, total, first, safeY + safeVpH + ov);
+        computeWindowRange(total, first, lastExcl - first)
+    }
+}
+
+def setSpacerHeight(v: View, h: Float): Void = {
+    let clamped = maxFloat(0.0, h);
+    let _ = withNode(v, (n: TreeNode) -> {
+        let nextH = SizeFixed(clamped);
+        if (nodeHeight(n) != nextH) {
+            setNodeHeight(n, nextH);
+            markNodeLayoutDirty(v.tree, v.id)
+        }
+    });
+    ()
+}
+
+def applyScrollYAtomic(scNode: TreeNode, tree: UiTree, targetY: Float, totalH: Float, vpH: Float, anchorBottom: Bool): Float = {
+    let maxY = maxFloat(0.0, totalH - maxFloat(0.0, vpH));
+    let clamped = clampFloat(0.0, maxY, targetY);
+    let prev = nodeScrollY(scNode);
+    if (absFloat(clamped - prev) > 0.001) {
+        setNodeSuppressAnchorOnce(scNode, true);
+        setNodeScrollY(scNode, clamped);
+        if (anchorBottom) {
+            setNodePinnedBottom(scNode, shouldPinBottom(scNode, maxY - clamped))
+        };
+        notifyNodeScrollObservers(scNode, 0.0, clamped);
+        markNodeLayoutDirty(tree, nodeIdOf(scNode))
+    };
+    clamped
+}
+
+// ============================================================================
+// Unified `virtualList` Primitive
+// ============================================================================
+
+/// Unified fixed-height and variable-height keyed virtualized scrollable list.
+/// - Reuses mounted item nodes strictly by `key` across scrolls and data updates.
+/// - Disposes item `Owner`s and subscriptions 100% on viewport exit, removal, clear, or unmount.
+/// - Supports `shortPassThroughMax` for zero virtualization overhead on small lists.
+/// - Supports `anchorBottom` with atomic `anchorRebase` (bottom pinning + zero-jump history prepend/growth).
+pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
+    src: s,
+    key: a -> k,
+    spec: VirtualListSpec a,
+    renderItem: Signal a -> View / {Build, Env}
+): View / {Build, Env} = {
+    let capturedEnv = Env.frame();
+    let listGap = maxFloat(0.0, spec.gap);
+    let passMax = if (spec.shortPassThroughMax > 0) spec.shortPassThroughMax else 0;
+    let isVar = match spec.sizing { VariableHeight { estimate: _, overscanPx: _, widthResetDelta: _ } -> true, _ -> false };
+    let fixedRowH = match spec.sizing { FixedHeight(rh) -> maxFloat(1.0, rh), _ -> 1.0 };
+    let varOverscanPx = match spec.sizing { VariableHeight { estimate: _, overscanPx, widthResetDelta: _ } -> maxFloat(0.0, overscanPx), _ -> 0.0 };
+    let widthResetDelta = match spec.sizing { VariableHeight { estimate: _, overscanPx: _, widthResetDelta } -> maxFloat(0.0, widthResetDelta), _ -> 1.0 };
+
+    let topPad = emptyBox();
+    let windowSlot = col(empty());
+    let botPad = emptyBox();
+    let scView = scrollBox([topPad, windowSlot, botPad]);
+    let scViewBound = match spec.controller {
+        Some(ctrl) -> scView |> bindScroll(ctrl),
+        None -> scView,
+    };
+
+    let itemsVec: Vec a = vecNew();
+    let keysVec: Vec k = vecNew();
+    let occsVec: Vec Int = vecNew();
+    let keyIndexMap: Cell (Map k (Vec Int)) = cell mapNew();
+    let heightsVec: Vec Float = vecNew();
+    let prefixVec: Vec Float = vecNew();
+    vecPush(prefixVec, 0.0);
+    let measuredHeights: Cell (Map k (Vec Float)) = cell mapNew();
+    let mounted: Cell (Map k (Int, Signal a)) = cell mapNew();
+    let prevOwnedIds: Cell (Vec Int) = cell vecNew();
+    let totalHCell: Cell Float = cell 0.0;
+    let lastRange: Cell WindowRange = cell WindowRange { first: -1, lastExcl: -1 };
+    let lastScrollY: Cell Float = cell 0.0;
+    let lastVpH: Cell Float = cell 400.0;
+    let lastMeasureW: Cell Float = cell (-1.0);
+    let hasInitialData: Cell Bool = cell false;
+    let inMeasure: Cell Bool = cell false;
+    let inReconcile: Cell Bool = cell false;
+    let forceRebuildWindow: Cell Bool = cell false;
+
+    let getMeasuredHeight = (k: k, occ: Int) -> match mapGet(@measuredHeights, k) {
+        Some(vs) -> match vecGet(vs, occ) {
+            Some(mh) if (mh >= 0.0) -> Some(mh),
+            _ -> None,
+        },
+        None -> None,
+    };
+
+    let setMeasuredHeight = (k: k, occ: Int, h: Float) -> {
+        let m = @measuredHeights;
+        let vs = match mapGet(m, k) {
+            Some(existing) -> existing,
+            None -> {
+                let fresh: Vec Float = vecNew();
+                mapInsert(m, k, fresh);
+                fresh
+            },
+        };
+        while (vecLen(vs) <= occ) {
+            vecPush(vs, -1.0)
+        };
+        vecSet(vs, occ, h)
+    };
+
+    let itemHeightFor = (item: a, k: k, occ: Int) -> match spec.sizing {
+        FixedHeight(rh) -> maxFloat(1.0, rh),
+        VariableHeight { estimate, overscanPx: _, widthResetDelta: _ } ->
+            match getMeasuredHeight(k, occ) {
+                Some(mh) -> maxFloat(0.0, mh),
+                None -> maxFloat(0.0, estimate(item)),
+            },
+    };
+
+    let refreshSpacers = (range: WindowRange) -> {
+        let total = vecLen(itemsVec);
+        let totH = @totalHCell;
+        if (total <= 0 || total <= passMax || range.first >= range.lastExcl) {
+            setSpacerHeight(topPad, 0.0);
+            setSpacerHeight(botPad, 0.0)
+        } else {
+            let topH = prefixAt(prefixVec, range.first);
+            let winSum = cell 0.0;
+            let wi = cell range.first;
+            while (@wi < range.lastExcl) {
+                winSum <- @winSum + heightAt(heightsVec, @wi);
+                wi <- @wi + 1
+            };
+            let nWin = range.lastExcl - range.first;
+            let winGaps = if (nWin > 1) intToFloat(nWin - 1) * listGap else 0.0;
+            let botH = if (range.lastExcl >= total) 0.0 else maxFloat(0.0, totH - (topH + @winSum + winGaps));
+            setSpacerHeight(topPad, topH);
+            setSpacerHeight(botPad, botH)
+        }
+    };
+
+    let computeTargetRange = (sy: Float, vpH: Float) -> {
+        let total = vecLen(itemsVec);
+        if (total <= 0) {
+            computeWindowRange(0, 0, 0)
+        } else if (total <= passMax) {
+            computeWindowRange(total, 0, total)
+        } else if (isVar) {
+            computeVarRange(prefixVec, total, sy, vpH, varOverscanPx)
+        } else {
+            computeFixedRange(total, sy, vpH, fixedRowH, listGap, 3)
+        }
+    };
+
+    let _ = match (treeGet(scViewBound.tree, scViewBound.id), treeGet(windowSlot.tree, windowSlot.id)) {
+        (Some(sn), Some(wn)) -> {
+            setNodeGap(sn, 0.0);
+            setNodeAlign(sn, AlignStretch);
+            setNodeDir(wn, DirCol);
+            setNodeAlign(wn, AlignStretch);
+            setNodeGap(wn, listGap);
+            setNodeTransparentSlot(wn, true);
+            if (spec.anchorBottom) {
+                setNodeStickToBottom(sn, true);
+                setNodePinnedBottom(sn, true)
+            };
+            let winOwn = nodeEnsureOwner(wn);
+            let winGen = nodeGen(wn);
+
+            let reconcileWindow = (sy: Float, vpH: Float, forceUpdate: Bool) -> {
+                if (!(@inReconcile)) {
+                    inReconcile <- true;
+                    let total = vecLen(itemsVec);
+                    let isPassThrough = total <= passMax;
+                    setNodeIsVirtualScroll(sn, !isPassThrough);
+                    let range = computeTargetRange(sy, vpH);
+                    let prevR = @lastRange;
+                    let rangeChanged = prevR.first != range.first || prevR.lastExcl != range.lastExcl;
+                    if (rangeChanged || forceUpdate || @forceRebuildWindow) {
+                        forceRebuildWindow <- false;
+                        lastRange <- range;
+                        refreshSpacers(range);
+                        batch(() -> {
+                            let oldMap = @mounted;
+                            let oldOwned = @prevOwnedIds;
+                            let oldOwnedLen = vecLen(oldOwned);
+                            let prevChildrenOpt = nodeChildrenOpt(wn);
+                            let prevLen = match prevChildrenOpt { Some(pc) -> vecLen(pc), None -> 0 };
+                            let winLen = range.lastExcl - range.first;
+                            let nextMap: Map k (Int, Signal a) = mapWithCapacity(if (winLen > 8) winLen + 4 else 8);
+                            let keptIds: Map Int Bool = mapWithCapacity(if (winLen > 8) winLen + 4 else 8);
+                            let nextOrder: Vec Int = vecNew();
+                            let structureChanged = cell rangeChanged;
+                            let reusedCount = cell 0;
+                            let idx = cell range.first;
+                            while (@idx < range.lastExcl) {
+                                let ci = @idx;
+                                match (vecGet(itemsVec, ci), vecGet(keysVec, ci)) {
+                                    (Some(item), Some(k)) -> {
+                                        let alreadyClaimed = match mapGet(nextMap, k) {
+                                            Some(_) -> true,
+                                            None -> false,
+                                        };
+                                        let reusedOpt = if (alreadyClaimed) None else mapGet(oldMap, k);
+                                        match reusedOpt {
+                                            Some((nid, itemSig)) -> {
+                                                let _ = setEq(itemSig, item);
+                                                if (!isVar) {
+                                                    match treeGet(windowSlot.tree, nid) {
+                                                        Some(rowN) -> {
+                                                            let targetH = SizeFixed(fixedRowH);
+                                                            if (nodeHeight(rowN) != targetH) {
+                                                                setNodeHeight(rowN, targetH);
+                                                                markNodeLayoutDirty(windowSlot.tree, nid)
+                                                            }
+                                                        },
+                                                        None -> (),
+                                                    }
+                                                };
+                                                mapInsert(nextMap, k, (nid, itemSig));
+                                                mapInsert(keptIds, nid, true);
+                                                reusedCount <- @reusedCount + 1;
+                                                let pos = vecLen(nextOrder);
+                                                if (!(@structureChanged)) {
+                                                    if (pos >= prevLen) {
+                                                        structureChanged <- true
+                                                    } else match prevChildrenOpt {
+                                                        Some(pc) -> match vecGet(pc, pos) {
+                                                            Some(pid) if (pid == nid) -> (),
+                                                            _ -> structureChanged <- true,
+                                                        },
+                                                        None -> structureChanged <- true,
+                                                    }
+                                                };
+                                                vecPush(nextOrder, nid)
+                                            },
+                                            None -> {
+                                                structureChanged <- true;
+                                                let nid = treeAddChild(windowSlot.tree, windowSlot.id, winOwn);
+                                                let itemSig = signal(item);
+                                                match treeGet(windowSlot.tree, nid) {
+                                                    Some(itemNode) -> {
+                                                        let itemOwn = nodeEnsureOwner(itemNode);
+                                                        setNodeDir(itemNode, DirCol);
+                                                        setNodeAlign(itemNode, AlignStretch);
+                                                        setNodeTransparentSlot(itemNode, true);
+                                                        if (!isVar) {
+                                                            setNodeHeight(itemNode, SizeFixed(fixedRowH))
+                                                        };
+                                                        let inOv = nodeInOverlay(itemNode);
+                                                        let ovTop = nodeOverlayTop(itemNode);
+                                                        let attached = untracked(() ->
+                                                            withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                                                                runBuildViewAndAttach(windowSlot.tree, nid, itemOwn, inOv, ovTop, () -> renderItem(itemSig))
+                                                            )
+                                                        );
+                                                        setNodeVisible(itemNode, attached)
+                                                    },
+                                                    None -> (),
+                                                };
+                                                if (!alreadyClaimed) {
+                                                    mapInsert(nextMap, k, (nid, itemSig))
+                                                };
+                                                mapInsert(keptIds, nid, true);
+                                                vecPush(nextOrder, nid)
+                                            },
+                                        }
+                                    },
+                                    _ -> (),
+                                };
+                                idx <- ci + 1
+                            };
+                            if (@reusedCount < oldOwnedLen) {
+                                let ei = cell 0;
+                                while (@ei < oldOwnedLen) {
+                                    match vecGet(oldOwned, @ei) {
+                                        Some(oldId) -> match mapGet(keptIds, oldId) {
+                                            Some(_) -> (),
+                                            None -> {
+                                                structureChanged <- true;
+                                                treeDisposeNode(windowSlot.tree, oldId)
+                                            },
+                                        },
+                                        None -> (),
+                                    };
+                                    ei <- @ei + 1
+                                }
+                            };
+                            if (vecLen(nextOrder) != prevLen) {
+                                structureChanged <- true
+                            };
+                            mounted <- nextMap;
+                            prevOwnedIds <- nextOrder;
+                            if (@structureChanged) {
+                                treeSetChildren(windowSlot.tree, windowSlot.id, nextOrder);
+                                markNodeLayoutDirty(windowSlot.tree, windowSlot.id)
+                            }
+                        })
+                    };
+                    inReconcile <- false
+                }
+            };
+
+            let syncScrollPosition = (sy: Float) -> {
+                let vpH = @lastVpH;
+                lastScrollY <- sy;
+                let total = vecLen(itemsVec);
+                if (total > passMax) {
+                    let nextR = computeTargetRange(sy, vpH);
+                    if (nextR != @lastRange) {
+                        reconcileWindow(sy, vpH, false)
+                    }
+                }
+            };
+
+            let onMeasuredLayout = (innerW: Float, innerH: Float) -> {
+                if (!(@inMeasure)) {
+                    inMeasure <- true;
+                    let vpChanged = innerH > 1.0 && absFloat(@lastVpH - innerH) > 0.5;
+                    if (innerH > 1.0) {
+                        lastVpH <- innerH
+                    };
+                    let vpH = @lastVpH;
+                    let total = vecLen(itemsVec);
+
+                    // Variable-height width reset: compare against cached baseline width (not previous frame width).
+                    let widthChanged = isVar && innerW > 1.0 && @lastMeasureW >= 0.0 && absFloat(innerW - @lastMeasureW) > widthResetDelta;
+                    if (isVar && innerW > 1.0 && (@lastMeasureW < 0.0 || widthChanged)) {
+                        lastMeasureW <- innerW
+                    };
+                    if (widthChanged) {
+                        measuredHeights <- mapNew();
+                        let hi = cell 0;
+                        while (@hi < total) {
+                            match (vecGet(itemsVec, @hi), vecGet(keysVec, @hi), vecGet(occsVec, @hi)) {
+                                (Some(item), Some(k), Some(occ)) -> vecSet(heightsVec, @hi, itemHeightFor(item, k, occ)),
+                                _ -> (),
+                            };
+                            hi <- @hi + 1
+                        };
+                        totalHCell <- rebuildPrefixSums(prefixVec, heightsVec, listGap);
+                        forceRebuildWindow <- true
+                    };
+
+                    // Measure mounted variable-height rows and compute atomic anchorRebase delta.
+                    let curSy = nodeScrollY(sn);
+                    let pinnedNow = spec.anchorBottom && nodePinnedBottom(sn);
+                    let scrollDelta = cell 0.0;
+                    let anyHeightChanged = cell widthChanged;
+                    if (isVar && total > 0 && !widthChanged) {
+                        let range = @lastRange;
+                        let ownedIds = @prevOwnedIds;
+                        let mi = cell range.first;
+                        while (@mi < range.lastExcl && @mi < total) {
+                            let ci = @mi;
+                            match (vecGet(keysVec, ci), vecGet(occsVec, ci), vecGet(ownedIds, ci - range.first)) {
+                                (Some(k), Some(occ), Some(nid)) -> match treeGet(windowSlot.tree, nid) {
+                                    Some(rn) if (nodeLayoutValid(rn)) -> {
+                                        let realH = maxFloat(0.0, (nodeLayoutRect(rn)).h);
+                                        if (realH > 0.0) {
+                                            let oldH = heightAt(heightsVec, ci);
+                                            if (absFloat(realH - oldH) > 0.5) {
+                                                let itemTop = prefixAt(prefixVec, ci);
+                                                let dh = realH - oldH;
+                                                if (!pinnedNow && itemTop < curSy - 0.5) {
+                                                    scrollDelta <- @scrollDelta + dh
+                                                };
+                                                setMeasuredHeight(k, occ, realH);
+                                                vecSet(heightsVec, ci, realH);
+                                                anyHeightChanged <- true
+                                            }
+                                        }
+                                    },
+                                    _ -> (),
+                                },
+                                _ -> (),
+                            };
+                            mi <- ci + 1
+                        };
+                        if (@anyHeightChanged) {
+                            totalHCell <- rebuildPrefixSums(prefixVec, heightsVec, listGap)
+                        }
+                    };
+
+                    if (@anyHeightChanged) {
+                        refreshSpacers(@lastRange);
+                        let newTotH = @totalHCell;
+                        if (pinnedNow) {
+                            let newMaxY = maxFloat(0.0, newTotH - vpH);
+                            let applied = applyScrollYAtomic(sn, scViewBound.tree, newMaxY, newTotH, vpH, true);
+                            lastScrollY <- applied
+                        } else if (absFloat(@scrollDelta) > 0.5) {
+                            let applied = applyScrollYAtomic(sn, scViewBound.tree, curSy + @scrollDelta, newTotH, vpH, spec.anchorBottom);
+                            lastScrollY <- applied
+                        }
+                    };
+
+                    let effSy = nodeScrollY(sn);
+                    if (vpChanged || absFloat(effSy - @lastScrollY) > 0.5 || @anyHeightChanged) {
+                        lastScrollY <- effSy;
+                        let nextR = computeTargetRange(effSy, vpH);
+                        if (nextR != @lastRange || @forceRebuildWindow) {
+                            reconcileWindow(effSy, vpH, false)
+                        }
+                    };
+                    inMeasure <- false
+                }
+            };
+
+            // Wire anchorScrollRows so layout.sdr's retained-row anchoring rebases our scroll tracker atomically.
+            setNodeAnchorRows(sn, Some((windowSlot.id, winGen, rebasedY -> {
+                lastScrollY <- rebasedY;
+                notifyNodeSnapshot(sn)
+            })));
+            setNodeOnScrollObserver(sn, Some((_, sy) -> syncScrollPosition(sy)));
+            setNodeOnAfterLayout(sn, Some((iw, ih) -> onMeasuredLayout(iw, ih)));
+
+            withOwner(winOwn, () -> {
+                onCleanup(() -> {
+                    setNodeOnScrollObserver(sn, None);
+                    setNodeOnAfterLayout(sn, None);
+                    match nodeAnchorRows(sn) {
+                        Some((id, gen, _)) if (id == windowSlot.id && gen == winGen) -> setNodeAnchorRows(sn, None),
+                        _ -> (),
+                    };
+                    mounted <- mapNew();
+                    prevOwnedIds <- vecNew();
+                    keyIndexMap <- mapNew();
+                    measuredHeights <- mapNew();
+                    lastMeasureW <- -1.0;
+                    vecClear(itemsVec);
+                    vecClear(keysVec);
+                    vecClear(occsVec);
+                    vecClear(heightsVec);
+                    vecClear(prefixVec)
+                });
+                bindLive(src, list -> {
+                    // Snapshot previous viewport anchor (key, occurrence, offset) before mutating item arrays.
+                    let oldTotal = vecLen(itemsVec);
+                    let curSy = nodeScrollY(sn);
+                    let pinnedNow = spec.anchorBottom && nodePinnedBottom(sn);
+                    let prevAnchor: Cell (Option (k, Int, Float)) = cell None;
+                    if (oldTotal > 0 && !pinnedNow && curSy > 0.5) {
+                        let aIdx = findFirstVisible(prefixVec, oldTotal, curSy);
+                        match (vecGet(keysVec, aIdx), vecGet(occsVec, aIdx)) {
+                            (Some(ak), Some(aOcc)) -> prevAnchor <- Some((ak, aOcc, maxFloat(0.0, curSy - prefixAt(prefixVec, aIdx)))),
+                            _ -> (),
+                        }
+                    };
+
+                    // Rebuild item, key, occurrence, height, and prefix arrays.
+                    vecClear(itemsVec);
+                    vecClear(keysVec);
+                    vecClear(occsVec);
+                    vecClear(heightsVec);
+                    let nextKeyIdx: Map k (Vec Int) = mapNew();
+                    let occCounts: Map k Int = mapNew();
+                    let cur = cell list;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(item, rest) -> {
+                                cur <- rest;
+                                let k = key(item);
+                                let occ = match mapGet(occCounts, k) { Some(c) -> c, None -> 0 };
+                                mapInsert(occCounts, k, occ + 1);
+                                let idx = vecLen(itemsVec);
+                                vecPush(itemsVec, item);
+                                vecPush(keysVec, k);
+                                vecPush(occsVec, occ);
+                                let idxs = match mapGet(nextKeyIdx, k) {
+                                    Some(existing) -> existing,
+                                    None -> {
+                                        let fresh: Vec Int = vecNew();
+                                        mapInsert(nextKeyIdx, k, fresh);
+                                        fresh
+                                    },
+                                };
+                                vecPush(idxs, idx);
+                                vecPush(heightsVec, itemHeightFor(item, k, occ))
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    keyIndexMap <- nextKeyIdx;
+                    let newTotal = vecLen(itemsVec);
+                    let newTotH = rebuildPrefixSums(prefixVec, heightsVec, listGap);
+                    totalHCell <- newTotH;
+
+                    // Compute atomic target scroll offset.
+                    let vpH = @lastVpH;
+                    let targetSy = if (newTotal <= 0) {
+                        0.0
+                    } else if (spec.anchorBottom && (!(@hasInitialData) || pinnedNow)) {
+                        maxFloat(0.0, newTotH - vpH)
+                    } else match @prevAnchor {
+                        Some((ak, aOcc, off)) -> match mapGet(nextKeyIdx, ak) {
+                            Some(idxs) -> match vecGet(idxs, aOcc) {
+                                Some(newIdx) -> clampFloat(0.0, maxFloat(0.0, newTotH - vpH), prefixAt(prefixVec, newIdx) + off),
+                                None -> clampFloat(0.0, maxFloat(0.0, newTotH - vpH), curSy),
+                            },
+                            None -> clampFloat(0.0, maxFloat(0.0, newTotH - vpH), curSy),
+                        },
+                        None -> clampFloat(0.0, maxFloat(0.0, newTotH - vpH), curSy),
+                    };
+                    hasInitialData <- true;
+
+                    // Prune measured heights for removed keys only when total shrinks or keys disappear.
+                    if (isVar && mapLen(@measuredHeights) > newTotal + 32) {
+                        let nextMeasured: Map k (Vec Float) = mapNew();
+                        let entries = mapEntries(@measuredHeights);
+                        let en = vecLen(entries);
+                        let ei = cell 0;
+                        while (@ei < en) {
+                            match vecGet(entries, @ei) {
+                                Some((mk, mv)) -> match mapGet(nextKeyIdx, mk) {
+                                    Some(_) -> mapInsert(nextMeasured, mk, mv),
+                                    None -> (),
+                                },
+                                None -> (),
+                            };
+                            ei <- @ei + 1
+                        };
+                        measuredHeights <- nextMeasured
+                    };
+
+                    if (absFloat(targetSy - nodeScrollY(sn)) > 0.001) {
+                        setNodeSuppressAnchorOnce(sn, true);
+                        setNodeScrollY(sn, targetSy);
+                        notifyNodeScrollObservers(sn, 0.0, targetSy)
+                    };
+                    lastScrollY <- targetSy;
+                    if (newTotal <= 0) {
+                        lastRange <- WindowRange { first: -1, lastExcl: -1 }
+                    };
+                    reconcileWindow(targetSy, vpH, true)
+                })
+            })
+        },
+        _ -> (),
+    };
+    scViewBound
+}
