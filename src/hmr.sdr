@@ -19,6 +19,7 @@ use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapClear, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, withField, fieldName, withCtor, ctorName}
 use carafe.signal.{Signal, signal, peek}
 
 data HmrEntry {
@@ -395,3 +396,249 @@ pub def hmrBool(key: String, init: Bool): Signal Bool =
 /// Create a HMR-persisted `Signal String`.
 pub def hmrString(key: String, init: String): Signal String =
     hmrSignal(key, init, s -> s, s -> Some(s))
+
+// ============================================================================
+// Generic Auto-Derived `HmrCodec` (`std.generic`) — Zero Manual Serialization!
+// ============================================================================
+
+/// Zero-macro Generic-derivable HMR serialization codec.
+/// Works automatically on any `data Foo { ... } : HmrCodec` or sum enum `data Mode { ... } : HmrCodec`.
+pub concept HmrCodec a {
+    def hmrWrite(v: a, out: Bytes): Void,
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option a,
+}
+
+/// Encode any `HmrCodec` value to a compact string.
+pub def (HmrCodec a) => hmrEncode(v: a): String = {
+    let b = bytesNew();
+    hmrWrite(v, b);
+    bytesToString(b)
+}
+
+/// Decode any `HmrCodec` value from a string (requiring full consumption).
+pub def (HmrCodec a) => hmrDecode(raw: String): Option a = {
+    let pos = cell 0;
+    let n = strLen(raw);
+    match hmrRead(raw, n, pos) {
+        Some(v) if (@pos == n) -> Some(v),
+        _ -> None,
+    }
+}
+
+def readHmrToken(raw: String, n: Int, pos: Cell Int): Option String = {
+    skipJsonWs(raw, n, pos);
+    let start = @pos;
+    let cont = cell true;
+    while (@pos < n && @cont) {
+        let c = strByteAt(raw, @pos) & 255;
+        if (c == 44 || c == 125 || c == 93 || c == 41 || c == 58 || c == 32 || c == 9 || c == 10 || c == 13) {
+            cont <- false
+        } else {
+            pos <- @pos + 1
+        }
+    };
+    if (@pos == start) None else Some(strSlice(raw, start, @pos))
+}
+
+def expectHmrByte(raw: String, n: Int, pos: Cell Int, b: Int): Bool = {
+    skipJsonWs(raw, n, pos);
+    if (@pos < n && (strByteAt(raw, @pos) & 255) == b) {
+        pos <- @pos + 1;
+        true
+    } else false
+}
+
+instance HmrCodec Unit {
+    def hmrWrite(_: Unit, out: Bytes): Void = bytesPushByte(out, 117) // 'u'
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option Unit =
+        if (expectHmrByte(raw, n, pos, 117)) Some(Unit) else None
+}
+
+instance HmrCodec Bool {
+    def hmrWrite(v: Bool, out: Bytes): Void = bytesPushByte(out, if (v) 49 else 48)
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option Bool = {
+        skipJsonWs(raw, n, pos);
+        if (@pos >= n) None
+        else {
+            let c = strByteAt(raw, @pos) & 255;
+            if (c == 49) { pos <- @pos + 1; Some(true) }
+            else if (c == 48) { pos <- @pos + 1; Some(false) }
+            else None
+        }
+    }
+}
+
+instance HmrCodec Int {
+    def hmrWrite(v: Int, out: Bytes): Void = bytesPushStr(out, intToStr(v))
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option Int =
+        match readHmrToken(raw, n, pos) {
+            Some(tok) -> match parseInt(tok) { Ok(v) -> Some(v), Err(_) -> None },
+            None -> None,
+        }
+}
+
+instance HmrCodec Float {
+    def hmrWrite(v: Float, out: Bytes): Void =
+        if (v != v) bytesPushStr(out, "NaN")
+        else if (v == (1.0 / 0.0)) bytesPushStr(out, "inf")
+        else if (v == (-1.0 / 0.0)) bytesPushStr(out, "-inf")
+        else bytesPushStr(out, floatToStr(v))
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option Float =
+        match readHmrToken(raw, n, pos) {
+            Some(tok) ->
+                if (tok == "NaN" || tok == "nan" || tok == "-NaN" || tok == "-nan") Some(0.0 / 0.0)
+                else if (tok == "inf" || tok == "+inf" || tok == "Infinity" || tok == "+Infinity") Some(1.0 / 0.0)
+                else if (tok == "-inf" || tok == "-Infinity") Some(-1.0 / 0.0)
+                else match parseFloat(tok) { Ok(v) -> Some(v), Err(_) -> None },
+            None -> None,
+        }
+}
+
+instance HmrCodec String {
+    def hmrWrite(v: String, out: Bytes): Void = pushJsonEscapedStr(out, v)
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option String = {
+        skipJsonWs(raw, n, pos);
+        parseJsonString(raw, n, pos)
+    }
+}
+
+instance (HmrCodec a) => HmrCodec (Option a) {
+    def hmrWrite(v: Option a, out: Bytes): Void = match v {
+        None -> bytesPushByte(out, 78), // 'N'
+        Some(x) -> {
+            bytesPushByte(out, 83); // 'S'
+            bytesPushByte(out, 40); // '('
+            hmrWrite(x, out);
+            bytesPushByte(out, 41)  // ')'
+        },
+    }
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option (Option a) = {
+        skipJsonWs(raw, n, pos);
+        if (@pos >= n) None
+        else {
+            let c = strByteAt(raw, @pos) & 255;
+            if (c == 78) {
+                pos <- @pos + 1;
+                Some(None)
+            } else if (c == 83) {
+                pos <- @pos + 1;
+                if (!expectHmrByte(raw, n, pos, 40)) None
+                else match hmrRead(raw, n, pos) {
+                    Some(x) -> if (expectHmrByte(raw, n, pos, 41)) Some(Some(x)) else None,
+                    None -> None,
+                }
+            } else None
+        }
+    }
+}
+
+instance (HmrCodec a, HmrCodec b) => HmrCodec (Prod a b) {
+    def hmrWrite(p: Prod a b, out: Bytes): Void = match p {
+        Prod(a, b) -> {
+            hmrWrite(a, out);
+            bytesPushByte(out, 44); // ','
+            hmrWrite(b, out)
+        },
+    }
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option (Prod a b) =
+        match hmrRead(raw, n, pos) {
+            Some(a) -> {
+                if (!expectHmrByte(raw, n, pos, 44)) None
+                else match hmrRead(raw, n, pos) {
+                    Some(b) -> Some(Prod(a, b)),
+                    None -> None,
+                }
+            },
+            None -> None,
+        }
+}
+
+instance (HmrCodec a, HmrCodec b) => HmrCodec (Sum a b) {
+    def hmrWrite(s: Sum a b, out: Bytes): Void = match s {
+        InL(a) -> hmrWrite(a, out),
+        InR(b) -> hmrWrite(b, out),
+    }
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option (Sum a b) = {
+        let saved = @pos;
+        match hmrRead(raw, n, pos) {
+            Some(a) -> Some(InL(a)),
+            None -> {
+                pos <- saved;
+                match hmrRead(raw, n, pos) {
+                    Some(b) -> Some(InR(b)),
+                    None -> None,
+                }
+            },
+        }
+    }
+}
+
+instance (KnownLabel l, HmrCodec a) => HmrCodec (Field l a) {
+    def hmrWrite(f: Field l a, out: Bytes): Void = match f {
+        Field(v) -> {
+            pushJsonEscapedStr(out, fieldName(f));
+            bytesPushByte(out, 58); // ':'
+            hmrWrite(v, out)
+        },
+    }
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option (Field l a) =
+        withField((k, wrap) -> {
+            skipJsonWs(raw, n, pos);
+            match parseJsonString(raw, n, pos) {
+                Some(got) if (got == k) -> {
+                    if (!expectHmrByte(raw, n, pos, 58)) None
+                    else match hmrRead(raw, n, pos) {
+                        Some(v) -> Some(wrap(v)),
+                        None -> None,
+                    }
+                },
+                _ -> None,
+            }
+        })
+}
+
+instance (KnownLabel l, HmrCodec a) => HmrCodec (Ctor l a) {
+    def hmrWrite(c: Ctor l a, out: Bytes): Void = match c {
+        Ctor(v) -> {
+            pushJsonEscapedStr(out, ctorName(c));
+            bytesPushByte(out, 40); // '('
+            hmrWrite(v, out);
+            bytesPushByte(out, 41)  // ')'
+        },
+    }
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option (Ctor l a) =
+        withCtor((k, wrap) -> {
+            skipJsonWs(raw, n, pos);
+            match parseJsonString(raw, n, pos) {
+                Some(got) if (got == k) -> {
+                    if (!expectHmrByte(raw, n, pos, 40)) None
+                    else match hmrRead(raw, n, pos) {
+                        Some(v) -> if (expectHmrByte(raw, n, pos, 41)) Some(wrap(v)) else None,
+                        None -> None,
+                    }
+                },
+                _ -> None,
+            }
+        })
+}
+
+instance (KnownLabel l, HmrCodec a) => HmrCodec (Datatype l a) {
+    def hmrWrite(d: Datatype l a, out: Bytes): Void = match d {
+        Datatype(v) -> {
+            bytesPushByte(out, 123); // '{'
+            hmrWrite(v, out);
+            bytesPushByte(out, 125)  // '}'
+        },
+    }
+    def hmrRead(raw: String, n: Int, pos: Cell Int): Option (Datatype l a) = {
+        if (!expectHmrByte(raw, n, pos, 123)) None
+        else match hmrRead(raw, n, pos) {
+            Some(v) -> if (expectHmrByte(raw, n, pos, 125)) Some(Datatype(v)) else None,
+            None -> None,
+        }
+    }
+}
+
+/// Create a HMR-persisted `Signal a` automatically using `std.generic`-derived `HmrCodec a`.
+pub def (HmrCodec a) => hmrBind(key: String, init: a): Signal a =
+    hmrSignal(key, init, v -> hmrEncode(v), s -> hmrDecode(s))

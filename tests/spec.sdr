@@ -18,7 +18,18 @@ use std.str.{intToStr, strContains, strStartsWith}
 use carafe.async
 use carafe.color
 use carafe.elevation
+use carafe.geom.{clampSliceLo, clampSliceHi, clampUtf8ByteOffset, utf8SeqByteLen, isUtf8ContByte, utf8StepForward, flagBitSet}
+use carafe.hmr.{HmrCodec, hmrEncode, hmrDecode, hmrBind}
 use carafe.markdown
+use carafe.reactive.{
+    reactorNew, reactorId, sameOwner, reactorSignal, reactorGet, reactorSet,
+    reactorMemo, reactorBindLive,
+    reactorOwnerNew, reactorWithOwner, reactorCurrentOwner, reactorEffect,
+    reactorBatch, reactorUntracked, reactorWithObserver, noObserver,
+    batchEff, untrackedEff, signalEff, getEff, setEff, effectEff, withOwnerEff, withObserverEff,
+    reactorCaptureScope, envKeyNew, withReactor, provideEnvInReactor,
+    captureEnvFrame, withEnvFrame, hasEnv, useEnv, readEnvInFrame
+}
 use carafe.sse
 use carafe.{
     Signal, Context, signal, signalSubCount, ownerNew, ownerChild, ownerChildCount, withOwner, disposeOwner, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch,
@@ -9958,6 +9969,7 @@ def main(): Void = {
     testOverlayKitMountPreservesBaseAndGlobalPaintGen();
     testReactiveInputSelectionCursorAndSwipeTravel();
     testScrollControllerAnimatedGlideAndIntoView();
+    testWave0AReactiveEnvAndHmrCodec();
     testScrollToTopSuppressAnchorAndTopPull();
     testAnchoredPopoverOverlayAndZeroBaseShift();
     testOverlayDismissStackPassiveInputThemeCursorAndAutoFocus();
@@ -13765,4 +13777,289 @@ def testPromotedLayerScrollShiftZeroRepaint(): Void = {
     };
     runtimeDispose(t.rt);
     printLn("[PASS] Promoted layer pure scroll-shift reuses cached VBO/FBO (0 repaint, exact ty & clip)")
+}
+
+data Wave0AHmrMode {
+    W0ModeAuto,
+    W0ModeManual(Int),
+} : Eq, HmrCodec
+
+data Wave0AHmrPrefs {
+    title: String,
+    zoom: Int,
+    pinned: Bool,
+    note: Option String,
+    mode: Wave0AHmrMode,
+} : Eq, HmrCodec
+
+data Wave0AFloatRec {
+    threshold: Float,
+    revision: Int,
+} : Eq, HmrCodec
+
+def testWave0AReactiveEnvAndHmrCodec(): Void = {
+    // 1. EnvFrame single-source-of-truth: restoring a captured frame via `withEnvFrame`
+    //    must keep sync read, `captureEnvFrame()`, `reactorCaptureScope(r)`, nested
+    //    `provideEnvInReactor`, AND deferred Effect reruns 100% consistent.
+    let rEnv = reactorNew();
+    let kEnv = envKeyNew(rEnv, () -> "default");
+    let kInner = envKeyNew(rEnv, () -> "inner-default");
+    let trig = reactorSignal(rEnv, 0);
+    let own = reactorOwnerNew(rEnv);
+    let capturedFrame = reactorWithOwner(rEnv, own, () ->
+        withReactor(rEnv, () ->
+            provideEnvInReactor(rEnv, kEnv, () -> "captured", () ->
+                captureEnvFrame()
+            )
+        )
+    );
+    let syncVal = cell "";
+    let capVal = cell "";
+    let hasScopeSnap = cell false;
+    let effVal = cell "";
+    let innerSeen = cell "";
+    let innerAfter = cell "";
+    reactorWithOwner(rEnv, own, () ->
+        withReactor(rEnv, () ->
+            withEnvFrame(capturedFrame, () -> {
+                syncVal <- useEnv(kEnv);
+                capVal <- readEnvInFrame(captureEnvFrame(), kEnv);
+                hasScopeSnap <- match reactorCaptureScope(rEnv) {
+                    Some(_) -> true,
+                    None -> false,
+                };
+                provideEnvInReactor(rEnv, kInner, () -> "nested", () -> {
+                    innerSeen <- useEnv(kEnv) + ":" + useEnv(kInner)
+                });
+                innerAfter <- useEnv(kEnv) + ":" + useEnv(kInner);
+                reactorEffect(rEnv, () -> {
+                    let _ = reactorGet(rEnv, trig);
+                    effVal <- withReactor(rEnv, () -> useEnv(kEnv))
+                })
+            })
+        )
+    );
+    assert(@syncVal == "captured");
+    assert(@capVal == "captured");
+    assert(@hasScopeSnap);
+    assert(@innerSeen == "captured:nested");
+    assert(@innerAfter == "captured:inner-default");
+    assert(@effVal == "captured");
+    assert(withReactor(rEnv, () -> useEnv(kEnv)) == "default");
+    // Deferred Effect registered inside `withEnvFrame` STILL reruns with `"captured"`!
+    effVal <- "";
+    reactorSet(rEnv, trig, 1);
+    assert(@effVal == "captured");
+    disposeOwner(own);
+
+    // 2. Globally unique Owner, EnvKey, and EnvFrame IDs across independent Reactors
+    let rA = reactorNew();
+    let rB = reactorNew();
+    assert(reactorId(rA) != reactorId(rB));
+    let oA = reactorOwnerNew(rA);
+    let oB = reactorOwnerNew(rB);
+    assert(!(sameOwner(oA, oB)));
+    assert(sameOwner(oA, oA));
+    let kA = envKeyNew(rA, () -> "A-fallback");
+    let kB = envKeyNew(rB, () -> "B-fallback");
+    let frameA = withReactor(rA, () ->
+        provideEnvInReactor(rA, kA, () -> "A-provided", () -> captureEnvFrame())
+    );
+    let frameB = withReactor(rB, () ->
+        provideEnvInReactor(rB, kB, () -> "B-provided", () -> captureEnvFrame())
+    );
+    assert(!(withReactor(rB, () -> withEnvFrame(frameB, () -> hasEnv(kA)))));
+    assert(readEnvInFrame(frameB, kA) == "A-fallback");
+    assert(readEnvInFrame(frameA, kA) == "A-provided");
+    assert(readEnvInFrame(frameB, kB) == "B-provided");
+
+    // 3. `defer` LIFO abort-safety via L2 `boundary`/`exit`
+    let rDef = reactorNew();
+    let kDef = envKeyNew(rDef, () -> "base");
+    let oDef = reactorOwnerNew(rDef);
+    let sDef = reactorSignal(rDef, 0);
+    let defRuns = cell 0;
+    reactorEffect(rDef, () -> {
+        let _ = reactorGet(rDef, sDef);
+        defRuns <- @defRuns + 1
+    });
+    assert(@defRuns == 1);
+    let esc1 = withReactor(rDef, () ->
+        boundary done {
+            reactorBatch(rDef, () -> {
+                reactorSet(rDef, sDef, 1);
+                exit done 99;
+                0
+            })
+        }
+    );
+    let esc2 = withReactor(rDef, () ->
+        boundary done {
+            reactorUntracked(rDef, () -> { exit done 11; 0 })
+        }
+    );
+    let esc3 = withReactor(rDef, () ->
+        boundary done {
+            reactorWithOwner(rDef, oDef, () -> { exit done 22; 0 })
+        }
+    );
+    let esc4 = withReactor(rDef, () ->
+        boundary done {
+            reactorWithObserver(rDef, noObserver(), () -> { exit done 33; 0 })
+        }
+    );
+    let esc5 = withReactor(rDef, () ->
+        boundary done {
+            withEnvFrame(capturedFrame, () -> { exit done 44; 0 })
+        }
+    );
+    let esc6 = withReactor(rDef, () ->
+        boundary done {
+            provideEnvInReactor(rDef, kDef, () -> "temp", () -> { exit done 55; 0 })
+        }
+    );
+    assert(esc1 == 99 && esc2 == 11 && esc3 == 22 && esc4 == 33 && esc5 == 44 && esc6 == 55);
+    assert(@defRuns == 2);
+    reactorSet(rDef, sDef, 2);
+    assert(@defRuns == 3);
+    assert(match reactorCurrentOwner(rDef) { None -> true, Some(_) -> false });
+    assert(withReactor(rDef, () -> useEnv(kDef)) == "base");
+    let trackedRuns = cell 0;
+    let sDef2 = reactorSignal(rDef, 10);
+    reactorEffect(rDef, () -> {
+        let _ = reactorGet(rDef, sDef2);
+        trackedRuns <- @trackedRuns + 1
+    });
+    reactorSet(rDef, sDef2, 11);
+    assert(@trackedRuns == 2);
+    disposeOwner(oDef);
+
+    // 4. Generic `HmrCodec` roundtrip + `hmrBind` save/restore + invalid/trailing rejection
+    let samplePrefs = Wave0AHmrPrefs {
+        title: "hello \"wave0a\"\nline2",
+        zoom: 125,
+        pinned: true,
+        note: Some("ok"),
+        mode: W0ModeManual(7),
+    };
+    let encoded = hmrEncode(samplePrefs);
+    match hmrDecode(encoded) {
+        Some(decoded) -> assert(decoded == samplePrefs),
+        None -> assert(false),
+    };
+    let badOpt: Option Wave0AHmrPrefs = hmrDecode("{invalid");
+    assert(match badOpt { None -> true, Some(_) -> false });
+    let trailingOpt: Option Wave0AHmrPrefs = hmrDecode(encoded + "x");
+    assert(match trailingOpt { None -> true, Some(_) -> false });
+    hmrReset();
+    let bound1 = hmrBind("w0a.prefs", Wave0AHmrPrefs {
+        title: "init", zoom: 100, pinned: false, note: None, mode: W0ModeAuto,
+    });
+    bound1 := samplePrefs;
+    let snap = hmrSaveSnapshot();
+    hmrReset();
+    assert(hmrLoadSnapshot(snap));
+    let bound2 = hmrBind("w0a.prefs", Wave0AHmrPrefs {
+        title: "fallback", zoom: 50, pinned: false, note: None, mode: W0ModeAuto,
+    });
+    assert(peek(bound2) == samplePrefs);
+    hmrReset();
+
+    // 5. Integer verified def SMT helpers sanity
+    assert(clampSliceLo(10, -3) == 0);
+    assert(clampSliceLo(10, 42) == 10);
+    assert(clampSliceHi(10, 6, 2) == 6);
+    assert(clampSliceHi(10, 6, 20) == 10);
+    assert(clampUtf8ByteOffset(8, -1) == 0);
+    assert(clampUtf8ByteOffset(8, 12) == 8);
+    assert(utf8SeqByteLen(0x41) == 1);
+    assert(utf8SeqByteLen(0xC3) == 2);
+    assert(utf8SeqByteLen(0xE4) == 3);
+    assert(utf8SeqByteLen(0xF0) == 4);
+    assert(isUtf8ContByte(0x80));
+    assert(!isUtf8ContByte(0xC0));
+    assert(utf8StepForward(5, 3, 0xE4) == 5);
+    assert(flagBitSet(0b1010, 0b0010));
+    assert(!flagBitSet(0b1010, 0b0100));
+
+    // 6. Final-review regressions:
+    //    (a) Minimal & nested L1 `batchEff` + `setEff`, `effectEff` + `getEff`, and `boundary`/`exit`
+    let rL1 = reactorNew();
+    let l1Runs = cell 0;
+    let l1Last = cell (-1);
+    let l1Own = reactorOwnerNew(rL1);
+    withReactor(rL1, () -> {
+        withOwnerEff(l1Own, () -> {
+            let s = signalEff(0);
+            effectEff(() -> {
+                let v = getEff(s);
+                l1Runs <- @l1Runs + 1;
+                l1Last <- v
+            });
+            assert(@l1Runs == 1 && @l1Last == 0);
+            batchEff(() -> setEff(s, 1));
+            assert(@l1Runs == 2 && @l1Last == 1);
+            batchEff(() -> batchEff(() -> {
+                setEff(s, 2);
+                setEff(s, 3)
+            }));
+            assert(@l1Runs == 3 && @l1Last == 3);
+            let escL1 = boundary done {
+                batchEff(() -> {
+                    setEff(s, 4);
+                    exit done 77;
+                    0
+                })
+            };
+            assert(escL1 == 77 && @l1Runs == 4 && @l1Last == 4);
+            let qv = untrackedEff(() -> getEff(s));
+            assert(qv == 4);
+            setEff(s, 5);
+            assert(@l1Runs == 5 && @l1Last == 5);
+            withObserverEff(noObserver(), () -> {
+                let _ = getEff(s);
+                ()
+            });
+            ()
+        })
+    });
+    disposeOwner(l1Own);
+
+    //    (b) Explicit Reactor `reactorBindLive` tracks `Signal` and `Memo` on `r` (not `defaultReactor`)
+    let rLive = reactorNew();
+    let rs = reactorSignal(rLive, 0);
+    let rm = reactorMemo(rLive, () -> reactorGet(rLive, rs) * 10);
+    let boundSigVal = cell (-1);
+    let boundMemoVal = cell (-1);
+    reactorBindLive(rLive, rs, v -> { boundSigVal <- v });
+    reactorBindLive(rLive, rm, v -> { boundMemoVal <- v });
+    assert(@boundSigVal == 0 && @boundMemoVal == 0);
+    reactorSet(rLive, rs, 1);
+    assert(@boundSigVal == 1 && @boundMemoVal == 10);
+    reactorSet(rLive, rs, 3);
+    assert(@boundSigVal == 3 && @boundMemoVal == 30);
+
+    //    (c) Generic `HmrCodec` non-finite Float (`+inf`, `-inf`, `NaN`) round-trip preserves sibling fields
+    let posInf = 1.0 / 0.0;
+    let negInf = -1.0 / 0.0;
+    let nanVal = 0.0 / 0.0;
+    hmrReset();
+    let frPos = hmrBind("w0a.f.pos", Wave0AFloatRec { threshold: 0.0, revision: 0 });
+    let frNeg = hmrBind("w0a.f.neg", Wave0AFloatRec { threshold: 0.0, revision: 0 });
+    let frNan = hmrBind("w0a.f.nan", Wave0AFloatRec { threshold: 0.0, revision: 0 });
+    frPos := Wave0AFloatRec { threshold: posInf, revision: 42 };
+    frNeg := Wave0AFloatRec { threshold: negInf, revision: 43 };
+    frNan := Wave0AFloatRec { threshold: nanVal, revision: 44 };
+    let fSnap = hmrSaveSnapshot();
+    hmrReset();
+    assert(hmrLoadSnapshot(fSnap));
+    let frPos2 = peek(hmrBind("w0a.f.pos", Wave0AFloatRec { threshold: 1.0, revision: 0 }));
+    let frNeg2 = peek(hmrBind("w0a.f.neg", Wave0AFloatRec { threshold: 1.0, revision: 0 }));
+    let frNan2 = peek(hmrBind("w0a.f.nan", Wave0AFloatRec { threshold: 1.0, revision: 0 }));
+    assert(frPos2.revision == 42 && frPos2.threshold == posInf);
+    assert(frNeg2.revision == 43 && frNeg2.threshold == negInf);
+    assert(frNan2.revision == 44 && frNan2.threshold != frNan2.threshold);
+    hmrReset();
+
+    printLn("[PASS] Wave 0A (L1 Reactive/EnvFrame single-source, global IDs, defer safety, Generic HmrCodec, SMT ints)")
 }

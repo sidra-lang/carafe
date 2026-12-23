@@ -1,0 +1,1165 @@
+// Carafe Layer 0 (`carafe.reactive`):
+// Pure-Sidra fine-grained reactive kernel with zero module-level mutable graph singletons.
+//
+// Core Wave 0A abstractions (Sidra v0.8.0):
+//   - `pub opaque data Reactor`: owns all reactive graph state per `Runtime` instance
+//     (zero cross-runtime or parallel-test leakage). Globally monotonic `reactorId` is
+//     stamped onto every `Owner`, and `sameOwner` checks both `reactorId` and `id`.
+//   - L1 `effect Reactive`: tail-resumptive evidence-passed access to the active `Reactor`.
+//   - L1 `effect Env` + immutable persistent `EnvFrame`: single-source-of-truth lexical
+//     context capture backed by `r.envFrame`. `provideEnvInReactor` and `withEnvFrame*`
+//     share the same state-sync path with `defer` restoration so synchronous reads,
+//     `captureEnvFrame`, `reactorCaptureScope`, and deferred Effect reruns all agree.
+//   - `defer`-guarded `batch` / `untracked` / `withOwner` / `withObserver` / `withEnvFrame`
+//     for abort-safe LIFO cleanup.
+//   - Dynamic-boundary `Owner`: static layout nodes share the enclosing `Owner` rather than
+//     allocating their own `Owner` (3 `Vec` + 2 `Cell`).
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecSet, vecClear}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapContains, mapInsert, mapRemove}
+use carafe.geom.{Vec2, Rect, Edges, CursorKind}
+use carafe.color.Color
+
+// ============================================================================
+// Persistent Immutable `EnvFrame` & L1 `effect Env`
+// ============================================================================
+
+/// Immutable persistent linked-list frame for lexical reactive environments.
+/// Capturing the active environment costs a single pointer copy (O(1), zero allocation).
+pub opaque data EnvFrame {
+    id: Int,
+    depth: Int,
+    keyId: Int,
+    parent: Option EnvFrame,
+}
+
+/// Root empty environment frame (shared immutable value).
+pub def emptyEnvFrame(): EnvFrame = EnvFrame {
+    id: 0,
+    depth: 0,
+    keyId: -1,
+    parent: None,
+}
+
+/// Typed key into the lexical `EnvFrame` chain.
+pub opaque data EnvKey a {
+    id: Int,
+    fallback: () -> a,
+    bindings: Map Int (() -> a),
+}
+
+/// L1 tail-resumptive effect supplying the current immutable `EnvFrame`.
+pub effect Env {
+    def frame(): EnvFrame,
+}
+
+/// Execute `body` with `captured` installed as the single source of truth on both
+/// `r.envFrame` and L1 `effect Env` (abort-safe via `defer`).
+/// Resuming with `@r.envFrame` guarantees nested `provideEnvInReactor` / `withEnvFrameInReactor`
+/// / `reactorWithScope` updates and deferred `reactorEffect` captures never diverge.
+pub def withEnvFrameInReactor(
+    r: Reactor,
+    captured: EnvFrame,
+    body: () -> res / {Env | e}
+): res / e = {
+    let prev = @r.envFrame;
+    r.envFrame <- captured;
+    defer { r.envFrame <- prev };
+    match body() {
+        effect Env.frame() -> resume(@r.envFrame),
+    }
+}
+
+/// Execute `body` with `captured` installed on the active `Reactive.reactor()` and L1 `Env`.
+/// Requiring `effect Reactive` structurally prevents `Env` from ever desyncing from `Reactor`.
+pub def withEnvFrame(
+    captured: EnvFrame,
+    body: () -> res / {Env | e}
+): res / {Reactive | e} =
+    withEnvFrameInReactor(Reactive.reactor(), captured, body)
+
+/// Run `body` with `emptyEnvFrame()` installed on the active `Reactive.reactor()`.
+pub def runEnvRoot(body: () -> res / {Env | e}): res / {Reactive | e} =
+    withEnvFrame(emptyEnvFrame(), body)
+
+/// Capture the current immutable `EnvFrame` handle (O(1), zero allocation).
+pub def captureEnvFrame(): EnvFrame / Env = Env.frame()
+
+/// Whether `key` has an active provider in `frame` (or any ancestor frame).
+pub def envFrameHas(frame: EnvFrame, keyId: Int): Bool = {
+    let cur = cell Some(frame);
+    let found = cell false;
+    while (!(@found) && match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            Some(f) -> {
+                if (f.keyId == keyId) {
+                    found <- true
+                } else {
+                    cur <- f.parent
+                }
+            },
+            None -> (),
+        }
+    };
+    @found
+}
+
+/// Find the frame ID providing `keyId` starting at `frame`, or `-1` if absent.
+def envFrameFindBinding(frame: EnvFrame, keyId: Int): Int = {
+    let cur = cell Some(frame);
+    let found = cell (-1);
+    while (@found < 0 && match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            Some(f) -> {
+                if (f.keyId == keyId) {
+                    found <- f.id
+                } else {
+                    cur <- f.parent
+                }
+            },
+            None -> (),
+        }
+    };
+    @found
+}
+
+/// Allocate a typed `EnvKey a` with a process-unique ID and lazy `fallback`.
+pub def envKeyNew(_r: Reactor, fallback: () -> a): EnvKey a = EnvKey {
+    id: freshGlobalEnvId(),
+    fallback: fallback,
+    bindings: mapNew(),
+}
+
+/// Whether `key` has a provider in the active `EnvFrame`.
+pub def hasEnv(key: EnvKey a): Bool / Env =
+    envFrameHas(Env.frame(), key.id)
+
+/// Read `key` from a specific immutable `EnvFrame` (falling back to `key.fallback`).
+pub def readEnvInFrame(frame: EnvFrame, key: EnvKey a): a = {
+    let fid = envFrameFindBinding(frame, key.id);
+    if (fid >= 0) {
+        match mapGet(key.bindings, fid) {
+            Some(reader) -> reader(),
+            None -> (key.fallback)(),
+        }
+    } else {
+        (key.fallback)()
+    }
+}
+
+/// Read `key` from the nearest enclosing `provideEnv` / `overrideEnv` in `Env`.
+pub def useEnv(key: EnvKey a): a / Env =
+    readEnvInFrame(Env.frame(), key)
+
+/// Bind `key` to `reader` for all dynamic calls inside `body` using a fresh immutable `EnvFrame`.
+/// Routes through `withEnvFrameInReactor` so `r.envFrame` and L1 `effect Env` share one sync path.
+/// Note: if an enclosing `Owner` disposes later, the binding entry is removed and reading the stale
+/// `EnvFrame` via `readEnvInFrame` / `useEnv` safely falls back to `key.fallback` (`hasEnv` only checks `keyId`).
+pub def provideEnvInReactor(
+    r: Reactor,
+    key: EnvKey a,
+    reader: () -> a,
+    body: () -> res / {Env | e}
+): res / {Env | e} = {
+    let prev = Env.frame();
+    let nextId = freshGlobalEnvId();
+    let nextFrame = EnvFrame {
+        id: nextId,
+        depth: prev.depth + 1,
+        keyId: key.id,
+        parent: Some(prev),
+    };
+    mapInsert(key.bindings, nextId, reader);
+    // Attach cleanup only if an active disposal Owner exists so deferred
+    // subtrees capturing `nextFrame` keep resolving while mounted.
+    match @r.owner {
+        Some(o) -> if (!(@o.disposed)) {
+            vecPush(o.cleanups, () -> { let _ = mapRemove(key.bindings, nextId); () })
+        },
+        None -> (),
+    };
+    withEnvFrameInReactor(r, nextFrame, body)
+}
+
+/// Override `key` by transforming the enclosing value without self-recursion.
+pub def overrideEnvInReactor(
+    r: Reactor,
+    key: EnvKey a,
+    transform: a -> a,
+    body: () -> res / {Env | e}
+): res / {Env | e} = {
+    let prev = Env.frame();
+    let prevFid = envFrameFindBinding(prev, key.id);
+    let outerReader = if (prevFid >= 0) {
+        match mapGet(key.bindings, prevFid) {
+            Some(rd) -> rd,
+            None -> key.fallback,
+        }
+    } else {
+        key.fallback
+    };
+    provideEnvInReactor(r, key, () -> transform(outerReader()), body)
+}
+
+// ============================================================================
+// Reactive Graph, `Reactor` & L1 `effect Reactive`
+// ============================================================================
+
+/// Opaque snapshot of active scoped build/effect contexts.
+/// Bound to the UI/render thread where reactive contexts live.
+pub opaque data ScopeSnapshot {
+    envFrame: EnvFrame,
+    legacyEnter: Option (() -> (() -> Void)),
+}
+instance !Send ScopeSnapshot
+
+/// Construct a `ScopeSnapshot` carrying an immutable `EnvFrame` and optional legacy hook.
+pub def scopeSnapshotNew(frame: EnvFrame, legacyEnter: Option (() -> (() -> Void))): ScopeSnapshot =
+    ScopeSnapshot { envFrame: frame, legacyEnter: legacyEnter }
+
+/// Extract the immutable `EnvFrame` stored inside a `ScopeSnapshot`.
+pub def scopeSnapshotEnvFrame(snap: ScopeSnapshot): EnvFrame = snap.envFrame
+
+/// Opaque handle to the currently tracking reactive observer (if any).
+pub opaque data Observer {
+    inner: Option EffectNode,
+}
+instance !Send Observer
+
+/// Empty observer representing untracked evaluation.
+pub def noObserver(): Observer = Observer { inner: None }
+
+/// Internal reactive effect node.
+data EffectNode {
+    id: Int,
+    alive: Cell Bool,
+    queued: Cell Bool,
+    run: Cell (Option (() -> Void)),
+    deps: Vec SubList,
+    envFrame: EnvFrame,
+    scope: Option ScopeSnapshot,
+}
+
+/// Monomorphic subscriber list shared by `Signal a` and referenced by `EffectNode.deps`
+/// so `runEffectNode` and `disposeOwner` can unlink subscribers in O(1) amortized time.
+data SubList {
+    subs: Cell (Vec EffectNode),
+    subPos: Cell (Option (Map Int Int)),
+    deadCount: Cell Int,
+}
+
+/// Disposal scope owning effects, child scopes, and teardown callbacks.
+pub opaque data Owner {
+    reactorId: Int,
+    id: Int,
+    disposed: Cell Bool,
+    parent: Cell (Option Owner),
+    effects: Vec EffectNode,
+    cleanups: Vec (() -> Void),
+    children: Vec Owner,
+}
+
+/// Mutable reactive cell whose reads track subscribers automatically.
+pub opaque data Signal a {
+    id: Int,
+    value: Cell a,
+    subList: SubList,
+}
+
+/// Read-only derived reactive signal automatically kept in sync with its dependencies.
+pub opaque data Memo a {
+    inner: Signal a,
+}
+
+/// Per-runtime isolated reactive graph state.
+/// Replaces all process-level global `Cell` / `Vec` singletons from legacy `carafe.signal`.
+pub opaque data Reactor {
+    reactorId: Int,
+    nextId: Cell Int,
+    observer: Cell (Option EffectNode),
+    owner: Cell (Option Owner),
+    batchDepth: Cell Int,
+    batchDirty: Cell Bool,
+    flushing: Cell Bool,
+    pending: Cell (Vec EffectNode),
+    pendingAlt: Cell (Vec EffectNode),
+    dirtyHook: Cell (Option (() -> Void)),
+    envFrame: Cell EnvFrame,
+    scopeDepth: Cell Int,
+    scopeContexts: Vec (() -> (() -> (() -> Void))),
+}
+instance !Send Reactor
+
+// Monotonic process-unique Reactor, EffectNode & Env identity counters (prevents cross-Reactor ID collisions).
+def nextReactorIdCell: Cell Int = cell 1
+def nextEffectIdCell: Cell Int = cell 1
+def nextEnvIdCell: Cell Int = cell 1
+
+def freshGlobalEffectId(): Int = {
+    let id = @nextEffectIdCell;
+    nextEffectIdCell <- id + 1;
+    id
+}
+
+def freshGlobalEnvId(): Int = {
+    let id = @nextEnvIdCell;
+    nextEnvIdCell <- id + 1;
+    id
+}
+
+/// Create a fresh, completely isolated `Reactor` instance.
+pub def reactorNew(): Reactor = {
+    let rid = @nextReactorIdCell;
+    nextReactorIdCell <- rid + 1;
+    Reactor {
+        reactorId: rid,
+        nextId: cell 1,
+        observer: cell None,
+        owner: cell None,
+        batchDepth: cell 0,
+        batchDirty: cell false,
+        flushing: cell false,
+        pending: cell vecNew(),
+        pendingAlt: cell vecNew(),
+        dirtyHook: cell None,
+        envFrame: cell emptyEnvFrame(),
+        scopeDepth: cell 0,
+        scopeContexts: vecNew(),
+    }
+}
+
+/// Return the process-unique monotonic identity of `r`.
+pub def reactorId(r: Reactor): Int = r.reactorId
+
+/// L1 tail-resumptive effect supplying the active `Reactor` instance.
+pub effect Reactive {
+    def reactor(): Reactor,
+}
+
+/// Execute `body` with `r` bound to the L1 `Reactive` and `Env` effects.
+pub def withReactor(r: Reactor, body: () -> a / {Reactive, Env | e}): a / e =
+    match body() {
+        effect Reactive.reactor() -> resume(r),
+        effect Env.frame() -> resume(@r.envFrame),
+    }
+
+/// Execute `body` with only the L1 `Reactive` effect bound.
+pub def withReactorOnly(r: Reactor, body: () -> a / {Reactive | e}): a / e =
+    match body() {
+        effect Reactive.reactor() -> resume(r),
+    }
+
+/// Allocate a fresh monotonic ID scoped to `r`.
+pub def reactorFreshId(r: Reactor): Int = {
+    let id = @r.nextId;
+    r.nextId <- id + 1;
+    id
+}
+
+/// Read the currently tracked `EnvFrame` stored on `r`.
+pub def reactorEnvFrame(r: Reactor): EnvFrame = @r.envFrame
+
+/// Execute `body` while updating `r`'s tracked `EnvFrame` with `defer` restoration.
+pub def reactorWithEnvFrame(r: Reactor, frame: EnvFrame, body: () -> a / e): a / e = {
+    let prev = @r.envFrame;
+    r.envFrame <- frame;
+    defer { r.envFrame <- prev };
+    body()
+}
+
+/// Register a legacy scoped-context capturer on `r`.
+pub def reactorRegisterScopeContext(r: Reactor, capturer: () -> (() -> (() -> Void))): Void =
+    vecPush(r.scopeContexts, capturer)
+
+/// Mark entry into a legacy scoped context provider on `r`.
+pub def reactorPushScopeDepth(r: Reactor): Void =
+    r.scopeDepth <- @r.scopeDepth + 1
+
+/// Mark exit from a legacy scoped context provider on `r`.
+pub def reactorPopScopeDepth(r: Reactor): Void = {
+    let next = @r.scopeDepth - 1;
+    r.scopeDepth <- if (next < 0) 0 else next
+}
+
+/// Capture the current `EnvFrame` plus any active legacy scoped contexts on `r`.
+pub def reactorCaptureScope(r: Reactor): Option ScopeSnapshot = {
+    let depth = @r.scopeDepth;
+    let n = vecLen(r.scopeContexts);
+    let curEnv = @r.envFrame;
+    if (depth <= 0 || n <= 0) {
+        if (curEnv.depth <= 0) None
+        else Some(ScopeSnapshot { envFrame: curEnv, legacyEnter: None })
+    } else {
+        let entries: Vec (() -> (() -> Void)) = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(r.scopeContexts, @i) {
+                Some(cap) -> vecPush(entries, cap()),
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        Some(ScopeSnapshot {
+            envFrame: curEnv,
+            legacyEnter: Some(() -> {
+                let m = vecLen(entries);
+                let restores: Vec (() -> Void) = vecNew();
+                let j = cell 0;
+                while (@j < m) {
+                    match vecGet(entries, @j) {
+                        Some(ent) -> vecPush(restores, ent()),
+                        None -> (),
+                    };
+                    j <- @j + 1
+                };
+                () -> {
+                    let k = cell (vecLen(restores) - 1);
+                    while (@k >= 0) {
+                        match vecGet(restores, @k) {
+                            Some(rest) -> rest(),
+                            None -> (),
+                        };
+                        k <- @k - 1
+                    }
+                }
+            }),
+        })
+    }
+}
+
+/// Execute `body` with a previously captured `ScopeSnapshot` restored on `r` (abort-safe via `defer`).
+pub def reactorWithScope(r: Reactor, snap: Option ScopeSnapshot, body: () -> a): a = match snap {
+    None -> body(),
+    Some(s) -> {
+        let prevEnv = @r.envFrame;
+        r.envFrame <- s.envFrame;
+        defer { r.envFrame <- prevEnv };
+        match s.legacyEnter {
+            None -> body(),
+            Some(enter) -> {
+                let restore = enter();
+                reactorPushScopeDepth(r);
+                defer {
+                    reactorPopScopeDepth(r);
+                    restore()
+                };
+                body()
+            },
+        }
+    },
+}
+
+// ============================================================================
+// Dirty Hook, Ownership Scopes & Abort-Safe `batch` / `untracked` / `withObserver`
+// ============================================================================
+
+/// Register a callback invoked whenever any signal on `r` changes.
+pub def reactorSetDirtyHook(r: Reactor, hook: Option (() -> Void)): Void =
+    r.dirtyHook <- hook
+
+/// Whether a dirty hook is currently installed on `r`.
+pub def reactorHasDirtyHook(r: Reactor): Bool = match @r.dirtyHook {
+    Some(_) -> true,
+    None -> false,
+}
+
+/// Notify the dirty hook on `r` directly.
+pub def reactorNotifyDirty(r: Reactor): Void = match @r.dirtyHook {
+    Some(f) -> f(),
+    None -> (),
+}
+
+/// Create a new root disposal scope (`Owner`) scoped to `r`.
+pub def reactorOwnerNew(r: Reactor): Owner = Owner {
+    reactorId: r.reactorId,
+    id: reactorFreshId(r),
+    disposed: cell false,
+    parent: cell None,
+    effects: vecNew(),
+    cleanups: vecNew(),
+    children: vecNew(),
+}
+
+/// Whether two handles belong to the same disposal scope across any `Reactor` instances.
+pub def sameOwner(a: Owner, b: Owner): Bool = a.reactorId == b.reactorId && a.id == b.id
+
+/// Number of live child scopes currently retained on `owner`.
+pub def ownerChildCount(owner: Owner): Int = vecLen(owner.children)
+
+/// Create a child disposal scope attached to the active `Owner` on `r`.
+pub def reactorOwnerChild(r: Reactor): Owner = {
+    let o = reactorOwnerNew(r);
+    match @r.owner {
+        Some(parent) -> if (!(@parent.disposed)) {
+            o.parent <- Some(parent);
+            vecPush(parent.children, o)
+        },
+        None -> (),
+    };
+    o
+}
+
+/// Run `body` with `owner` active on `r` (abort-safe via `defer`).
+pub def reactorWithOwner(r: Reactor, owner: Owner, body: () -> a / e): a / e = {
+    let prev = @r.owner;
+    r.owner <- Some(owner);
+    defer { r.owner <- prev };
+    body()
+}
+
+/// Return the active `Owner` on `r` (if any).
+pub def reactorCurrentOwner(r: Reactor): Option Owner = @r.owner
+
+/// Return the active `Observer` on `r`.
+pub def reactorCurrentObserver(r: Reactor): Observer = Observer { inner: @r.observer }
+
+/// Run `body` with `obs` active as `r`'s tracking observer (abort-safe via `defer`).
+pub def reactorWithObserver(r: Reactor, obs: Observer, body: () -> a / e): a / e = {
+    let prev = @r.observer;
+    r.observer <- obs.inner;
+    defer { r.observer <- prev };
+    body()
+}
+
+/// Register a teardown callback on the active `Owner` on `r`.
+pub def reactorOnCleanup(r: Reactor, cb: () -> Void): Void = match @r.owner {
+    Some(o) -> if (!(@o.disposed)) { vecPush(o.cleanups, cb) },
+    None -> (),
+}
+
+/// Return the enclosing `Owner` for a static layout node, creating a fallback only if none is active.
+/// Static layout nodes share the nearest dynamic-boundary `Owner` instead of allocating their own.
+pub def reactorSharedOwner(r: Reactor): Owner = match @r.owner {
+    Some(o) if (!(@o.disposed)) -> o,
+    _ -> reactorOwnerNew(r),
+}
+
+def compactSubList(sl: SubList): Void = {
+    let oldSubs = @sl.subs;
+    let n = vecLen(oldSubs);
+    if (@sl.deadCount >= n) {
+        sl.subs <- vecNew();
+        sl.subPos <- None;
+        sl.deadCount <- 0
+    } else {
+        let kept = vecNew();
+        let j = cell 0;
+        while (@j < n) {
+            match vecGet(oldSubs, @j) {
+                Some(e) if (@e.alive) -> vecPush(kept, e),
+                _ -> (),
+            };
+            j <- @j + 1
+        };
+        sl.subs <- kept;
+        sl.deadCount <- 0;
+        let kn = vecLen(kept);
+        if (kn >= 16) {
+            let m: Map Int Int = mapWithCapacity(kn + 8);
+            let k = cell 0;
+            while (@k < kn) {
+                match vecGet(kept, @k) {
+                    Some(e) -> mapInsert(m, e.id, @k),
+                    None -> (),
+                };
+                k <- @k + 1
+            };
+            sl.subPos <- Some(m)
+        } else {
+            sl.subPos <- None
+        }
+    }
+}
+
+def removeSubFromList(sl: SubList, targetId: Int): Void = {
+    let subs = @sl.subs;
+    let n = vecLen(subs);
+    if (n > 0) {
+        match @sl.subPos {
+            Some(posMap) -> match mapGet(posMap, targetId) {
+                Some(idx) -> {
+                    let _ = mapRemove(posMap, targetId);
+                    let lastIdx = n - 1;
+                    if (idx < lastIdx) {
+                        match vecGet(subs, lastIdx) {
+                            Some(lastEff) -> {
+                                vecSet(subs, idx, lastEff);
+                                mapInsert(posMap, lastEff.id, idx)
+                            },
+                            None -> (),
+                        }
+                    };
+                    let _ = vecPop(subs);
+                    if (n - 1 < 8) { sl.subPos <- None }
+                },
+                None -> (),
+            },
+            None -> {
+                let i = cell 0;
+                let found = cell (-1);
+                while (@i < n && @found < 0) {
+                    match vecGet(subs, @i) {
+                        Some(e) if (e.id == targetId) -> found <- @i,
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                };
+                let idx = @found;
+                if (idx >= 0) {
+                    let k = cell idx;
+                    let last = n - 1;
+                    while (@k < last) {
+                        match vecGet(subs, @k + 1) {
+                            Some(nxt) -> vecSet(subs, @k, nxt),
+                            None -> (),
+                        };
+                        k <- @k + 1
+                    };
+                    let _ = vecPop(subs);
+                    ()
+                }
+            },
+        }
+    }
+}
+
+def unlinkEffectDeps(e: EffectNode): Void = {
+    let nd = vecLen(e.deps);
+    if (nd > 0) {
+        let di = cell 0;
+        while (@di < nd) {
+            match vecGet(e.deps, @di) {
+                Some(sl) -> removeSubFromList(sl, e.id),
+                None -> (),
+            };
+            di <- @di + 1
+        };
+        vecClear(e.deps)
+    }
+}
+
+def detachOwnerFromParent(owner: Owner): Void = {
+    match @owner.parent {
+        Some(p) -> {
+            owner.parent <- None;
+            if (!(@p.disposed)) {
+                let chs = p.children;
+                let n = vecLen(chs);
+                let i = cell 0;
+                let found = cell (-1);
+                while (@i < n && @found < 0) {
+                    match vecGet(chs, @i) {
+                        Some(ch) if (ch.reactorId == owner.reactorId && ch.id == owner.id) -> found <- @i,
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                };
+                let idx = @found;
+                if (idx >= 0) {
+                    let lastIdx = n - 1;
+                    if (idx < lastIdx) {
+                        match vecGet(chs, lastIdx) {
+                            Some(lastCh) -> vecSet(chs, idx, lastCh),
+                            None -> (),
+                        }
+                    };
+                    let _ = vecPop(chs);
+                    ()
+                }
+            }
+        },
+        None -> (),
+    }
+}
+
+/// Dispose an `Owner`, stopping all owned effects, unlinking dependencies, and detaching from its parent scope.
+pub def disposeOwner(owner: Owner): Void = {
+    if (!(@owner.disposed)) {
+        owner.disposed <- true;
+        detachOwnerFromParent(owner);
+        let nChildren = vecLen(owner.children);
+        let ci = cell 0;
+        while (@ci < nChildren) {
+            match vecGet(owner.children, @ci) {
+                Some(ch) -> disposeOwner(ch),
+                None -> (),
+            };
+            ci <- @ci + 1
+        };
+        let nEff = vecLen(owner.effects);
+        let ei = cell 0;
+        while (@ei < nEff) {
+            match vecGet(owner.effects, @ei) {
+                Some(e) -> {
+                    let wasAlive = @e.alive;
+                    e.alive <- false;
+                    e.run <- None;
+                    if (wasAlive) {
+                        unlinkEffectDeps(e)
+                    } else {
+                        vecClear(e.deps)
+                    }
+                },
+                None -> (),
+            };
+            ei <- @ei + 1
+        };
+        let nClean = vecLen(owner.cleanups);
+        let ki = cell 0;
+        while (@ki < nClean) {
+            match vecGet(owner.cleanups, @ki) {
+                Some(fn) -> fn(),
+                None -> (),
+            };
+            ki <- @ki + 1
+        };
+        vecClear(owner.children);
+        vecClear(owner.effects);
+        vecClear(owner.cleanups)
+    }
+}
+
+def runEffectNode(r: Reactor, e: EffectNode): Void = {
+    if (@e.alive) {
+        match @e.run {
+            Some(fn) -> {
+                unlinkEffectDeps(e);
+                let prev = @r.observer;
+                r.observer <- Some(e);
+                let prevEnv = @r.envFrame;
+                r.envFrame <- e.envFrame;
+                defer {
+                    r.envFrame <- prevEnv;
+                    r.observer <- prev
+                };
+                reactorWithScope(r, e.scope, () -> withEnvFrameInReactor(r, e.envFrame, fn))
+            },
+            None -> (),
+        }
+    }
+}
+
+def flushPending(r: Reactor): Void = {
+    if (!(@r.flushing)) {
+        r.flushing <- true;
+        defer { r.flushing <- false };
+        let running = cell true;
+        while (@running) {
+            let q = @r.pending;
+            let n = vecLen(q);
+            if (n == 0) {
+                running <- false
+            } else {
+                let nextQ = @r.pendingAlt;
+                vecClear(nextQ);
+                r.pending <- nextQ;
+                r.pendingAlt <- q;
+                let i = cell 0;
+                while (@i < n) {
+                    match vecGet(q, @i) {
+                        Some(e) -> {
+                            e.queued <- false;
+                            runEffectNode(r, e)
+                        },
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                vecClear(q)
+            }
+        }
+    }
+}
+
+/// Batch multiple signal updates on `r` with abort-safe `defer` depth restoration.
+pub def reactorBatch(r: Reactor, body: () -> a / e): a / e = {
+    r.batchDepth <- @r.batchDepth + 1;
+    defer {
+        let next = @r.batchDepth - 1;
+        r.batchDepth <- if (next < 0) 0 else next;
+        if (@r.batchDepth == 0) {
+            flushPending(r);
+            if (@r.batchDirty) {
+                r.batchDirty <- false;
+                reactorNotifyDirty(r)
+            }
+        }
+    };
+    body()
+}
+
+/// Evaluate `body` on `r` without subscribing the active observer (`defer`-guarded).
+pub def reactorUntracked(r: Reactor, body: () -> a / e): a / e =
+    reactorWithObserver(r, noObserver(), body)
+
+// ============================================================================
+// Signals, Memos & Effects on `Reactor`
+// ============================================================================
+
+/// Create a reactive `Signal` scoped to `r`.
+pub def reactorSignal(r: Reactor, initial: a): Signal a = Signal {
+    id: reactorFreshId(r),
+    value: cell initial,
+    subList: SubList {
+        subs: cell vecNew(),
+        subPos: cell None,
+        deadCount: cell 0,
+    },
+}
+
+/// Number of subscriber entries currently retained on `sig`.
+pub def signalSubCount(sig: Signal a): Int = vecLen(@sig.subList.subs)
+
+/// Read a `Signal`, tracking dependency against `r`'s active observer.
+pub def reactorGet(r: Reactor, sig: Signal a): a = {
+    match @r.observer {
+        Some(obs) -> if (@obs.alive) {
+            let sl = sig.subList;
+            let subs = @sl.subs;
+            let n = vecLen(subs);
+            match @sl.subPos {
+                Some(posMap) -> {
+                    if (!mapContains(posMap, obs.id)) {
+                        let idx = vecLen(subs);
+                        vecPush(subs, obs);
+                        mapInsert(posMap, obs.id, idx);
+                        vecPush(obs.deps, sl)
+                    }
+                },
+                None -> {
+                    let i = cell 0;
+                    let found = cell false;
+                    let dead = cell 0;
+                    while (@i < n) {
+                        match vecGet(subs, @i) {
+                            Some(e) -> if (@e.alive) {
+                                if (e.id == obs.id) { found <- true }
+                            } else {
+                                dead <- @dead + 1
+                            },
+                            None -> (),
+                        };
+                        i <- @i + 1
+                    };
+                    if (@dead >= 8 && @dead * 2 >= n) {
+                        compactSubList(sl);
+                        if (!(@found)) {
+                            let curSubs = @sl.subs;
+                            let idx = vecLen(curSubs);
+                            vecPush(curSubs, obs);
+                            match @sl.subPos {
+                                Some(m) -> mapInsert(m, obs.id, idx),
+                                None -> (),
+                            };
+                            vecPush(obs.deps, sl)
+                        }
+                    } else if (!(@found)) {
+                        vecPush(subs, obs);
+                        vecPush(obs.deps, sl);
+                        if (n + 1 >= 16) {
+                            let m: Map Int Int = mapWithCapacity(n + 16);
+                            let k = cell 0;
+                            let kn = n + 1;
+                            while (@k < kn) {
+                                match vecGet(subs, @k) {
+                                    Some(e) if (@e.alive) -> mapInsert(m, e.id, @k),
+                                    _ -> (),
+                                };
+                                k <- @k + 1
+                            };
+                            sl.subPos <- Some(m)
+                        }
+                    }
+                },
+            }
+        },
+        None -> (),
+    };
+    @sig.value
+}
+
+/// Read a `Signal` without registering a reactive dependency.
+pub def peek(sig: Signal a): a = @sig.value
+
+/// Write a new value to `sig` and notify live subscribers on `r`.
+pub def reactorSet(r: Reactor, sig: Signal a, nextVal: a): Void = {
+    sig.value <- nextVal;
+    let sl = sig.subList;
+    let oldSubs = @sl.subs;
+    let n = vecLen(oldSubs);
+    let enqueued = cell false;
+    if (n > 0) {
+        let hasDead = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(oldSubs, @i) {
+                Some(e) -> if (@e.alive) {
+                    enqueued <- true;
+                    if (!(@e.queued)) {
+                        e.queued <- true;
+                        vecPush(@r.pending, e)
+                    }
+                } else {
+                    hasDead <- true
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@hasDead) {
+            compactSubList(sl)
+        }
+    };
+    if (@enqueued) {
+        if (@r.batchDepth == 0) {
+            flushPending(r);
+            reactorNotifyDirty(r)
+        } else {
+            r.batchDirty <- true
+        }
+    }
+}
+
+/// Equality-guarded write on `r`.
+pub def (Eq a) => reactorSetEq(r: Reactor, sig: Signal a, nextVal: a): Bool = {
+    if (peek(sig) == nextVal) {
+        false
+    } else {
+        reactorSet(r, sig, nextVal);
+        true
+    }
+}
+
+/// Create a reactive effect on `r` bound to its active `Owner`.
+pub def reactorEffect(r: Reactor, run: () -> Void): Void = {
+    let node = EffectNode {
+        id: freshGlobalEffectId(),
+        alive: cell true,
+        queued: cell false,
+        run: cell Some(run),
+        deps: vecNew(),
+        envFrame: @r.envFrame,
+        scope: reactorCaptureScope(r),
+    };
+    match @r.owner {
+        Some(o) -> if (!(@o.disposed)) { vecPush(o.effects, node) },
+        None -> (),
+    };
+    runEffectNode(r, node)
+}
+
+/// Create a derived `Memo` on `r`.
+pub def reactorMemo(r: Reactor, compute: () -> a): Memo a = {
+    let sigRef: Cell (Option (Signal a)) = cell None;
+    reactorEffect(r, () -> {
+        let v = compute();
+        match @sigRef {
+            None -> sigRef <- Some(reactorSignal(r, v)),
+            Some(s) -> reactorSet(r, s, v),
+        }
+    });
+    match @sigRef {
+        Some(s) -> Memo { inner: s },
+        None -> Memo { inner: reactorSignal(r, reactorUntracked(r, compute)) },
+    }
+}
+
+/// Equality-guarded `Memo` on `r`.
+pub def (Eq a) => reactorMemoEq(r: Reactor, compute: () -> a): Memo a = {
+    let sigRef: Cell (Option (Signal a)) = cell None;
+    reactorEffect(r, () -> {
+        let v = compute();
+        match @sigRef {
+            None -> sigRef <- Some(reactorSignal(r, v)),
+            Some(s) -> {
+                let _ = reactorSetEq(r, s, v);
+                ()
+            },
+        }
+    });
+    match @sigRef {
+        Some(s) -> Memo { inner: s },
+        None -> Memo { inner: reactorSignal(r, reactorUntracked(r, compute)) },
+    }
+}
+
+/// Read a `Memo` tracking dependency on `r`.
+pub def reactorGetMemo(r: Reactor, m: Memo a): a = reactorGet(r, m.inner)
+
+/// Read a `Memo` without tracking.
+pub def peekMemo(m: Memo a): a = peek(m.inner)
+
+// ============================================================================
+// L1 Effect-Polymorphic Ergonomic Helpers (`effect Reactive`)
+// ============================================================================
+
+/// L1 `batch` guarded by `defer`: guarantees depth & flush restoration on any exit.
+/// Explicitly keeps `Reactive` in `body`'s effect row so nested `batchEff(() -> setEff(...))`
+/// and `boundary`/`exit` receive the live `Reactive` evidence binding directly.
+pub def batchEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    r.batchDepth <- @r.batchDepth + 1;
+    defer {
+        let next = @r.batchDepth - 1;
+        r.batchDepth <- if (next < 0) 0 else next;
+        if (@r.batchDepth == 0) {
+            flushPending(r);
+            if (@r.batchDirty) {
+                r.batchDirty <- false;
+                reactorNotifyDirty(r)
+            }
+        }
+    };
+    body()
+}
+
+/// L1 `untracked` guarded by `defer`.
+pub def untrackedEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    let prev = @r.observer;
+    r.observer <- None;
+    defer { r.observer <- prev };
+    body()
+}
+
+/// L1 `signal` creation via `effect Reactive`.
+pub def signalEff(initial: a): Signal a / Reactive =
+    reactorSignal(Reactive.reactor(), initial)
+
+/// L1 `get` via `effect Reactive`.
+pub def getEff(sig: Signal a): a / Reactive =
+    reactorGet(Reactive.reactor(), sig)
+
+/// L1 `set` via `effect Reactive`.
+pub def setEff(sig: Signal a, nextVal: a): Void / Reactive =
+    reactorSet(Reactive.reactor(), sig, nextVal)
+
+/// L1 `effect` registration via `effect Reactive`.
+/// Accepts both pure callbacks and callbacks using `effect Reactive` (`getEff` / `setEff` / etc.).
+pub def effectEff(run: () -> Void / Reactive): Void / Reactive = {
+    let r = Reactive.reactor();
+    reactorEffect(r, () -> withReactorOnly(r, run))
+}
+
+/// L1 `ownerNew` via `effect Reactive`.
+pub def ownerNewEff(): Owner / Reactive =
+    reactorOwnerNew(Reactive.reactor())
+
+/// L1 `ownerChild` via `effect Reactive`.
+pub def ownerChildEff(): Owner / Reactive =
+    reactorOwnerChild(Reactive.reactor())
+
+/// L1 `sharedOwner` for static layout nodes (no redundant `Owner` allocation).
+pub def sharedOwnerEff(): Owner / Reactive =
+    reactorSharedOwner(Reactive.reactor())
+
+/// L1 `withOwner` via `effect Reactive` (abort-safe via `defer`).
+pub def withOwnerEff(owner: Owner, body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    let prev = @r.owner;
+    r.owner <- Some(owner);
+    defer { r.owner <- prev };
+    body()
+}
+
+/// L1 `withObserver` via `effect Reactive` (abort-safe via `defer`).
+pub def withObserverEff(obs: Observer, body: () -> a / {Reactive | e}): a / {Reactive | e} = {
+    let r = Reactive.reactor();
+    let prev = @r.observer;
+    r.observer <- obs.inner;
+    defer { r.observer <- prev };
+    body()
+}
+
+// ============================================================================
+// Unified `Live s a | s -> a` Concept
+// ============================================================================
+
+/// Polymorphic reactive input source: accepts static values, `Signal a`, `Memo a`, or `() -> a`.
+pub concept Live s a | s -> a {
+    def liveIsDyn(src: s): Bool,
+    def liveRead(src: s): a,
+    def liveReadIn(_r: Reactor, src: s): a = liveRead(src),
+}
+
+instance Live String String {
+    def liveIsDyn(_: String): Bool = false
+    def liveRead(s: String): String = s
+    def liveReadIn(_: Reactor, s: String): String = s
+}
+
+instance Live Int Int {
+    def liveIsDyn(_: Int): Bool = false
+    def liveRead(n: Int): Int = n
+    def liveReadIn(_: Reactor, n: Int): Int = n
+}
+
+instance Live Float Float {
+    def liveIsDyn(_: Float): Bool = false
+    def liveRead(f: Float): Float = f
+    def liveReadIn(_: Reactor, f: Float): Float = f
+}
+
+instance Live Bool Bool {
+    def liveIsDyn(_: Bool): Bool = false
+    def liveRead(b: Bool): Bool = b
+    def liveReadIn(_: Reactor, b: Bool): Bool = b
+}
+
+instance Live Color Color {
+    def liveIsDyn(_: Color): Bool = false
+    def liveRead(c: Color): Color = c
+    def liveReadIn(_: Reactor, c: Color): Color = c
+}
+
+instance Live Vec2 Vec2 {
+    def liveIsDyn(_: Vec2): Bool = false
+    def liveRead(v: Vec2): Vec2 = v
+    def liveReadIn(_: Reactor, v: Vec2): Vec2 = v
+}
+
+instance Live Rect Rect {
+    def liveIsDyn(_: Rect): Bool = false
+    def liveRead(r: Rect): Rect = r
+    def liveReadIn(_: Reactor, r: Rect): Rect = r
+}
+
+instance Live Edges Edges {
+    def liveIsDyn(_: Edges): Bool = false
+    def liveRead(e: Edges): Edges = e
+    def liveReadIn(_: Reactor, e: Edges): Edges = e
+}
+
+instance Live CursorKind CursorKind {
+    def liveIsDyn(_: CursorKind): Bool = false
+    def liveRead(c: CursorKind): CursorKind = c
+    def liveReadIn(_: Reactor, c: CursorKind): CursorKind = c
+}
+
+instance Live (List a) (List a) {
+    def liveIsDyn(_: List a): Bool = false
+    def liveRead(xs: List a): List a = xs
+    def liveReadIn(_: Reactor, xs: List a): List a = xs
+}
+
+instance Live (Vec a) (Vec a) {
+    def liveIsDyn(_: Vec a): Bool = false
+    def liveRead(v: Vec a): Vec a = v
+    def liveReadIn(_: Reactor, v: Vec a): Vec a = v
+}
+
+instance Live (() -> a) a {
+    def liveIsDyn(_: () -> a): Bool = true
+    def liveRead(f: () -> a): a = f()
+    def liveReadIn(_: Reactor, f: () -> a): a = f()
+}
+
+/// Bind a `Live` source on `r`: static sources apply once with zero effect overhead.
+pub def (Live s a) => reactorBindLive(r: Reactor, src: s, apply: a -> Void): Void = {
+    if (liveIsDyn(src)) {
+        reactorEffect(r, () -> apply(liveReadIn(r, src)))
+    } else {
+        apply(liveReadIn(r, src))
+    }
+}
