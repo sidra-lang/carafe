@@ -22,7 +22,7 @@ use carafe.geom.{clampSliceLo, clampSliceHi, clampUtf8ByteOffset, utf8SeqByteLen
 use carafe.hmr.{HmrCodec, hmrEncode, hmrDecode, hmrBind}
 use carafe.markdown
 use carafe.theme.{defaultThemeLight, defaultThemeDark, themeFor, themeMetricsFor, provideThemeEnv, withTheme, domainTok, T}
-use carafe.icon.iconPlus
+use carafe.icon.{iconPlus, iconClose}
 use carafe.ui
 use carafe.reactive.{
     reactorNew, reactorId, sameOwner, reactorSignal, reactorGet, reactorSet,
@@ -10142,6 +10142,7 @@ def main(): Void = {
     testInlineAndDisplayMath();
     testPromotedLayerScrollShiftZeroRepaint();
     testWave2BThemeKitAndImeSignals();
+    testWave2BR1Regressions();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -17735,4 +17736,139 @@ def testWave2BThemeKitAndImeSignals(): Void = {
     assert(testerImageNaturalSize(imgTB, imgUrl) == Some((200.0, 600.0)));
 
     printLn("[PASS] Wave 2B (unified Theme + T.*/DomainToken, modern pipeable carafe.ui + disclosure 0 Base repaint, inputIsComposing/inputSelection, Env-derived markdown, per-Runtime imageNaturalDims)")
+}
+
+def testWave2BR1Regressions(): Void = {
+    // P1-1: Disabled textField/searchField structurally blocks focus, edit, IME, and submit
+    let dis = signal(false);
+    let val = signal("");
+    let query = signal("");
+    let submits = cell 0;
+    let fc = focusController();
+    let sc = focusController();
+    let disT = testerNewDsl(420.0, 260.0, () -> dsl.col([
+        carafe.ui.intoView(
+            carafe.ui.textField(val, "edit")
+                |> carafe.ui.fieldFocus(fc)
+                |> carafe.ui.fieldInputTestId("r1-edit")
+                |> carafe.ui.fieldOnSubmit(_ -> { submits <- @submits + 1 })
+                |> carafe.ui.disabled(() -> get(dis))
+        ),
+        carafe.ui.intoView(
+            carafe.ui.searchField(query, "search")
+                |> carafe.ui.fieldFocus(sc)
+                |> carafe.ui.fieldInputTestId("r1-search")
+                |> carafe.ui.disabled(() -> get(dis))
+        ),
+    ]));
+    let _ = testerStep(disT);
+    focusInput(fc);
+    assert(treeFocusedId(disT.rt.tree) >= 0);
+    dis := true;
+    let _ = testerStep(disT);
+    assert(treeFocusedId(disT.rt.tree) < 0);
+    testerType(disT, "x");
+    testerKey(disT, "Enter", false, false);
+    focusInput(sc);
+    testerImeCommit(disT, "y");
+    assert(peek(val) == "" && peek(query) == "" && @submits == 0);
+
+    // P1-2: Synchronous rebind of FocusController inside inputIsComposing effect never writes stale selection
+    let one = signal("abc");
+    let two = signal("");
+    let reFc = focusController();
+    let reCs = inputIsComposing(reFc);
+    let reSs = inputSelection(reFc);
+    let reT = testerNewDsl(420.0, 240.0, () -> dsl.col([
+        carafe.ui.intoView(
+            carafe.ui.textField(one, "first")
+                |> carafe.ui.fieldFocus(reFc)
+                |> carafe.ui.fieldInputTestId("r1-first")
+        ),
+        carafe.ui.intoView(
+            carafe.ui.textField(two, "second")
+                |> carafe.ui.fieldInputTestId("r1-second")
+        ),
+    ]));
+    let _ = testerStep(reT);
+    let twoView = match testerFindTag(reT, "r1-second") {
+        Some(n) -> View { tree: reT.rt.tree, id: nodeIdOf(n), gen: nodeGen(n) },
+        None -> panic("missing r1-second"),
+    };
+    focusInputEnd(reFc);
+    assert(peek(reSs).cursor == 3);
+    let reOwn = ownerNew();
+    withOwner(reOwn, () -> effect(() -> {
+        if (get(reCs)) { let _ = bindFocus(reFc)(twoView); () }
+    }));
+    testerImePreedit(reT, "中");
+    let reCursor = peek(reSs).cursor;
+    let reComp = peek(reCs);
+    disposeOwner(reOwn);
+    assert(!reComp && reCursor == 0);
+
+    // P1-3: dimOpacity neither steals caller-owned layer nor keeps an active layer at rest when disabled
+    let layDis = signal(false);
+    let layOwnT = testerNewDsl(400.0, 220.0, () -> dsl.col([
+        carafe.ui.intoView(carafe.ui.button("layered", () -> ()) |> carafe.ui.disabled(() -> get(layDis))) |> layer,
+    ]));
+    let _ = testerStep(layOwnT);
+    assert(testerActiveLayerCount(layOwnT) == 1);
+    layDis := true;
+    let _ = testerStep(layOwnT);
+    assert(testerActiveLayerCount(layOwnT) == 1);
+    layDis := false;
+    let _ = testerStep(layOwnT);
+    assert(testerActiveLayerCount(layOwnT) == 1);
+
+    let restDisT = testerNewDsl(400.0, 220.0, () -> dsl.col([
+        carafe.ui.intoView(carafe.ui.button("static-dis", () -> ()) |> carafe.ui.disabledVal(true)),
+    ]));
+    let _ = testerStep(restDisT);
+    assert(testerActiveLayerCount(restDisT) == 0);
+
+    // P1-4: markdownView theme memo lives strictly under Markdown root Owner (0 leaked subs after local clear)
+    let mdTh = signal(defaultThemeLight());
+    let mdOwnT = testerNew(420.0, 260.0, () -> provideTheme(mdTh, () -> {
+        let _ = col(() -> { let _ = carafe.markdown.markdownView("Hello **world**"); () }) |> testId("r1-md-parent");
+        ()
+    }));
+    let mdParent = match testerFindTag(mdOwnT, "r1-md-parent") {
+        Some(n) -> n,
+        None -> panic("missing r1-md-parent"),
+    };
+    let subsBefore = carafe.signal.signalSubCount(mdTh);
+    assert(subsBefore > 0 && nodeChildCount(mdParent) == 1);
+    treeClearChildren(mdOwnT.rt.tree, nodeIdOf(mdParent));
+    mdTh := defaultThemeDark();
+    assert(nodeChildCount(mdParent) == 0);
+    assert(carafe.signal.signalSubCount(mdTh) == 0);
+
+    // P2-1: iconButton shrinks cleanly when switching Touch -> Compact
+    let icScope = signal(themeFor(false, ScaleTouch));
+    let compactTh = themeFor(false, ScaleCompact);
+    let icT = testerNewDsl(420.0, 180.0, () -> dsl.row([
+        provideThemeEnv(icScope, () -> carafe.ui.intoView(carafe.ui.iconButton(iconClose(), () -> ())) |> testId("r1-ic-switch")),
+        provideThemeEnv(compactTh, () -> carafe.ui.intoView(carafe.ui.iconButton(iconClose(), () -> ())) |> testId("r1-ic-ctrl")),
+    ]));
+    let _ = testerStep(icT);
+    let wTouch = (testerBounds(icT, "r1-ic-switch")).w;
+    let wCtrl = (testerBounds(icT, "r1-ic-ctrl")).w;
+    assert(wTouch > wCtrl);
+    icScope := compactTh;
+    let _ = testerStep(icT);
+    assert(absFloat((testerBounds(icT, "r1-ic-switch")).w - wCtrl) < 0.01);
+
+    // P2-2: fieldMaxH constrains multiline autoGrow layout height
+    let longVal = signal("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq");
+    let mhT = testerNewDsl(360.0, 680.0, () -> dsl.col([
+        carafe.ui.intoView(carafe.ui.textField(longVal, "cap 60") |> carafe.ui.multiline |> carafe.ui.autoGrow |> carafe.ui.fieldMaxH(60.0) |> carafe.ui.fieldInputTestId("r1-cap-60")),
+        carafe.ui.intoView(carafe.ui.textField(longVal, "cap 90") |> carafe.ui.multiline |> carafe.ui.autoGrow |> carafe.ui.fieldMaxH(90.0) |> carafe.ui.fieldInputTestId("r1-cap-90")),
+    ]));
+    let _ = testerStep(mhT);
+    let h60 = (testerBounds(mhT, "r1-cap-60")).h;
+    let h90 = (testerBounds(mhT, "r1-cap-90")).h;
+    assert(h60 <= 60.01 && h90 <= 90.01 && h90 > h60);
+
+    printLn("[PASS] Wave 2B R1 regressions (disabled field inert, reentrant IME rebind, Base-layer dimOpacity, Markdown owner scope, iconButton shrink, fieldMaxH)")
 }
