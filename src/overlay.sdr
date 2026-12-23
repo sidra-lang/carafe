@@ -1675,8 +1675,8 @@ def computePopoverGeomFloat(
 // ── Lifecycle-Aware Animated Overlay Slot ───────────────────────────────────
 
 /// L1 `EnvKey` linking nested overlays to their logical enclosing overlay slot
-/// (`(parentNodeId, parentNodeGen, childLockAndCloseCallbacks)`).
-def activeOverlayParentKey: EnvKey (Option (Int, Int, Vec (() -> Void))) =
+/// (`(parentNodeId, parentNodeGen, childParentLockSyncCallbacks)`).
+def activeOverlayParentKey: EnvKey (Option (Int, Int, Vec (Bool -> Void))) =
     envKeyNew(compatReactor(), () -> None)
 
 /// Clear focus if it currently lives outside the newly activated interactive overlay `overlayId`.
@@ -1753,7 +1753,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     let runOwn: Cell (Option Owner) = cell None;
     let branchOwn: Cell (Option Owner) = cell None;
     let layerCell: Cell (Option AutoLayer) = cell None;
-    let childClosersCell: Cell (Vec (() -> Void)) = cell vecNew();
+    let childSyncsCell: Cell (Vec (Bool -> Void)) = cell vecNew();
     let prog = animValue(0.0);
 
     let cancelRun = () -> match @runOwn {
@@ -1764,13 +1764,13 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
         None -> (),
     };
 
-    let cascadeChildren = () -> {
-        let cs = @childClosersCell;
+    let cascadeChildren = (locked: Bool) -> {
+        let cs = @childSyncsCell;
         let n = vecLen(cs);
         let i = cell 0;
         while (@i < n) {
             match vecGet(cs, @i) {
-                Some(fn) -> fn(),
+                Some(fn) -> fn(locked),
                 None -> (),
             };
             i <- @i + 1
@@ -1780,7 +1780,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     let lockSlotForExit = (mid: Int, mgen: Int) -> {
         closing <- true;
         removeOverlayDismiss(t, mid);
-        cascadeChildren();
+        cascadeChildren(true);
         match treeGetGen(t, mid, mgen) {
             Some(onode) -> {
                 if (spec.disablePointerOnExit) {
@@ -1794,12 +1794,32 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
         }
     };
 
+    let unlockSlotForReopen = (mid: Int, mgen: Int) -> {
+        closing <- false;
+        match treeGetGen(t, mid, mgen) {
+            Some(onode) -> {
+                setNodePointerEvents(onode, true);
+                setNodePointerEventsSelf(onode, !passThrough);
+                setNodeInert(onode, false);
+                if (!passThrough) {
+                    clearBackgroundFocusOutside(t, mid)
+                };
+                match onDismiss {
+                    Some(cb) -> pushOverlayDismissWithPriority(t, mid, @activePrio, cb),
+                    None -> (),
+                }
+            },
+            None -> (),
+        };
+        cascadeChildren(false)
+    };
+
     let unmount = () -> {
         let mid = @mountedId;
         let mgen = @mountedGen;
         closing <- false;
-        cascadeChildren();
-        childClosersCell <- vecNew();
+        cascadeChildren(true);
+        childSyncsCell <- vecNew();
         if (mid >= 0) {
             match @layerCell {
                 Some(al) -> {
@@ -1848,9 +1868,15 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                     Some((pId, pGen, pChildren)) -> {
                         setNodeLogicalOverlayParent(onode, pId, pGen);
                         let capGen = ngen;
-                        vecPush(pChildren, () -> {
-                            if (@mountedId == nid && @mountedGen == capGen && !(@closing)) {
-                                lockSlotForExit(nid, capGen)
+                        vecPush(pChildren, (locked: Bool) -> {
+                            if (@mountedId == nid && @mountedGen == capGen) {
+                                if (locked) {
+                                    if (!(@closing)) {
+                                        lockSlotForExit(nid, capGen)
+                                    }
+                                } else if (@wantOpen && @closing) {
+                                    unlockSlotForReopen(nid, capGen)
+                                }
                             }
                         })
                     },
@@ -1860,8 +1886,8 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                 mountedGen <- ngen;
                 activePrio <- effPrio;
                 closing <- false;
-                let myChildClosers: Vec (() -> Void) = vecNew();
-                childClosersCell <- myChildClosers;
+                let myChildSyncs: Vec (Bool -> Void) = vecNew();
+                childSyncsCell <- myChildSyncs;
                 if (!passThrough) {
                     clearBackgroundFocusOutside(t, nid)
                 };
@@ -1880,7 +1906,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                 };
                 let _ = untracked(() ->
                     withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                        provideEnvInReactor(compatReactor(), activeOverlayParentKey, () -> Some((nid, ngen, myChildClosers)), () ->
+                        provideEnvInReactor(compatReactor(), activeOverlayParentKey, () -> Some((nid, ngen, myChildSyncs)), () ->
                             withFocusScope(nid, ngen, () ->
                                 runBuildViewAndAttach(t, nid, subOwn, true, isTop, () -> render(prog, closeFn))
                             )
@@ -1923,23 +1949,8 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                             if (wasUnmounted) {
                                 mountFresh(anOwn, 0.0)
                             } else {
-                                // Mid-exit reopen: restore interactivity & dismiss slot seamlessly with zero flicker.
-                                closing <- false;
-                                match treeGetGen(t, @mountedId, @mountedGen) {
-                                    Some(onode) -> {
-                                        setNodePointerEvents(onode, true);
-                                        setNodePointerEventsSelf(onode, !passThrough);
-                                        setNodeInert(onode, false);
-                                        if (!passThrough) {
-                                            clearBackgroundFocusOutside(t, @mountedId)
-                                        };
-                                        match onDismiss {
-                                            Some(cb) -> pushOverlayDismissWithPriority(t, @mountedId, @activePrio, cb),
-                                            None -> (),
-                                        }
-                                    },
-                                    None -> (),
-                                }
+                                // Mid-exit reopen: symmetrically unlock self AND still-open logical descendants.
+                                unlockSlotForReopen(@mountedId, @mountedGen)
                             };
                             match @layerCell {
                                 Some(al) -> {

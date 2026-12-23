@@ -850,6 +850,7 @@ pub opaque data UiTree {
     overlaySlideLastVxHook: Cell (Option (() -> Float)),
     overlaySlideOwnerId: Cell Int,
     overlaySlideOwnerGen: Cell Int,
+    overlaySlideOwnerPreempt: Cell (Option (() -> Void)),
     postLayoutHooks: Cell (Vec (Int, Int, Int, () -> Bool)),
     hitSlopCount: Cell Int,
     dragMode: Cell Int,
@@ -1831,21 +1832,38 @@ pub def treeOverlaySlideClaim(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
 pub def treeOverlaySlideIsOwner(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
     @tree.overlaySlideOwnerId == ownerId && @tree.overlaySlideOwnerGen == ownerGen
 /// Drive `tree`'s overlaySlide as `(ownerId, ownerGen)`.
-/// When `active == false`, releases ownership only if caller is the current owner (never aborts another stack's active slide).
+/// If a different live owner currently owns the slide, synchronously invokes its preemption/completion
+/// callback before transferring ownership so exiting slots and base isolation always finalize cleanly.
+/// When `active == false`, releases ownership only if caller is the current owner.
 pub def treeOverlaySlideSetOwned(tree: UiTree, ownerId: Int, ownerGen: Int, active: Bool, dx: Float, scrimAlpha: Float): Void = {
     if (active) {
-        tree.overlaySlideOwnerId <- ownerId;
-        tree.overlaySlideOwnerGen <- ownerGen;
+        let curId = @tree.overlaySlideOwnerId;
+        let curGen = @tree.overlaySlideOwnerGen;
+        if (curId >= 0 && (curId != ownerId || curGen != ownerGen)) {
+            let preemptOpt = @tree.overlaySlideOwnerPreempt;
+            tree.overlaySlideOwnerPreempt <- None;
+            tree.overlaySlideOwnerId <- ownerId;
+            tree.overlaySlideOwnerGen <- ownerGen;
+            match preemptOpt {
+                Some(cb) -> cb(),
+                None -> (),
+            }
+        } else {
+            tree.overlaySlideOwnerId <- ownerId;
+            tree.overlaySlideOwnerGen <- ownerGen
+        };
         treeOverlaySlideSet(tree, true, dx, scrimAlpha)
     } else if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
         tree.overlaySlideOwnerId <- -1;
         tree.overlaySlideOwnerGen <- 0;
+        tree.overlaySlideOwnerPreempt <- None;
         treeOverlaySlideSet(tree, false, dx, scrimAlpha)
     } else if (!(slideOwnerAliveAndDifferent(tree, @tree.overlaySlideOwnerId, @tree.overlaySlideOwnerGen, ownerId, ownerGen)) && @tree.overlaySlideOwnerId < 0) {
         ()
     }
 }
 /// Animate `tree`'s overlaySlide claiming ownership for `(ownerId, ownerGen)`.
+/// Preempts and synchronously settles any previous different owner's completion callback before starting.
 pub def treeOverlaySlideAnimateOwned(
     tree: UiTree,
     ownerId: Int,
@@ -1856,15 +1874,40 @@ pub def treeOverlaySlideAnimateOwned(
     velPxPerSec: Float,
     onDone: () -> Void
 ): Void = {
-    tree.overlaySlideOwnerId <- ownerId;
-    tree.overlaySlideOwnerGen <- ownerGen;
-    treeOverlaySlideAnimate(tree, toDx, toScrim, durationMs, velPxPerSec, onDone)
+    let curId = @tree.overlaySlideOwnerId;
+    let curGen = @tree.overlaySlideOwnerGen;
+    if (curId >= 0 && (curId != ownerId || curGen != ownerGen)) {
+        let preemptOpt = @tree.overlaySlideOwnerPreempt;
+        tree.overlaySlideOwnerPreempt <- None;
+        tree.overlaySlideOwnerId <- ownerId;
+        tree.overlaySlideOwnerGen <- ownerGen;
+        match preemptOpt {
+            Some(cb) -> cb(),
+            None -> (),
+        }
+    } else {
+        tree.overlaySlideOwnerId <- ownerId;
+        tree.overlaySlideOwnerGen <- ownerGen
+    };
+    let settled = cell false;
+    let finish = () -> {
+        if (!(@settled)) {
+            settled <- true;
+            if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
+                tree.overlaySlideOwnerPreempt <- None
+            };
+            onDone()
+        }
+    };
+    tree.overlaySlideOwnerPreempt <- Some(finish);
+    treeOverlaySlideAnimate(tree, toDx, toScrim, durationMs, velPxPerSec, finish)
 }
 /// Safely release `tree`'s overlaySlide ONLY if `(ownerId, ownerGen)` is the active owner.
 pub def treeOverlaySlideRelease(tree: UiTree, ownerId: Int, ownerGen: Int): Void = {
     if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
         tree.overlaySlideOwnerId <- -1;
         tree.overlaySlideOwnerGen <- 0;
+        tree.overlaySlideOwnerPreempt <- None;
         treeOverlaySlideSet(tree, false, 0.0, 0.0)
     }
 }
@@ -1907,6 +1950,26 @@ pub def unregisterPostLayoutHook(tree: UiTree, entryId: Int, ownerId: Int, owner
         if (@changed) { tree.postLayoutHooks <- next }
     }
 }
+/// Run all live post-base-layout hooks whose owner belongs to overlay slot `slotId` (physical chain).
+/// Returns `true` if any hook requested re-layout of `slotId`.
+pub def treeRunPostLayoutHooksForSlot(tree: UiTree, slotId: Int): Bool = {
+    let stk = @tree.postLayoutHooks;
+    let n = vecLen(stk);
+    let dirty = cell false;
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(stk, @i) {
+            Some((_, oid, ogen, cb)) -> {
+                let alive = if (oid < 0) false else match treeGetGen(tree, oid, ogen) { Some(_) -> true, None -> false };
+                if (alive && nodeIsInSubtree(tree, oid, slotId) && cb()) { dirty <- true }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    @dirty
+}
+
 /// Run all live post-base-layout hooks; returns `true` if any hook requested overlay re-layout.
 pub def treeRunPostLayoutHooks(tree: UiTree): Bool = {
     let stk = @tree.postLayoutHooks;
@@ -2213,6 +2276,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         overlaySlideLastVxHook: cell None,
         overlaySlideOwnerId: cell (-1),
         overlaySlideOwnerGen: cell 0,
+        overlaySlideOwnerPreempt: cell None,
         postLayoutHooks: cell vecNew(),
         hitSlopCount: cell 0,
         dragMode: cell 0,
@@ -2846,6 +2910,16 @@ pub def nodeIsInSubtree(tree: UiTree, nodeId: Int, ancestorId: Int): Bool = {
             }
         };
         @found
+    }
+}
+
+/// Whether `n` may receive/retain keyboard focus or IME input under the topmost interactive overlay.
+/// Single source of truth shared by `carafe.view.focusInput*` and `carafe.headless` key/IME dispatch.
+pub def nodeCanReceiveFocus(tree: UiTree, n: TreeNode): Bool = {
+    if (!(nodeEffectiveInteractive(tree, n))) false
+    else {
+        let topOv = treeTopInteractiveOverlayRoot(tree);
+        topOv < 0 || nodeIsInLogicalSubtree(tree, nodeIdOf(n), topOv)
     }
 }
 

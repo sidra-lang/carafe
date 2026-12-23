@@ -183,7 +183,7 @@ use carafe.tree.{
 }
 use carafe.overlay.{modal as w2Modal, popover as w2Popover}
 use carafe.view.View
-use carafe.app.{runtimePointerMove, runtimePointerDown, runtimePointerDrag, runtimePointerUp, runtimeTouchCancel, runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd}
+use carafe.app.{runtimeImeCommit, runtimePointerMove, runtimePointerDown, runtimePointerDrag, runtimePointerUp, runtimeTouchCancel, runtimeEdgeSwipeStart, runtimeEdgeSwipeMove, runtimeEdgeSwipeEnd}
 use carafe.flex.{TreeNode, treeGet, hasVisibleOverlay, hasInteractiveOverlay, isNodeOccludedByOverlay, markNodePaintDirty}
 use carafe.paint.{painterFinish, opQuad, opText, opLine, opImage, opIcon, opLayerMeta, opLayerDef, layerFlagCached, layerFlagOverlaySlide, layerFlagInOverlay, iconFlagStroke, iconFlagFill}
 use carafe.anim.{animTick, animHasActive, animInstallClock}
@@ -17084,5 +17084,144 @@ def testWave0BRound2ReviewRegressions(): Void = {
     testerAdvanceMs(r1ToastT, 200);
     assert(!peek(toastOpenSignal(r1Tc)));
 
-    printLn("[PASS] Wave 2A R1 regressions (8 P1 + 2 P2)")
+    printLn("[PASS] Wave 2A R1 regressions (8 P1 + 2 P2)");
+
+    // ========================================================================
+    // Wave 2A R2 Regressions (4 P1 single-boundary fixes from gpt-6.2-sol R2)
+    // ========================================================================
+
+    // R2 P1-1: Stack B taking over overlaySlide while Stack A is popping MUST still finalize A's exiting slot
+    let r2StackA = navController("a0");
+    let r2StackB = navController("b0");
+    let r2TakeT = testerNewDsl(400.0, 700.0, () ->
+        dsl.stack([
+            navigationStack(r2StackA, navSpec(), r -> dsl.emptyBox() |> fill |> testId("r2-a-" + r)),
+            navigationStack(r2StackB, navSpec(), r -> dsl.emptyBox() |> fill |> testId("r2-b-" + r)),
+        ]) |> fill
+    );
+    let _ = testerStep(r2TakeT);
+    navPush(r2StackA, "a1");
+    let _ = testerSettleAnims(r2TakeT);
+    let (a1Id, a1Gen) = match testerFindTag(r2TakeT, "r2-a-a1") {
+        Some(n) -> (nodeIdOf(n), nodeGen(n)),
+        None -> (-1, 0),
+    };
+    assert(a1Id >= 0);
+    // Start A's exit pop slide, then mid-flight have B push & take over overlaySlide!
+    assert(navPop(r2StackA));
+    testerAdvanceMs(r2TakeT, 16);
+    navPush(r2StackB, "b1");
+    let _ = testerSettleAnims(r2TakeT);
+    assert(navDepth(r2StackA) == 1 && navCurrent(r2StackB) == "b1");
+    // A's old exiting overlay node (same id, gen) MUST have been cleanly disposed!
+    assert(match treeGetGen(r2TakeT.rt.tree, a1Id, a1Gen) { None -> true, Some(_) -> false });
+
+    // R2 P1-2: Parent Modal reopened mid-exit symmetrically unlocks still-open logical child Popover
+    let r2ParentOpen = signal(true);
+    let r2ChildOpen = signal(true);
+    let r2ChildAnchor = popoverAnchor();
+    let r2ChildClicks = cell 0;
+    let r2ParentOpts = ModalSpec {
+        ..modalSpec("R2 Parent"),
+        transition: scaleTransition(0.95, easeOut(160.0), easeOut(160.0)),
+    };
+    let r2ChildOpts = PopoverSpec {
+        ..popoverSpec(),
+        panelTestId: "r2-child-pop",
+        scrimTestId: "r2-child-scrim",
+        transition: scaleTransition(0.95, easeOut(160.0), easeOut(160.0)),
+    };
+    let r2ReopenT = testerNewDsl(800.0, 600.0, () ->
+        w2Modal(r2ParentOpen, r2ParentOpts, () -> r2ParentOpen := false, (_c, _mw, _mh) ->
+            dsl.col([
+                dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(r2ChildAnchor),
+                w2Popover(r2ChildOpen, r2ChildAnchor, r2ChildOpts, () -> r2ChildOpen := false, (_pc, _ah) ->
+                    dsl.emptyBox() |> width(120.0) |> height(36.0)
+                        |> onClick(() -> r2ChildClicks <- @r2ChildClicks + 1)
+                        |> testId("r2-child-btn")
+                ),
+            ])
+        )
+    );
+    let _ = testerSettleAnims(r2ReopenT);
+    r2ParentOpen := false;
+    testerAdvanceMs(r2ReopenT, 32);
+    // Parent closing locks child immediately
+    match testerFindTag(r2ReopenT, "r2-child-btn") {
+        Some(cn) -> assert(!(nodeEffectiveInteractive(r2ReopenT.rt.tree, cn))),
+        None -> assert(false),
+    };
+    // Reopen parent mid-exit while child open signal is STILL true!
+    r2ParentOpen := true;
+    let _ = testerSettleAnims(r2ReopenT);
+    assert(peek(r2ParentOpen) && peek(r2ChildOpen));
+    assert(testerClickTag(r2ReopenT, "r2-child-btn") && @r2ChildClicks == 1);
+    // Escape must dismiss child popover FIRST (its dismiss entry was restored!)
+    testerKey(r2ReopenT, "Escape", false, false);
+    let _ = testerStep(r2ReopenT);
+    assert(!peek(r2ChildOpen) && peek(r2ParentOpen));
+
+    // R2 P1-3: Programmatic focusInput + IME commit on background TextInput is blocked while Modal is open
+    let r2BgFc = focusController();
+    let r2BgVal = signal("orig");
+    let r2ImeModOpen = signal(false);
+    let r2ImeT = testerNewDsl(600.0, 500.0, () ->
+        dsl.stack([
+            dsl.col([
+                dsl.emptyBox() |> bindFocus(r2BgFc) |> width(200.0) |> height(36.0) |> testId("r2-bg-input"),
+            ]) |> fill,
+            w2Modal(r2ImeModOpen, modalSpec("IME Gate"), () -> r2ImeModOpen := false, (_c, _w, _h) ->
+                dsl.emptyBox() |> width(100.0) |> height(40.0)
+            ),
+        ]) |> fill
+    );
+    let _ = testerStep(r2ImeT);
+    match testerFindTag(r2ImeT, "r2-bg-input") {
+        Some(inN) -> {
+            carafe.tree.setNodeIsTextInput(inN, true);
+            carafe.tree.setNodeOnEditChange(inN, Some(v -> r2BgVal := v))
+        },
+        None -> assert(false),
+    };
+    r2ImeModOpen := true;
+    let _ = testerSettleAnims(r2ImeT);
+    focusInput(r2BgFc);
+    assert(treeFocusedId(r2ImeT.rt.tree) < 0);
+    runtimeImeCommit(r2ImeT.rt, "ime");
+    assert(peek(r2BgVal) == "orig");
+    // Even if focusedId is forcibly injected, IME commit MUST still be blocked!
+    match testerFindTag(r2ImeT, "r2-bg-input") {
+        Some(inN) -> setTreeFocusedId(r2ImeT.rt.tree, nodeIdOf(inN)),
+        None -> assert(false),
+    };
+    runtimeImeCommit(r2ImeT.rt, "blocked");
+    assert(peek(r2BgVal) == "orig");
+
+    // R2 P1-4: Initially-open nested Popover anchored inside initially-open parent Modal aligns on Frame 1!
+    let r2NestInitAnchor = popoverAnchor();
+    let r2NestInitPopOpts = PopoverSpec {
+        ..popoverSpec(),
+        align: PopoverStart,
+        panelWidth: 180.0,
+        panelTestId: "r2-nest-init-pop",
+        scrimTestId: "r2-nest-init-scrim",
+        transition: scaleTransition(0.95, Instant, Instant),
+    };
+    let r2NestInitT = testerNewDsl(800.0, 600.0, () ->
+        w2Modal(signal(true), modalSpec("Host Modal"), () -> (), (_c, _mw, _mh) ->
+            dsl.col([
+                dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(r2NestInitAnchor) |> testId("r2-modal-anchor"),
+                w2Popover(signal(true), r2NestInitAnchor, r2NestInitPopOpts, () -> (), (_pc, _ah) ->
+                    dsl.emptyBox() |> fillW |> height(48.0)
+                ),
+            ]) |> fillW
+        )
+    );
+    let _ = testerStep(r2NestInitT);
+    let mAnchorX = (testerBounds(r2NestInitT, "r2-modal-anchor")).x;
+    let mPopX = (testerBounds(r2NestInitT, "r2-nest-init-pop")).x;
+    assert(mAnchorX > 100.0);
+    assert(absFloat(mPopX - mAnchorX) < 2.0); // aligned on Frame 1, NOT x=8!
+
+    printLn("[PASS] Wave 2A R2 regressions (takeover cleanup, symmetric reopen, focus/IME gate, nested Frame-1 anchor)")
 }
