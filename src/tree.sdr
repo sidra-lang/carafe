@@ -18,7 +18,7 @@ use carafe.geom.{
 }
 use carafe.async.PickedFile
 use carafe.color.{Color, colorFromRaw, transparent}
-use carafe.signal.{Owner, ownerNew, ownerChildOf, sameOwner, disposeOwner, notifyDirty}
+use carafe.signal.{Owner, ownerNew, ownerChildOf, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, EmphasisMode, EmphItalic, fontSans, TextMeasurer, measurerClear,
     VisualLine, TextEdit, editNew, TextSpan, SpanStyle
@@ -735,7 +735,6 @@ pub opaque data TreeNode {
     parent: Int,
     inOverlay: Bool,
     overlayTop: Bool,
-    ownsOwner: Bool,
     owner: Owner,
     alive: Cell Bool,
     layout: Cell LayoutStyle,
@@ -1036,6 +1035,15 @@ pub def nodeOwnOwner(n: TreeNode): Option Owner = match @n.facets {
     None -> None,
 }
 
+/// Clear `n`'s lazy `ownOwner` slot without allocating (used after disposing `root`'s owner on remount).
+pub def clearNodeOwnOwner(n: TreeNode): Void = match @n.facets {
+    Some(b) -> match @b.meta {
+        Some(m) -> m.ownOwner <- None,
+        None -> (),
+    },
+    None -> (),
+}
+
 /// Number of children without allocating when empty.
 pub def nodeChildCount(n: TreeNode): Int = match @n.children {
     Some(chs) -> vecLen(chs),
@@ -1203,7 +1211,7 @@ pub def setNodeLineHeightRatio(n: TreeNode, v: Float): Void = if (v == 0.0) matc
 pub def nodeTextColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.textColor, None -> colorFromRaw(0x18181BFF) }, None -> colorFromRaw(0x18181BFF) }
 pub def setNodeTextColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.textColor <- v }
 pub def nodeWrap(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrap, None -> false }, None -> false }
-pub def setNodeWrap(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.wrap <- v }
+pub def setNodeWrap(n: TreeNode, v: Bool): Void = if (v) { let f = ensureTextFacet(n); f.wrap <- true } else match @n.facets { Some(b) -> match @b.text { Some(f) -> f.wrap <- false, None -> () }, None -> () }
 pub def nodeMaxLines(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.maxLines, None -> 0 }, None -> 0 }
 pub def setNodeMaxLines(n: TreeNode, v: Int): Void = { let f = ensureTextFacet(n); f.maxLines <- v }
 pub def nodeAutospace(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.autospace, None -> true }, None -> true }
@@ -1794,14 +1802,13 @@ pub def setTreeEdgeSwipeLastProgress(tree: UiTree, v: Float): Void = tree.edgeSw
 
 // ── Node Construction & Arena Operations ───────────────────────────────────
 
-def makeTreeNode(id: Int, parentId: Int, owner: Owner, ownsOwner: Bool, gen: Int, inOverlay: Bool, overlayTop: Bool): TreeNode =
+def makeTreeNode(id: Int, parentId: Int, owner: Owner, gen: Int, inOverlay: Bool, overlayTop: Bool): TreeNode =
     TreeNode {
         id: id,
         gen: gen,
         parent: parentId,
         inOverlay: inOverlay,
         overlayTop: overlayTop,
-        ownsOwner: ownsOwner,
         owner: owner,
         alive: cell true,
         layout: cell defaultLayoutStyle,
@@ -1814,11 +1821,11 @@ def makeTreeNode(id: Int, parentId: Int, owner: Owner, ownsOwner: Bool, gen: Int
 /// Create a fresh retained `UiTree` with root node `0` and floating overlay root `1`.
 pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree = {
     let nodes: Vec TreeNode = vecNew();
-    let root = makeTreeNode(0, -1, ownerNew(), true, 1, false, false);
+    let root = makeTreeNode(0, -1, ownerNew(), 1, false, false);
     setNodeWidthHeight(root, SizeFixed(w), SizeFixed(h));
     vecPush(nodes, root);
 
-    let overlay = makeTreeNode(1, -1, ownerNew(), true, 1, true, false);
+    let overlay = makeTreeNode(1, -1, ownerNew(), 1, true, false);
     let ol = @overlay.layout;
     overlay.layout <- LayoutStyle { ..ol, dir: DirStack, width: SizeFixed(w), height: SizeFixed(h) };
     vecPush(nodes, overlay);
@@ -2524,27 +2531,31 @@ pub def removeOverlayDismiss(tree: UiTree, nodeId: Int): Void = {
 }
 
 def treeAllocNode(tree: UiTree, parentId: Int, owner: Owner, inOverlay: Bool, overlayTop: Bool): Int = {
-    let owns = match treeGet(tree, parentId) {
-        Some(p) -> !(sameOwner(p.owner, owner)),
-        None -> true,
+    let recId = cell (-1);
+    while (@recId < 0) {
+        match vecPop(tree.freeIds) {
+            Some(candidate) -> match treeGet(tree, candidate) {
+                Some(oldNode) if (oldNode.gen < 2147483647) -> recId <- candidate,
+                _ -> (), // Retire generation-exhausted slot permanently so (id, gen) never wraps.
+            },
+            None -> break,
+        }
     };
-    let id = match vecPop(tree.freeIds) {
-        Some(recycledId) -> {
-            let nextGen = match treeGet(tree, recycledId) {
-                Some(oldNode) -> if (oldNode.gen < 2147483647) arenaNextGen(oldNode.gen) else 1,
-                None -> 1,
-            };
-            // Fresh TreeNode + fresh Cells on recycle: impossible for stale handles to write into new generation!
-            let node = makeTreeNode(recycledId, parentId, owner, owns, nextGen, inOverlay, overlayTop);
-            vecSet(tree.nodes, recycledId, node);
-            recycledId
-        },
-        None -> {
-            let newId = vecLen(tree.nodes);
-            let node = makeTreeNode(newId, parentId, owner, owns, 1, inOverlay, overlayTop);
-            vecPush(tree.nodes, node);
-            newId
-        },
+    let id = if (@recId >= 0) {
+        let recycledId = @recId;
+        let nextGen = match treeGet(tree, recycledId) {
+            Some(oldNode) -> arenaNextGen(oldNode.gen),
+            None -> 1,
+        };
+        // Fresh TreeNode + fresh Cells on recycle: stale handles never match or write into new generation.
+        let node = makeTreeNode(recycledId, parentId, owner, nextGen, inOverlay, overlayTop);
+        vecSet(tree.nodes, recycledId, node);
+        recycledId
+    } else {
+        let newId = vecLen(tree.nodes);
+        let node = makeTreeNode(newId, parentId, owner, 1, inOverlay, overlayTop);
+        vecPush(tree.nodes, node);
+        newId
     };
     match treeGet(tree, parentId) {
         Some(p) -> vecPush(nodeEnsureChildren(p), id),
@@ -2724,21 +2735,19 @@ pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
             },
             None -> (),
         };
-        // Dispose this node's lazy child Owner (always), and its primary Owner ONLY when it
-        // owns a dedicated dynamic-boundary scope (never kills a shared parent Owner!).
+        // Dispose ONLY this node's own lazy child Owner; explicit boundary owners
+        // (`when`/`switchView`/`present`) are disposed directly by the boundary creator,
+        // so deleting a child node can never prematurely terminate a shared branch scope.
         match nodeOwnOwner(n) {
             Some(ow) -> disposeOwner(ow),
             None -> (),
-        };
-        if (n.ownsOwner) {
-            disposeOwner(n.owner)
         };
         if (nodeHasHitExpansion(n) && @tree.hitSlopCount > 0) {
             tree.hitSlopCount <- @tree.hitSlopCount - 1
         };
         // Release all 7 lazy facets (text/input/scroll/media/gesture/layer/meta) immediately for GC.
         n.facets <- None;
-        if (id != tree.rootId && id != tree.overlayRootId) {
+        if (id != tree.rootId && id != tree.overlayRootId && n.gen < 2147483647) {
             vecPush(tree.freeIds, id)
         }
     },
@@ -2837,4 +2846,3 @@ pub def treeInvalidateTextMetrics(tree: UiTree): Void = {
     tree.globalPaintGen <- @tree.globalPaintGen + 1;
     notifyDirty()
 }
-
