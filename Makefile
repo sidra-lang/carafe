@@ -1,13 +1,18 @@
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: check verify test test-apple-svg test-apple-renderer test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
+.PHONY: check verify verify-protocol test test-apple-svg test-apple-renderer test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
 
 check:
 	sidra check
 
 verify:
 	sidra verify
+
+verify-protocol:
+	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol_scroll.sdr --protocol --steps 2
+	sidra verify --pkg carafe=./src --timeout 45000 verify/list_protocol_reveal.sdr --protocol --steps 2
+	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol_cache.sdr --protocol --steps 3
 
 test:
 	sidra test
