@@ -606,6 +606,7 @@ data GestureFacet {
     onDragStart: Cell (Option ((Float, Float) -> Void)),
     onDrag: Cell (Option ((Float, Float, Float, Float) -> Void)),
     onDragEnd: Cell (Option ((Float, Float) -> Void)),
+    onDragCancel: Cell (Option (() -> Void)),
     onPinch: Cell (Option (PinchEvent -> Void)),
     onWheel: Cell (Option ((Float, Float, Float, Float) -> Bool)),
     edgeSwipeActive: Cell Bool,
@@ -636,6 +637,7 @@ def makeGestureFacet(): GestureFacet = GestureFacet {
     onDragStart: cell None,
     onDrag: cell None,
     onDragEnd: cell None,
+    onDragCancel: cell None,
     onPinch: cell None,
     onWheel: cell None,
     edgeSwipeActive: cell false,
@@ -678,6 +680,8 @@ data LayerFacet {
     layerHasScrollY: Cell Bool,
     layerChildLayers: Vec Int,
     overlayPriority: Cell Int,
+    logicalParentId: Cell Int,
+    logicalParentGen: Cell Int,
 }
 
 def makeLayerFacet(): LayerFacet = LayerFacet {
@@ -703,6 +707,8 @@ def makeLayerFacet(): LayerFacet = LayerFacet {
     layerHasScrollY: cell false,
     layerChildLayers: vecNew(),
     overlayPriority: cell 0,
+    logicalParentId: cell (-1),
+    logicalParentGen: cell 0,
 }
 
 data MetaFacet {
@@ -842,6 +848,9 @@ pub opaque data UiTree {
     overlaySlideDxHook: Cell (Option (() -> Float)),
     overlaySlideInEdgeEndHook: Cell (Option (() -> Bool)),
     overlaySlideLastVxHook: Cell (Option (() -> Float)),
+    overlaySlideOwnerId: Cell Int,
+    overlaySlideOwnerGen: Cell Int,
+    postLayoutHooks: Cell (Vec (Int, Int, Int, () -> Bool)),
     hitSlopCount: Cell Int,
     dragMode: Cell Int,
     dragNodeId: Cell Int,
@@ -1470,6 +1479,8 @@ pub def nodeOnDrag(n: TreeNode): Option ((Float, Float, Float, Float) -> Void) =
 pub def setNodeOnDrag(n: TreeNode, v: Option ((Float, Float, Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onDrag <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onDrag <- v } }
 pub def nodeOnDragEnd(n: TreeNode): Option ((Float, Float) -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onDragEnd, None -> None }, None -> None }
 pub def setNodeOnDragEnd(n: TreeNode, v: Option ((Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onDragEnd <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onDragEnd <- v } }
+pub def nodeOnDragCancel(n: TreeNode): Option (() -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onDragCancel, None -> None }, None -> None }
+pub def setNodeOnDragCancel(n: TreeNode, v: Option (() -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onDragCancel <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onDragCancel <- v } }
 pub def nodeOnPinch(n: TreeNode): Option (PinchEvent -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onPinch, None -> None }, None -> None }
 pub def setNodeOnPinch(n: TreeNode, v: Option (PinchEvent -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onPinch <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onPinch <- v } }
 pub def nodeOnWheel(n: TreeNode): Option ((Float, Float, Float, Float) -> Bool) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onWheel, None -> None }, None -> None }
@@ -1557,6 +1568,22 @@ pub def nodeEffectiveOverlayPriority(n: TreeNode): Int = {
     let p = nodeOverlayPriority(n);
     if (p > 0) p else if (nodeOverlayTop(n)) 40 else 0
 }
+pub def nodeLogicalOverlayParent(n: TreeNode): (Int, Int) = match @n.facets {
+    Some(b) -> match @b.layer { Some(f) -> (@f.logicalParentId, @f.logicalParentGen), None -> (-1, 0) },
+    None -> (-1, 0),
+}
+pub def setNodeLogicalOverlayParent(n: TreeNode, parentId: Int, parentGen: Int): Void =
+    if (parentId < 0) match @n.facets {
+        Some(b) -> match @b.layer {
+            Some(f) -> { f.logicalParentId <- -1; f.logicalParentGen <- 0 },
+            None -> (),
+        },
+        None -> (),
+    } else {
+        let f = ensureLayerFacet(n);
+        f.logicalParentId <- parentId;
+        f.logicalParentGen <- parentGen
+    }
 
 // ── MetaFacet Lazy Accessors ────────────────────────────────────────────
 pub def nodeTag(n: TreeNode): String = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.tag, None -> "" }, None -> "" }
@@ -1786,6 +1813,118 @@ pub def treeOverlaySlideInEdgeEnd(tree: UiTree): Bool =
     match @tree.overlaySlideInEdgeEndHook { Some(f) -> f(), None -> false }
 pub def treeOverlaySlideLastVx(tree: UiTree): Float =
     match @tree.overlaySlideLastVxHook { Some(f) -> f(), None -> 0.0 }
+pub def treeOverlaySlideOwner(tree: UiTree): (Int, Int) =
+    (@tree.overlaySlideOwnerId, @tree.overlaySlideOwnerGen)
+def slideOwnerAliveAndDifferent(tree: UiTree, curId: Int, curGen: Int, reqId: Int, reqGen: Int): Bool =
+    if (curId < 0 || (curId == reqId && curGen == reqGen)) false
+    else match treeGetGen(tree, curId, curGen) {
+        Some(_) -> true,
+        None -> false,
+    }
+/// Claim exclusive overlaySlide ownership on `tree` for `(ownerId, ownerGen)`.
+pub def treeOverlaySlideClaim(tree: UiTree, ownerId: Int, ownerGen: Int): Bool = {
+    tree.overlaySlideOwnerId <- ownerId;
+    tree.overlaySlideOwnerGen <- ownerGen;
+    true
+}
+/// Check whether `(ownerId, ownerGen)` currently owns `tree`'s overlaySlide transition.
+pub def treeOverlaySlideIsOwner(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
+    @tree.overlaySlideOwnerId == ownerId && @tree.overlaySlideOwnerGen == ownerGen
+/// Drive `tree`'s overlaySlide as `(ownerId, ownerGen)`.
+/// When `active == false`, releases ownership only if caller is the current owner (never aborts another stack's active slide).
+pub def treeOverlaySlideSetOwned(tree: UiTree, ownerId: Int, ownerGen: Int, active: Bool, dx: Float, scrimAlpha: Float): Void = {
+    if (active) {
+        tree.overlaySlideOwnerId <- ownerId;
+        tree.overlaySlideOwnerGen <- ownerGen;
+        treeOverlaySlideSet(tree, true, dx, scrimAlpha)
+    } else if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
+        tree.overlaySlideOwnerId <- -1;
+        tree.overlaySlideOwnerGen <- 0;
+        treeOverlaySlideSet(tree, false, dx, scrimAlpha)
+    } else if (!(slideOwnerAliveAndDifferent(tree, @tree.overlaySlideOwnerId, @tree.overlaySlideOwnerGen, ownerId, ownerGen)) && @tree.overlaySlideOwnerId < 0) {
+        ()
+    }
+}
+/// Animate `tree`'s overlaySlide claiming ownership for `(ownerId, ownerGen)`.
+pub def treeOverlaySlideAnimateOwned(
+    tree: UiTree,
+    ownerId: Int,
+    ownerGen: Int,
+    toDx: Float,
+    toScrim: Float,
+    durationMs: Float,
+    velPxPerSec: Float,
+    onDone: () -> Void
+): Void = {
+    tree.overlaySlideOwnerId <- ownerId;
+    tree.overlaySlideOwnerGen <- ownerGen;
+    treeOverlaySlideAnimate(tree, toDx, toScrim, durationMs, velPxPerSec, onDone)
+}
+/// Safely release `tree`'s overlaySlide ONLY if `(ownerId, ownerGen)` is the active owner.
+pub def treeOverlaySlideRelease(tree: UiTree, ownerId: Int, ownerGen: Int): Void = {
+    if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
+        tree.overlaySlideOwnerId <- -1;
+        tree.overlaySlideOwnerGen <- 0;
+        treeOverlaySlideSet(tree, false, 0.0, 0.0)
+    }
+}
+/// Register a post-base-layout hook (runs right after `rootId` layout and before `overlayRootId` layout).
+pub def registerPostLayoutHook(tree: UiTree, ownerId: Int, ownerGen: Int, cb: () -> Bool): Int = {
+    let entryId = treeNextResponderId(tree);
+    let old = @tree.postLayoutHooks;
+    let next: Vec (Int, Int, Int, () -> Bool) = vecNew();
+    let n = vecLen(old);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(old, @i) { Some(e) -> vecPush(next, e), None -> () };
+        i <- @i + 1
+    };
+    vecPush(next, (entryId, ownerId, ownerGen, cb));
+    tree.postLayoutHooks <- next;
+    entryId
+}
+/// Remove a previously registered post-base-layout hook by `(entryId, ownerId, ownerGen)`.
+pub def unregisterPostLayoutHook(tree: UiTree, entryId: Int, ownerId: Int, ownerGen: Int): Void = {
+    let old = @tree.postLayoutHooks;
+    let n = vecLen(old);
+    if (n > 0) {
+        let next: Vec (Int, Int, Int, () -> Bool) = vecNew();
+        let changed = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(old, @i) {
+                Some((eid, oid, ogen, f)) -> {
+                    if (eid == entryId && oid == ownerId && ogen == ownerGen) {
+                        changed <- true
+                    } else {
+                        vecPush(next, (eid, oid, ogen, f))
+                    }
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@changed) { tree.postLayoutHooks <- next }
+    }
+}
+/// Run all live post-base-layout hooks; returns `true` if any hook requested overlay re-layout.
+pub def treeRunPostLayoutHooks(tree: UiTree): Bool = {
+    let stk = @tree.postLayoutHooks;
+    let n = vecLen(stk);
+    let dirty = cell false;
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(stk, @i) {
+            Some((_, oid, ogen, cb)) -> {
+                let alive = if (oid < 0) true else match treeGetGen(tree, oid, ogen) { Some(_) -> true, None -> false };
+                if (alive && cb()) { dirty <- true }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    @dirty
+}
 pub def treeHitSlopCount(tree: UiTree): Int = @tree.hitSlopCount
 pub def setTreeHitSlopCount(tree: UiTree, v: Int): Void = tree.hitSlopCount <- v
 pub def treeDragMode(tree: UiTree): Int = @tree.dragMode
@@ -2072,6 +2211,9 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         overlaySlideDxHook: cell None,
         overlaySlideInEdgeEndHook: cell None,
         overlaySlideLastVxHook: cell None,
+        overlaySlideOwnerId: cell (-1),
+        overlaySlideOwnerGen: cell 0,
+        postLayoutHooks: cell vecNew(),
         hitSlopCount: cell 0,
         dragMode: cell 0,
         dragNodeId: cell -1,
@@ -2631,17 +2773,32 @@ pub def sameTree(a: UiTree, b: UiTree): Bool =
         _ -> false,
     }
 
-/// Whether `n` or any ancestor up to root is marked `inert` (blocks pointer, Tab, Enter, `focusInput`, and IME).
+/// Whether `n` or any ancestor (physical OR logical overlay parent) up to root is marked `inert`.
 pub def nodeEffectiveInert(tree: UiTree, n: TreeNode): Bool = {
     let cur = cell nodeIdOf(n);
     let blocked = cell false;
-    while (@cur >= 0 && !(@blocked)) {
+    let steps = cell 0;
+    while (@cur >= 0 && !(@blocked) && @steps < 64) {
+        steps <- @steps + 1;
         match treeGet(tree, @cur) {
             Some(anc) -> {
                 if (nodeInert(anc)) {
                     blocked <- true
                 } else {
-                    cur <- nodeParent(anc)
+                    let p = nodeParent(anc);
+                    if (p == tree.overlayRootId || p < 0) {
+                        let (lpid, lpgen) = nodeLogicalOverlayParent(anc);
+                        if (lpid >= 0) {
+                            match treeGetGen(tree, lpid, lpgen) {
+                                Some(_) -> cur <- lpid,
+                                None -> blocked <- true,
+                            }
+                        } else {
+                            cur <- -1
+                        }
+                    } else {
+                        cur <- p
+                    }
                 }
             },
             None -> cur <- -1,
@@ -2685,6 +2842,41 @@ pub def nodeIsInSubtree(tree: UiTree, nodeId: Int, ancestorId: Int): Bool = {
                 found <- true
             } else match treeGet(tree, @cur) {
                 Some(n) -> cur <- nodeParent(n),
+                None -> cur <- -1,
+            }
+        };
+        @found
+    }
+}
+
+/// Whether `nodeId` equals `ancestorId` or is a descendant via physical OR logical overlay parent chain.
+pub def nodeIsInLogicalSubtree(tree: UiTree, nodeId: Int, ancestorId: Int): Bool = {
+    if (nodeId < 0 || ancestorId < 0) false
+    else {
+        let cur = cell nodeId;
+        let found = cell false;
+        let steps = cell 0;
+        while (@cur >= 0 && !(@found) && @steps < 64) {
+            steps <- @steps + 1;
+            if (@cur == ancestorId) {
+                found <- true
+            } else match treeGet(tree, @cur) {
+                Some(n) -> {
+                    let p = nodeParent(n);
+                    if (p == tree.overlayRootId || p < 0) {
+                        let (lpid, lpgen) = nodeLogicalOverlayParent(n);
+                        if (lpid >= 0) {
+                            match treeGetGen(tree, lpid, lpgen) {
+                                Some(_) -> cur <- lpid,
+                                None -> cur <- -1,
+                            }
+                        } else {
+                            cur <- -1
+                        }
+                    } else {
+                        cur <- p
+                    }
+                },
                 None -> cur <- -1,
             }
         };

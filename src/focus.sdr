@@ -12,12 +12,14 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
-use carafe.signal.{Owner, withOwner, onCleanup}
+use carafe.reactive.{Env, EnvKey, envKeyNew, readEnvInFrame, reactorEnvFrame, provideEnvInReactor}
+use carafe.signal.{Owner, compatReactor, withOwner, onCleanup}
 use carafe.tree.{
-    UiTree, treeGetGen, treeNextResponderId,
+    UiTree, treeGet, treeGetGen, treeNextResponderId,
     treeScopedShortcuts, setTreeScopedShortcuts,
     treeNavPopStack, setTreeNavPopStack,
-    treeOnOverlayDismiss, nodeEffectiveInteractive, nodeEnsureOwner
+    treeOnOverlayDismiss, treeTopInteractiveOverlayRoot,
+    nodeEffectiveInteractive, nodeEffectiveOverlayPriority, nodeEnsureOwner, nodeIsInLogicalSubtree
 }
 use carafe.view.View
 use carafe.dsl.Build
@@ -151,12 +153,37 @@ pub def unregisterNavPopHandler(tree: UiTree, entryId: Int, ownerId: Int, ownerG
     }
 }
 
-def shortcutOwnerActive(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
-    if (ownerId < 0) true
-    else match treeGetGen(tree, ownerId, ownerGen) {
-        Some(n) -> nodeEffectiveInteractive(tree, n),
-        None -> false,
+/// L1 `EnvKey` holding the enclosing logical focus scope `(nodeId, nodeGen)` (`(-1, 0)` at root).
+/// Set automatically by `navigationStack` slots and animated overlay slots so `onScopedShortcut`
+/// respects inactive route `inert` isolation and active overlay occlusion.
+pub def activeFocusScopeKey: EnvKey (Int, Int) =
+    envKeyNew(compatReactor(), () -> (-1, 0))
+
+/// Run `body` with `activeFocusScopeKey` bound to `(scopeId, scopeGen)`.
+pub def withFocusScope(scopeId: Int, scopeGen: Int, body: () -> a / {Env | e}): a / {Env | e} =
+    provideEnvInReactor(compatReactor(), activeFocusScopeKey, () -> (scopeId, scopeGen), body)
+
+def shortcutOwnerActive(tree: UiTree, ownerId: Int, ownerGen: Int): Bool = {
+    let topOv = treeTopInteractiveOverlayRoot(tree);
+    let nodeActive = if (ownerId < 0) true
+        else match treeGetGen(tree, ownerId, ownerGen) {
+            Some(n) -> nodeEffectiveInteractive(tree, n),
+            None -> false,
+        };
+    if (!nodeActive) false
+    else if (topOv < 0) true
+    else {
+        let topPrio = match treeGet(tree, topOv) {
+            Some(tn) -> nodeEffectiveOverlayPriority(tn),
+            None -> 0,
+        };
+        if (topPrio >= 20) {
+            ownerId >= 0 && nodeIsInLogicalSubtree(tree, ownerId, topOv)
+        } else {
+            true
+        }
     }
+}
 
 /// Dispatch `(key, shift, cmd)` against registered scoped shortcuts in LIFO order.
 /// Only dispatches to entries whose owner node is alive, matching generation, visible, and non-inert.
@@ -237,11 +264,13 @@ pub def scopedShortcut(chord: KeyChord, handler: () -> Bool): View -> View = (v:
     v
 }
 
-/// Bind a tree-scoped shortcut to the current reactive `Owner` (without tying to a specific child view).
+/// Bind a scoped shortcut to the enclosing logical focus scope (route/overlay/root) and current `Owner`.
+/// Automatically stops firing while the enclosing `NavigationStack` route is inactive or occluded by an overlay.
 pub def onScopedShortcut(chord: KeyChord, handler: () -> Bool): Void / Build = {
     let t = Build.tree();
-    let eid = registerScopedShortcut(t, -1, 0, chord, handler);
-    onCleanup(() -> unregisterScopedShortcut(t, eid, -1, 0))
+    let (scopeId, scopeGen) = readEnvInFrame(reactorEnvFrame(compatReactor()), activeFocusScopeKey);
+    let eid = registerScopedShortcut(t, scopeId, scopeGen, chord, handler);
+    onCleanup(() -> unregisterScopedShortcut(t, eid, scopeId, scopeGen))
 }
 
 /// Dispatch a platform back / `popstate` action strictly following the unified Responder priority:
