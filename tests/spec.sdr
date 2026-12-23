@@ -10172,6 +10172,7 @@ def main(): Void = {
     testWave4BMicrofixSelectionNavPopover();
     testOverlayAnimFboAndFocusRootfix();
     testIosLongPressSelect();
+    testCollapsibleVirtualListAndAdaptiveSheetInteraction();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -20353,4 +20354,328 @@ def testIosLongPressSelect(): Void = {
     assert(!(treeHasSelection(t.rt.tree)));
 
     printLn("[PASS] iOS long-press selection (10pt Euclidean slop, zero-jump pan, inertia hold, padding/gap snap, button guard)")
+}
+
+def testCollapsibleVirtualListAndAdaptiveSheetInteraction(): Void = {
+    // 1. `collapsibleReveal` inside a variable-height `virtualList` (overscanned vertical scrollBox):
+    //    Verifies on intermediate frames `t = 0.0, 0.25, 0.50, 0.75, 1.0` for BOTH expand and collapse:
+    //    - Collapsible row height grows/shrinks strictly monotonically
+    //    - Promoted `AutoLayer` GPU `u_layerClip` is strictly bounded within the current animated row height (0 overlap onto next row)
+    //    - Next row's `y` tracks `row1.y + row1.h` tightly on every frame (0 white void, 0 snap)
+    //    - `VirtualListController.keyOffsetY` stays synchronized with live animated height
+    //    - Mid-transition reversal reverses smoothly without jump, and 0 active layers remain at rest
+    let listItems = signal(["row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7", "row-8", "row-9"]);
+    let cardOpen = signal(false);
+    let listCtrl: carafe.list.VirtualListController String = carafe.list.virtualListController();
+    let vSpec = VirtualListSpec {
+        sizing: VariableHeight {
+            estimate: (k: String) -> if (k == "row-1") 64.0 else 120.0,
+            overscanPx: 400.0,
+            widthResetDelta: 1.0,
+        },
+        gap: 0.0,
+        anchorBottom: false,
+        shortPassThroughMax: 0,
+        controller: None,
+    };
+    let animSpec = TransitionSpec {
+        enter: linear(200.0),
+        exit: linear(200.0),
+        enterStyle: slideLayerMotion(0.0, -6.0),
+        exitStyle: slideLayerMotion(0.0, -3.0),
+        disablePointerOnExit: true,
+    };
+    let vlT = testerNewDsl(390.0, 600.0, () ->
+        carafe.list.virtualListWithController(listItems, (k: String) -> k, vSpec, listCtrl, itemSig -> {
+            let k = peek(itemSig);
+            if (k == "row-1") {
+                dsl.col([
+                    dsl.emptyBox() |> fillW |> height(32.0) |> bg(rgb(240, 240, 244)) |> testId("cvl-hdr-1"),
+                    motion.collapsibleReveal(
+                        cardOpen,
+                        animSpec,
+                        () -> dsl.emptyBox() |> fillW |> height(28.0) |> bg(rgb(230, 234, 240)) |> testId("cvl-closed-1"),
+                        () -> dsl.emptyBox() |> fillW |> height(220.0) |> bg(rgb(210, 232, 220)) |> testId("cvl-open-1")
+                    ) |> testId("cvl-acc-1"),
+                ]) |> fillW |> alignStretch |> testId("cvl-row-1")
+            } else {
+                dsl.emptyBox() |> fillW |> height(120.0) |> bg(rgb(245, 245, 248)) |> testId("cvl-" + k)
+            }
+        }) |> fill
+    );
+    let _ = testerStep(vlT);
+    // Force non-virtual scroll overscan path (matches Loom's 120Hz compositor scroll bridge)
+    match treeGet(vlT.rt.tree, treeRootId(vlT.rt.tree)) {
+        Some(rtN) -> match nodeChildAt(rtN, 0) {
+            Some(scId) -> match treeGet(vlT.rt.tree, scId) {
+                Some(scN) -> carafe.tree.setNodeIsVirtualScroll(scN, false),
+                None -> (),
+            },
+            None -> (),
+        },
+        None -> (),
+    };
+    let _ = testerStep(vlT);
+
+    // Helper: inspect emitted GPU `opLayerDef` clip bottom (`clipY + clipH`) for promoted slot of `tag`.
+    let checkPromotedLayerClipWithin = (tag: String, maxBotY: Float) -> {
+        match testerFindTag(vlT, tag) {
+            Some(tn) -> {
+                let slotId = nodeParent(tn);
+                let lid = slotId + 16;
+                let fb = testerFrame(vlT);
+                let found = cell false;
+                let outClipBot = cell 0.0;
+                let oi = cell 0;
+                let fi = cell 0;
+                let ii = cell 0;
+                while (@oi < fb.opCount) {
+                    let op = arrayGet(fb.ops, @oi);
+                    if (op == opLayerDef()) {
+                        let l = i32ToInt(arrayGet(fb.i32s, @ii + 0));
+                        let fl = i32ToInt(arrayGet(fb.i32s, @ii + 5));
+                        let pOpN = i32ToInt(arrayGet(fb.i32s, @ii + 2));
+                        let pF32N = i32ToInt(arrayGet(fb.i32s, @ii + 3));
+                        let pI32N = i32ToInt(arrayGet(fb.i32s, @ii + 4));
+                        if (l == lid) {
+                            found <- true;
+                            let cy = f32ToFloat(arrayGet(fb.f32s, @fi + 11));
+                            let ch = f32ToFloat(arrayGet(fb.f32s, @fi + 13));
+                            outClipBot <- cy + ch
+                        };
+                        oi <- @oi + 1;
+                        fi <- @fi + 20;
+                        ii <- @ii + 6;
+                        if ((fl & layerFlagCached()) == 0) {
+                            oi <- @oi + pOpN;
+                            fi <- @fi + pF32N;
+                            ii <- @ii + pI32N
+                        }
+                    } else {
+                        oi <- fb.opCount
+                    }
+                };
+                assert(@found);
+                assert(@outClipBot <= maxBotY + 0.5)
+            },
+            None -> assert(false),
+        }
+    };
+
+    // Baseline t = 0.0 (collapsed): row-1 = 32 + 28 = 60px, row-2 sits flush at 180px
+    let r1Base = testerBounds(vlT, "cvl-row-1");
+    let r2Base = testerBounds(vlT, "cvl-row-2");
+    assert(absFloat(r1Base.h - 60.0) < 1.0);
+    assert(absFloat(r2Base.y - (r1Base.y + r1Base.h)) < 1.0);
+    assert(testerActiveLayerCount(vlT) == 0);
+
+    // Expand: check t = 0.0, 0.25 (50ms), 0.50 (100ms), 0.75 (150ms), 1.0 (settled)
+    cardOpen := true;
+    let _ = testerStep(vlT);
+    let r1E0 = testerBounds(vlT, "cvl-row-1");
+    let r2E0 = testerBounds(vlT, "cvl-row-2");
+    assert(absFloat(r1E0.h - 60.0) < 1.0);
+    assert(absFloat(r2E0.y - (r1E0.y + r1E0.h)) < 1.0);
+    checkPromotedLayerClipWithin("cvl-open-1", r2E0.y);
+
+    let prevExpH = cell r1E0.h;
+    let eStep = cell 1;
+    while (@eStep <= 3) {
+        let _ = testerAdvanceMs(vlT, 50);
+        let _ = testerStep(vlT);
+        let r1 = testerBounds(vlT, "cvl-row-1");
+        let r2 = testerBounds(vlT, "cvl-row-2");
+        assert(r1.h > @prevExpH + 30.0);
+        assert(absFloat(r2.y - (r1.y + r1.h)) < 1.0);
+        checkPromotedLayerClipWithin("cvl-open-1", r2.y);
+        match carafe.list.keyOffsetY(listCtrl, "row-2") {
+            Some(ky) -> assert(absFloat(ky - r2.y) < 1.0),
+            None -> assert(false),
+        };
+        // Exiting closed branch must be inert during expand
+        match testerFindTag(vlT, "cvl-closed-1") {
+            Some(cn) -> assert(!(nodeEffectiveInteractive(vlT.rt.tree, cn))),
+            None -> assert(false),
+        };
+        prevExpH <- r1.h;
+        eStep <- @eStep + 1
+    };
+    let _ = testerSettleAnims(vlT);
+    let r1E1 = testerBounds(vlT, "cvl-row-1");
+    let r2E1 = testerBounds(vlT, "cvl-row-2");
+    assert(absFloat(r1E1.h - 252.0) < 1.0);
+    assert(absFloat(r2E1.y - (r1E1.y + r1E1.h)) < 1.0);
+    assert(match testerFindTag(vlT, "cvl-closed-1") { None -> true, Some(_) -> false });
+    assert(testerActiveLayerCount(vlT) == 0);
+
+    // Collapse: check t = 0.0, 0.25 (50ms), 0.50 (100ms), 0.75 (150ms), 1.0 (settled)
+    cardOpen := false;
+    let _ = testerStep(vlT);
+    let r1C0 = testerBounds(vlT, "cvl-row-1");
+    let r2C0 = testerBounds(vlT, "cvl-row-2");
+    assert(absFloat(r1C0.h - 252.0) < 1.0);
+    assert(absFloat(r2C0.y - (r1C0.y + r1C0.h)) < 1.0);
+    checkPromotedLayerClipWithin("cvl-open-1", r2C0.y);
+
+    let prevColH = cell r1C0.h;
+    let cStep = cell 1;
+    while (@cStep <= 3) {
+        let _ = testerAdvanceMs(vlT, 50);
+        let _ = testerStep(vlT);
+        let r1 = testerBounds(vlT, "cvl-row-1");
+        let r2 = testerBounds(vlT, "cvl-row-2");
+        assert(r1.h < @prevColH - 30.0);
+        assert(absFloat(r2.y - (r1.y + r1.h)) < 1.0);
+        // Expanded body remains mounted and visible (opacity > 0.1 at t=0.25/0.50) and strictly clipped (0 white void, 0 bleed)
+        match testerFindTag(vlT, "cvl-open-1") {
+            Some(on) -> {
+                assert(!(nodeEffectiveInteractive(vlT.rt.tree, on)));
+                match treeGet(vlT.rt.tree, nodeParent(on)) {
+                    Some(slotN) -> if (@cStep <= 2) { assert(nodeOpacity(slotN) > 0.15) },
+                    None -> assert(false),
+                }
+            },
+            None -> assert(false),
+        };
+        checkPromotedLayerClipWithin("cvl-open-1", r2.y);
+        match carafe.list.keyOffsetY(listCtrl, "row-2") {
+            Some(ky) -> assert(absFloat(ky - r2.y) < 1.0),
+            None -> assert(false),
+        };
+        prevColH <- r1.h;
+        cStep <- @cStep + 1
+    };
+    let _ = testerSettleAnims(vlT);
+    let r1C1 = testerBounds(vlT, "cvl-row-1");
+    let r2C1 = testerBounds(vlT, "cvl-row-2");
+    assert(absFloat(r1C1.h - 60.0) < 1.0);
+    assert(absFloat(r2C1.y - r2Base.y) < 1.0);
+    assert(match testerFindTag(vlT, "cvl-open-1") { None -> true, Some(_) -> false });
+    assert(testerActiveLayerCount(vlT) == 0);
+
+    // Mid-transition reversal: collapse halfway through expand -> zero height jump!
+    cardOpen := true;
+    let _ = testerStep(vlT);
+    let _ = testerAdvanceMs(vlT, 100);
+    let _ = testerStep(vlT);
+    let midH = (testerBounds(vlT, "cvl-row-1")).h;
+    assert(midH > 120.0 && midH < 200.0);
+    cardOpen := false;
+    let _ = testerStep(vlT);
+    let revH0 = (testerBounds(vlT, "cvl-row-1")).h;
+    assert(absFloat(revH0 - midH) < 2.0);
+    let _ = testerSettleAnims(vlT);
+    assert(absFloat((testerBounds(vlT, "cvl-row-1")).h - 60.0) < 1.0);
+    assert(testerActiveLayerCount(vlT) == 0);
+    runtimeDispose(vlT.rt);
+
+    // 2. `adaptiveSheet` Compact full touch interaction & SafeArea regression (`440x956`, `safeArea.bottom = 34`):
+    //    - Backdrop touch tap dismisses sheet
+    //    - Close (`×`) touch tap (dead-center AND with 5px natural thumb wobble) dismisses sheet
+    //    - Header pull-down touch drag dismisses sheet
+    //    - Inner overflowing `scrollBox` touch scroll works without sheet drag hijacking it
+    //    - Footer button sits strictly inside `panel` AND above `vpH - safeArea.bottom` (0px clipped!)
+    let shOpen = signal(true);
+    let shAnchor = popoverAnchor();
+    let shScroll = scrollController();
+    let shSpec = SheetSpec {
+        ..sheetSpec(),
+        detents: [0.52, 0.88],
+        initialDetentIdx: 0,
+        panelTestId: "mob-sh-panel",
+        scrimTestId: "mob-sh-scrim",
+        transition: slideUpTransition(28.0, easeOut(140.0), easeOut(120.0)),
+    };
+    let mkRow = (idx: Int) ->
+        dsl.emptyBox() |> fillW |> height(48.0) |> bg(rgb(244, 244, 248)) |> testId("mob-sh-row-" + intToStr(idx));
+    let shT = testerNewDsl(440.0, 956.0, () ->
+        dsl.stack([
+            dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(shAnchor),
+            adaptiveSheet(shOpen, shAnchor, shSpec, () -> shOpen := false, (close, _w, _h) ->
+                dsl.col([
+                    dsl.row([
+                        dsl.text("Background tasks") |> grow(1.0) |> size(15.0) |> testId("mob-sh-title"),
+                        dsl.emptyBox()
+                            |> width(26.0) |> height(26.0)
+                            |> minHitTarget(44.0, 44.0)
+                            |> onClick(close)
+                            |> testId("mob-sh-close"),
+                    ]) |> fillW |> height(44.0) |> alignMid |> testId("mob-sh-header"),
+                    dsl.scrollBox([
+                        dsl.col([
+                            mkRow(0), mkRow(1), mkRow(2), mkRow(3), mkRow(4),
+                            mkRow(5), mkRow(6), mkRow(7), mkRow(8), mkRow(9),
+                        ]) |> fillW |> alignStretch,
+                    ]) |> bindScroll(shScroll) |> fillW |> grow(1.0) |> minHeight(0.0) |> testId("mob-sh-scroll"),
+                    dsl.row([
+                        dsl.text("View all tasks") |> size(13.5),
+                    ]) |> fillW |> height(52.0) |> alignMid |> testId("mob-sh-footer"),
+                ]) |> fill |> alignStretch
+            ),
+        ]) |> fill
+    );
+    testerSetSafeArea(shT, 59.0, 0.0, 34.0, 0.0);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+
+    // 2a. Footer must NOT be clipped by panel or home indicator safe area!
+    let panR = testerBounds(shT, "mob-sh-panel");
+    let footR = testerBounds(shT, "mob-sh-footer");
+    assert(footR.h >= 51.0);
+    assert(footR.y + footR.h <= panR.y + panR.h - 33.0);
+    assert(footR.y + footR.h <= 956.0 - 34.0 + 0.5);
+
+    // 2b. Touch scroll inside overflowing `mob-sh-scroll` scrolls list without closing or dragging sheet!
+    let scrR = testerBounds(shT, "mob-sh-scroll");
+    runtimeTouchStart(shT.rt, scrR.x + 120.0, scrR.y + scrR.h - 30.0);
+    runtimeTouchMove(shT.rt, scrR.x + 120.0, scrR.y + scrR.h - 110.0);
+    runtimeTouchEnd(shT.rt, scrR.x + 120.0, scrR.y + scrR.h - 110.0);
+    let _ = testerStep(shT);
+    assert(peek(shOpen));
+    assert(scrollOffsetY(shScroll) > 20.0);
+
+    // 2c. Real touch tap on semi-transparent backdrop scrim above sheet closes sheet!
+    runtimeTouchStart(shT.rt, 220.0, 180.0);
+    runtimeTouchEnd(shT.rt, 220.0, 180.0);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    assert(!peek(shOpen));
+    assert(match testerFindTag(shT, "mob-sh-panel") { None -> true, Some(_) -> false });
+
+    // 2d. Reopen and tap `×` with 5px natural thumb wobble -> still closes cleanly!
+    shOpen := true;
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    let closeR = testerBounds(shT, "mob-sh-close");
+    let cx = closeR.x + closeR.w * 0.5;
+    let cy = closeR.y + closeR.h * 0.5;
+    runtimeTouchStart(shT.rt, cx, cy);
+    runtimeTouchMove(shT.rt, cx + 4.5, cy + 3.5);
+    runtimeTouchEnd(shT.rt, cx + 4.5, cy + 3.5);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    assert(!peek(shOpen));
+    assert(match testerFindTag(shT, "mob-sh-panel") { None -> true, Some(_) -> false });
+
+    // 2e. Reopen and drag down on sheet header (`mob-sh-header`, below handle) -> dismisses cleanly!
+    shOpen := true;
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    let hdrR = testerBounds(shT, "mob-sh-header");
+    let hx = hdrR.x + 80.0;
+    let hy = hdrR.y + hdrR.h * 0.5;
+    runtimeTouchStart(shT.rt, hx, hy);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, hx, hy + 48.0);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, hx, hy + 130.0);
+    runtimeTouchEnd(shT.rt, hx, hy + 130.0);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    assert(!peek(shOpen));
+    assert(match testerFindTag(shT, "mob-sh-panel") { None -> true, Some(_) -> false });
+    assert(testerActiveLayerCount(shT) == 0);
+    runtimeDispose(shT.rt);
+
+    printLn("[PASS] Collapsible virtualList frame-by-frame clip/sync & adaptiveSheet full touch/SafeArea interaction")
 }
