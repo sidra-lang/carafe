@@ -320,6 +320,10 @@ def rtNodeVisibleCheckFn: Cell (Int -> Bool) = cell (_ -> true)
 def rtCurrentBindNodeId: Cell Int = cell (-1)
 def rtActiveDrivers: Cell (Vec AnimDriver) = cell vecNew()
 def rtActiveScratch: Cell (Vec AnimDriver) = cell vecNew()
+def rtTickInFlight: Cell Bool = cell false
+def rtTickSnapIdx: Cell Int = cell 0
+def rtTickBatched: Cell (Vec (AnimDriver, Float)) = cell vecNew()
+def rtTickBatchedIdx: Cell Int = cell 0
 def rtSleepingDrivers: Cell (Vec AnimDriver) = cell vecNew()
 def rtSleepingScratch: Cell (Vec AnimDriver) = cell vecNew()
 def rtNextDriverId: Cell Int = cell 1
@@ -357,6 +361,10 @@ pub def animInstallClock(nowFn: () -> Float): Void = {
     rtCurrentBindNodeId <- -1;
     vecClear(@rtActiveDrivers);
     vecClear(@rtActiveScratch);
+    rtTickInFlight <- false;
+    rtTickSnapIdx <- 0;
+    rtTickBatchedIdx <- 0;
+    vecClear(@rtTickBatched);
     vecClear(@rtSleepingDrivers);
     vecClear(@rtSleepingScratch)
 }
@@ -582,6 +590,10 @@ pub def animDisposeClock(): Void = {
     };
     vecClear(@rtActiveDrivers);
     vecClear(@rtActiveScratch);
+    rtTickInFlight <- false;
+    rtTickSnapIdx <- 0;
+    rtTickBatchedIdx <- 0;
+    vecClear(@rtTickBatched);
     vecClear(@rtSleepingDrivers);
     vecClear(@rtSleepingScratch);
     rtClockLastMs <- -1.0
@@ -590,36 +602,69 @@ pub def animDisposeClock(): Void = {
 /// Minimum cadence interval (ms) across active animations (`0.0` when idle or when any full-vsync tween/spring runs;
 /// `> 0.0` when ONLY frame-rate-paced `animLoopFps` drivers are running, letting hosts sleep between ticks).
 pub def animMinStepMs(): Float = {
-    let ds = @rtActiveDrivers;
-    let n = vecLen(ds);
     let found = cell false;
     let best = cell 100000.0;
-    let i = cell 0;
-    while (@i < n) {
-        match vecGet(ds, @i) {
-            Some(d) if (@d.alive && @d.active) -> {
-                found <- true;
-                if (d.minStepMs < @best) { best <- d.minStepMs }
-            },
-            _ -> (),
-        };
-        i <- @i + 1
+    let scan = (ds: Vec AnimDriver, start: Int) -> {
+        let n = vecLen(ds);
+        let i = cell start;
+        while (@i < n) {
+            match vecGet(ds, @i) {
+                Some(d) if (@d.alive && @d.active && !(@d.sleeping)) -> {
+                    found <- true;
+                    if (d.minStepMs < @best) { best <- d.minStepMs }
+                },
+                _ -> (),
+            };
+            i <- @i + 1
+        }
+    };
+    scan(@rtActiveDrivers, 0);
+    if (@rtTickInFlight) {
+        scan(@rtActiveScratch, @rtTickSnapIdx);
+        let bs = @rtTickBatched;
+        let bn = vecLen(bs);
+        let bi = cell @rtTickBatchedIdx;
+        while (@bi < bn) {
+            match vecGet(bs, @bi) {
+                Some((d, _)) if (@d.alive && @d.active && !(@d.sleeping)) -> {
+                    found <- true;
+                    if (d.minStepMs < @best) { best <- d.minStepMs }
+                },
+                _ -> (),
+            };
+            bi <- @bi + 1
+        }
     };
     if (@found) @best else 0.0
 }
 
 /// Number of currently live, actively ticking animations.
 pub def animActiveCount(): Int = {
-    let ds = @rtActiveDrivers;
-    let n = vecLen(ds);
     let count = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        match vecGet(ds, @i) {
-            Some(d) if (@d.alive && @d.active) -> count <- @count + 1,
-            _ -> (),
-        };
-        i <- @i + 1
+    let scan = (ds: Vec AnimDriver, start: Int) -> {
+        let n = vecLen(ds);
+        let i = cell start;
+        while (@i < n) {
+            match vecGet(ds, @i) {
+                Some(d) if (@d.alive && @d.active && !(@d.sleeping)) -> count <- @count + 1,
+                _ -> (),
+            };
+            i <- @i + 1
+        }
+    };
+    scan(@rtActiveDrivers, 0);
+    if (@rtTickInFlight) {
+        scan(@rtActiveScratch, @rtTickSnapIdx);
+        let bs = @rtTickBatched;
+        let bn = vecLen(bs);
+        let bi = cell @rtTickBatchedIdx;
+        while (@bi < bn) {
+            match vecGet(bs, @bi) {
+                Some((d, _)) if (@d.alive && @d.active && !(@d.sleeping)) -> count <- @count + 1,
+                _ -> (),
+            };
+            bi <- @bi + 1
+        }
     };
     @count
 }
@@ -672,12 +717,17 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
         let deferredBase = cell false;
         let baseCheck = @rtBaseDirtyCheckFn;
         let visCheck = @rtNodeVisibleCheckFn;
-        let batched: Vec (AnimDriver, Float) = vecNew();
+        let batched = @rtTickBatched;
+        vecClear(batched);
+        rtTickSnapIdx <- 0;
+        rtTickBatchedIdx <- 0;
+        rtTickInFlight <- true;
 
         // Pass 1: filter sleeping/deferred/anchor-held drivers, and probe unclassified drivers
         // OUTSIDE the shared batch so their downstream effects flush before `baseCheck()` runs!
         let i = cell 0;
         while (@i < n) {
+            rtTickSnapIdx <- @i;
             match vecGet(snap, @i) {
                 Some(d) if (@d.alive && @d.active) -> {
                     if (isDriverBoundOffscreen(d, visCheck)) {
@@ -723,7 +773,8 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
                 },
                 _ -> (),
             };
-            i <- @i + 1
+            i <- @i + 1;
+            rtTickSnapIdx <- @i
         };
 
         // Pass 2: tick all already-classified drivers together inside a single signal `batch(...)`.
@@ -732,6 +783,7 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
             batch(() -> {
                 let bi = cell 0;
                 while (@bi < bn) {
+                    rtTickBatchedIdx <- @bi;
                     match vecGet(batched, @bi) {
                         Some((d, dtMs)) if (@d.alive && @d.active) -> {
                             let keep = (d.tick)(dtMs);
@@ -741,10 +793,15 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
                         },
                         _ -> (),
                     };
-                    bi <- @bi + 1
+                    bi <- @bi + 1;
+                    rtTickBatchedIdx <- @bi
                 }
             })
         };
+        rtTickInFlight <- false;
+        rtTickSnapIdx <- 0;
+        rtTickBatchedIdx <- 0;
+        vecClear(batched);
         vecClear(snap);
         let stillActive = animHasActive();
         if (!stillActive) {
