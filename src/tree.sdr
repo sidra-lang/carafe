@@ -850,6 +850,7 @@ pub opaque data UiTree {
     overlaySlideLastVxHook: Cell (Option (() -> Float)),
     overlaySlideOwnerId: Cell Int,
     overlaySlideOwnerGen: Cell Int,
+    overlaySlideEpoch: Cell Int,
     overlaySlideOwnerPreempt: Cell (Option (() -> Void)),
     postLayoutHooks: Cell (Vec (Int, Int, Int, () -> Bool)),
     hitSlopCount: Cell Int,
@@ -1831,28 +1832,41 @@ pub def treeOverlaySlideClaim(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
 /// Check whether `(ownerId, ownerGen)` currently owns `tree`'s overlaySlide transition.
 pub def treeOverlaySlideIsOwner(tree: UiTree, ownerId: Int, ownerGen: Int): Bool =
     @tree.overlaySlideOwnerId == ownerId && @tree.overlaySlideOwnerGen == ownerGen
+def claimOverlaySlideOwner(tree: UiTree, ownerId: Int, ownerGen: Int): Option Int = {
+    let curId = @tree.overlaySlideOwnerId;
+    let curGen = @tree.overlaySlideOwnerGen;
+    let myEpoch = @tree.overlaySlideEpoch + 1;
+    tree.overlaySlideEpoch <- myEpoch;
+    if (curId >= 0 && (curId != ownerId || curGen != ownerGen)) {
+        let preemptOpt = @tree.overlaySlideOwnerPreempt;
+        tree.overlaySlideOwnerPreempt <- None;
+        tree.overlaySlideOwnerId <- ownerId;
+        tree.overlaySlideOwnerGen <- ownerGen;
+        match preemptOpt {
+            Some(cb) -> cb(),
+            None -> (),
+        };
+        if (@tree.overlaySlideEpoch != myEpoch) {
+            None
+        } else {
+            Some(myEpoch)
+        }
+    } else {
+        tree.overlaySlideOwnerId <- ownerId;
+        tree.overlaySlideOwnerGen <- ownerGen;
+        Some(myEpoch)
+    }
+}
 /// Drive `tree`'s overlaySlide as `(ownerId, ownerGen)`.
 /// If a different live owner currently owns the slide, synchronously invokes its preemption/completion
-/// callback before transferring ownership so exiting slots and base isolation always finalize cleanly.
-/// When `active == false`, releases ownership only if caller is the current owner.
+/// callback before transferring ownership. If that callback reentrantly transfers ownership to a third
+/// owner, the outer call yields immediately without overwriting the active driver or callback.
 pub def treeOverlaySlideSetOwned(tree: UiTree, ownerId: Int, ownerGen: Int, active: Bool, dx: Float, scrimAlpha: Float): Void = {
     if (active) {
-        let curId = @tree.overlaySlideOwnerId;
-        let curGen = @tree.overlaySlideOwnerGen;
-        if (curId >= 0 && (curId != ownerId || curGen != ownerGen)) {
-            let preemptOpt = @tree.overlaySlideOwnerPreempt;
-            tree.overlaySlideOwnerPreempt <- None;
-            tree.overlaySlideOwnerId <- ownerId;
-            tree.overlaySlideOwnerGen <- ownerGen;
-            match preemptOpt {
-                Some(cb) -> cb(),
-                None -> (),
-            }
-        } else {
-            tree.overlaySlideOwnerId <- ownerId;
-            tree.overlaySlideOwnerGen <- ownerGen
-        };
-        treeOverlaySlideSet(tree, true, dx, scrimAlpha)
+        match claimOverlaySlideOwner(tree, ownerId, ownerGen) {
+            Some(_) -> treeOverlaySlideSet(tree, true, dx, scrimAlpha),
+            None -> (),
+        }
     } else if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
         tree.overlaySlideOwnerId <- -1;
         tree.overlaySlideOwnerGen <- 0;
@@ -1864,6 +1878,7 @@ pub def treeOverlaySlideSetOwned(tree: UiTree, ownerId: Int, ownerGen: Int, acti
 }
 /// Animate `tree`'s overlaySlide claiming ownership for `(ownerId, ownerGen)`.
 /// Preempts and synchronously settles any previous different owner's completion callback before starting.
+/// If preemption reentrantly transfers ownership to a third owner, leaves the third owner's transition intact.
 pub def treeOverlaySlideAnimateOwned(
     tree: UiTree,
     ownerId: Int,
@@ -1874,33 +1889,23 @@ pub def treeOverlaySlideAnimateOwned(
     velPxPerSec: Float,
     onDone: () -> Void
 ): Void = {
-    let curId = @tree.overlaySlideOwnerId;
-    let curGen = @tree.overlaySlideOwnerGen;
-    if (curId >= 0 && (curId != ownerId || curGen != ownerGen)) {
-        let preemptOpt = @tree.overlaySlideOwnerPreempt;
-        tree.overlaySlideOwnerPreempt <- None;
-        tree.overlaySlideOwnerId <- ownerId;
-        tree.overlaySlideOwnerGen <- ownerGen;
-        match preemptOpt {
-            Some(cb) -> cb(),
-            None -> (),
-        }
-    } else {
-        tree.overlaySlideOwnerId <- ownerId;
-        tree.overlaySlideOwnerGen <- ownerGen
-    };
-    let settled = cell false;
-    let finish = () -> {
-        if (!(@settled)) {
-            settled <- true;
-            if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen)) {
-                tree.overlaySlideOwnerPreempt <- None
+    match claimOverlaySlideOwner(tree, ownerId, ownerGen) {
+        None -> onDone(),
+        Some(myEpoch) -> {
+            let settled = cell false;
+            let finish = () -> {
+                if (!(@settled)) {
+                    settled <- true;
+                    if (treeOverlaySlideIsOwner(tree, ownerId, ownerGen) && @tree.overlaySlideEpoch == myEpoch) {
+                        tree.overlaySlideOwnerPreempt <- None
+                    };
+                    onDone()
+                }
             };
-            onDone()
-        }
-    };
-    tree.overlaySlideOwnerPreempt <- Some(finish);
-    treeOverlaySlideAnimate(tree, toDx, toScrim, durationMs, velPxPerSec, finish)
+            tree.overlaySlideOwnerPreempt <- Some(finish);
+            treeOverlaySlideAnimate(tree, toDx, toScrim, durationMs, velPxPerSec, finish)
+        },
+    }
 }
 /// Safely release `tree`'s overlaySlide ONLY if `(ownerId, ownerGen)` is the active owner.
 pub def treeOverlaySlideRelease(tree: UiTree, ownerId: Int, ownerGen: Int): Void = {
@@ -2276,6 +2281,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         overlaySlideLastVxHook: cell None,
         overlaySlideOwnerId: cell (-1),
         overlaySlideOwnerGen: cell 0,
+        overlaySlideEpoch: cell 0,
         overlaySlideOwnerPreempt: cell None,
         postLayoutHooks: cell vecNew(),
         hitSlopCount: cell 0,
