@@ -13,6 +13,18 @@
    - Push your branch (`git push -u origin <branch>`), open a PR via `gh pr create`, and merge only after required CI checks pass.
    - Do not self-merge breaking public API changes without user review.
 
+## vNext Module Architecture
+
+Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS promotion on WasmGC; enforced by `[lints] effect-l3 = "deny"` and `effect-accidental-l3 = "deny"` in `sidra.toml`):
+
+- **L0 Foundations & Host**: `src/geom.sdr` (SMT-verified integer bounds/UTF-8 kernels), `src/color.sdr`, `src/elevation.sdr`, `src/hmr.sdr` (`Generic` `HmrCodec` deriving), `src/sse.sdr`, `src/async.sdr`, `src/locale.sdr`, `src/host.sdr` (minimal thin GPU 4-primitive ABI + OS/DOM IO), `src/tester.sdr`.
+- **L1 Reactive & Slim-Facet Tree**: `src/reactive.sdr` (per-`Runtime` `Reactor`, L1 `effect Env` + immutable `EnvFrame`, `defer`-guarded batch/untracked), `src/signal.sdr` (ergonomic reactor facade), `src/tree.sdr` -> `src/layout.sdr` -> `src/hit.sdr` -> `src/render_tree.sdr` (slim core + lazy `Option` facets, opaque handles; `src/flex.sdr` is a thin re-export facade with zero state).
+- **L2 Declarative View & Input**: `src/dsl.sdr` (expression-list `Children`, L1 `Build`/`Env`), `src/view.sdr` (modifiers, `Live`, `selectionActions`, `focusController`, `popoverAnchor`), `src/viewport.sdr` (`Viewport`, `SizeClass`, `safeArea`, `keyboardAvoiding`), `src/text.sdr` (shaping, IME, selection), `src/paint.sdr` (GPU commands & layer cache).
+- **L3 Scroll & Virtual Lists**: `src/scroll.sdr` (pure Sidra inertia/rubber-band/spring physics & `ScrollSnapshot`), `src/list.sdr` (unified fixed + variable-height `virtualList`, `VirtualListController` with `scrollToKey`/`revealKey`/`keyOffsetY`, SMT-verified window slicing & `verify/list_protocol.sdr`).
+- **L4 Motion & Compositor**: `src/anim.sdr` (per-`Runtime` animation clock & springs), `src/motion.sdr` (`AutoLayer`, `TransitionSpec`, `presence`, `crossfadeReveal`, `enterMotion`).
+- **L5 Surfaces, Navigation & Focus**: `src/overlay.sdr` (4 unified animated primitives: `popover`, `modal`, `adaptiveSheet`, `toastHost`; priority ranks, closing pointer lockout & symmetric reversal), `src/nav.sdr` (`NavigationStack`, `AdaptiveSplit`, `navTrackAnimating`, 120Hz swipe-back), `src/focus.sdr` (unified Responder/Shortcut/Dismiss chain).
+- **L6 Theme, Modern Kit & Rich Content**: `src/theme.sdr` (single unified `Theme` + `T.*` `Token` lenses + `DomainToken`), `src/ui.sdr` (pipeable `IntoView` modern Kit — zero `*Options`/`*With` splits), `src/kit.sdr` (retained for downstream apps migrating incrementally), `src/markdown.sdr` (`Env`-derived `MdStyle` + generic `MdHooks`), `src/chart.sdr`, `src/form.sdr`, `src/icon.sdr`, `src/app.sdr` (`Runtime` & event dispatch).
+
 ## Architectural Invariants
 
 1. **Zero host FFI in core modules**:
@@ -30,17 +42,20 @@
      - Test UI/gesture/physics logic in `tests/spec.sdr`, not Node DOM mocks in `tests/web_wasm_smoke.mjs`.
      - `make check-host-budget` reports line counts as non-failing info and checks for forbidden scroll/gesture patterns in `host/web/carafe.js`.
    - Any PR touching `host/` must explicitly justify why the change is strictly OS/WebGL2/DOM-specific and cannot live in pure Sidra.
-3. **Framework-First Unified Primitives & 120Hz Compositor-First Hot Path**:
-   - Generalize reusable transitions, continuous gestures, page/overlay slides, and scroll-state persistence as unified Carafe primitives; never push per-screen frame-by-frame animation state machines or local workarounds onto downstream apps.
+3. **Verify-First (Formal Verification Default Gate)**:
+   - Whenever adding or refactoring pure geometry, layout, scroll math, virtual-list windowing, navigation stack, overlay state machines, or index/slice boundary logic, default to annotating functions with `verified def` (with `requires`/`ensures`/`invariant`/`modifies`) or extracting a pure state kernel checked with `sidra verify --protocol --steps N` (see `verify/list_protocol.sdr`).
+   - Treat `sidra verify` as a mandatory delivery gate alongside `sidra check` and `sidra test`.
+4. **Framework-First Unified Primitives & 120Hz Compositor-First Hot Path**:
+   - Generalize reusable transitions, continuous gestures, page/overlay slides, and scroll-state persistence as unified Carafe primitives (`AutoLayer`, `crossfadeReveal`, `popover`/`modal`/`adaptiveSheet`, `navigationStack`, `virtualList`); never push per-screen frame-by-frame animation state machines or local workarounds onto downstream apps.
    - Every continuous frame-driven interaction (scrolling, finger drag, tab/page transitions, overlay/zoom motion) must share the same GPU compositor fast path (`DirtyComposite` / layer transforms + 120Hz interactive drag cadence) across both interactive drag and inertia/easing frames, demoting cleanly back to Base Layer 0 at rest — never triggering per-frame `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base/page layers (isolate concurrent header chrome in fixed-size layers).
    - Every new or modified continuous interaction/transition path must ship with regression tests asserting both zero per-frame Base/page relayout & rebuild during motion and cross-transition state invariants (scroll persistence, zero blank first frame, preview-to-settled alignment).
-4. **Host ABI parity**:
+5. **Host ABI parity**:
    - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, and `host/web/carafe.js`.
-5. **Sidra Taste & Flat Visual Identity**:
+6. **Sidra Taste & Flat Visual Identity**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Rect { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Keep flat content gradient-free and shadow-free. Reserve restrained, soft diffuse shadows and translucent hairlines for floating surfaces (menus, tooltips and dialogs).
-6. **macOS deployment target**:
+7. **macOS deployment target**:
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` when building native macOS binaries.
 
 ## Verification Commands
@@ -48,6 +63,7 @@
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
+MACOSX_DEPLOYMENT_TARGET=14.0 make verify-protocol
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 make check-host-budget
 make showcase-web && node tests/web_wasm_smoke.mjs
