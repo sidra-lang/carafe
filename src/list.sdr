@@ -11,6 +11,7 @@
 
 use std.option.{Option, Some, None}
 use std.hash.Hash
+use std.math.{isNaN, isFinite, isInfinite}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet, vecClear}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapEntries, mapLen}
 use carafe.geom.{
@@ -61,6 +62,26 @@ pub data WindowRange {
     lastExcl: Int,
 } : Eq
 
+/// Alignment intent retained across post-layout re-measurement passes for `scrollToKey`/`revealKey`.
+pub data RevealAlign {
+    AlignTop(Float),
+    AlignBottom(Float),
+} : Eq
+
+/// Pure control-plane state shared directly between `virtualListImpl` (single source of truth
+/// for pending-reveal lifecycle, retry budget, width-reset deferral, and cache-measurement state)
+/// and `sidra verify --protocol` bounded model checking.
+pub data RevealCtrlState {
+    pendingActive: Bool,
+    pendingIdx: Int,
+    pendingBottom: Bool,
+    pendingRem: Int,
+    targetMeasured: Bool,
+    widthResetPending: Bool,
+    measuredCount: Int,
+    epoch: Int,
+} : Eq
+
 /// Smart constructor for a fixed-height `VirtualListSpec`.
 pub def fixedVirtualListSpec(rowHeight: Float): VirtualListSpec a = VirtualListSpec {
     sizing: FixedHeight(maxFloat(1.0, rowHeight)),
@@ -109,6 +130,254 @@ pub verified def clampItemIndex(total: Int, idx: Int): Int
     else if (idx >= total) total - 1
     else idx
 
+/// Whether index `idx` is strictly inside the half-open window range `[r.first, r.lastExcl)`.
+pub verified def rangeContainsIndex(r: WindowRange, idx: Int): Bool
+    ensures ok -> ok == (idx >= r.first && idx < r.lastExcl)
+=
+    idx >= r.first && idx < r.lastExcl
+
+/// Clamp a requested `scrollToKey` top offset into `[0.0, max(0.0, vpH - 1.0)]`.
+/// Negative and non-finite (`NaN`, `-Inf`, `+Inf`) offsets normalize to `0.0`.
+/// Non-finite or `<= 1.0` viewport heights return `0.0`.
+pub verified def clampTopOffset(topOffset: Float, vpH: Float): Float
+    ensures r -> isFinite(r) && r >= 0.0
+        && ((!isFinite(vpH) || vpH <= 1.0) ==> r == 0.0)
+        && (isFinite(vpH) && vpH > 1.0 ==> r <= vpH - 1.0)
+= {
+    if (!isFinite(vpH) || vpH <= 1.0) 0.0
+    else {
+        let cap = vpH - 1.0;
+        if (!isFinite(topOffset) || topOffset <= 0.0) 0.0
+        else if (topOffset >= cap) cap
+        else topOffset
+    }
+}
+
+/// Compute the desired top offset for revealing a row of height `itemH` inside a viewport of
+/// height `vpH` with bottom margin `marginPx`. Falls back to top-edge alignment (`marginPx`)
+/// when the row is taller than the inner band `vpH - 2 * marginPx`.
+/// Non-finite or negative `marginPx` / `itemH` values normalize cleanly to `0.0`.
+pub verified def revealBottomTopOffset(vpH: Float, marginPx: Float, itemH: Float): Float
+    ensures r -> isFinite(r) && r >= 0.0
+        && ((!isFinite(vpH) || vpH <= 1.0) ==> r == 0.0)
+        && (isFinite(vpH) && vpH > 1.0 ==> r <= vpH - 1.0)
+= {
+    if (!isFinite(vpH) || vpH <= 1.0) 0.0
+    else {
+        let m = clampTopOffset(marginPx, vpH);
+        let h = if (isFinite(itemH) && itemH > 0.0) itemH else 0.0;
+        let avail = if (vpH > 2.0 * m) vpH - 2.0 * m else 0.0;
+        let raw = if (h >= avail) m else vpH - m - h;
+        clampTopOffset(raw, vpH)
+    }
+}
+
+/// Clamp a raw scroll offset into `[0.0, max(0.0, totalH - vpH)]`.
+/// Total over all IEEE-754 floats: if `totalH` overflows to `+Inf` (e.g. huge finite tail rows),
+/// finite positive `rawTargetY` is preserved so nearby targets still mount instead of aborting.
+pub verified def computeScrollTargetY(totalH: Float, vpH: Float, rawTargetY: Float): Float
+    ensures r -> (isFinite(totalH) && totalH >= 0.0 && isFinite(vpH) && vpH >= 0.0 ==>
+        (isFinite(r) && r >= 0.0
+            && (totalH <= vpH ==> r == 0.0)
+            && (totalH > vpH ==> r <= totalH - vpH)))
+= {
+    if (!isFinite(rawTargetY) || rawTargetY <= 0.0) 0.0
+    else if (!isFinite(totalH)) {
+        if (totalH > 0.0) rawTargetY else 0.0
+    } else if (totalH <= 0.0 || !isFinite(vpH) || vpH < 0.0) 0.0
+    else {
+        let maxY = if (totalH > vpH) totalH - vpH else 0.0;
+        if (rawTargetY >= maxY) maxY else rawTargetY
+    }
+}
+
+/// Resolve a `RevealAlign` target into a viewport-clamped top offset given live `vpH` and `itemH`.
+pub verified def computeRevealTopOffset(vpH: Float, itemH: Float, align: RevealAlign): Float
+    ensures r -> isFinite(r) && r >= 0.0
+        && ((!isFinite(vpH) || vpH <= 1.0) ==> r == 0.0)
+        && (isFinite(vpH) && vpH > 1.0 ==> r <= vpH - 1.0)
+= match align {
+    AlignTop(off) -> clampTopOffset(off, vpH),
+    AlignBottom(marginPx) -> revealBottomTopOffset(vpH, marginPx, itemH),
+}
+
+/// Compute the clamped scroll Y needed to satisfy `align` for an item at `itemTop` with height `itemH`.
+/// Total over all IEEE-754 floats (no runtime precondition aborts on overflowed tails or NaN estimates).
+pub verified def computeRevealScrollY(
+    itemTop: Float,
+    itemH: Float,
+    totalH: Float,
+    vpH: Float,
+    align: RevealAlign
+): Float
+    ensures r -> (isFinite(totalH) && totalH >= 0.0 && isFinite(vpH) && vpH >= 0.0 ==>
+        (isFinite(r) && r >= 0.0
+            && (totalH <= vpH ==> r == 0.0)
+            && (totalH > vpH ==> r <= totalH - vpH)))
+= {
+    let topOff = computeRevealTopOffset(vpH, itemH, align);
+    let raw = if (isFinite(itemTop)) itemTop - topOff else 0.0;
+    computeScrollTargetY(totalH, vpH, raw)
+}
+
+/// Whether a variable-height measurement width change crosses `widthResetDelta` relative
+/// to the cached baseline width (not the previous frame width).
+pub verified def shouldResetWidth(innerW: Float, lastMeasureW: Float, widthResetDelta: Float): Bool
+    ensures ok -> (!ok || (innerW > 1.0 && lastMeasureW >= 0.0))
+=
+    innerW > 1.0 && lastMeasureW >= 0.0 && absFloat(innerW - lastMeasureW) > widthResetDelta
+
+/// Compute the next baseline width after checking `widthChanged`.
+pub verified def nextBaselineWidth(innerW: Float, lastMeasureW: Float, widthChanged: Bool): Float =
+    if (innerW > 1.0 && (lastMeasureW < 0.0 || widthChanged)) innerW else lastMeasureW
+
+// ============================================================================
+// Shared Pure Control-Plane State Machine (Production + `--protocol` BMC)
+// ============================================================================
+
+/// Initial control state (no pending reveal, clean baseline).
+pub def revealCtrlInit(): RevealCtrlState = RevealCtrlState {
+    pendingActive: false,
+    pendingIdx: 0,
+    pendingBottom: false,
+    pendingRem: 0,
+    targetMeasured: false,
+    widthResetPending: false,
+    measuredCount: 0,
+    epoch: 0,
+}
+
+/// Start a `scrollToKey` or `revealKey` convergence sequence with retry budget `4`.
+pub def revealCtrlStart(
+    s: RevealCtrlState,
+    idx: Int,
+    isBottom: Bool,
+    alreadyMeasured: Bool
+): RevealCtrlState =
+    if (idx < 0) s
+    else RevealCtrlState {
+        pendingActive: true,
+        pendingIdx: idx,
+        pendingBottom: isBottom,
+        pendingRem: 4,
+        targetMeasured: alreadyMeasured,
+        widthResetPending: false,
+        measuredCount: s.measuredCount,
+        epoch: s.epoch,
+    }
+
+/// Handle a scroll event: external movement cancels any pending reveal.
+pub def revealCtrlStepScroll(s: RevealCtrlState, externalMove: Bool): RevealCtrlState =
+    if (!externalMove) s
+    else RevealCtrlState {
+        pendingActive: false,
+        pendingIdx: 0,
+        pendingBottom: false,
+        pendingRem: 0,
+        targetMeasured: false,
+        widthResetPending: s.widthResetPending,
+        measuredCount: s.measuredCount,
+        epoch: s.epoch,
+    }
+
+/// Handle a width-threshold check: crossing `widthResetDelta` invalidates cached measurements
+/// and sets `widthResetPending` without dropping any active `pendingReveal`.
+pub def revealCtrlStepResize(s: RevealCtrlState, widthChanged: Bool): RevealCtrlState =
+    if (!widthChanged) RevealCtrlState {
+        pendingActive: s.pendingActive,
+        pendingIdx: s.pendingIdx,
+        pendingBottom: s.pendingBottom,
+        pendingRem: s.pendingRem,
+        targetMeasured: s.targetMeasured,
+        widthResetPending: false,
+        measuredCount: s.measuredCount,
+        epoch: s.epoch,
+    }
+    else RevealCtrlState {
+        pendingActive: s.pendingActive,
+        pendingIdx: s.pendingIdx,
+        pendingBottom: s.pendingBottom,
+        pendingRem: s.pendingRem,
+        targetMeasured: false,
+        widthResetPending: true,
+        measuredCount: 0,
+        epoch: s.epoch,
+    }
+
+/// Advance pending-reveal convergence after a layout measurement pass.
+/// On a `widthResetPending` frame, preserves `pendingActive` and `pendingRem` unchanged
+/// and clears `widthResetPending` so the next frame measures against the new width baseline.
+pub def revealCtrlStepMeasure(
+    s: RevealCtrlState,
+    targetIsMeasured: Bool,
+    needsAdjust: Bool,
+    newMeasuredCount: Int
+): RevealCtrlState = {
+    let mc = if (newMeasuredCount >= 0) newMeasuredCount else 0;
+    if (!s.pendingActive) RevealCtrlState {
+        pendingActive: false,
+        pendingIdx: 0,
+        pendingBottom: false,
+        pendingRem: 0,
+        targetMeasured: false,
+        widthResetPending: false,
+        measuredCount: mc,
+        epoch: s.epoch,
+    }
+    else if (s.widthResetPending) RevealCtrlState {
+        pendingActive: true,
+        pendingIdx: s.pendingIdx,
+        pendingBottom: s.pendingBottom,
+        pendingRem: s.pendingRem,
+        targetMeasured: false,
+        widthResetPending: false,
+        measuredCount: mc,
+        epoch: s.epoch,
+    }
+    else if ((needsAdjust || !targetIsMeasured) && s.pendingRem > 0) RevealCtrlState {
+        pendingActive: true,
+        pendingIdx: s.pendingIdx,
+        pendingBottom: s.pendingBottom,
+        pendingRem: s.pendingRem - 1,
+        targetMeasured: targetIsMeasured,
+        widthResetPending: false,
+        measuredCount: mc,
+        epoch: s.epoch,
+    }
+    else RevealCtrlState {
+        pendingActive: false,
+        pendingIdx: 0,
+        pendingBottom: false,
+        pendingRem: 0,
+        targetMeasured: targetIsMeasured,
+        widthResetPending: false,
+        measuredCount: mc,
+        epoch: s.epoch,
+    }
+}
+
+/// Handle a dataset update (`bindLive`): preserves pending reveal only when the list is non-empty
+/// and the target key still resolves to a valid index `targetNewIdx` inside `[0, newTotal)`.
+pub def revealCtrlStepDataset(
+    s: RevealCtrlState,
+    newTotal: Int,
+    targetNewIdx: Int,
+    newMeasuredCount: Int
+): RevealCtrlState = {
+    let keep = s.pendingActive && newTotal > 0 && targetNewIdx >= 0 && targetNewIdx < newTotal;
+    let mc = if (newMeasuredCount >= 0) newMeasuredCount else 0;
+    RevealCtrlState {
+        pendingActive: keep,
+        pendingIdx: if (keep) targetNewIdx else 0,
+        pendingBottom: if (keep) s.pendingBottom else false,
+        pendingRem: if (keep) s.pendingRem else 0,
+        targetMeasured: if (keep) s.targetMeasured else false,
+        widthResetPending: false,
+        measuredCount: mc,
+        epoch: s.epoch + 1,
+    }
+}
+
 // ============================================================================
 // Prefix-Sum Offset Helpers (O(N) Rebuild, O(log N) Visible Range Search)
 // ============================================================================
@@ -129,11 +398,13 @@ def rebuildPrefixSums(prefix: Vec Float, heights: Vec Float, gap: Float): Float 
     vecClear(prefix);
     vecPush(prefix, 0.0);
     let n = vecLen(heights);
+    let safeGap = if (isNaN(gap) || gap <= 0.0) 0.0 else gap;
     let acc = cell 0.0;
     let i = cell 0;
     while (@i < n) {
-        let h = maxFloat(0.0, heightAt(heights, @i));
-        let nextAcc = @acc + h + (if (@i + 1 < n) gap else 0.0);
+        let rawH = heightAt(heights, @i);
+        let h = if (isNaN(rawH) || rawH <= 0.0) 0.0 else rawH;
+        let nextAcc = @acc + h + (if (@i + 1 < n) safeGap else 0.0);
         acc <- nextAcc;
         vecPush(prefix, nextAcc);
         i <- @i + 1
@@ -142,13 +413,19 @@ def rebuildPrefixSums(prefix: Vec Float, heights: Vec Float, gap: Float): Float 
 }
 
 /// Find smallest index `i in [0, total - 1]` with `prefix[i + 1] > targetY`.
-def findFirstVisible(prefix: Vec Float, total: Int, targetY: Float): Int = {
+verified def findFirstVisible(prefix: Vec Float, total: Int, targetY: Float): Int
+    requires total >= 0
+    ensures r -> (total == 0 ==> r == 0) && (total > 0 ==> (r >= 0 && r < total))
+= {
     if (total <= 0) 0
     else if (targetY <= 0.0) 0
     else {
         let lo = cell 0;
         let hi = cell total;
-        while (@lo < @hi) {
+        while (@lo < @hi)
+            invariant @lo >= 0 && @lo <= @hi && @hi <= total
+            decreases @hi - @lo
+        {
             let mid = @lo + (@hi - @lo) / 2;
             if (prefixAt(prefix, mid + 1) <= targetY) {
                 lo <- mid + 1
@@ -156,18 +433,25 @@ def findFirstVisible(prefix: Vec Float, total: Int, targetY: Float): Int = {
                 hi <- mid
             }
         };
-        clampItemIndex(total, @lo)
+        let idx = @lo;
+        if (idx < 0) 0 else if (idx >= total) total - 1 else idx
     }
 }
 
 /// Find smallest exclusive index `j in [first, total]` with `prefix[j] >= targetBottomY`.
-def findLastVisibleExcl(prefix: Vec Float, total: Int, first: Int, targetBottomY: Float): Int = {
+verified def findLastVisibleExcl(prefix: Vec Float, total: Int, first: Int, targetBottomY: Float): Int
+    requires total >= 0 && first >= 0 && first <= total
+    ensures r -> (total == 0 ==> r == 0) && (total > 0 ==> (r >= first && r <= total))
+= {
     if (total <= 0) 0
     else if (first >= total) total
     else {
         let lo = cell first;
         let hi = cell total;
-        while (@lo < @hi) {
+        while (@lo < @hi)
+            invariant @lo >= first && @lo <= @hi && @hi <= total
+            decreases @hi - @lo
+        {
             let mid = @lo + (@hi - @lo) / 2;
             if (prefixAt(prefix, mid) < targetBottomY) {
                 lo <- mid + 1
@@ -261,15 +545,22 @@ pub def keyOffsetY(ctrl: VirtualListController k, targetKey: k): Option Float =
     }
 
 /// Scroll directly to the first occurrence of `targetKey`, aligning its top `topOffset` px below
-/// the viewport top, mounting it immediately into the active window, and converging across up to
-/// 4 post-layout measurement passes. Returns `false` (no-op) when unbound or `targetKey` is absent.
+/// the viewport top (clamped to `[0, max(0, vpH - 1)]`, with negative and non-finite `NaN`/`±Inf`
+/// values mapped to `0`), mounting it immediately into the active window for positive-estimate rows,
+/// and converging across up to 4 post-layout measurement passes.
+/// Sub-pixel/zero viewports (`innerH <= 1.0`) reuse the last valid viewport height (`400.0` before
+/// first layout); zero-estimated rows with `overscanPx == 0` and `topOffset == 0` may be skipped by
+/// prefix-sum lookup until measured. Returns `false` (no-op) when unbound or `targetKey` is absent.
 pub def scrollToKey(ctrl: VirtualListController k, targetKey: k, topOffset: Float): Bool =
     match @ctrl.scrollFn {
         Some(f) -> f(targetKey, topOffset),
         None -> false,
     }
 
-/// Reveal the first occurrence of `targetKey` with minimal scrolling inside `[marginPx, vpH - marginPx]`.
+/// Reveal the first occurrence of `targetKey` with minimal scrolling inside `[marginPx, vpH - marginPx]`,
+/// retaining bottom-edge alignment intent across post-layout re-measurement passes (including across
+/// width-reset frames that defer measurement) so taller-than-estimated rows finish fully visible on
+/// the first call. Non-finite/negative `marginPx` values normalize to `0`.
 /// Keeps the scroll position unchanged if already fully visible. Returns `false` if unbound or absent.
 pub def revealKey(ctrl: VirtualListController k, targetKey: k, marginPx: Float): Bool =
     match @ctrl.revealFn {
@@ -325,7 +616,8 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
     let inReconcile: Cell Bool = cell false;
     let inScrollToKey: Cell Bool = cell false;
     let forceRebuildWindow: Cell Bool = cell false;
-    let pendingReveal: Cell (Option (k, Int, Float, Int)) = cell None;
+    let pendingRevealKey: Cell (Option (k, Float)) = cell None;
+    let revealCtrl: Cell RevealCtrlState = cell revealCtrlInit();
 
     let getMeasuredHeight = (k: k, occ: Int) -> match mapGet(@measuredHeights, k) {
         Some(vs) -> match vecGet(vs, occ) {
@@ -352,12 +644,14 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
     };
 
     let itemHeightFor = (item: a, k: k, occ: Int) -> match spec.sizing {
-        FixedHeight(rh) -> maxFloat(1.0, rh),
-        VariableHeight { estimate, overscanPx: _, widthResetDelta: _ } ->
-            match getMeasuredHeight(k, occ) {
-                Some(mh) -> maxFloat(0.0, mh),
-                None -> maxFloat(0.0, estimate(item)),
-            },
+        FixedHeight(rh) -> if (isNaN(rh) || rh < 1.0) 1.0 else rh,
+        VariableHeight { estimate, overscanPx: _, widthResetDelta: _ } -> {
+            let raw = match getMeasuredHeight(k, occ) {
+                Some(mh) -> mh,
+                None -> estimate(item),
+            };
+            if (isNaN(raw) || raw <= 0.0) 0.0 else raw
+        },
     };
 
     let refreshSpacers = (range: WindowRange) -> {
@@ -545,8 +839,11 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
             };
 
             let syncScrollPosition = (sy: Float) -> {
-                if (!(@inScrollToKey) && !(@inMeasure) && absFloat(sy - @lastScrollY) > 1.0) {
-                    pendingReveal <- None
+                let externalMove = !(@inScrollToKey) && !(@inMeasure) && absFloat(sy - @lastScrollY) > 1.0;
+                let nextCtrl = revealCtrlStepScroll(@revealCtrl, externalMove);
+                revealCtrl <- nextCtrl;
+                if (!nextCtrl.pendingActive) {
+                    pendingRevealKey <- None
                 };
                 let vpH = @lastVpH;
                 lastScrollY <- sy;
@@ -570,7 +867,7 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                 if (ih > 1.0) ih else @lastVpH
             };
 
-            let jumpToKeyWithOffset = (targetKey: k, topOffset: Float) ->
+            let jumpToKeyWithAlign = (targetKey: k, align: RevealAlign) ->
                 match firstIndexOfKey(targetKey) {
                     None -> false,
                     Some(idx) -> {
@@ -581,13 +878,24 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                         notifyScrollRequest(sn);
                         let vpH = currentVpH();
                         if (vpH > 1.0) { lastVpH <- vpH };
-                        let effTopOff = maxFloat(0.0, topOffset);
+                        let safeVpH = maxFloat(0.0, vpH);
                         let totH = @totalHCell;
-                        let maxY = maxFloat(0.0, totH - vpH);
-                        let targetY = clampFloat(0.0, maxY, prefixAt(prefixVec, idx) - effTopOff);
+                        let maxY = maxFloat(0.0, totH - safeVpH);
+                        let itemTop = prefixAt(prefixVec, idx);
+                        let itemH = heightAt(heightsVec, idx);
+                        let targetY = computeRevealScrollY(itemTop, itemH, totH, safeVpH, align);
+                        let (isBot, rawParam) = match align {
+                            AlignTop(off) -> (false, off),
+                            AlignBottom(m) -> (true, m),
+                        };
+                        let alreadyMeasured = !isVar || match getMeasuredHeight(targetKey, 0) {
+                            Some(_) -> true,
+                            None -> false,
+                        };
+                        revealCtrl <- revealCtrlStart(@revealCtrl, idx, isBot, alreadyMeasured);
+                        pendingRevealKey <- Some((targetKey, rawParam));
                         let prevIn = @inScrollToKey;
                         inScrollToKey <- true;
-                        pendingReveal <- Some((targetKey, 0, effTopOff, 4));
                         if (spec.anchorBottom) {
                             setNodePinnedBottom(sn, shouldPinBottom(sn, maxY - targetY))
                         };
@@ -602,24 +910,26 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                     },
                 };
 
+            let jumpToKeyWithOffset = (targetKey: k, topOffset: Float) ->
+                jumpToKeyWithAlign(targetKey, AlignTop(topOffset));
+
             let revealKeyInView = (targetKey: k, marginPx: Float) ->
                 match firstIndexOfKey(targetKey) {
                     None -> false,
                     Some(idx) -> {
                         let vpH = currentVpH();
-                        let m = maxFloat(0.0, marginPx);
+                        let safeVpH = maxFloat(0.0, vpH);
+                        let m = clampTopOffset(marginPx, safeVpH);
                         let itemTop = prefixAt(prefixVec, idx);
                         let itemH = heightAt(heightsVec, idx);
                         let itemBot = itemTop + itemH;
                         let curSy = nodeScrollY(sn);
-                        if (itemTop >= curSy + m && itemBot <= curSy + vpH - m) {
+                        if (itemTop >= curSy + m && itemBot <= curSy + safeVpH - m) {
                             true
                         } else if (itemTop < curSy + m) {
-                            jumpToKeyWithOffset(targetKey, m)
+                            jumpToKeyWithAlign(targetKey, AlignTop(m))
                         } else {
-                            let avail = maxFloat(0.0, vpH - 2.0 * m);
-                            let desiredTopOff = if (itemH > avail) m else vpH - m - itemH;
-                            jumpToKeyWithOffset(targetKey, desiredTopOff)
+                            jumpToKeyWithAlign(targetKey, AlignBottom(m))
                         }
                     },
                 };
@@ -635,11 +945,15 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                     let total = vecLen(itemsVec);
 
                     // Variable-height width reset: compare against cached baseline width (not previous frame width).
-                    let widthChanged = isVar && innerW > 1.0 && @lastMeasureW >= 0.0 && absFloat(innerW - @lastMeasureW) > widthResetDelta;
-                    if (isVar && innerW > 1.0 && (@lastMeasureW < 0.0 || widthChanged)) {
-                        lastMeasureW <- innerW
+                    // State machine owns `widthResetPending` and preserves active `pendingReveal` across the reset frame.
+                    let widthChanged = isVar && shouldResetWidth(innerW, @lastMeasureW, widthResetDelta);
+                    if (isVar) {
+                        lastMeasureW <- nextBaselineWidth(innerW, @lastMeasureW, widthChanged)
                     };
-                    if (widthChanged) {
+                    let afterResize = revealCtrlStepResize(@revealCtrl, widthChanged);
+                    revealCtrl <- afterResize;
+                    let resetNow = afterResize.widthResetPending;
+                    if (resetNow) {
                         measuredHeights <- mapNew();
                         let hi = cell 0;
                         while (@hi < total) {
@@ -657,8 +971,8 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                     let curSy = nodeScrollY(sn);
                     let pinnedNow = spec.anchorBottom && nodePinnedBottom(sn);
                     let scrollDelta = cell 0.0;
-                    let anyHeightChanged = cell widthChanged;
-                    if (isVar && total > 0 && !widthChanged) {
+                    let anyHeightChanged = cell resetNow;
+                    if (isVar && total > 0 && !resetNow) {
                         let range = @lastRange;
                         let ownedIds = @prevOwnedIds;
                         let mi = cell range.first;
@@ -668,7 +982,8 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                                 (Some(k), Some(occ), Some(nid)) -> match treeGet(windowSlot.tree, nid) {
                                     Some(rn) if (nodeLayoutValid(rn)) -> {
                                         let realH = maxFloat(0.0, (nodeLayoutRect(rn)).h);
-                                        if (realH > 0.0) {
+                                        if (isFinite(realH) && realH > 0.0) {
+                                            setMeasuredHeight(k, occ, realH);
                                             let oldH = heightAt(heightsVec, ci);
                                             if (absFloat(realH - oldH) > 0.5) {
                                                 let itemTop = prefixAt(prefixVec, ci);
@@ -676,7 +991,6 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                                                 if (!pinnedNow && itemTop < curSy - 0.5) {
                                                     scrollDelta <- @scrollDelta + dh
                                                 };
-                                                setMeasuredHeight(k, occ, realH);
                                                 vecSet(heightsVec, ci, realH);
                                                 anyHeightChanged <- true
                                             }
@@ -694,30 +1008,55 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                     };
 
                     let revealHandled = cell false;
-                    match @pendingReveal {
-                        Some((rk, _rOcc, rTopOff, rem)) -> match firstIndexOfKey(rk) {
+                    let prevCtrl = @revealCtrl;
+                    if (prevCtrl.pendingActive) {
+                        match @pendingRevealKey {
                             None -> {
-                                pendingReveal <- None
+                                revealCtrl <- revealCtrlStepDataset(prevCtrl, total, -1, mapLen(@measuredHeights))
                             },
-                            Some(rIdx) -> {
-                                let newTotH = @totalHCell;
-                                let maxY = maxFloat(0.0, newTotH - vpH);
-                                let exactY = clampFloat(0.0, maxY, prefixAt(prefixVec, rIdx) - rTopOff);
-                                if (absFloat(exactY - nodeScrollY(sn)) > 0.5 && rem > 0) {
-                                    let prevIn = @inScrollToKey;
-                                    inScrollToKey <- true;
-                                    let applied = applyScrollYAtomic(sn, scViewBound.tree, exactY, newTotH, vpH, spec.anchorBottom);
-                                    lastScrollY <- applied;
-                                    inScrollToKey <- prevIn;
-                                    pendingReveal <- Some((rk, 0, rTopOff, rem - 1));
-                                    revealHandled <- true
-                                } else {
-                                    pendingReveal <- None;
-                                    revealHandled <- true
-                                }
+                            Some((rk, rParam)) -> match firstIndexOfKey(rk) {
+                                None -> {
+                                    revealCtrl <- revealCtrlStepDataset(prevCtrl, total, -1, mapLen(@measuredHeights));
+                                    pendingRevealKey <- None
+                                },
+                                Some(rIdx) -> {
+                                    let newTotH = @totalHCell;
+                                    let rItemTop = prefixAt(prefixVec, rIdx);
+                                    let rItemH = heightAt(heightsVec, rIdx);
+                                    let rAlign = if (prevCtrl.pendingBottom) AlignBottom(rParam) else AlignTop(rParam);
+                                    let exactY = computeRevealScrollY(rItemTop, rItemH, newTotH, maxFloat(0.0, vpH), rAlign);
+                                    let targetIsMeasured = !isVar || match getMeasuredHeight(rk, 0) {
+                                        Some(_) -> true,
+                                        None -> false,
+                                    };
+                                    let needsAdjust = absFloat(exactY - nodeScrollY(sn)) > 0.5;
+                                    let nextCtrl = revealCtrlStepMeasure(prevCtrl, targetIsMeasured, needsAdjust, mapLen(@measuredHeights));
+                                    revealCtrl <- nextCtrl;
+                                    if (prevCtrl.widthResetPending) {
+                                        // Width reset skipped measurement this frame: keep pending reveal alive and
+                                        // schedule a follow-up layout pass so the target is measured on the new baseline.
+                                        markNodeLayoutDirty(scViewBound.tree, nodeIdOf(sn));
+                                        revealHandled <- true
+                                    } else if (needsAdjust && prevCtrl.pendingRem > 0) {
+                                        let prevIn = @inScrollToKey;
+                                        inScrollToKey <- true;
+                                        let applied = applyScrollYAtomic(sn, scViewBound.tree, exactY, newTotH, vpH, spec.anchorBottom);
+                                        lastScrollY <- applied;
+                                        inScrollToKey <- prevIn;
+                                        revealHandled <- true
+                                    } else if (nextCtrl.pendingActive) {
+                                        markNodeLayoutDirty(scViewBound.tree, nodeIdOf(sn));
+                                        revealHandled <- true
+                                    } else {
+                                        pendingRevealKey <- None;
+                                        revealHandled <- true
+                                    }
+                                },
                             },
-                        },
-                        None -> (),
+                        }
+                    } else {
+                        revealCtrl <- revealCtrlStepMeasure(prevCtrl, false, false, mapLen(@measuredHeights));
+                        pendingRevealKey <- None
                     };
 
                     if (@anyHeightChanged) {
@@ -780,7 +1119,8 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                         },
                         _ -> (),
                     };
-                    pendingReveal <- None;
+                    pendingRevealKey <- None;
+                    revealCtrl <- revealCtrlInit();
                     setNodeOnScrollObserver(sn, None);
                     setNodeOnAfterLayout(sn, None);
                     match nodeAnchorRows(sn) {
@@ -893,6 +1233,18 @@ def (Live s (List a), Eq a, Eq k, Hash k) => virtualListImpl(
                         notifyNodeScrollObservers(sn, 0.0, targetSy)
                     };
                     lastScrollY <- targetSy;
+                    let nextPendingIdx = match @pendingRevealKey {
+                        Some((rk, _)) -> match mapGet(nextKeyIdx, rk) {
+                            Some(idxs) -> match vecGet(idxs, 0) { Some(i) -> i, None -> -1 },
+                            None -> -1,
+                        },
+                        None -> -1,
+                    };
+                    let afterDataCtrl = revealCtrlStepDataset(@revealCtrl, newTotal, nextPendingIdx, mapLen(@measuredHeights));
+                    revealCtrl <- afterDataCtrl;
+                    if (!afterDataCtrl.pendingActive) {
+                        pendingRevealKey <- None
+                    };
                     if (newTotal <= 0) {
                         lastRange <- WindowRange { first: -1, lastExcl: -1 }
                     };
