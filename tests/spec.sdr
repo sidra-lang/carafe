@@ -147,6 +147,11 @@ use carafe.flex.{treeHasSelection, hitTest}
 use carafe.dsl
 use carafe.list
 use carafe.list.{VirtualListController}
+use carafe.view.{presentOverlayWithPriority, presentOverlayWarmWithPriority}
+use carafe.nav.{navStack, navSyncStack, navSwipeBegin, navSwipeMove, navSwipeEnd}
+use carafe.tree
+use carafe.overlay
+use carafe.focus
 use carafe.motion
 use carafe.{
     OverlayPriority, NavigationOverlay, SheetPopover, AlertModal, Toast, overlayPriorityRank,
@@ -258,6 +263,15 @@ data TodoItem {
     id: Int,
     label: String,
 } : Eq
+
+data R2KeyedRoute {
+    key: Int,
+    label: String,
+}
+
+instance Eq R2KeyedRoute {
+    def (==)(a: R2KeyedRoute, b: R2KeyedRoute): Bool = a.key == b.key
+}
 
 def testSignalsAndOperators(): Void = {
     let a = signal(10);
@@ -10146,6 +10160,10 @@ def main(): Void = {
     testWave2BThemeKitAndImeSignals();
     testWave2BR1Regressions();
     testVirtualListScrollToKey();
+    testWave4BOverlayAndNavPrimitives();
+    testWave4BR1ReviewRegressions();
+    testWave4BR2ReviewRegressions();
+    testWave4BR3EntryIdBatchRegression();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -18400,4 +18418,964 @@ def testVirtualListScrollToKey(): Void = {
     runtimeDispose(tEx10.rt);
 
     printLn("[PASS] virtualList scrollToKey/revealKey/keyOffsetY (tall-before, tall-tail, space round-trip, width reset, P1-1 resize-reveal, P1-2 tail-overflow, R2-P1-1 exact-estimate, P2 reveal/offset/subpx/zero-est, missing no-op, unmount cleanup)")
+}
+
+def testWave4BOverlayAndNavPrimitives(): Void = {
+    setDarkTheme(false);
+    setReducedMotion(false);
+
+    // ── A.1 & A.2: Unified hasActiveOverlay()/treeHasActiveOverlay() + presentOverlay*WithPriority ──
+    let modOpen = signal(false);
+    let popOpen = signal(false);
+    let sheetOpen = signal(false);
+    let fsOpen = signal(false);
+    let fsWarmOpen = signal(false);
+    let lowOpen = signal(false);
+    let tc = toastController();
+    let popAnchor = popoverAnchor();
+    let activeObserved = cell false;
+    let dismissLog: Cell (Vec String) = cell vecNew();
+    let logDismiss = (name: String) -> vecPush(@dismissLog, name);
+
+    let ovT = testerNew(640.0, 480.0, () -> {
+        overlayHost(() -> {
+            effect(() -> {
+                activeObserved <- hasActiveOverlay()
+            });
+            let _ = col(() -> {
+                let _ = emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(popAnchor) |> testId("w4b-anchor");
+                let bridge = carafe.view.allocNode();
+                let _ = match carafe.tree.treeGet(bridge.tree, bridge.id) {
+                    Some(bn) -> {
+                        let own = carafe.tree.nodeEnsureOwner(bn);
+                        let _ = carafe.reactive.withEnvFrameInReactor(carafe.signal.compatReactor(), carafe.reactive.reactorEnvFrame(carafe.signal.compatReactor()), () ->
+                            dsl.runBuildViewAndAttach(bridge.tree, bridge.id, own, false, false, () ->
+                                dsl.stack([
+                                    carafe.overlay.modal(
+                                        modOpen,
+                                        modalSpec("W4B Modal"),
+                                        () -> { logDismiss("modal"); modOpen := false },
+                                        (_close, _w, _h) -> dsl.emptyBox() |> fillW |> height(40.0) |> testId("w4b-modal-body")
+                                    ),
+                                    carafe.overlay.popover(
+                                        popOpen,
+                                        popAnchor,
+                                        popoverSpec(),
+                                        () -> { logDismiss("popover"); popOpen := false },
+                                        (_close, _ah) -> dsl.emptyBox() |> width(120.0) |> height(40.0) |> testId("w4b-pop-body")
+                                    ),
+                                    adaptiveSheet(
+                                        sheetOpen,
+                                        popAnchor,
+                                        sheetSpec(),
+                                        () -> { logDismiss("sheet"); sheetOpen := false },
+                                        (_close, _w, _h) -> dsl.emptyBox() |> fillW |> height(40.0) |> testId("w4b-sheet-body")
+                                    ),
+                                    toastHost(tc, None),
+                                ])
+                            )
+                        );
+                        ()
+                    },
+                    None -> (),
+                };
+                ()
+            }) |> fill;
+            let _ = presentOverlayWithPriority(
+                fsOpen,
+                35,
+                () -> { logDismiss("fs"); fsOpen := false },
+                Instant,
+                Instant,
+                _p -> { let _ = emptyBox() |> fill |> testId("w4b-fs"); () }
+            );
+            let _ = presentOverlayWarmWithPriority(
+                fsWarmOpen,
+                35,
+                () -> { logDismiss("fsWarm"); fsWarmOpen := false },
+                Instant,
+                Instant,
+                _p -> { let _ = emptyBox() |> fill |> testId("w4b-fs-warm"); () }
+            );
+            let _ = presentOverlayWithPriority(
+                lowOpen,
+                0,
+                () -> { logDismiss("low"); lowOpen := false },
+                Instant,
+                Instant,
+                _p -> { let _ = emptyBox() |> fill |> testId("w4b-low"); () }
+            );
+            ()
+        })
+    });
+
+    let _ = testerStep(ovT);
+    assert(!hasActiveOverlay());
+    assert(!(@activeObserved));
+    assert(!carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+
+    // Toast alone must NOT count as an active dismissible overlay
+    let _ = showToastIn(tc, "Non-blocking toast", ToastOptions { ..toastOptions(), durationMs: 5000 });
+    let _ = testerStep(ovT);
+    assert(!hasActiveOverlay());
+    assert(!(@activeObserved));
+    assert(!carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+    dismissToastInCtrl(tc);
+    let _ = testerSettleAnims(ovT);
+
+    // Wave 2A popover -> active
+    popOpen := true;
+    let _ = testerSettleAnims(ovT);
+    assert(hasActiveOverlay() && @activeObserved && carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+    testerKey(ovT, "Escape", false, false);
+    assert(!hasActiveOverlay() && !(@activeObserved) && !carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+    let _ = testerSettleAnims(ovT);
+
+    // Wave 2A adaptiveSheet -> active
+    sheetOpen := true;
+    let _ = testerSettleAnims(ovT);
+    assert(hasActiveOverlay() && @activeObserved && carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+    testerKey(ovT, "Escape", false, false);
+    assert(!hasActiveOverlay() && !(@activeObserved));
+    let _ = testerSettleAnims(ovT);
+
+    // presentOverlayWithPriority(35) stacked ABOVE modal(30): Escape MUST close fs(35) first!
+    modOpen := true;
+    let _ = testerSettleAnims(ovT);
+    assert(hasActiveOverlay() && @activeObserved && carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+    fsOpen := true;
+    let _ = testerSettleAnims(ovT);
+    assert(hasActiveOverlay());
+    testerKey(ovT, "Escape", false, false);
+    assert(!peek(fsOpen) && peek(modOpen));
+    assert(hasActiveOverlay());
+    let _ = testerSettleAnims(ovT);
+
+    // presentOverlayWarmWithPriority(35) stacked ABOVE modal(30): Escape MUST close fsWarm(35) first!
+    fsWarmOpen := true;
+    let _ = testerSettleAnims(ovT);
+    testerKey(ovT, "Escape", false, false);
+    assert(!peek(fsWarmOpen) && peek(modOpen));
+    assert(hasActiveOverlay());
+    let _ = testerSettleAnims(ovT);
+
+    // Lower-priority presentOverlay(0) opened AFTER modal(30): Escape MUST still close modal(30) first!
+    lowOpen := true;
+    let _ = testerSettleAnims(ovT);
+    testerKey(ovT, "Escape", false, false);
+    assert(!peek(modOpen) && peek(lowOpen));
+    assert(hasActiveOverlay());
+    let _ = testerSettleAnims(ovT);
+    testerKey(ovT, "Escape", false, false);
+    assert(!peek(lowOpen));
+    assert(!hasActiveOverlay() && !(@activeObserved) && !carafe.tree.treeHasActiveOverlay(ovT.rt.tree));
+
+    // Verify exact LIFO priority dismissal sequence
+    assert(vecLen(@dismissLog) == 6);
+    assert(match vecGet(@dismissLog, 2) { Some("fs") -> true, _ -> false });
+    assert(match vecGet(@dismissLog, 3) { Some("fsWarm") -> true, _ -> false });
+    assert(match vecGet(@dismissLog, 4) { Some("modal") -> true, _ -> false });
+    assert(match vecGet(@dismissLog, 5) { Some("low") -> true, _ -> false });
+
+    // ── A.3: carafe.overlay.modal flexible layout options ──
+    // 1. fullScreen + contentPadding: 0.0 + no header
+    let mFsOpen = signal(true);
+    let mFsT = testerNewDsl(400.0, 800.0, () ->
+        carafe.overlay.modal(
+            mFsOpen,
+            ModalSpec {
+                ..modalSpec(""),
+                showClose: false,
+                fullScreen: true,
+                contentPadding: 0.0,
+                keyboardAvoiding: true,
+                panelTestId: "w4b-mfs-panel",
+                backdropTestId: "w4b-mfs-bd",
+            },
+            () -> mFsOpen := false,
+            (_c, bw, bh) -> {
+                assert(absFloat(bw - 400.0) < 0.5 && absFloat(bh - 800.0) < 0.5);
+                dsl.emptyBox() |> fill |> testId("w4b-mfs-body")
+            }
+        )
+    );
+    let _ = testerSettleAnims(mFsT);
+    let mFsPanel = testerBounds(mFsT, "w4b-mfs-panel");
+    let mFsBody = testerBounds(mFsT, "w4b-mfs-body");
+    assert(absFloat(mFsPanel.x) < 0.5 && absFloat(mFsPanel.y) < 0.5);
+    assert(absFloat(mFsPanel.w - 400.0) < 0.5 && absFloat(mFsPanel.h - 800.0) < 0.5);
+    assert(absFloat(mFsBody.x) < 0.5 && absFloat(mFsBody.y) < 0.5 && absFloat(mFsBody.h - 800.0) < 0.5);
+    testerSetKeyboardHeight(mFsT, 280.0);
+    let _ = testerStep(mFsT);
+    let mFsBodyKbd = testerBounds(mFsT, "w4b-mfs-body");
+    assert(absFloat(mFsBodyKbd.y + mFsBodyKbd.h - 520.0) < 1.5);
+    assert(absFloat((testerBounds(mFsT, "w4b-mfs-panel")).h - 800.0) < 0.5);
+
+    // 2. fullScreenOnCompact switches cleanly between Compact full-screen and Regular centered card
+    let mCmpOpen = signal(true);
+    let mCmpT = testerNewDsl(400.0, 800.0, () ->
+        carafe.overlay.modal(
+            mCmpOpen,
+            ModalSpec {
+                ..modalSpec("Adaptive"),
+                fullScreenOnCompact: true,
+                contentPadding: 12.0,
+                panelTestId: "w4b-mcmp-panel",
+            },
+            () -> mCmpOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(40.0) |> testId("w4b-mcmp-body")
+        )
+    );
+    let _ = testerSettleAnims(mCmpT);
+    let cmpRect = testerBounds(mCmpT, "w4b-mcmp-panel");
+    assert(absFloat(cmpRect.w - 400.0) < 0.5 && absFloat(cmpRect.h - 800.0) < 0.5);
+    let _ = testerResizeStep(mCmpT, 960.0, 800.0);
+    let _ = testerResizeStep(mCmpT, 960.0, 800.0);
+    let regRect = testerBounds(mCmpT, "w4b-mcmp-panel");
+    assert(regRect.w <= 440.5 && regRect.x > 200.0 && regRect.y > 100.0);
+
+    // 3. alignTop + keyboardAvoiding on non-fullscreen card (backdrop still covers y = 0!)
+    let mTopOpen = signal(true);
+    let mTopT = testerNewDsl(400.0, 800.0, () ->
+        carafe.overlay.modal(
+            mTopOpen,
+            ModalSpec {
+                ..modalSpec("Search"),
+                alignTop: true,
+                keyboardAvoiding: true,
+                panelTestId: "w4b-mtop-panel",
+                backdropTestId: "w4b-mtop-bd",
+            },
+            () -> mTopOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(60.0)
+        )
+    );
+    let _ = testerSettleAnims(mTopT);
+    let topBd = testerBounds(mTopT, "w4b-mtop-bd");
+    let topPanel = testerBounds(mTopT, "w4b-mtop-panel");
+    assert(absFloat(topBd.y) < 0.5 && absFloat(topBd.h - 800.0) < 0.5);
+    assert(topPanel.y >= 15.5 && topPanel.y < 32.0);
+    let mCenterOpen = signal(true);
+    let mCenterT = testerNewDsl(400.0, 600.0, () ->
+        carafe.overlay.modal(
+            mCenterOpen,
+            ModalSpec {
+                ..modalSpec("Note"),
+                keyboardAvoiding: true,
+                panelTestId: "w4b-mkbd-panel",
+            },
+            () -> mCenterOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(100.0)
+        )
+    );
+    let _ = testerSettleAnims(mCenterT);
+    let kbdBefore = testerBounds(mCenterT, "w4b-mkbd-panel");
+    testerSetKeyboardHeight(mCenterT, 260.0);
+    let _ = testerStep(mCenterT);
+    let kbdAfter = testerBounds(mCenterT, "w4b-mkbd-panel");
+    assert(kbdAfter.y < kbdBefore.y - 50.0);
+    assert(kbdAfter.y + kbdAfter.h <= 341.0);
+
+    // ── B.1: navigationStack Depth 3 -> 2 zero-rebuild preservation ──
+    let navCtrl = navController("router");
+    let taskBuildCount = cell 0;
+    let navT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(navCtrl, navSpec(), route ->
+            if (route == "router") {
+                dsl.emptyBox() |> fill |> bg(rgb(240, 240, 245)) |> testId("w4b-router")
+            } else if (route == "task") {
+                taskBuildCount <- @taskBuildCount + 1;
+                dsl.scrollBox([
+                    dsl.emptyBox() |> fillW |> height(1600.0),
+                ]) |> fill |> testId("w4b-task-scroll")
+            } else {
+                dsl.emptyBox() |> fill |> bg(rgb(220, 235, 255)) |> testId("w4b-exec")
+            }
+        )
+    );
+    let _ = testerStep(navT);
+    navPush(navCtrl, "task");
+    let _ = testerSettleAnims(navT);
+    assert(@taskBuildCount == 1);
+    testerScrollAt(navT, 200.0, 200.0, 0.0, 240.0);
+    let _ = testerStep(navT);
+    let (taskIdBefore, taskGenBefore, taskScrollBefore) = match testerFindTag(navT, "w4b-task-scroll") {
+        Some(sn) -> (nodeIdOf(sn), nodeGen(sn), nodeScrollY(sn)),
+        None -> (-1, -1, 0.0),
+    };
+    assert(taskIdBefore >= 0 && taskScrollBefore > 100.0);
+
+    // Push Depth 3 ("exec") -> Depth 2 ("task") demoted into baseSlot with ZERO rebuild!
+    navPush(navCtrl, "exec");
+    let _ = testerSettleAnims(navT);
+    assert(@taskBuildCount == 1);
+    assert(match testerFindTag(navT, "w4b-task-scroll") { None -> true, Some(_) -> false });
+    assert(match testerFindTag(navT, "w4b-exec") { Some(_) -> true, None -> false });
+
+    // Pop Depth 3 -> 2 ("exec" -> "task") -> Depth 2 promoted back to overlaySlot with ZERO rebuild!
+    assert(navPop(navCtrl));
+    let _ = testerSettleAnims(navT);
+    assert(@taskBuildCount == 1);
+    let (taskIdAfter, taskGenAfter, taskScrollAfter, taskInOv) = match testerFindTag(navT, "w4b-task-scroll") {
+        Some(sn) -> (nodeIdOf(sn), nodeGen(sn), nodeScrollY(sn), nodeInOverlay(sn)),
+        None -> (-2, -2, 0.0, false),
+    };
+    assert(taskIdAfter == taskIdBefore && taskGenAfter == taskGenBefore);
+    assert(absFloat(taskScrollAfter - taskScrollBefore) < 0.5);
+    assert(taskInOv);
+
+    // Programmatic swipe-back from Depth 2 -> 1 still works right after 3 -> 2 promotion!
+    assert(navSwipeBegin(navCtrl));
+    let baseBeforeSw = testerBaseRepaintCount(navT);
+    navSwipeMove(navCtrl, 0.25);
+    let _ = testerStep(navT);
+    assert(carafe.tree.treeOverlaySlideActive(navT.rt.tree));
+    assert(absFloat(carafe.tree.treeOverlaySlideDx(navT.rt.tree) - 100.0) < 2.0);
+    assert(testerBaseRepaintCount(navT) == baseBeforeSw);
+    // Cancel springs back and stays at Depth 2
+    assert(!navSwipeEnd(navCtrl, 0.25, false, false));
+    let _ = testerSettleAnims(navT);
+    assert(navDepth(navCtrl) == 2 && navCurrent(navCtrl) == "task");
+    // Complete pop transitions smoothly back to Depth 1 ("router")
+    assert(navSwipeBegin(navCtrl));
+    navSwipeMove(navCtrl, 0.45);
+    let _ = testerStep(navT);
+    assert(navSwipeEnd(navCtrl, 0.45, true, false));
+    let _ = testerSettleAnims(navT);
+    assert(navDepth(navCtrl) == 1 && navCurrent(navCtrl) == "router");
+    assert(!navSwipeBegin(navCtrl));
+
+    // Initial mount at Depth 3 -> Pop 3 -> 2 preserves Depth-2 node ID too!
+    let initCtrl = navController("router");
+    navReset(initCtrl, ["router", "task", "exec"]);
+    let initTaskBuilds = cell 0;
+    let initT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(initCtrl, navSpec(), route ->
+            if (route == "router") {
+                dsl.emptyBox() |> fill |> testId("w4b-i-router")
+            } else if (route == "task") {
+                initTaskBuilds <- @initTaskBuilds + 1;
+                dsl.scrollBox([dsl.emptyBox() |> fillW |> height(1200.0)]) |> fill |> testId("w4b-i-task-scroll")
+            } else {
+                dsl.emptyBox() |> fill |> testId("w4b-i-exec")
+            }
+        )
+    );
+    let _ = testerStep(initT);
+    assert(@initTaskBuilds == 1);
+    assert(navPop(initCtrl));
+    let _ = testerSettleAnims(initT);
+    assert(@initTaskBuilds == 1);
+    assert(match testerFindTag(initT, "w4b-i-task-scroll") { Some(sn) -> nodeInOverlay(sn), None -> false });
+
+    // ── B.2: NavAdaptive aligns strictly with sizeClass == Compact ──
+    let deskAdaptCtrl = navController("d1");
+    let deskAdaptT = testerNewDsl(1024.0, 720.0, () ->
+        navigationStack(deskAdaptCtrl, navSpec(), r -> dsl.emptyBox() |> fill |> testId("w4b-da-" + r))
+    );
+    let _ = testerStep(deskAdaptT);
+    navPush(deskAdaptCtrl, "d2");
+    let _ = testerStep(deskAdaptT);
+    assert(!carafe.tree.treeOverlaySlideActive(deskAdaptT.rt.tree));
+    assert(navPop(deskAdaptCtrl));
+    let _ = testerStep(deskAdaptT);
+    assert(!carafe.tree.treeOverlaySlideActive(deskAdaptT.rt.tree));
+
+    let deskPushCtrl = navController("p1");
+    let deskPushT = testerNewDsl(1024.0, 720.0, () ->
+        navigationStack(deskPushCtrl, NavSpec { ..navSpec(), slideMode: NavPush }, r -> dsl.emptyBox() |> fill |> testId("w4b-dp-" + r))
+    );
+    let _ = testerStep(deskPushT);
+    navPush(deskPushCtrl, "p2");
+    let _ = testerStep(deskPushT);
+    assert(carafe.tree.treeOverlaySlideActive(deskPushT.rt.tree));
+    let _ = testerSettleAnims(deskPushT);
+
+    // ── B.3: navStack & navSyncStack minimal reconciliation ──
+    let syncCtrl = navController("a");
+    let syncBuilds = cell 0;
+    let syncT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(syncCtrl, navSpec(), r -> {
+            syncBuilds <- @syncBuilds + 1;
+            dsl.emptyBox() |> fill |> testId("w4b-s-" + r)
+        })
+    );
+    let _ = testerStep(syncT);
+    let b0 = @syncBuilds;
+    assert(navStack(syncCtrl) == ["a"]);
+    // Identical stack -> strict no-op
+    navSyncStack(syncCtrl, ["a"]);
+    let _ = testerStep(syncT);
+    assert(@syncBuilds == b0);
+    // +1 push
+    navSyncStack(syncCtrl, ["a", "b"]);
+    let _ = testerSettleAnims(syncT);
+    assert(navStack(syncCtrl) == ["a", "b"] && navDepth(syncCtrl) == 2);
+    let bId = match testerFindTag(syncT, "w4b-s-b") { Some(n) -> (nodeIdOf(n), nodeGen(n)), None -> (-1, -1) };
+    // +1 push to 3 then -1 pop back to 2 preserves "b" node ID
+    navSyncStack(syncCtrl, ["a", "b", "c"]);
+    let _ = testerSettleAnims(syncT);
+    navSyncStack(syncCtrl, ["a", "b"]);
+    let _ = testerSettleAnims(syncT);
+    let bIdAfter = match testerFindTag(syncT, "w4b-s-b") { Some(n) -> (nodeIdOf(n), nodeGen(n)), None -> (-2, -2) };
+    assert(bIdAfter == bId);
+    // Replace top
+    navSyncStack(syncCtrl, ["a", "b2"]);
+    let _ = testerSettleAnims(syncT);
+    assert(navStack(syncCtrl) == ["a", "b2"]);
+    // Full reset
+    navSyncStack(syncCtrl, ["x", "y"]);
+    let _ = testerSettleAnims(syncT);
+    assert(navStack(syncCtrl) == ["x", "y"]);
+    // Empty sync trims to root (depth >= 1)
+    navSyncStack(syncCtrl, []);
+    let _ = testerSettleAnims(syncT);
+    assert(navStack(syncCtrl) == ["x"] && navDepth(syncCtrl) == 1 && !navCanPop(syncCtrl));
+
+    runtimeDispose(ovT.rt);
+    printLn("[PASS] Wave 4B overlay priority/hasActiveOverlay/modal layout & nav zero-rebuild/Compact/sync/swipe")
+}
+
+def testWave4BR1ReviewRegressions(): Void = {
+    setDarkTheme(false);
+    setReducedMotion(false);
+
+    // ── P1-1a: Fast [A, B] -> pop -> push C before pop exit finishes displays C (never stale B) ──
+    let raceCtrl = navController("A");
+    let raceT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(raceCtrl, NavSpec { ..navSpec(), durationMs: 220.0 }, r ->
+            dsl.emptyBox() |> fill |> testId("r1-race-" + r)
+        )
+    );
+    let _ = testerStep(raceT);
+    navPush(raceCtrl, "B");
+    let _ = testerSettleAnims(raceT);
+    assert(match testerFindTag(raceT, "r1-race-B") { Some(_) -> true, None -> false });
+    assert(navPop(raceCtrl));
+    testerAdvanceMs(raceT, 40); // pop exit still in progress
+    navPush(raceCtrl, "C");
+    let _ = testerSettleAnims(raceT);
+    assert(navCurrent(raceCtrl) == "C" && navDepth(raceCtrl) == 2);
+    assert(match testerFindTag(raceT, "r1-race-C") { Some(_) -> true, None -> false });
+    assert(match testerFindTag(raceT, "r1-race-B") { None -> true, Some(_) -> false });
+
+    // ── P1-1b: NavReplaced / navSyncStack top replace reuses unchanged previous route A (zero rebuild) ──
+    let repCtrl = navController("A");
+    let repABuilds = cell 0;
+    let repT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(repCtrl, navSpec(), r -> {
+            if (r == "A") { repABuilds <- @repABuilds + 1 };
+            dsl.emptyBox() |> fill |> testId("r1-rep-" + r)
+        })
+    );
+    let _ = testerStep(repT);
+    navPush(repCtrl, "B");
+    let _ = testerSettleAnims(repT);
+    assert(@repABuilds == 1);
+    navReplace(repCtrl, "C");
+    let _ = testerSettleAnims(repT);
+    assert(@repABuilds == 1);
+    assert(match testerFindTag(repT, "r1-rep-C") { Some(_) -> true, None -> false });
+    navSyncStack(repCtrl, ["A", "D"]);
+    let _ = testerSettleAnims(repT);
+    assert(@repABuilds == 1);
+    assert(match testerFindTag(repT, "r1-rep-D") { Some(_) -> true, None -> false });
+
+    // ── P1-2: Swipe during pop exit is rejected (B promotes cleanly) + NaN/Inf guarded ──
+    let swCtrl = navController("A");
+    let swT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(swCtrl, NavSpec { ..navSpec(), durationMs: 220.0 }, r ->
+            dsl.emptyBox() |> fill |> testId("r1-sw-" + r)
+        )
+    );
+    let _ = testerStep(swT);
+    navPush(swCtrl, "B");
+    let _ = testerSettleAnims(swT);
+    navPush(swCtrl, "C");
+    let _ = testerSettleAnims(swT);
+    assert(navPop(swCtrl));
+    testerAdvanceMs(swT, 40); // pop exit still animating
+    assert(!navSwipeBegin(swCtrl));
+    navSwipeMove(swCtrl, 0.25);
+    assert(!navSwipeEnd(swCtrl, 0.25, false, true));
+    let _ = testerSettleAnims(swT);
+    assert(navCurrent(swCtrl) == "B" && navDepth(swCtrl) == 2);
+    assert(match testerFindTag(swT, "r1-sw-B") { Some(n) -> nodeInOverlay(n), None -> false });
+    assert(match testerFindTag(swT, "r1-sw-C") { None -> true, Some(_) -> false });
+
+    // NaN / Inf progress must never leak into overlaySlide
+    let nanVal = 0.0 / 0.0;
+    assert(navSwipeBegin(swCtrl));
+    navSwipeMove(swCtrl, 0.30);
+    let _ = testerStep(swT);
+    let dxValid = carafe.tree.treeOverlaySlideDx(swT.rt.tree);
+    assert(dxValid == dxValid && absFloat(dxValid - 120.0) < 2.0);
+    navSwipeMove(swCtrl, nanVal);
+    let _ = testerStep(swT);
+    let dxAfterNan = carafe.tree.treeOverlaySlideDx(swT.rt.tree);
+    assert(dxAfterNan == dxAfterNan && absFloat(dxAfterNan - 120.0) < 2.0);
+    assert(!navSwipeEnd(swCtrl, nanVal, true, false));
+    let _ = testerSettleAnims(swT);
+    assert(navCurrent(swCtrl) == "B" && !carafe.tree.treeOverlaySlideActive(swT.rt.tree));
+
+    // ── P2-3: NavAdaptive rejects programmatic swipe on desktop (>= 760px) ──
+    let deskSwCtrl = navController("d1");
+    let deskSwT = testerNewDsl(1024.0, 720.0, () ->
+        navigationStack(deskSwCtrl, navSpec(), r -> dsl.emptyBox() |> fill |> testId("r1-dsw-" + r))
+    );
+    let _ = testerStep(deskSwT);
+    navPush(deskSwCtrl, "d2");
+    let _ = testerStep(deskSwT);
+    assert(!navSwipeBegin(deskSwCtrl));
+    navSwipeMove(deskSwCtrl, 0.3);
+    assert(!carafe.tree.treeOverlaySlideActive(deskSwT.rt.tree));
+    assert(!navSwipeEnd(deskSwCtrl, 0.3, true, false));
+    assert(navCurrent(deskSwCtrl) == "d2");
+
+    // ── P1-3: Default centered and top-aligned Modal backdrop clicks dismiss cleanly ──
+    let defBdOpen = signal(true);
+    let defBdT = testerNewDsl(400.0, 600.0, () ->
+        carafe.overlay.modal(
+            defBdOpen,
+            modalSpec("Centered"),
+            () -> defBdOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(80.0) |> testId("r1-def-body")
+        )
+    );
+    let _ = testerSettleAnims(defBdT);
+    testerClickAt(defBdT, 200.0, 300.0);
+    assert(peek(defBdOpen));
+    testerClickAt(defBdT, 10.0, 10.0);
+    assert(!peek(defBdOpen));
+
+    let topBdOpen = signal(true);
+    let topBdT = testerNewDsl(400.0, 600.0, () ->
+        carafe.overlay.modal(
+            topBdOpen,
+            ModalSpec { ..modalSpec("Top"), alignTop: true, panelTestId: "r1-top-panel" },
+            () -> topBdOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(80.0)
+        )
+    );
+    let _ = testerSettleAnims(topBdT);
+    testerClickAt(topBdT, 5.0, 5.0);
+    assert(!peek(topBdOpen));
+
+    // ── P1-4: Top-aligned & centered tall Modal with keyboardAvoiding stay strictly above keyboard ──
+    let kbTopOpen = signal(true);
+    let kbTopT = testerNewDsl(400.0, 600.0, () ->
+        carafe.overlay.modal(
+            kbTopOpen,
+            ModalSpec { ..modalSpec("TopKB"), alignTop: true, keyboardAvoiding: true, panelTestId: "r1-kbtop-panel" },
+            () -> kbTopOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(480.0)
+        )
+    );
+    let _ = testerSettleAnims(kbTopT);
+    testerSetKeyboardHeight(kbTopT, 350.0);
+    let _ = testerStep(kbTopT);
+    let kbTopPanel = testerBounds(kbTopT, "r1-kbtop-panel");
+    assert(kbTopPanel.y + kbTopPanel.h <= 250.5);
+
+    let kbCtrOpen = signal(true);
+    let kbCtrT = testerNewDsl(400.0, 600.0, () ->
+        carafe.overlay.modal(
+            kbCtrOpen,
+            ModalSpec { ..modalSpec("CtrKB"), keyboardAvoiding: true, panelTestId: "r1-kbctr-panel" },
+            () -> kbCtrOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(480.0)
+        )
+    );
+    let _ = testerSettleAnims(kbCtrT);
+    testerSetKeyboardHeight(kbCtrT, 350.0);
+    let _ = testerStep(kbCtrT);
+    let kbCtrPanel = testerBounds(kbCtrT, "r1-kbctr-panel");
+    assert(kbCtrPanel.y + kbCtrPanel.h <= 250.5);
+
+    // ── P2-4: Default no-title, no-close Modal body height matches baseline (480 at 400x600) ──
+    let bareOpen = signal(true);
+    let bareW = cell 0.0;
+    let bareH = cell 0.0;
+    let bareT = testerNewDsl(400.0, 600.0, () ->
+        carafe.overlay.modal(
+            bareOpen,
+            ModalSpec { ..modalSpec(""), showClose: false },
+            () -> bareOpen := false,
+            (_c, bw, bh) -> {
+                bareW <- bw;
+                bareH <- bh;
+                dsl.emptyBox() |> fillW |> height(40.0)
+            }
+        )
+    );
+    let _ = testerSettleAnims(bareT);
+    assert(absFloat(@bareW - 332.0) < 0.5 && absFloat(@bareH - 480.0) < 0.5);
+
+    // ── P1-5: No-Host legacy & DSL hasActiveOverlay() + nested OverlayHost isolation ──
+    let nhLegOpen = signal(false);
+    let nhLegSeen = cell false;
+    let nhLegT = testerNew(400.0, 720.0, () -> {
+        effect(() -> nhLegSeen <- hasActiveOverlay());
+        let _ = presentOverlayWithPriority(nhLegOpen, 35, () -> nhLegOpen := false, Instant, Instant,
+            _p -> { let _ = emptyBox() |> fill; () });
+        ()
+    });
+    let _ = testerStep(nhLegT);
+    assert(!(@nhLegSeen));
+    nhLegOpen := true;
+    let _ = testerStep(nhLegT);
+    assert(@nhLegSeen && carafe.tree.treeHasActiveOverlay(nhLegT.rt.tree));
+
+    let nhDslSeen = cell false;
+    let nhDslT = testerNewDsl(400.0, 720.0, () -> {
+        effect(() -> nhDslSeen <- hasActiveOverlay());
+        carafe.overlay.modal(signal(true), modalSpec("No Host"), () -> (), (_c, _w, _h) -> dsl.emptyBox() |> fill)
+    });
+    let _ = testerSettleAnims(nhDslT);
+    assert(@nhDslSeen && carafe.tree.treeHasActiveOverlay(nhDslT.rt.tree));
+
+    let nestOpen = signal(false);
+    let nestOuter = cell false;
+    let nestInner = cell false;
+    let nestT = testerNew(400.0, 720.0, () ->
+        overlayHost(() -> {
+            effect(() -> nestOuter <- hasActiveOverlay());
+            overlayHost(() -> {
+                effect(() -> nestInner <- hasActiveOverlay());
+                let _ = presentOverlayWithPriority(nestOpen, 35, () -> nestOpen := false, Instant, Instant,
+                    _p -> { let _ = emptyBox() |> fill; () });
+                ()
+            })
+        })
+    );
+    let _ = testerStep(nestT);
+    nestOpen := true;
+    let _ = testerStep(nestT);
+    assert(!(@nestOuter) && @nestInner);
+
+    // ── P2-2: treeDisposeNode directly cleans up active dismiss/host records ──
+    let topNestId = carafe.tree.treeTopInteractiveOverlayRoot(nestT.rt.tree);
+    assert(topNestId >= 0);
+    carafe.tree.treeDisposeNode(nestT.rt.tree, topNestId);
+    assert(!carafe.tree.treeHasActiveOverlay(nestT.rt.tree));
+    assert(!carafe.tree.treeHasUnownedActiveOverlay(nestT.rt.tree));
+    assert(!(@nestInner) && !(@nestOuter));
+    assert(!carafe.focus.dispatchTopOverlayDismiss(nestT.rt.tree));
+
+    // ── P1-6: Same-priority cold reopen & warm reverse-order Escape Z-order matches visual top ──
+    let coldA = signal(false);
+    let coldB = signal(false);
+    let coldHitsA = cell 0;
+    let coldHitsB = cell 0;
+    let coldT = testerNew(400.0, 600.0, () -> {
+        let _ = presentOverlayWithPriority(coldA, 35, () -> coldA := false, Instant, linear(200.0),
+            _p -> { let _ = emptyBox() |> fill |> onClick(() -> coldHitsA <- @coldHitsA + 1) |> testId("r1-cold-a"); () });
+        let _ = presentOverlayWithPriority(coldB, 35, () -> coldB := false, Instant, linear(200.0),
+            _p -> { let _ = emptyBox() |> fill |> onClick(() -> coldHitsB <- @coldHitsB + 1) |> testId("r1-cold-b"); () });
+        ()
+    });
+    let _ = testerStep(coldT);
+    coldA := true;
+    let _ = testerStep(coldT);
+    coldB := true;
+    let _ = testerStep(coldT);
+    coldA := false;
+    testerAdvanceMs(coldT, 40); // A still mounted during exit
+    coldA := true;
+    let _ = testerStep(coldT);
+    testerClickAt(coldT, 200.0, 300.0);
+    assert(@coldHitsA == 1 && @coldHitsB == 0);
+    testerKey(coldT, "Escape", false, false);
+    assert(!peek(coldA) && peek(coldB));
+
+    let warmA = signal(false);
+    let warmB = signal(false);
+    let warmHitsA = cell 0;
+    let warmHitsB = cell 0;
+    let warmT = testerNew(400.0, 600.0, () -> {
+        let _ = presentOverlayWarmWithPriority(warmA, 35, () -> warmA := false, Instant, Instant,
+            _p -> { let _ = emptyBox() |> fill |> onClick(() -> warmHitsA <- @warmHitsA + 1) |> testId("r1-warm-a"); () });
+        let _ = presentOverlayWarmWithPriority(warmB, 35, () -> warmB := false, Instant, Instant,
+            _p -> { let _ = emptyBox() |> fill |> onClick(() -> warmHitsB <- @warmHitsB + 1) |> testId("r1-warm-b"); () });
+        ()
+    });
+    let _ = testerStep(warmT);
+    warmB := true;
+    let _ = testerStep(warmT);
+    warmA := true;
+    let _ = testerStep(warmT);
+    testerClickAt(warmT, 200.0, 300.0);
+    assert(@warmHitsA == 1 && @warmHitsB == 0);
+    testerKey(warmT, "Escape", false, false);
+    assert(!peek(warmA) && peek(warmB));
+
+    // ── P2-1: Popover opened after custom priority=35 non-modal does NOT auto-lift above it ──
+    let custom35Open = signal(false);
+    let p2PopOpen = signal(false);
+    let p2Anchor = popoverAnchor();
+    let p2T = testerNew(640.0, 480.0, () -> {
+        let _ = emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(p2Anchor);
+        let bridge = carafe.view.allocNode();
+        let _ = match carafe.tree.treeGet(bridge.tree, bridge.id) {
+            Some(bn) -> {
+                let own = carafe.tree.nodeEnsureOwner(bn);
+                let _ = carafe.reactive.withEnvFrameInReactor(carafe.signal.compatReactor(), carafe.reactive.reactorEnvFrame(carafe.signal.compatReactor()), () ->
+                    dsl.runBuildViewAndAttach(bridge.tree, bridge.id, own, false, false, () ->
+                        carafe.overlay.popover(
+                            p2PopOpen,
+                            p2Anchor,
+                            popoverSpec(),
+                            () -> p2PopOpen := false,
+                            (_c, _ah) -> dsl.emptyBox() |> width(120.0) |> height(40.0)
+                        )
+                    )
+                );
+                ()
+            },
+            None -> (),
+        };
+        let _ = presentOverlayWithPriority(custom35Open, 35, () -> custom35Open := false, Instant, Instant,
+            _p -> { let _ = emptyBox() |> fill; () });
+        ()
+    });
+    let _ = testerStep(p2T);
+    custom35Open := true;
+    let _ = testerStep(p2T);
+    p2PopOpen := true;
+    let _ = testerSettleAnims(p2T);
+    testerKey(p2T, "Escape", false, false);
+    assert(!peek(custom35Open) && peek(p2PopOpen));
+
+    printLn("[PASS] Wave 4B R1 review regressions (P1-1..P1-6 & P2-1..P2-4)")
+}
+
+def testWave4BR2ReviewRegressions(): Void = {
+    setDarkTheme(false);
+    setReducedMotion(false);
+
+    // ── P1-1: Explicit navReplace rebuilds top route even when Eq returns true (base slot stays reused) ──
+    let krCtrl = navController(R2KeyedRoute { key: 0, label: "root" });
+    let krRootBuilds = cell 0;
+    let krT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(krCtrl, navSpec(), r -> {
+            if (r.key == 0) { krRootBuilds <- @krRootBuilds + 1 };
+            dsl.emptyBox() |> fill |> testId("r2-kr-" + intToStr(r.key) + "-" + r.label)
+        })
+    );
+    let _ = testerStep(krT);
+    navPush(krCtrl, R2KeyedRoute { key: 1, label: "old" });
+    let _ = testerSettleAnims(krT);
+    assert(@krRootBuilds == 1);
+    assert(match testerFindTag(krT, "r2-kr-1-old") { Some(_) -> true, None -> false });
+    navReplace(krCtrl, R2KeyedRoute { key: 1, label: "new" });
+    let _ = testerSettleAnims(krT);
+    assert(@krRootBuilds == 1);
+    assert((navCurrent(krCtrl)).label == "new");
+    assert(match testerFindTag(krT, "r2-kr-1-new") { Some(_) -> true, None -> false });
+    assert(match testerFindTag(krT, "r2-kr-1-old") { None -> true, Some(_) -> false });
+
+    let eqCtrl = navController("A");
+    let eqABuilds = cell 0;
+    let eqBBuilds = cell 0;
+    let eqT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(eqCtrl, navSpec(), r -> {
+            if (r == "A") { eqABuilds <- @eqABuilds + 1 } else if (r == "B") { eqBBuilds <- @eqBBuilds + 1 };
+            dsl.emptyBox() |> fill |> testId("r2-eq-" + r)
+        })
+    );
+    let _ = testerStep(eqT);
+    navPush(eqCtrl, "B");
+    let _ = testerSettleAnims(eqT);
+    assert(@eqABuilds == 1 && @eqBBuilds == 1);
+    navReplace(eqCtrl, "B");
+    let _ = testerSettleAnims(eqT);
+    assert(@eqABuilds == 1 && @eqBBuilds == 2);
+    navSyncStack(eqCtrl, ["A", "B"]);
+    let _ = testerSettleAnims(eqT);
+    assert(@eqABuilds == 1 && @eqBBuilds == 2);
+
+    // ── P1-2: Unmount during active push/pop animation + remount on same controller keeps swipe working ──
+    let rmShow = signal(true);
+    let rmCtrl = navController("A");
+    let rmT = testerNewDsl(400.0, 720.0, () ->
+        dsl.when(rmShow, () ->
+            navigationStack(rmCtrl, NavSpec { ..navSpec(), durationMs: 240.0 }, r ->
+                dsl.emptyBox() |> fill |> testId("r2-rm-" + r)
+            )
+        )
+    );
+    let _ = testerStep(rmT);
+    navPush(rmCtrl, "B");
+    testerAdvanceMs(rmT, 40); // push animation still running
+    rmShow := false;
+    let _ = testerStep(rmT);
+    rmShow := true;
+    let _ = testerStep(rmT);
+    assert(navSwipeBegin(rmCtrl));
+    navSwipeMove(rmCtrl, 0.25);
+    let _ = testerStep(rmT);
+    assert(absFloat(carafe.tree.treeOverlaySlideDx(rmT.rt.tree) - 100.0) < 2.0);
+    assert(!navSwipeEnd(rmCtrl, 0.25, false, true));
+    let _ = testerSettleAnims(rmT);
+
+    // Pop animation unmount + remount
+    navPush(rmCtrl, "C");
+    let _ = testerSettleAnims(rmT);
+    assert(navPop(rmCtrl));
+    testerAdvanceMs(rmT, 40); // pop animation still running
+    rmShow := false;
+    let _ = testerStep(rmT);
+    rmShow := true;
+    let _ = testerStep(rmT);
+    assert(navSwipeBegin(rmCtrl));
+    navSwipeMove(rmCtrl, 0.25);
+    let _ = testerStep(rmT);
+    assert(absFloat(carafe.tree.treeOverlaySlideDx(rmT.rt.tree) - 100.0) < 2.0);
+    assert(!navSwipeEnd(rmCtrl, 0.25, false, true));
+    let _ = testerSettleAnims(rmT);
+
+    // ── P1-3: Short viewport (700x320) + 280px keyboard keeps top-aligned and centered panels <= y=40 ──
+    let shTopOpen = signal(true);
+    let shTopT = testerNewDsl(700.0, 320.0, () ->
+        carafe.overlay.modal(
+            shTopOpen,
+            ModalSpec { ..modalSpec("ShortTop"), alignTop: true, keyboardAvoiding: true, panelTestId: "r2-shtop-panel" },
+            () -> shTopOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(280.0)
+        )
+    );
+    let _ = testerSettleAnims(shTopT);
+    testerSetKeyboardHeight(shTopT, 280.0);
+    let _ = testerStep(shTopT);
+    let shTopRect = testerBounds(shTopT, "r2-shtop-panel");
+    assert(shTopRect.y + shTopRect.h <= 40.5);
+
+    let shCtrOpen = signal(true);
+    let shCtrT = testerNewDsl(700.0, 320.0, () ->
+        carafe.overlay.modal(
+            shCtrOpen,
+            ModalSpec { ..modalSpec("ShortCtr"), keyboardAvoiding: true, panelTestId: "r2-shctr-panel" },
+            () -> shCtrOpen := false,
+            (_c, _w, _h) -> dsl.emptyBox() |> fillW |> height(280.0)
+        )
+    );
+    let _ = testerSettleAnims(shCtrT);
+    testerSetKeyboardHeight(shCtrT, 280.0);
+    let _ = testerStep(shCtrT);
+    let shCtrRect = testerBounds(shCtrT, "r2-shctr-panel");
+    assert(shCtrRect.y + shCtrRect.h <= 40.5);
+
+    // ── P1-4a: Two no-Host DSL trees do NOT cross-read hasActiveOverlay() ──
+    let dslAOpen = signal(false);
+    let dslBOpen = signal(false);
+    let dslATick = signal(0);
+    let dslASeen = cell false;
+    let dslBSeen = cell false;
+    let dslAT = testerNewDsl(400.0, 600.0, () -> {
+        effect(() -> {
+            let _ = get(dslATick);
+            dslASeen <- hasActiveOverlay()
+        });
+        carafe.overlay.modal(dslAOpen, modalSpec("A"), () -> dslAOpen := false, (_c, _w, _h) -> dsl.emptyBox() |> fill)
+    });
+    let dslBT = testerNewDsl(400.0, 600.0, () -> {
+        effect(() -> dslBSeen <- hasActiveOverlay());
+        carafe.overlay.modal(dslBOpen, modalSpec("B"), () -> dslBOpen := false, (_c, _w, _h) -> dsl.emptyBox() |> fill)
+    });
+    let _ = testerSettleAnims(dslAT);
+    let _ = testerSettleAnims(dslBT);
+    dslAOpen := true;
+    let _ = testerSettleAnims(dslAT);
+    assert(@dslASeen && !(@dslBSeen));
+    assert(carafe.tree.treeHasActiveOverlay(dslAT.rt.tree) && !carafe.tree.treeHasActiveOverlay(dslBT.rt.tree));
+    dslAOpen := false;
+    let _ = testerSettleAnims(dslAT);
+    dslBOpen := true;
+    let _ = testerSettleAnims(dslBT);
+    dslATick := 1;
+    let _ = testerStep(dslAT);
+    assert(!(@dslASeen) && @dslBSeen);
+
+    // ── P1-4b: First read/subscription inside OverlayHost AFTER an initially-open overlay returns true ──
+    let initOpenDirect = cell false;
+    let initOpenEffect = cell false;
+    let initHostT = testerNew(400.0, 600.0, () ->
+        overlayHost(() -> {
+            let _ = presentOverlayWithPriority(signal(true), 35, () -> (), Instant, Instant,
+                _p -> { let _ = emptyBox() |> fill; () });
+            initOpenDirect <- hasActiveOverlay();
+            effect(() -> initOpenEffect <- hasActiveOverlay());
+            ()
+        })
+    );
+    let _ = testerStep(initHostT);
+    assert(@initOpenDirect && @initOpenEffect && carafe.tree.treeHasActiveOverlay(initHostT.rt.tree));
+    runtimeDispose(initHostT.rt);
+
+    // ── P2: Recycled overlay container ID — late close of old cold overlay never deletes new overlay ──
+    let recOldOpen = signal(false);
+    let recNewOpen = signal(false);
+    let recT = testerNew(400.0, 600.0, () -> {
+        let _ = presentOverlayWithPriority(recOldOpen, 35, () -> recOldOpen := false, Instant, Instant,
+            _p -> { let _ = emptyBox() |> fill |> testId("r2-rec-old"); () });
+        let _ = presentOverlayWithPriority(recNewOpen, 35, () -> recNewOpen := false, Instant, Instant,
+            _p -> { let _ = emptyBox() |> fill |> testId("r2-rec-new"); () });
+        ()
+    });
+    let _ = testerStep(recT);
+    recOldOpen := true;
+    let _ = testerStep(recT);
+    carafe.tree.treeClearChildren(recT.rt.tree, carafe.tree.treeOverlayRootId(recT.rt.tree));
+    recNewOpen := true;
+    let _ = testerStep(recT);
+    assert(match testerFindTag(recT, "r2-rec-new") { Some(_) -> true, None -> false });
+    recOldOpen := false;
+    let _ = testerStep(recT);
+    assert(peek(recNewOpen));
+    assert(match testerFindTag(recT, "r2-rec-new") { Some(_) -> true, None -> false });
+    assert(carafe.tree.treeHasActiveOverlay(recT.rt.tree));
+
+    printLn("[PASS] Wave 4B R2 review regressions (P1-1..P1-4 & P2 generation recycle)")
+}
+
+def testWave4BR3EntryIdBatchRegression(): Void = {
+    setDarkTheme(false);
+    setReducedMotion(false);
+
+    // batch { navReplace({key:1, label:"new"}); navPush(C) } -> settle -> navPop -> settle
+    // Must render "new" (never stale "old") and keep root build count unchanged.
+    let ctrl = navController(R2KeyedRoute { key: 0, label: "root" });
+    let rootBuilds = cell 0;
+    let newBuilds = cell 0;
+    let t = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(ctrl, navSpec(), r -> {
+            if (r.key == 0) { rootBuilds <- @rootBuilds + 1 }
+            else if (r.key == 1 && r.label == "new") { newBuilds <- @newBuilds + 1 };
+            dsl.emptyBox() |> fill |> testId("r3-batch-" + intToStr(r.key) + "-" + r.label)
+        })
+    );
+    let _ = testerStep(t);
+    navPush(ctrl, R2KeyedRoute { key: 1, label: "old" });
+    let _ = testerSettleAnims(t);
+    assert(@rootBuilds == 1);
+    assert(match testerFindTag(t, "r3-batch-1-old") { Some(_) -> true, None -> false });
+
+    batch(() -> {
+        navReplace(ctrl, R2KeyedRoute { key: 1, label: "new" });
+        navPush(ctrl, R2KeyedRoute { key: 2, label: "C" })
+    });
+    let _ = testerSettleAnims(t);
+    assert(navDepth(ctrl) == 3 && (navCurrent(ctrl)).label == "C");
+    assert(match testerFindTag(t, "r3-batch-2-C") { Some(_) -> true, None -> false });
+    assert(@rootBuilds == 1);
+
+    assert(navPop(ctrl));
+    let _ = testerSettleAnims(t);
+    assert(navDepth(ctrl) == 2 && (navCurrent(ctrl)).label == "new");
+    assert(match testerFindTag(t, "r3-batch-1-new") { Some(_) -> true, None -> false });
+    assert(match testerFindTag(t, "r3-batch-1-old") { None -> true, Some(_) -> false });
+    assert(@newBuilds == 1);
+    assert(@rootBuilds == 2);
+
+    printLn("[PASS] Wave 4B R3 monotonic entryId (batch replace+push+pop renders new, zero stale old)")
 }

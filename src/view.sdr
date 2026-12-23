@@ -39,6 +39,8 @@ use carafe.flex.{
     setNodeHitSlop, setNodeMinHitTarget
 }
 use carafe.tree.{
+    treeAddOverlayChildWithPriority, pushOverlayDismissWithPriority,
+    activeOverlayTreeKey, currentOverlayHostId, setOverlayNodeHostId,
     nodeActiveBg, nodeAlive, nodeAnchorRows, nodeAutospace, nodeBg, nodeBorderColor, nodeBorders, nodeChildrenOpt, nodeContentH, nodeEditState, nodeEnsureChildren, nodeEnsureOwner, nodeOwnOwner, clearNodeOwnOwner, nodeInsetPad, setNodeInsetPad, nodeSafeEdges, setNodeSafeEdges, nodeKbdExtra, setNodeKbdExtra, nodeInsetBound, setNodeInsetBound, nodeFocusBorderColor, nodeFont, nodeGen, nodeHeight, nodeHoverBg, nodeIdOf, nodeImageUrl, nodeInnerRect, nodeIsLayer, nodeIsScrolling, nodeIsTextInput, nodeLayoutValid, nodeLineHeightRatio, nodeMaxLines, nodeMinH, nodeMinW, nodeMultiline, nodeOffsetX, nodeOffsetY, nodeOnScrollChange, notifyNodeScrollObservers, notifyNodeSnapshot, nodeOpacity, nodeOwner, nodeParent, nodePinnedBottom, nodePlaceholder, nodeRadius, nodeRichCodeBare, nodeRichCodeScale, nodeRichEmphasisMode, nodeRichSpans, nodeScale, nodeScrollX, nodeScrollY, nodeSelectionHandleColor, nodeShadows, nodeStickToBottom, nodeSubtreeLayoutDirty, nodeText, nodeTextColor, nodeRawVisible, nodeEffectiveVisible, nodeEffectiveInteractive, nodeCanReceiveFocus, nodeWidth, sameTree, setNodeActiveBg, setNodeAlign, setNodeAnchorRows, setNodeAriaLabel, setNodeAutospace, setNodeBg, setNodeBlockRole, setNodeBorderColor, setNodeBorders, setNodeCaretScrollPending, setNodeChildrenVec, setNodeClip, setNodeCursor, setNodeCustomBg, setNodeCustomBorderColor, setNodeCustomFocusBorderColor, setNodeCustomPaint, setNodeCustomPaintCacheable, setNodeCustomTextColor, setNodeDir, setNodeEdgeSwipeActive, setNodeEdgeSwipeBidirectional, setNodeEdgeSwipeEdge, setNodeEdgeSwipeOpen, setNodeEdgeSwipeTravel, setNodeEdgeSwipeZone, setNodeEditState, setNodeFilePasteActive, setNodeFilePasteMaxBytes, setNodeFilePickAccept, setNodeFilePickActive, setNodeFilePickMaxBytes, setNodeFilePickMultiple, setNodeFocusBorderColor, setNodeFocusWithin, setNodeFocusable, setNodeFont, setNodeGap, setNodeHasRichText, setNodeHasText, setNodeHeight, setNodeHoverBg, setNodeImageFit, setNodeImageUrl, setNodeIntrinsicValid, setNodeIsOverlayScrim, setNodeIsScrolling, setNodeIsVirtualScroll, setNodeJustify, setNodeLineHeightRatio, setNodeMaxH, setNodeMaxLines, setNodeMaxW, setNodeMinH, setNodeMinW, setNodeOffsetX, setNodeOffsetY, setNodeOnClick, setNodeOnDoubleTap, setNodeOnDrag, setNodeOnDragCancel, setNodeOnDragEnd, setNodeOnDragStart, setNodeOnEdgeSwipe, setNodeOnFilePaste, setNodeOnFilePick, setNodeOnHoverChange, setNodeOnImeStateNotify, setNodeOnInnerHeightChange, setNodeOnKeyDown, setNodeOnLinkClick, setNodeOnPinch, setNodeOnPointerMove, setNodeOnScrollChange, setNodeOnSnapshotNotify, setNodeOnTopPull, setNodeOnWheel, setNodeOpacity, setNodePad, setNodePinnedBottom, setNodePlaceholder, setNodePointerEvents, setNodePointerEventsSelf, setNodeRadius, setNodeRichCacheValid, setNodeRichCodeBare, setNodeRichCodeScale, setNodeRichEmphasisMode, setNodeRichSpans, setNodeScale, setNodeScrollXEnabled, setNodeScrollY, setNodeScrollable, setNodeSelectable, setNodeSelectionActions, setNodeSelectionHandleColor, setNodeShadows, setNodeStickToBottom, setNodeSuppressAnchorOnce, setNodeTag, setNodeText, setNodeTextColor, setNodeVisible, setNodeWidth, setNodeWrap, setNodeWrapCacheValid, setTreeCaretToolbarVisible, setTreeDesktopSelMenuVisible, setTreeFocusedId, setTreeImeStateGen, setTreePendingFocusIme, treeFocusedId, treeImeStateGen, treeLayoutDirty, treeMeasurer, treeDefaultViewportSig, treeOverlayRootId, treeRootId, treeSafeAreaBottom, treeSafeAreaLeft, treeSafeAreaRight, treeSafeAreaTop, treeViewportH, treeViewportW
 }
 
@@ -695,7 +697,11 @@ pub def mountView(tree: UiTree, build: () -> Void): View = {
                 },
                 None -> (),
             };
-            let run = () -> withLazyBuildScope(tree, treeRootId(tree), nodeOwner(root), () -> nodeEnsureOwner(root), build);
+            let run = () -> withEnvFrameInReactor(compatReactor(), reactorEnvFrame(compatReactor()), () ->
+                provideEnvInReactor(compatReactor(), activeOverlayTreeKey, () -> Some(tree), () ->
+                    withLazyBuildScope(tree, treeRootId(tree), nodeOwner(root), () -> nodeEnsureOwner(root), build)
+                )
+            );
             let curFrame = reactorEnvFrame(compatReactor());
             if (envFrameHasKey(curFrame, viewportKey)) {
                 run()
@@ -1405,44 +1411,79 @@ pub def (Live s Bool) => present(
     slot
 }
 
-/// Animated top-level floating overlay (`overlay` with interruptible enter/exit transitions).
-/// Ideal for flat modals, popovers, drawers, and sheets that fade/slide in and out cleanly.
-pub def (Live s Bool) => presentOverlay(
+/// Animated top-level floating overlay (`overlay` with interruptible enter/exit transitions)
+/// and an explicit Z-order `priority` (e.g. `overlayPriorityRank(AlertModal)` = 30 or higher
+/// for fullscreen overlays stacked above modals so `Escape` closes the topmost layer first).
+pub def (Live s Bool) => presentOverlayWithPriority(
     open: s,
+    priority: Int,
     onDismiss: () -> Void,
     enter: Motion,
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
+    let effPrio = if (priority > 0) priority else 0;
+    let ownerHostId = currentOverlayHostId();
     let anchor = allocNode();
     let mountedId: Cell Int = cell (-1);
+    let mountedGen: Cell Int = cell 0;
     let wantOpen: Cell Bool = cell false;
     let first: Cell Bool = cell true;
     let t = anchor.tree;
     let unmount = () -> {
         let mid = @mountedId;
+        let mgen = @mountedGen;
         if (mid >= 0) {
-            treeDisposeNode(t, mid);
-            match treeGet(t, treeOverlayRootId(t)) {
-                Some(ov) -> {
-                    let old = nodeEnsureChildren(ov);
-                    let kept: Vec Int = vecNew();
-                    let n = vecLen(old);
-                    let i = cell 0;
-                    while (@i < n) {
-                        match vecGet(old, @i) {
-                            Some(cid) if (cid != mid) -> vecPush(kept, cid),
-                            _ -> (),
-                        };
-                        i <- @i + 1
+            match treeGetGen(t, mid, mgen) {
+                Some(_) -> {
+                    treeDisposeNode(t, mid);
+                    match treeGet(t, treeOverlayRootId(t)) {
+                        Some(ov) -> {
+                            let old = nodeEnsureChildren(ov);
+                            let kept: Vec Int = vecNew();
+                            let n = vecLen(old);
+                            let i = cell 0;
+                            while (@i < n) {
+                                match vecGet(old, @i) {
+                                    Some(cid) if (cid != mid) -> vecPush(kept, cid),
+                                    _ -> (),
+                                };
+                                i <- @i + 1
+                            };
+                            setNodeChildrenVec(ov, kept)
+                        },
+                        None -> (),
                     };
-                    setNodeChildrenVec(ov, kept)
+                    removeOverlayDismiss(t, mid);
+                    setOverlayNodeHostId(t, mid, 0);
+                    markNodeLayoutDirty(t, treeOverlayRootId(t))
                 },
                 None -> (),
             };
-            removeOverlayDismiss(t, mid);
             mountedId <- -1;
-            markNodeLayoutDirty(t, treeOverlayRootId(t))
+            mountedGen <- 0
+        }
+    };
+    let mountFreshCold = (anOwn: Owner, prog: Anim Float, snapProg: Float) -> {
+        let nid = treeAddOverlayChildWithPriority(t, anOwn, effPrio, false);
+        match treeGet(t, nid) {
+            Some(onode) -> {
+                let ovOwn = nodeEnsureOwner(onode);
+                setNodeDir(onode, DirStack);
+                setNodeWidth(onode, SizeGrow(1.0));
+                setNodeHeight(onode, SizeGrow(1.0));
+                setNodeAlign(onode, AlignMid);
+                setNodeJustify(onode, JustifyMid);
+                setNodePointerEvents(onode, true);
+                mountedId <- nid;
+                mountedGen <- nodeGen(onode);
+                setOverlayNodeHostId(t, nid, ownerHostId);
+                pushOverlayDismissWithPriority(t, nid, effPrio, onDismiss);
+                animSnap(prog, snapProg);
+                untracked(() -> withBuildScope(t, nid, ovOwn, () -> render(prog)));
+                markNodeLayoutDirty(t, treeOverlayRootId(t))
+            },
+            None -> (),
         }
     };
     match treeGet(t, anchor.id) {
@@ -1459,68 +1500,50 @@ pub def (Live s Bool) => presentOverlay(
                     wantOpen <- isOpen;
                     if (isFirst) {
                         if (isOpen) {
-                            let nid = treeAddOverlayChild(t, anOwn, false);
-                            match treeGet(t, nid) {
-                                Some(onode) -> {
-                                    let ovOwn = nodeEnsureOwner(onode);
-                                    setNodeDir(onode, DirStack);
-                                    setNodeWidth(onode, SizeGrow(1.0));
-                                    setNodeHeight(onode, SizeGrow(1.0));
-                                    setNodeAlign(onode, AlignMid);
-                                    setNodeJustify(onode, JustifyMid);
-                                    setNodePointerEvents(onode, true);
-                                mountedId <- nid;
-                                pushOverlayDismiss(t, nid, onDismiss);
-                                animSnap(prog, 1.0);
-                                untracked(() -> withBuildScope(t, nid, ovOwn, () -> render(prog)));
-                                    markNodeLayoutDirty(t, treeOverlayRootId(t))
-                                },
-                                None -> (),
-                            }
+                            mountFreshCold(anOwn, prog, 1.0)
                         } else {
                             animSnap(prog, 0.0)
                         }
                     } else if (isOpen != prevWant) {
                         if (isOpen) {
-                            if (@mountedId < 0) {
-                                let nid = treeAddOverlayChild(t, anOwn, false);
-                                match treeGet(t, nid) {
+                            let mid = @mountedId;
+                            let mgen = @mountedGen;
+                            let aliveMatch = if (mid >= 0) {
+                                match treeGetGen(t, mid, mgen) {
                                     Some(onode) -> {
-                                        let ovOwn = nodeEnsureOwner(onode);
-                                        setNodeDir(onode, DirStack);
-                                        setNodeWidth(onode, SizeGrow(1.0));
-                                        setNodeHeight(onode, SizeGrow(1.0));
-                                        setNodeAlign(onode, AlignMid);
-                                        setNodeJustify(onode, JustifyMid);
+                                        pushOverlayDismissWithPriority(t, mid, effPrio, onDismiss);
                                         setNodePointerEvents(onode, true);
-                                    mountedId <- nid;
-                                    pushOverlayDismiss(t, nid, onDismiss);
-                                    animSnap(prog, 0.0);
-                                    untracked(() -> withBuildScope(t, nid, ovOwn, () -> render(prog)));
-                                        markNodeLayoutDirty(t, treeOverlayRootId(t))
+                                        true
                                     },
-                                    None -> (),
+                                    None -> {
+                                        mountedId <- -1;
+                                        mountedGen <- 0;
+                                        false
+                                    },
                                 }
-                            } else {
-                                pushOverlayDismiss(t, @mountedId, onDismiss);
-                                match treeGet(t, @mountedId) {
-                                    Some(onode) -> setNodePointerEvents(onode, true),
-                                    None -> (),
-                                }
+                            } else false;
+                            if (!aliveMatch) {
+                                mountFreshCold(anOwn, prog, 0.0)
                             };
                             animTo(prog, 1.0, enter)
                         } else if (@mountedId >= 0) {
                             let closingId = @mountedId;
-                            removeOverlayDismiss(t, closingId);
-                            match treeGet(t, closingId) {
-                                Some(onode) -> setNodePointerEvents(onode, false),
-                                None -> (),
-                            };
-                            animToThen(prog, 0.0, exit, () -> {
-                                if (!(@wantOpen)) {
-                                    unmount()
-                                }
-                            })
+                            let closingGen = @mountedGen;
+                            match treeGetGen(t, closingId, closingGen) {
+                                Some(onode) -> {
+                                    removeOverlayDismiss(t, closingId);
+                                    setNodePointerEvents(onode, false);
+                                    animToThen(prog, 0.0, exit, () -> {
+                                        if (!(@wantOpen) && @mountedId == closingId && @mountedGen == closingGen) {
+                                            unmount()
+                                        }
+                                    })
+                                },
+                                None -> {
+                                    mountedId <- -1;
+                                    mountedGen <- 0
+                                },
+                            }
                         }
                     }
                 })
@@ -1530,6 +1553,17 @@ pub def (Live s Bool) => presentOverlay(
     };
     anchor
 }
+
+/// Animated top-level floating overlay (`overlay` with interruptible enter/exit transitions).
+/// Ideal for flat modals, popovers, drawers, and sheets that fade/slide in and out cleanly.
+pub def (Live s Bool) => presentOverlay(
+    open: s,
+    onDismiss: () -> Void,
+    enter: Motion,
+    exit: Motion,
+    render: Anim Float -> Void
+): View =
+    presentOverlayWithPriority(open, 0, onDismiss, enter, exit, render)
 
 /// Animated top-level non-interactive floating overlay (e.g. toast notifications, drop hints).
 /// Always stacks above interactive modals/drawers/popovers in `overlayRootId`, passes all pointer
@@ -1914,17 +1948,20 @@ pub def (Live s Bool) => presentAnchoredOverlay(
         open, anchor, align, preferredW, 160.0, gapY, margin, scrimColor, scrimTid, onDismiss, enter, exit, render
     )
 
-/// Pre-mounted warm top-level floating overlay (`presentOverlay` without cold-mount teardown/rebuild).
-/// Mounts `render(prog)` once inside `overlayRootId` and keeps it hidden (`visible = false`,
-/// `pointerEvents = false`) while closed so opening/closing does zero node allocation, zero layout
-/// churn, and zero glyph re-measurement. Hidden warm overlays do not block mobile native scroll.
-pub def (Live s Bool) => presentOverlayWarm(
+/// Pre-mounted warm top-level floating overlay with an explicit Z-order `priority`.
+/// Mounts `render(prog)` once inside `overlayRootId` ordered by `priority` and keeps it hidden
+/// while closed so opening/closing does zero node allocation, zero layout churn, and zero glyph
+/// re-measurement.
+pub def (Live s Bool) => presentOverlayWarmWithPriority(
     open: s,
+    priority: Int,
     onDismiss: () -> Void,
     enter: Motion,
     exit: Motion,
     render: Anim Float -> Void
 ): View = {
+    let effPrio = if (priority > 0) priority else 0;
+    let ownerHostId = currentOverlayHostId();
     let anchor = allocNode();
     let mountedId: Cell Int = cell (-1);
     let wantOpen: Cell Bool = cell false;
@@ -1952,6 +1989,7 @@ pub def (Live s Bool) => presentOverlayWarm(
                 None -> (),
             };
             removeOverlayDismiss(t, mid);
+            setOverlayNodeHostId(t, mid, 0);
             mountedId <- -1;
             markNodeLayoutDirty(t, treeOverlayRootId(t))
         }
@@ -1965,7 +2003,7 @@ pub def (Live s Bool) => presentOverlayWarm(
                 onCleanup(disposeMounted);
 
                 // Mount once into overlayRootId (initially hidden unless `open` starts true)
-                let nid = treeAddOverlayChild(t, anOwn, false);
+                let nid = treeAddOverlayChildWithPriority(t, anOwn, effPrio, false);
                 match treeGet(t, nid) {
                     Some(onode) -> {
                         let ovOwn = nodeEnsureOwner(onode);
@@ -1977,6 +2015,7 @@ pub def (Live s Bool) => presentOverlayWarm(
                         setNodeVisible(onode, false);
                         setNodePointerEvents(onode, false);
                         mountedId <- nid;
+                        setOverlayNodeHostId(t, nid, ownerHostId);
                         untracked(() -> withBuildScope(t, nid, ovOwn, () -> render(prog)))
                     },
                     None -> (),
@@ -1998,7 +2037,7 @@ pub def (Live s Bool) => presentOverlayWarm(
                                     },
                                     None -> (),
                                 };
-                                pushOverlayDismiss(t, mid, onDismiss);
+                                pushOverlayDismissWithPriority(t, mid, effPrio, onDismiss);
                                 animSnap(prog, 1.0);
                                 markNodeLayoutDirty(t, mid)
                             } else {
@@ -2006,7 +2045,7 @@ pub def (Live s Bool) => presentOverlayWarm(
                             }
                         } else if (isOpen != prevWant) {
                             if (isOpen) {
-                                pushOverlayDismiss(t, mid, onDismiss);
+                                pushOverlayDismissWithPriority(t, mid, effPrio, onDismiss);
                                 let needsLayout = match treeGet(t, mid) {
                                     Some(onode) -> {
                                         let wasHidden = !(nodeRawVisible(onode));
@@ -2049,9 +2088,23 @@ pub def (Live s Bool) => presentOverlayWarm(
     anchor
 }
 
+/// Pre-mounted warm top-level floating overlay (`presentOverlay` without cold-mount teardown/rebuild).
+/// Mounts `render(prog)` once inside `overlayRootId` and keeps it hidden (`visible = false`,
+/// `pointerEvents = false`) while closed so opening/closing does zero node allocation, zero layout
+/// churn, and zero glyph re-measurement. Hidden warm overlays do not block mobile native scroll.
+pub def (Live s Bool) => presentOverlayWarm(
+    open: s,
+    onDismiss: () -> Void,
+    enter: Motion,
+    exit: Motion,
+    render: Anim Float -> Void
+): View =
+    presentOverlayWarmWithPriority(open, 0, onDismiss, enter, exit, render)
+
 /// Mount a floating overlay (modal / popover / menu) into the top-level `overlayRootId`
 /// whenever `open` is `true`, wiring `Escape` dismissal automatically.
 pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> Void): View = {
+    let ownerHostId = currentOverlayHostId();
     let anchor = allocNode();
     let mountedId: Cell Int = cell (-1);
     let t = anchor.tree;
@@ -2100,6 +2153,7 @@ pub def (Live s Bool) => overlay(open: s, onDismiss: () -> Void, render: () -> V
                                 setNodeAlign(onode, AlignMid);
                                 setNodeJustify(onode, JustifyMid);
                             mountedId <- nid;
+                            setOverlayNodeHostId(t, nid, ownerHostId);
                             pushOverlayDismiss(t, nid, onDismiss);
                             untracked(() -> withBuildScope(t, nid, ovOwn, render));
                                 markNodeLayoutDirty(t, treeOverlayRootId(t))
