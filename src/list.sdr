@@ -269,11 +269,12 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
 
     let itemsVec: Vec a = vecNew();
     let keysVec: Vec k = vecNew();
+    let occsVec: Vec Int = vecNew();
     let keyIndexMap: Cell (Map k Int) = cell mapNew();
     let heightsVec: Vec Float = vecNew();
     let prefixVec: Vec Float = vecNew();
     vecPush(prefixVec, 0.0);
-    let measuredHeights: Cell (Map k Float) = cell mapNew();
+    let measuredHeights: Cell (Map k (Vec Float)) = cell mapNew();
     let mounted: Cell (Map k (Int, Signal a)) = cell mapNew();
     let prevOwnedIds: Cell (Vec Int) = cell vecNew();
     let totalHCell: Cell Float = cell 0.0;
@@ -286,10 +287,34 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
     let inReconcile: Cell Bool = cell false;
     let forceRebuildWindow: Cell Bool = cell false;
 
-    let itemHeightFor = (item: a, k: k) -> match spec.sizing {
+    let getMeasuredHeight = (k: k, occ: Int) -> match mapGet(@measuredHeights, k) {
+        Some(vs) -> match vecGet(vs, occ) {
+            Some(mh) if (mh >= 0.0) -> Some(mh),
+            _ -> None,
+        },
+        None -> None,
+    };
+
+    let setMeasuredHeight = (k: k, occ: Int, h: Float) -> {
+        let m = @measuredHeights;
+        let vs = match mapGet(m, k) {
+            Some(existing) -> existing,
+            None -> {
+                let fresh: Vec Float = vecNew();
+                mapInsert(m, k, fresh);
+                fresh
+            },
+        };
+        while (vecLen(vs) <= occ) {
+            vecPush(vs, -1.0)
+        };
+        vecSet(vs, occ, h)
+    };
+
+    let itemHeightFor = (item: a, k: k, occ: Int) -> match spec.sizing {
         FixedHeight(rh) -> maxFloat(1.0, rh),
         VariableHeight { estimate, overscanPx: _, widthResetDelta: _ } ->
-            match mapGet(@measuredHeights, k) {
+            match getMeasuredHeight(k, occ) {
                 Some(mh) -> maxFloat(0.0, mh),
                 None -> maxFloat(0.0, estimate(item)),
             },
@@ -510,8 +535,8 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                         measuredHeights <- mapNew();
                         let hi = cell 0;
                         while (@hi < total) {
-                            match (vecGet(itemsVec, @hi), vecGet(keysVec, @hi)) {
-                                (Some(item), Some(k)) -> vecSet(heightsVec, @hi, itemHeightFor(item, k)),
+                            match (vecGet(itemsVec, @hi), vecGet(keysVec, @hi), vecGet(occsVec, @hi)) {
+                                (Some(item), Some(k), Some(occ)) -> vecSet(heightsVec, @hi, itemHeightFor(item, k, occ)),
                                 _ -> (),
                             };
                             hi <- @hi + 1
@@ -531,8 +556,8 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                         let mi = cell range.first;
                         while (@mi < range.lastExcl && @mi < total) {
                             let ci = @mi;
-                            match (vecGet(keysVec, ci), vecGet(ownedIds, ci - range.first)) {
-                                (Some(k), Some(nid)) -> match treeGet(windowSlot.tree, nid) {
+                            match (vecGet(keysVec, ci), vecGet(occsVec, ci), vecGet(ownedIds, ci - range.first)) {
+                                (Some(k), Some(occ), Some(nid)) -> match treeGet(windowSlot.tree, nid) {
                                     Some(rn) if (nodeLayoutValid(rn)) -> {
                                         let realH = maxFloat(0.0, (nodeLayoutRect(rn)).h);
                                         if (realH > 0.0) {
@@ -543,7 +568,7 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                                                 if (!pinnedNow && itemTop < curSy - 0.5) {
                                                     scrollDelta <- @scrollDelta + dh
                                                 };
-                                                mapInsert(@measuredHeights, k, realH);
+                                                setMeasuredHeight(k, occ, realH);
                                                 vecSet(heightsVec, ci, realH);
                                                 anyHeightChanged <- true
                                             }
@@ -608,6 +633,7 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                     lastMeasureW <- -1.0;
                     vecClear(itemsVec);
                     vecClear(keysVec);
+                    vecClear(occsVec);
                     vecClear(heightsVec);
                     vecClear(prefixVec)
                 });
@@ -625,22 +651,27 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
                         }
                     };
 
-                    // Rebuild item, key, height, and prefix arrays.
+                    // Rebuild item, key, occurrence, height, and prefix arrays.
                     vecClear(itemsVec);
                     vecClear(keysVec);
+                    vecClear(occsVec);
                     vecClear(heightsVec);
                     let nextKeyIdx: Map k Int = mapNew();
+                    let occCounts: Map k Int = mapNew();
                     let cur = cell list;
                     while (match @cur { Nil -> false, _ -> true }) {
                         match @cur {
                             Cons(item, rest) -> {
                                 cur <- rest;
                                 let k = key(item);
+                                let occ = match mapGet(occCounts, k) { Some(c) -> c, None -> 0 };
+                                mapInsert(occCounts, k, occ + 1);
                                 let idx = vecLen(itemsVec);
                                 vecPush(itemsVec, item);
                                 vecPush(keysVec, k);
+                                vecPush(occsVec, occ);
                                 mapInsert(nextKeyIdx, k, idx);
-                                vecPush(heightsVec, itemHeightFor(item, k))
+                                vecPush(heightsVec, itemHeightFor(item, k, occ))
                             },
                             Nil -> (),
                         }
@@ -667,7 +698,7 @@ pub def (Live s (List a), Eq a, Eq k, Hash k) => virtualList(
 
                     // Prune measured heights for removed keys only when total shrinks or keys disappear.
                     if (isVar && mapLen(@measuredHeights) > newTotal + 32) {
-                        let nextMeasured: Map k Float = mapNew();
+                        let nextMeasured: Map k (Vec Float) = mapNew();
                         let entries = mapEntries(@measuredHeights);
                         let en = vecLen(entries);
                         let ei = cell 0;
