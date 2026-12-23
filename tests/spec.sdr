@@ -141,7 +141,17 @@ use carafe.text.{measurerNew, measureText, fontFamilyId, fontWireId}
 use carafe.paint.painterSegCacheHits
 use carafe.flex.{treeHasSelection, hitTest}
 use carafe.dsl
+use carafe.list
+use carafe.motion
 use carafe.{
+    ScrollSnapshot, scrollSnapshot, scrollSnapshotZero, makeScrollSnapshot,
+    VirtualSizing, FixedHeight, VariableHeight, VirtualListSpec, WindowRange,
+    fixedVirtualListSpec, variableVirtualListSpec, computeWindowRange, clampItemIndex,
+    LayerMotion, TransitionSpec, AutoLayerState, AtRest, InMotion, AutoLayer,
+    fadeLayerMotion, slideLayerMotion, scaleLayerMotion,
+    transitionSpec, slideUpTransition, scaleTransition,
+    autoLayerNew, autoLayerState, autoLayerBegin, autoLayerApply, autoLayerApplyMotion, autoLayerResetTransform, autoLayerEnd,
+    testerActiveLayerCount,
     SizeClass, Compact, Regular, Expanded,
     SafeEdges, SafeNone, SafeTop, SafeBottom, SafeHoriz, SafeAll, SafeCustom,
     Viewport, safeAreaZero, viewportNew, sizeClassForWidth, sizeClassBucket, addInsetInt, resolveBottomInsetInt,
@@ -15300,5 +15310,420 @@ def testWave0BRound2ReviewRegressions(): Void = {
     testerKey(r4T, "Enter", false, false);
     assert(@r4SlotHits == 1 && @r4SibHits == 1);
 
-    printLn("[PASS] Wave 1A R4 regressions (full nodeRawVisible/nodeEffectiveVisible sweep: collapsed each Enter/Tab skipped)")
+    printLn("[PASS] Wave 1A R4 regressions (full nodeRawVisible/nodeEffectiveVisible sweep: collapsed each Enter/Tab skipped)");
+
+    // ========================================================================
+    // Wave 1B: `ScrollSnapshot`, Unified `virtualList`, & `AutoLayer` Motion
+    // ========================================================================
+
+    // 1. SMT-verified window range & index helpers (runtime edge sanity)
+    let wr0 = computeWindowRange(0, 0, 10);
+    assert(wr0.first == 0 && wr0.lastExcl == 0);
+    let wrNeg = computeWindowRange(100, -5, 10);
+    assert(wrNeg.first == 0 && wrNeg.lastExcl == 10);
+    let wrNegCnt = computeWindowRange(100, 10, -4);
+    assert(wrNegCnt.first == 10 && wrNegCnt.lastExcl == 10);
+    let wrOver = computeWindowRange(20, 15, 50);
+    assert(wrOver.first == 15 && wrOver.lastExcl == 20);
+    let wrPast = computeWindowRange(20, 99, 10);
+    assert(wrPast.first == 20 && wrPast.lastExcl == 20);
+    assert(clampItemIndex(0, 5) == 0);
+    assert(clampItemIndex(10, -3) == 0);
+    assert(clampItemIndex(10, 99) == 9);
+    assert(clampItemIndex(10, 4) == 4);
+
+    // 2. `ScrollSnapshot` reactive projection (unbound -> bound -> scrollToY/Bottom/Top -> anim -> unmount)
+    let snapSc = scrollController();
+    let snapSig = scrollSnapshot(snapSc);
+    let s0 = peek(snapSig);
+    assert(s0.offsetY == 0.0 && s0.maxY == 0.0 && s0.isAtBottom && !s0.isPinnedBottom && !s0.isScrolling);
+    let snapSeen: Cell (List ScrollSnapshot) = cell Nil;
+    let snapMount = signal(true);
+    let snapOwner = ownerNew();
+    withOwner(snapOwner, () -> effect(() -> {
+        snapSeen <- Cons(get(snapSig), @snapSeen)
+    }));
+    let snapT = testerNewDsl(240.0, 200.0, () ->
+        dsl.when(snapMount, () ->
+            dsl.scrollBox([
+                dsl.emptyBox() |> fillW |> height(800.0),
+            ]) |> fill |> stickToBottom |> bindScroll(snapSc)
+        ) |> fill
+    );
+    let _ = testerStep(snapT);
+    let sBound = peek(snapSig);
+    assert(absFloat(sBound.maxY - 600.0) < 1.0 && sBound.isAtBottom && sBound.isPinnedBottom && !sBound.isScrolling);
+    scrollToY(snapSc, 250.0);
+    let _ = testerStep(snapT);
+    assert(absFloat(peek(snapSig).offsetY - 250.0) < 1.0 && !peek(snapSig).isAtBottom && !peek(snapSig).isPinnedBottom);
+    scrollToBottom(snapSc);
+    let _ = testerStep(snapT);
+    assert(absFloat(peek(snapSig).offsetY - 600.0) < 1.0 && peek(snapSig).isAtBottom && peek(snapSig).isPinnedBottom);
+    scrollToTopAnimated(snapSc, easeOut(160.0));
+    testerAdvanceMs(snapT, 32);
+    assert(peek(snapSig).isScrolling);
+    let _ = testerSettleAnims(snapT);
+    assert(absFloat(peek(snapSig).offsetY) < 1.0 && !peek(snapSig).isScrolling && !peek(snapSig).isPinnedBottom);
+    snapMount := false;
+    let _ = testerStep(snapT);
+    assert(peek(snapSig).maxY == 0.0 && !peek(snapSig).isScrolling);
+    disposeOwner(snapOwner);
+    assert(match @snapSeen { Nil -> false, _ -> true });
+
+    // Non-stickToBottom scrollBox reports isPinnedBottom == false even at bottom
+    let snapPlainSc = scrollController();
+    let snapPlainT = testerNewDsl(240.0, 200.0, () ->
+        dsl.scrollBox([
+            dsl.emptyBox() |> fillW |> height(800.0),
+        ]) |> fill |> bindScroll(snapPlainSc)
+    );
+    let _ = testerStep(snapPlainT);
+    scrollToBottom(snapPlainSc);
+    let _ = testerStep(snapPlainT);
+    assert(peek(scrollSnapshot(snapPlainSc)).isAtBottom && !(peek(scrollSnapshot(snapPlainSc)).isPinnedBottom));
+
+    // 3. `carafe.list.virtualList` FixedHeight: key reuse, viewport exit disposal, clear & unmount
+    let makeRangeList = (startIdx: Int, count: Int) -> {
+        let out: Cell (List Int) = cell Nil;
+        let i = cell (startIdx + count - 1);
+        while (@i >= startIdx) {
+            out <- Cons(@i, @out);
+            i <- @i - 1
+        };
+        @out
+    };
+    let fxItems: Signal (List Int) = signal(makeRangeList(0, 200));
+    let fxCtrl = scrollController();
+    let fxMounted = cell 0;
+    let fxDisposed = cell 0;
+    let fxReusedIds: Cell (List Int) = cell Nil;
+    let fxMountFlag = signal(true);
+    let fxT = testerNewDsl(300.0, 200.0, () ->
+        dsl.when(fxMountFlag, () ->
+            list.virtualList(
+                fxItems,
+                x -> x,
+                VirtualListSpec {
+                    sizing: FixedHeight(40.0),
+                    gap: 0.0,
+                    anchorBottom: false,
+                    shortPassThroughMax: 0,
+                    controller: Some(fxCtrl),
+                },
+                itemSig -> {
+                    let k = peek(itemSig);
+                    fxMounted <- @fxMounted + 1;
+                    fxReusedIds <- Cons(k, @fxReusedIds);
+                    onCleanup(() -> { fxDisposed <- @fxDisposed + 1 });
+                    dsl.text(() -> "row-" + intToStr(get(itemSig))) |> fillW |> height(40.0)
+                }
+            )
+        ) |> fill
+    );
+    let _ = testerStep(fxT);
+    let liveAfterInit = @fxMounted - @fxDisposed;
+    assert(liveAfterInit > 0 && liveAfterInit < 30);
+    let mountedBeforeScroll = @fxMounted;
+    // Scroll down modestly: surviving rows stay mounted (key reuse), new rows enter, old exit
+    scrollToY(fxCtrl, 200.0);
+    let _ = testerStep(fxT);
+    assert(@fxMounted > mountedBeforeScroll);
+    assert(@fxDisposed > 0);
+    let liveMid = @fxMounted - @fxDisposed;
+    assert(liveMid > 0 && liveMid < 30);
+    // Scroll far down: old window rows fully disposed
+    let prevDisposed = @fxDisposed;
+    scrollToY(fxCtrl, 4000.0);
+    let _ = testerStep(fxT);
+    assert(@fxDisposed > prevDisposed);
+    assert((@fxMounted - @fxDisposed) > 0 && (@fxMounted - @fxDisposed) < 30);
+    // Clear list to empty: 100% of mounted item Owners disposed
+    fxItems := Nil;
+    let _ = testerStep(fxT);
+    assert(@fxMounted == @fxDisposed);
+    // Repopulate and unmount entire virtualList via `when`: 100% disposed
+    fxItems := makeRangeList(0, 50);
+    let _ = testerStep(fxT);
+    assert((@fxMounted - @fxDisposed) > 0);
+    fxMountFlag := false;
+    let _ = testerStep(fxT);
+    assert(@fxMounted == @fxDisposed);
+
+    // 4. `shortPassThroughMax`: small lists bypass virtualization; growing past threshold virtualizes
+    let spItems: Signal (List Int) = signal(makeRangeList(0, 4));
+    let spMounted = cell 0;
+    let spDisposed = cell 0;
+    let spT = testerNewDsl(300.0, 200.0, () ->
+        list.virtualList(
+            spItems,
+            x -> x,
+            VirtualListSpec {
+                sizing: FixedHeight(80.0),
+                gap: 0.0,
+                anchorBottom: false,
+                shortPassThroughMax: 5,
+                controller: None,
+            },
+            itemSig -> {
+                spMounted <- @spMounted + 1;
+                onCleanup(() -> { spDisposed <- @spDisposed + 1 });
+                dsl.text(() -> "sp-" + intToStr(get(itemSig))) |> fillW |> height(80.0)
+            }
+        ) |> fill
+    );
+    let _ = testerStep(spT);
+    assert(@spMounted == 4 && @spDisposed == 0);
+    // Grow past shortPassThroughMax (5 -> 100): switches cleanly to virtual window
+    spItems := makeRangeList(0, 100);
+    let _ = testerStep(spT);
+    assert((@spMounted - @spDisposed) > 0 && (@spMounted - @spDisposed) < 30);
+    spItems := Nil;
+    let _ = testerStep(spT);
+    assert(@spMounted == @spDisposed);
+
+    // 5. `VariableHeight` + `anchorBottom` + atomic `anchorRebase` + width reset
+    let vhItems: Signal (List Int) = signal(makeRangeList(100, 30));
+    let vhCtrl = scrollController();
+    let vhMounted = cell 0;
+    let vhDisposed = cell 0;
+    let vhT = testerNewDsl(300.0, 240.0, () ->
+        list.virtualList(
+            vhItems,
+            x -> x,
+            VirtualListSpec {
+                sizing: VariableHeight {
+                    estimate: _ -> 30.0, // deliberately under-estimates actual 60px rows
+                    overscanPx: 120.0,
+                    widthResetDelta: 1.0,
+                },
+                gap: 0.0,
+                anchorBottom: true,
+                shortPassThroughMax: 0,
+                controller: Some(vhCtrl),
+            },
+            itemSig -> {
+                vhMounted <- @vhMounted + 1;
+                onCleanup(() -> { vhDisposed <- @vhDisposed + 1 });
+                dsl.text(() -> "vh-" + intToStr(get(itemSig)))
+                    |> fillW
+                    |> height(60.0)
+                    |> testId("vh-" + intToStr(peek(itemSig)))
+            }
+        ) |> fill
+    );
+    let _ = testerStep(vhT);
+    let _ = testerStep(vhT);
+    // Tail anchored: bottom pinned and scrollOffsetY > 0
+    assert(scrollIsPinnedBottom(vhCtrl));
+    assert(scrollOffsetY(vhCtrl) > 100.0);
+    assert((@vhMounted - @vhDisposed) > 0 && (@vhMounted - @vhDisposed) < 30);
+    // Append while pinned: stays pinned at bottom
+    let maxBeforeAppend = scrollMaxY(vhCtrl);
+    vhItems := makeRangeList(100, 32);
+    let _ = testerStep(vhT);
+    let _ = testerStep(vhT);
+    assert(scrollIsPinnedBottom(vhCtrl));
+    assert(scrollMaxY(vhCtrl) > maxBeforeAppend);
+    // Scroll up to history -> unpinned; prepend 5 older items -> viewport stays anchored (zero jump)
+    scrollToY(vhCtrl, 600.0);
+    let _ = testerStep(vhT);
+    assert(!scrollIsPinnedBottom(vhCtrl));
+    let beforePrependY = scrollOffsetY(vhCtrl);
+    vhItems := makeRangeList(95, 37);
+    let _ = testerStep(vhT);
+    let _ = testerStep(vhT);
+    assert(scrollOffsetY(vhCtrl) > beforePrependY + 100.0);
+    // Width resize past widthResetDelta triggers clean re-measure without crash or leak
+    let _ = testerResizeStep(vhT, 420.0, 240.0);
+    let _ = testerStep(vhT);
+    assert(scrollOffsetY(vhCtrl) >= 0.0);
+    vhItems := Nil;
+    let _ = testerStep(vhT);
+    assert(@vhMounted == @vhDisposed);
+
+    // 6. `AutoLayer` & `presence`: zero Base repaint during motion, 0 active layers at rest, exit click blocked, cancel/unmount clean
+    let presOpen = signal(false);
+    let presHost = signal(true);
+    let presClicks = cell 0;
+    let presMounted = cell 0;
+    let presDisposed = cell 0;
+    let presSpec = slideUpTransition(16.0, easeOut(160.0), easeOut(160.0));
+    let presT = testerNewDsl(320.0, 240.0, () ->
+        dsl.when(presHost, () ->
+            dsl.col([
+                dsl.emptyBox() |> fillW |> height(40.0) |> bg(rgb(240, 240, 240)),
+                motion.presence(presOpen, presSpec, _ -> {
+                    presMounted <- @presMounted + 1;
+                    onCleanup(() -> { presDisposed <- @presDisposed + 1 });
+                    dsl.emptyBox()
+                        |> width(200.0) |> height(80.0)
+                        |> bg(rgb(40, 120, 240))
+                        |> onClick(() -> presClicks <- @presClicks + 1)
+                        |> testId("pres-btn")
+                }),
+            ]) |> fill
+        ) |> fill
+    );
+    let _ = testerStep(presT);
+    assert(@presMounted == 0 && @presDisposed == 0 && testerActiveLayerCount(presT) == 0);
+
+    // Open -> first frame promotes layer, intermediate motion frames have 0 Base repaints & layer skips > 0
+    presOpen := true;
+    let _ = testerStep(presT);
+    assert(@presMounted == 1 && testerActiveLayerCount(presT) == 1);
+    let baseBeforeEnter = testerBaseRepaintCount(presT);
+    let skipBeforeEnter = testerLayerSkipCount(presT);
+    testerAdvanceMs(presT, 16);
+    testerAdvanceMs(presT, 16);
+    testerAdvanceMs(presT, 16);
+    assert(testerBaseRepaintCount(presT) == baseBeforeEnter);
+    assert(testerLayerSkipCount(presT) > skipBeforeEnter);
+    let _ = testerSettleAnims(presT);
+    assert(testerActiveLayerCount(presT) == 0);
+    let _ = testerClickTag(presT, "pres-btn");
+    assert(@presClicks == 1);
+
+    // Close -> closing phase locks pointerEvents (clicks blocked!), 0 Base repaint during exit, 0 layers & Owner disposed after settle
+    presOpen := false;
+    let _ = testerStep(presT);
+    assert(testerActiveLayerCount(presT) == 1);
+    let baseBeforeExit = testerBaseRepaintCount(presT);
+    let skipBeforeExit = testerLayerSkipCount(presT);
+    testerAdvanceMs(presT, 16);
+    testerAdvanceMs(presT, 16);
+    assert(testerBaseRepaintCount(presT) == baseBeforeExit);
+    assert(testerLayerSkipCount(presT) > skipBeforeExit);
+    let _ = testerClickTag(presT, "pres-btn");
+    assert(@presClicks == 1); // click-through structurally blocked during exit!
+    let _ = testerSettleAnims(presT);
+    assert(@presMounted == 1 && @presDisposed == 1 && testerActiveLayerCount(presT) == 0);
+
+    // Rapid open -> close -> reopen mid-exit -> zero double dispose, settles open with 0 active layers
+    presOpen := true;
+    testerAdvanceMs(presT, 32);
+    presOpen := false;
+    testerAdvanceMs(presT, 32);
+    presOpen := true;
+    let _ = testerSettleAnims(presT);
+    assert(@presMounted == 2 && @presDisposed == 1 && testerActiveLayerCount(presT) == 0);
+    let _ = testerClickTag(presT, "pres-btn");
+    assert(@presClicks == 2);
+
+    // Unmount mid-exit -> 0 leaked layers, 100% Owner disposed
+    presOpen := false;
+    testerAdvanceMs(presT, 32);
+    assert(testerActiveLayerCount(presT) == 1);
+    presHost := false;
+    let _ = testerStep(presT);
+    assert(@presMounted == @presDisposed && testerActiveLayerCount(presT) == 0);
+
+    // 7. `crossfadeReveal`: zero-reflow crossfade, 0 Base repaint, exit click blocked, settle demotes & disposes inactive branch
+    let cfOpen = signal(false);
+    let cfHost = signal(true);
+    let cfClosedMounted = cell 0;
+    let cfClosedDisposed = cell 0;
+    let cfOpenMounted = cell 0;
+    let cfOpenDisposed = cell 0;
+    let cfClosedClicks = cell 0;
+    let cfOpenClicks = cell 0;
+    let cfSpec = transitionSpec(easeOut(160.0), easeOut(160.0));
+    let cfT = testerNewDsl(320.0, 240.0, () ->
+        dsl.when(cfHost, () ->
+            motion.crossfadeReveal(
+                cfOpen,
+                cfSpec,
+                () -> {
+                    cfClosedMounted <- @cfClosedMounted + 1;
+                    onCleanup(() -> { cfClosedDisposed <- @cfClosedDisposed + 1 });
+                    dsl.emptyBox()
+                        |> width(240.0) |> height(60.0)
+                        |> bg(rgb(220, 220, 220))
+                        |> onClick(() -> cfClosedClicks <- @cfClosedClicks + 1)
+                        |> testId("cf-closed")
+                },
+                () -> {
+                    cfOpenMounted <- @cfOpenMounted + 1;
+                    onCleanup(() -> { cfOpenDisposed <- @cfOpenDisposed + 1 });
+                    dsl.emptyBox()
+                        |> width(240.0) |> height(120.0)
+                        |> bg(rgb(40, 180, 100))
+                        |> onClick(() -> cfOpenClicks <- @cfOpenClicks + 1)
+                        |> testId("cf-open")
+                }
+            )
+        ) |> fill
+    );
+    let _ = testerStep(cfT);
+    assert(@cfClosedMounted == 1 && @cfOpenMounted == 0 && testerActiveLayerCount(cfT) == 0);
+    // Toggle closed -> open
+    cfOpen := true;
+    let _ = testerStep(cfT);
+    assert(testerActiveLayerCount(cfT) == 2);
+    let cfBaseOpen = testerBaseRepaintCount(cfT);
+    let cfSkipOpen = testerLayerSkipCount(cfT);
+    testerAdvanceMs(cfT, 16);
+    testerAdvanceMs(cfT, 16);
+    assert(testerBaseRepaintCount(cfT) == cfBaseOpen);
+    assert(testerLayerSkipCount(cfT) > cfSkipOpen);
+    // Exiting `cf-closed` is locked (`pointerEvents == false`); only `cf-open` receives click
+    testerClickAt(cfT, 40.0, 30.0);
+    assert(@cfClosedClicks == 0 && @cfOpenClicks == 1);
+    let _ = testerSettleAnims(cfT);
+    assert(@cfClosedDisposed == 1 && @cfOpenDisposed == 0 && testerActiveLayerCount(cfT) == 0);
+    // Toggle open -> closed
+    cfOpen := false;
+    let _ = testerStep(cfT);
+    assert(testerActiveLayerCount(cfT) == 2);
+    let cfBaseClose = testerBaseRepaintCount(cfT);
+    testerAdvanceMs(cfT, 16);
+    testerAdvanceMs(cfT, 16);
+    assert(testerBaseRepaintCount(cfT) == cfBaseClose);
+    testerClickAt(cfT, 40.0, 30.0);
+    assert(@cfOpenClicks == 1 && @cfClosedClicks == 1); // exiting expanded blocked!
+    let _ = testerSettleAnims(cfT);
+    assert(@cfOpenDisposed == 1 && testerActiveLayerCount(cfT) == 0);
+    // Unmount mid-transition -> zero leaks
+    cfOpen := true;
+    testerAdvanceMs(cfT, 32);
+    assert(testerActiveLayerCount(cfT) == 2);
+    cfHost := false;
+    let _ = testerStep(cfT);
+    assert(@cfClosedMounted == @cfClosedDisposed && @cfOpenMounted == @cfOpenDisposed && testerActiveLayerCount(cfT) == 0);
+
+    // 8. `enterMotion`: multi-instance isolation, 0 Base repaint during motion, auto-demote to 0 at rest & on unmount
+    let emShowA = signal(true);
+    let emShowB = signal(true);
+    let emSpec = scaleTransition(0.92, easeOut(160.0), Instant);
+    let emT = testerNewDsl(320.0, 240.0, () ->
+        dsl.col([
+            dsl.when(emShowA, () ->
+                dsl.emptyBox() |> width(120.0) |> height(40.0) |> bg(rgb(80, 80, 200)) |> motion.enterMotion(emSpec)
+            ),
+            dsl.when(emShowB, () ->
+                dsl.emptyBox() |> width(120.0) |> height(40.0) |> bg(rgb(200, 80, 80)) |> motion.enterMotion(emSpec)
+            ),
+        ]) |> fill
+    );
+    let _ = testerStep(emT);
+    assert(testerActiveLayerCount(emT) == 2);
+    let emBase = testerBaseRepaintCount(emT);
+    let emSkip = testerLayerSkipCount(emT);
+    testerAdvanceMs(emT, 16);
+    testerAdvanceMs(emT, 16);
+    assert(testerBaseRepaintCount(emT) == emBase);
+    assert(testerLayerSkipCount(emT) > emSkip);
+    // Unmount A mid-motion while B finishes -> A demotes immediately, B settles to 0
+    emShowA := false;
+    let _ = testerStep(emT);
+    assert(testerActiveLayerCount(emT) == 1);
+    let _ = testerSettleAnims(emT);
+    assert(testerActiveLayerCount(emT) == 0);
+    // Remount A -> enters cleanly again and demotes to 0 on settle
+    emShowA := true;
+    let _ = testerStep(emT);
+    assert(testerActiveLayerCount(emT) == 1);
+    let _ = testerSettleAnims(emT);
+    assert(testerActiveLayerCount(emT) == 0);
+
+    printLn("[PASS] Wave 1B (ScrollSnapshot, virtualList Fixed/Variable/shortPassThrough/anchorRebase, AutoLayer/presence/crossfadeReveal/enterMotion)")
 }

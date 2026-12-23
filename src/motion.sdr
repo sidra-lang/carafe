@@ -1,0 +1,645 @@
+// Carafe Layer 4 (`carafe.motion`):
+// Managed `AutoLayer` compositor lifecycle and declarative zero-Base-repaint motion primitives:
+//   - `AutoLayer`: `AtRest(BaseLayer0)` -> `InMotion(PromotedLayerId)` -> `AtRest(BaseLayer0)`
+//   - `presence`: animated conditional existence with exit `pointerEvents` lockout & clean `Owner` disposal
+//   - `crossfadeReveal`: zero-reflow bidirectional GPU crossfade/accordion transition
+//   - `enterMotion`: one-shot entrance compositor transition modifier
+//
+// Zero host FFI; zero L3 or CPS promotion. Every intermediate motion frame routes strictly
+// through `markLayerTransformDirty` so `testerBaseRepaintCount` stays 0 during motion and
+// `treeActiveLayerCount` returns to 0 at rest, on cancel, or on unmount.
+
+use std.option.{Option, Some, None}
+use carafe.geom.{
+    Vec2, vec2, DirCol, DirStack, AlignStretch,
+    maxFloat, clampFloat
+}
+use carafe.reactive.{Env, withEnvFrameInReactor}
+use carafe.signal.{
+    Live, Owner, compatReactor, bindLive, untracked,
+    ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
+}
+use carafe.anim.{
+    Anim, Motion, Instant, animValue, animTo, animToThen, animSnap, getAnim, peekAnim, reducedMotion
+}
+use carafe.tree.{
+    UiTree, TreeNode, treeGet, treeGetGen, treeClearChildren,
+    nodeEnsureOwner, nodeGen, nodeInOverlay, nodeOverlayTop, nodeIsLayer,
+    setNodeDir, setNodeAlign, setNodeVisible, setNodeTransparentSlot, setNodePointerEvents,
+    setNodeOpacity, setNodeOffsetX, setNodeOffsetY, setNodeScale,
+    promoteNodeLayer, demoteNodeLayer, markLayerTransformDirty, markNodeLayoutDirty
+}
+use carafe.view.{View, withNode}
+use carafe.dsl.{Build, empty, col, stack, runBuildViewAndAttach}
+
+/// Transform/opacity endpoint offset applied on a promoted compositor layer while hidden.
+pub data LayerMotion {
+    opacityFrom: Float,
+    offsetFrom: Vec2,
+    scaleFrom: Float,
+} : Eq
+
+/// Complete declarative transition specification for `presence`, `crossfadeReveal`, and `enterMotion`.
+pub data TransitionSpec {
+    enter: Motion,
+    exit: Motion,
+    enterStyle: LayerMotion,
+    exitStyle: LayerMotion,
+    disablePointerOnExit: Bool,
+} : Eq
+
+/// Lifecycle state of a managed `AutoLayer`.
+pub data AutoLayerState {
+    AtRest,
+    InMotion,
+} : Eq
+
+/// Managed GPU compositor layer lifecycle handle (`AtRest` -> `InMotion` -> `AtRest`).
+/// Promotes only while moving, routes updates through `markLayerTransformDirty`, and
+/// demotes back to Base Layer 0 on settle, cancellation, or owner disposal.
+pub opaque data AutoLayer {
+    tree: UiTree,
+    nodeId: Int,
+    nodeGen: Int,
+    state: Cell AutoLayerState,
+    ownedPromotion: Cell Bool,
+    disposed: Cell Bool,
+}
+
+/// Default pure-fade `LayerMotion` endpoint (`opacity: 0 -> 1`, no translation or scale).
+pub def fadeLayerMotion(): LayerMotion = LayerMotion {
+    opacityFrom: 0.0,
+    offsetFrom: vec2(0.0, 0.0),
+    scaleFrom: 1.0,
+}
+
+/// Slide + fade `LayerMotion` endpoint starting offset by `(dx, dy)`.
+pub def slideLayerMotion(dx: Float, dy: Float): LayerMotion = LayerMotion {
+    opacityFrom: 0.0,
+    offsetFrom: vec2(dx, dy),
+    scaleFrom: 1.0,
+}
+
+/// Scale + fade `LayerMotion` endpoint starting from `scaleFrom`.
+pub def scaleLayerMotion(scaleFrom: Float): LayerMotion = LayerMotion {
+    opacityFrom: 0.0,
+    offsetFrom: vec2(0.0, 0.0),
+    scaleFrom: maxFloat(0.01, scaleFrom),
+}
+
+/// Construct a default `TransitionSpec` (pure fade, `disablePointerOnExit = true`).
+pub def transitionSpec(enter: Motion, exit: Motion): TransitionSpec = TransitionSpec {
+    enter: enter,
+    exit: exit,
+    enterStyle: fadeLayerMotion(),
+    exitStyle: fadeLayerMotion(),
+    disablePointerOnExit: true,
+}
+
+/// Slide-up fade transition preset (`disablePointerOnExit = true`).
+pub def slideUpTransition(dy: Float, enter: Motion, exit: Motion): TransitionSpec = TransitionSpec {
+    enter: enter,
+    exit: exit,
+    enterStyle: slideLayerMotion(0.0, dy),
+    exitStyle: slideLayerMotion(0.0, dy),
+    disablePointerOnExit: true,
+}
+
+/// Scale + fade transition preset (`disablePointerOnExit = true`).
+pub def scaleTransition(scaleFrom: Float, enter: Motion, exit: Motion): TransitionSpec = TransitionSpec {
+    enter: enter,
+    exit: exit,
+    enterStyle: scaleLayerMotion(scaleFrom),
+    exitStyle: scaleLayerMotion(scaleFrom),
+    disablePointerOnExit: true,
+}
+
+/// Create a managed `AutoLayer` bound to `v` and wired to its node `Owner` for leak-free cleanup.
+pub def autoLayerNew(v: View): AutoLayer = {
+    let al = AutoLayer {
+        tree: v.tree,
+        nodeId: v.id,
+        nodeGen: v.gen,
+        state: cell AtRest,
+        ownedPromotion: cell false,
+        disposed: cell false,
+    };
+    match treeGetGen(v.tree, v.id, v.gen) {
+        Some(n) -> withOwner(nodeEnsureOwner(n), () -> onCleanup(() -> {
+            if (!(@al.disposed)) {
+                al.disposed <- true;
+                if (@al.ownedPromotion) {
+                    al.ownedPromotion <- false;
+                    demoteNodeLayer(al.tree, al.nodeId)
+                };
+                al.state <- AtRest
+            }
+        })),
+        None -> al.disposed <- true,
+    };
+    al
+}
+
+/// Current lifecycle phase of `al`.
+pub def autoLayerState(al: AutoLayer): AutoLayerState = @al.state
+
+/// Transition `al` into `InMotion`, promoting its target node into a compositor layer if needed.
+pub def autoLayerBegin(al: AutoLayer): Void = {
+    if (!(@al.disposed)) {
+        match treeGetGen(al.tree, al.nodeId, al.nodeGen) {
+            Some(n) -> {
+                if (!(nodeIsLayer(n))) {
+                    promoteNodeLayer(al.tree, al.nodeId);
+                    al.ownedPromotion <- nodeIsLayer(n)
+                };
+                al.state <- InMotion
+            },
+            None -> al.disposed <- true,
+        }
+    }
+}
+
+/// Apply interpolated layer transform/opacity strictly via `markLayerTransformDirty` (zero Base repaint).
+pub def autoLayerApply(al: AutoLayer, opacity: Float, dx: Float, dy: Float, scale: Float): Void = {
+    if (!(@al.disposed)) {
+        match treeGetGen(al.tree, al.nodeId, al.nodeGen) {
+            Some(n) -> {
+                let op = clampFloat(0.0, 1.0, opacity);
+                let sc = maxFloat(0.001, scale);
+                setNodeOpacity(n, op);
+                setNodeOffsetX(n, dx);
+                setNodeOffsetY(n, dy);
+                setNodeScale(n, sc);
+                markLayerTransformDirty(al.tree, al.nodeId)
+            },
+            None -> al.disposed <- true,
+        }
+    }
+}
+
+/// Apply a `LayerMotion` interpolation at `progress` (`0.0` = hidden endpoint, `1.0` = resting identity).
+pub def autoLayerApplyMotion(al: AutoLayer, style: LayerMotion, progress: Float): Void = {
+    let rem = 1.0 - clampFloat(0.0, 1.0, progress);
+    let opFrom = clampFloat(0.0, 1.0, style.opacityFrom);
+    let op = 1.0 - (1.0 - opFrom) * rem;
+    let dx = style.offsetFrom.x * rem;
+    let dy = style.offsetFrom.y * rem;
+    let sc = 1.0 - (1.0 - maxFloat(0.01, style.scaleFrom)) * rem;
+    autoLayerApply(al, op, dx, dy, sc)
+}
+
+/// Reset node transform to resting identity `(opacity = 1, offset = 0, scale = 1)`.
+pub def autoLayerResetTransform(al: AutoLayer): Void = {
+    match treeGetGen(al.tree, al.nodeId, al.nodeGen) {
+        Some(n) -> {
+            setNodeOpacity(n, 1.0);
+            setNodeOffsetX(n, 0.0);
+            setNodeOffsetY(n, 0.0);
+            setNodeScale(n, 1.0)
+        },
+        None -> (),
+    }
+}
+
+/// Transition `al` back to `AtRest` and demote its owned compositor layer back to Base Layer 0.
+pub def autoLayerEnd(al: AutoLayer): Void = {
+    if (!(@al.disposed)) {
+        al.state <- AtRest;
+        if (@al.ownedPromotion) {
+            al.ownedPromotion <- false;
+            demoteNodeLayer(al.tree, al.nodeId)
+        }
+    }
+}
+
+// ============================================================================
+// Declarative Motion Primitives
+// ============================================================================
+
+/// Animated conditional presence backed by managed `AutoLayer` lifecycle.
+/// - Promotes automatically during enter/exit motion (`testerBaseRepaintCount == 0` during motion frames).
+/// - Demotes cleanly back to Base Layer 0 at rest, on cancel, or on unmount (0 leaked layers).
+/// - Locks `pointerEvents = false` structurally during exit when `spec.disablePointerOnExit` is `true`.
+/// - Disposes the branch `Owner` cleanly once exit settles or on parent unmount.
+/// - Supports seamless mid-exit interruption and rapid open/close toggles.
+pub def (Live s Bool) => presence(
+    open: s,
+    spec: TransitionSpec,
+    render: Anim Float -> View / {Build, Env}
+): View / {Build, Env} = {
+    let slot = col(empty());
+    let capturedEnv = Env.frame();
+    let mounted: Cell Bool = cell false;
+    let wantOpen: Cell Bool = cell false;
+    let first: Cell Bool = cell true;
+    let runGen: Cell Int = cell 0;
+    let runOwn: Cell (Option Owner) = cell None;
+    let branchOwn: Cell (Option Owner) = cell None;
+    let al = autoLayerNew(slot);
+
+    let cancelRun = () -> match @runOwn {
+        Some(ro) -> {
+            runOwn <- None;
+            disposeOwner(ro)
+        },
+        None -> (),
+    };
+
+    let disposeBranch = () -> {
+        if (@mounted) {
+            mounted <- false;
+            treeClearChildren(slot.tree, slot.id);
+            match @branchOwn {
+                Some(bo) -> {
+                    branchOwn <- None;
+                    disposeOwner(bo)
+                },
+                None -> (),
+            };
+            match treeGetGen(slot.tree, slot.id, slot.gen) {
+                Some(sn) -> {
+                    setNodeVisible(sn, false);
+                    setNodePointerEvents(sn, false)
+                },
+                None -> (),
+            };
+            markNodeLayoutDirty(slot.tree, slot.id)
+        }
+    };
+
+    let _ = match treeGetGen(slot.tree, slot.id, slot.gen) {
+        Some(sn) -> {
+            setNodeDir(sn, DirCol);
+            setNodeAlign(sn, AlignStretch);
+            setNodeTransparentSlot(sn, true);
+            let slotOwn = nodeEnsureOwner(sn);
+            withOwner(slotOwn, () -> {
+                let prog = animValue(0.0);
+                onCleanup(() -> {
+                    runGen <- @runGen + 1;
+                    cancelRun();
+                    disposeBranch();
+                    autoLayerEnd(al)
+                });
+                bindLive(open, flag -> {
+                    let isFirst = @first;
+                    first <- false;
+                    let prevWant = @wantOpen;
+                    wantOpen <- flag;
+                    if (isFirst) {
+                        if (flag) {
+                            mounted <- true;
+                            setNodeVisible(sn, true);
+                            setNodePointerEvents(sn, true);
+                            autoLayerResetTransform(al);
+                            animSnap(prog, 1.0);
+                            let subOwn = ownerNew();
+                            branchOwn <- Some(subOwn);
+                            let inOv = nodeInOverlay(sn);
+                            let ovTop = nodeOverlayTop(sn);
+                            let attached = untracked(() ->
+                                withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                                    runBuildViewAndAttach(slot.tree, slot.id, subOwn, inOv, ovTop, () -> render(prog))
+                                )
+                            );
+                            setNodeVisible(sn, attached);
+                            markNodeLayoutDirty(slot.tree, slot.id)
+                        } else {
+                            setNodeVisible(sn, false);
+                            setNodePointerEvents(sn, false);
+                            animSnap(prog, 0.0)
+                        }
+                    } else if (flag != prevWant) {
+                        let myGen = @runGen + 1;
+                        runGen <- myGen;
+                        cancelRun();
+                        if (flag) {
+                            setNodeVisible(sn, true);
+                            setNodePointerEvents(sn, true);
+                            let wasUnmounted = !(@mounted);
+                            if (wasUnmounted) {
+                                mounted <- true;
+                                animSnap(prog, 0.0);
+                                let subOwn = ownerNew();
+                                branchOwn <- Some(subOwn);
+                                let inOv = nodeInOverlay(sn);
+                                let ovTop = nodeOverlayTop(sn);
+                                let attached = untracked(() ->
+                                    withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                                        runBuildViewAndAttach(slot.tree, slot.id, subOwn, inOv, ovTop, () -> render(prog))
+                                    )
+                                );
+                                setNodeVisible(sn, attached);
+                                markNodeLayoutDirty(slot.tree, slot.id)
+                            };
+                            if (reducedMotion() || spec.enter == Instant) {
+                                animSnap(prog, 1.0);
+                                autoLayerResetTransform(al);
+                                autoLayerEnd(al)
+                            } else {
+                                autoLayerBegin(al);
+                                autoLayerApplyMotion(al, spec.enterStyle, peekAnim(prog));
+                                let ro = withOwner(slotOwn, () -> ownerChild());
+                                runOwn <- Some(ro);
+                                withOwner(ro, () -> {
+                                    bindLive(() -> getAnim(prog), p -> {
+                                        if (@runGen == myGen) {
+                                            autoLayerApplyMotion(al, spec.enterStyle, p)
+                                        }
+                                    });
+                                    animToThen(prog, 1.0, spec.enter, () -> {
+                                        if (@runGen == myGen) {
+                                            cancelRun();
+                                            autoLayerResetTransform(al);
+                                            autoLayerEnd(al)
+                                        }
+                                    })
+                                })
+                            }
+                        } else if (@mounted) {
+                            if (spec.disablePointerOnExit) {
+                                setNodePointerEvents(sn, false)
+                            };
+                            if (reducedMotion() || spec.exit == Instant) {
+                                animSnap(prog, 0.0);
+                                autoLayerResetTransform(al);
+                                disposeBranch();
+                                autoLayerEnd(al)
+                            } else {
+                                autoLayerBegin(al);
+                                autoLayerApplyMotion(al, spec.exitStyle, peekAnim(prog));
+                                let ro = withOwner(slotOwn, () -> ownerChild());
+                                runOwn <- Some(ro);
+                                withOwner(ro, () -> {
+                                    bindLive(() -> getAnim(prog), p -> {
+                                        if (@runGen == myGen) {
+                                            autoLayerApplyMotion(al, spec.exitStyle, p)
+                                        }
+                                    });
+                                    animToThen(prog, 0.0, spec.exit, () -> {
+                                        if (@runGen == myGen && !(@wantOpen)) {
+                                            cancelRun();
+                                            autoLayerResetTransform(al);
+                                            disposeBranch();
+                                            autoLayerEnd(al)
+                                        }
+                                    })
+                                })
+                            }
+                        }
+                    }
+                })
+            })
+        },
+        None -> (),
+    };
+    slot
+}
+
+/// Zero-reflow bidirectional GPU crossfade/reveal (replaces manual accordion crossfade hacks).
+/// During transition, both `collapsed` and `expanded` branches reside in a `DirStack` on managed
+/// `AutoLayer`s and animate strictly via `markLayerTransformDirty` (0 Base repaint, exiting branch
+/// has `pointerEvents` locked). At rest, the inactive branch is unmounted (`Owner` disposed) and
+/// both layers are demoted cleanly back to Base Layer 0.
+pub def (Live s Bool) => crossfadeReveal(
+    open: s,
+    spec: TransitionSpec,
+    collapsed: () -> View / {Build, Env},
+    expanded: () -> View / {Build, Env}
+): View / {Build, Env} = {
+    let closedSlot = col(empty());
+    let openSlot = col(empty());
+    let root = stack([closedSlot, openSlot]);
+    let capturedEnv = Env.frame();
+    let closedAl = autoLayerNew(closedSlot);
+    let openAl = autoLayerNew(openSlot);
+    let closedMounted: Cell Bool = cell false;
+    let openMounted: Cell Bool = cell false;
+    let closedOwn: Cell (Option Owner) = cell None;
+    let openOwn: Cell (Option Owner) = cell None;
+    let runOwn: Cell (Option Owner) = cell None;
+    let runGen: Cell Int = cell 0;
+    let first: Cell Bool = cell true;
+    let wantOpen: Cell Bool = cell false;
+
+    let cancelRun = () -> match @runOwn {
+        Some(ro) -> {
+            runOwn <- None;
+            disposeOwner(ro)
+        },
+        None -> (),
+    };
+
+    let unmountSlot = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner)) -> {
+        if (@mountedCell) {
+            mountedCell <- false;
+            treeClearChildren(slot.tree, slot.id);
+            match @ownCell {
+                Some(ow) -> {
+                    ownCell <- None;
+                    disposeOwner(ow)
+                },
+                None -> (),
+            };
+            match treeGetGen(slot.tree, slot.id, slot.gen) {
+                Some(sn) -> {
+                    setNodeVisible(sn, false);
+                    setNodePointerEvents(sn, false)
+                },
+                None -> (),
+            };
+            markNodeLayoutDirty(slot.tree, slot.id)
+        }
+    };
+
+    let ensureMounted = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner), renderFn: () -> View / {Build, Env}) -> {
+        if (!(@mountedCell)) {
+            match treeGetGen(slot.tree, slot.id, slot.gen) {
+                Some(sn) -> {
+                    mountedCell <- true;
+                    let subOwn = ownerNew();
+                    ownCell <- Some(subOwn);
+                    let inOv = nodeInOverlay(sn);
+                    let ovTop = nodeOverlayTop(sn);
+                    let attached = untracked(() ->
+                        withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                            runBuildViewAndAttach(slot.tree, slot.id, subOwn, inOv, ovTop, renderFn)
+                        )
+                    );
+                    setNodeVisible(sn, attached);
+                    markNodeLayoutDirty(slot.tree, slot.id)
+                },
+                None -> (),
+            }
+        }
+    };
+
+    let setSlotPointer = (slot: View, enabled: Bool) ->
+        match treeGetGen(slot.tree, slot.id, slot.gen) {
+            Some(sn) -> setNodePointerEvents(sn, enabled),
+            None -> (),
+        };
+
+    let _ = match (
+        treeGetGen(root.tree, root.id, root.gen),
+        treeGetGen(closedSlot.tree, closedSlot.id, closedSlot.gen),
+        treeGetGen(openSlot.tree, openSlot.id, openSlot.gen)
+    ) {
+        (Some(rn), Some(cn), Some(on)) -> {
+            setNodeDir(rn, DirStack);
+            setNodeAlign(rn, AlignStretch);
+            setNodeDir(cn, DirCol);
+            setNodeAlign(cn, AlignStretch);
+            setNodeTransparentSlot(cn, true);
+            setNodeDir(on, DirCol);
+            setNodeAlign(on, AlignStretch);
+            setNodeTransparentSlot(on, true);
+
+            let rootOwn = nodeEnsureOwner(rn);
+            withOwner(rootOwn, () -> {
+                let prog = animValue(0.0);
+                onCleanup(() -> {
+                    runGen <- @runGen + 1;
+                    cancelRun();
+                    unmountSlot(closedSlot, closedMounted, closedOwn);
+                    unmountSlot(openSlot, openMounted, openOwn);
+                    autoLayerEnd(closedAl);
+                    autoLayerEnd(openAl)
+                });
+                bindLive(open, flag -> {
+                    let isFirst = @first;
+                    first <- false;
+                    let prevWant = @wantOpen;
+                    wantOpen <- flag;
+                    if (isFirst) {
+                        if (flag) {
+                            animSnap(prog, 1.0);
+                            ensureMounted(openSlot, openMounted, openOwn, expanded);
+                            setSlotPointer(openSlot, true);
+                            autoLayerResetTransform(openAl);
+                            unmountSlot(closedSlot, closedMounted, closedOwn)
+                        } else {
+                            animSnap(prog, 0.0);
+                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
+                            setSlotPointer(closedSlot, true);
+                            autoLayerResetTransform(closedAl);
+                            unmountSlot(openSlot, openMounted, openOwn)
+                        }
+                    } else if (flag != prevWant) {
+                        let myGen = @runGen + 1;
+                        runGen <- myGen;
+                        cancelRun();
+                        let activeMotion = if (flag) spec.enter else spec.exit;
+                        if (reducedMotion() || activeMotion == Instant) {
+                            if (flag) {
+                                animSnap(prog, 1.0);
+                                ensureMounted(openSlot, openMounted, openOwn, expanded);
+                                setSlotPointer(openSlot, true);
+                                autoLayerResetTransform(openAl);
+                                unmountSlot(closedSlot, closedMounted, closedOwn)
+                            } else {
+                                animSnap(prog, 0.0);
+                                ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
+                                setSlotPointer(closedSlot, true);
+                                autoLayerResetTransform(closedAl);
+                                unmountSlot(openSlot, openMounted, openOwn)
+                            };
+                            autoLayerEnd(closedAl);
+                            autoLayerEnd(openAl)
+                        } else {
+                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
+                            ensureMounted(openSlot, openMounted, openOwn, expanded);
+                            if (flag) {
+                                setSlotPointer(openSlot, true);
+                                if (spec.disablePointerOnExit) { setSlotPointer(closedSlot, false) }
+                            } else {
+                                setSlotPointer(closedSlot, true);
+                                if (spec.disablePointerOnExit) { setSlotPointer(openSlot, false) }
+                            };
+                            autoLayerBegin(closedAl);
+                            autoLayerBegin(openAl);
+                            let applyCross = (p: Float) -> {
+                                autoLayerApplyMotion(openAl, if (flag) spec.enterStyle else spec.exitStyle, p);
+                                autoLayerApplyMotion(closedAl, if (flag) spec.exitStyle else spec.enterStyle, 1.0 - p)
+                            };
+                            applyCross(peekAnim(prog));
+                            let ro = withOwner(rootOwn, () -> ownerChild());
+                            runOwn <- Some(ro);
+                            withOwner(ro, () -> {
+                                bindLive(() -> getAnim(prog), p -> {
+                                    if (@runGen == myGen) { applyCross(p) }
+                                });
+                                animToThen(prog, if (flag) 1.0 else 0.0, activeMotion, () -> {
+                                    if (@runGen == myGen) {
+                                        cancelRun();
+                                        if (@wantOpen) {
+                                            autoLayerResetTransform(openAl);
+                                            unmountSlot(closedSlot, closedMounted, closedOwn)
+                                        } else {
+                                            autoLayerResetTransform(closedAl);
+                                            unmountSlot(openSlot, openMounted, openOwn)
+                                        };
+                                        autoLayerEnd(closedAl);
+                                        autoLayerEnd(openAl)
+                                    }
+                                })
+                            })
+                        }
+                    }
+                })
+            })
+        },
+        _ -> (),
+    };
+    root
+}
+
+/// One-shot entrance transition modifier backed by managed `AutoLayer`.
+/// Promotes `v` on mount, animates strictly via `markLayerTransformDirty` (zero Base repaint),
+/// and demotes cleanly back to Base Layer 0 upon settle or unmount.
+pub def enterMotion(spec: TransitionSpec): View -> View = (v: View) -> {
+    if (!(reducedMotion()) && spec.enter != Instant) {
+        let _ = withNode(v, n -> {
+            let al = autoLayerNew(v);
+            let owner = nodeEnsureOwner(n);
+            let runOwn: Cell (Option Owner) = cell None;
+            let done: Cell Bool = cell false;
+            let cancelRun = () -> match @runOwn {
+                Some(ro) -> {
+                    runOwn <- None;
+                    disposeOwner(ro)
+                },
+                None -> (),
+            };
+            withOwner(owner, () -> {
+                onCleanup(() -> {
+                    done <- true;
+                    cancelRun();
+                    autoLayerEnd(al)
+                });
+                autoLayerBegin(al);
+                autoLayerApplyMotion(al, spec.enterStyle, 0.0);
+                let ro = withOwner(owner, () -> ownerChild());
+                runOwn <- Some(ro);
+                withOwner(ro, () -> {
+                    let prog = animValue(0.0);
+                    bindLive(() -> getAnim(prog), p -> {
+                        if (!(@done)) {
+                            autoLayerApplyMotion(al, spec.enterStyle, p)
+                        }
+                    });
+                    animToThen(prog, 1.0, spec.enter, () -> {
+                        if (!(@done)) {
+                            done <- true;
+                            cancelRun();
+                            autoLayerResetTransform(al);
+                            autoLayerEnd(al)
+                        }
+                    })
+                })
+            })
+        });
+        ()
+    };
+    v
+}
