@@ -19,7 +19,8 @@ use carafe.geom.{
 use carafe.async.PickedFile
 use carafe.color.{Color, colorFromRaw, transparent}
 use carafe.viewport.SafeEdges
-use carafe.signal.{Owner, ownerNew, ownerChildOf, disposeOwner, notifyDirty}
+use carafe.reactive.{EnvFrame, emptyEnvFrame}
+use carafe.signal.{Owner, sameOwner, ownerNew, ownerChildOf, disposeOwner, notifyDirty}
 use carafe.text.{
     FontSpec, EmphasisMode, EmphItalic, fontSans, TextMeasurer, measurerClear,
     VisualLine, TextEdit, editNew, TextSpan, SpanStyle
@@ -767,6 +768,7 @@ pub opaque data UiTree {
     bgColor: Cell Color,
     viewportW: Cell Float,
     viewportH: Cell Float,
+    mountEnvFrame: Cell EnvFrame,
     safeAreaTop: Cell Float,
     safeAreaRight: Cell Float,
     safeAreaBottom: Cell Float,
@@ -1569,6 +1571,14 @@ pub def treeViewportW(tree: UiTree): Float = @tree.viewportW
 pub def setTreeViewportW(tree: UiTree, v: Float): Void = tree.viewportW <- v
 pub def treeViewportH(tree: UiTree): Float = @tree.viewportH
 pub def setTreeViewportH(tree: UiTree, v: Float): Void = tree.viewportH <- v
+pub def treeMountEnvFrame(tree: UiTree): EnvFrame = @tree.mountEnvFrame
+pub def setTreeMountEnvFrame(tree: UiTree, v: EnvFrame): Void = tree.mountEnvFrame <- v
+/// Whether `a` and `b` refer to the exact same retained `UiTree` arena instance.
+pub def sameTree(a: UiTree, b: UiTree): Bool =
+    match (treeGet(a, a.rootId), treeGet(b, b.rootId)) {
+        (Some(ra), Some(rb)) -> sameOwner(ra.owner, rb.owner),
+        _ -> false,
+    }
 pub def treeSafeAreaTop(tree: UiTree): Float = @tree.safeAreaTop
 pub def setTreeSafeAreaTop(tree: UiTree, v: Float): Void = tree.safeAreaTop <- v
 pub def treeSafeAreaRight(tree: UiTree): Float = @tree.safeAreaRight
@@ -1885,6 +1895,7 @@ pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree =
         bgColor: cell bg,
         viewportW: cell w,
         viewportH: cell h,
+        mountEnvFrame: cell emptyEnvFrame(),
         safeAreaTop: cell 0.0,
         safeAreaRight: cell 0.0,
         safeAreaBottom: cell 0.0,
@@ -2611,46 +2622,50 @@ def treeAllocNode(tree: UiTree, parentId: Int, owner: Owner, inOverlay: Bool, ov
     id
 }
 
+def placeOverlayChildBeforeTop(tree: UiTree, childId: Int): Void = {
+    match treeGet(tree, tree.overlayRootId) {
+        Some(ov) -> match @ov.children {
+            Some(chs) -> {
+                let n = vecLen(chs);
+                let firstTop = cell (-1);
+                let i = cell 0;
+                while (@i < n - 1 && @firstTop < 0) {
+                    match vecGet(chs, @i) {
+                        Some(cid) -> match treeGet(tree, cid) {
+                            Some(cn) if (nodeOverlayTop(cn)) -> firstTop <- @i,
+                            _ -> (),
+                        },
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                if (@firstTop >= 0) {
+                    let reordered: Vec Int = vecNew();
+                    let j = cell 0;
+                    while (@j < n - 1) {
+                        if (@j == @firstTop) {
+                            vecPush(reordered, childId)
+                        };
+                        match vecGet(chs, @j) {
+                            Some(cid) -> vecPush(reordered, cid),
+                            None -> (),
+                        };
+                        j <- @j + 1
+                    };
+                    ov.children <- Some(reordered)
+                }
+            },
+            None -> (),
+        },
+        None -> (),
+    }
+}
+
 /// Allocate an overlay container under `overlayRootId`.
 pub def treeAddOverlayChild(tree: UiTree, owner: Owner, isTop: Bool): Int = {
     let id = treeAllocNode(tree, tree.overlayRootId, owner, true, isTop);
     if (!isTop) {
-        match treeGet(tree, tree.overlayRootId) {
-            Some(ov) -> match @ov.children {
-                Some(chs) -> {
-                    let n = vecLen(chs);
-                    let firstTop = cell (-1);
-                    let i = cell 0;
-                    while (@i < n - 1 && @firstTop < 0) {
-                        match vecGet(chs, @i) {
-                            Some(cid) -> match treeGet(tree, cid) {
-                                Some(cn) if (nodeOverlayTop(cn)) -> firstTop <- @i,
-                                _ -> (),
-                            },
-                            None -> (),
-                        };
-                        i <- @i + 1
-                    };
-                    if (@firstTop >= 0) {
-                        let reordered: Vec Int = vecNew();
-                        let j = cell 0;
-                        while (@j < n - 1) {
-                            if (@j == @firstTop) {
-                                vecPush(reordered, id)
-                            };
-                            match vecGet(chs, @j) {
-                                Some(cid) -> vecPush(reordered, cid),
-                                None -> (),
-                            };
-                            j <- @j + 1
-                        };
-                        ov.children <- Some(reordered)
-                    }
-                },
-                None -> (),
-            },
-            None -> (),
-        }
+        placeOverlayChildBeforeTop(tree, id)
     };
     id
 }
@@ -2783,36 +2798,73 @@ def isAncestorOrSelf(tree: UiTree, maybeAncestor: Int, nodeId: Int): Bool = {
 }
 
 /// Attach or move `childId` under `parentId` (no-op for empty sentinel `< 0`, self, or cycles).
-/// Propagates `inOverlay`/`overlayTop` and `subtreeSlopMargin` when needed.
-pub def treeReparentChild(tree: UiTree, parentId: Int, childId: Int): Void = {
+/// - Unconditionally checks ancestry so detached roots can never be attached under their own descendants.
+/// - Refuses cross-`Owner` moves when `childId` is already mounted (`oldPid >= 0`) so reactive branches
+///   cannot lose or leak ownership of a moved node.
+/// - Preserves `overlayTop` hit/paint priority when attaching non-top nodes to `overlayRootId`.
+/// - Propagates `inOverlay`/`overlayTop` and `subtreeSlopMargin` when needed.
+pub def treeReparentChild(tree: UiTree, parentId: Int, childId: Int): Bool = {
     if (childId >= 0 && parentId >= 0 && childId != parentId) {
         match (treeGet(tree, parentId), treeGet(tree, childId)) {
             (Some(p), Some(c)) if (@p.alive && @c.alive) -> {
                 let oldPid = nodeParent(c);
                 if (oldPid == parentId) {
-                    ()
-                } else if (oldPid >= 0 && isAncestorOrSelf(tree, childId, parentId)) {
-                    ()
+                    true
+                } else if (isAncestorOrSelf(tree, childId, parentId)) {
+                    false
+                } else if (oldPid >= 0 && !(sameOwner(nodeOwner(c), nodeOwner(p)))) {
+                    false
                 } else {
                     if (oldPid >= 0) {
                         detachFromParent(tree, oldPid, childId);
                         markNodeLayoutDirty(tree, oldPid)
                     };
                     setNodeParent(c, parentId);
-                    let pInOv = nodeInOverlay(p);
-                    let pOvTop = nodeOverlayTop(p);
-                    if (nodeInOverlay(c) != pInOv || nodeOverlayTop(c) != pOvTop) {
-                        propagateOverlayFlags(tree, childId, pInOv, pOvTop)
+                    if (parentId == tree.overlayRootId) {
+                        if (!(nodeInOverlay(c))) {
+                            propagateOverlayFlags(tree, childId, true, nodeOverlayTop(c))
+                        }
+                    } else {
+                        let pInOv = nodeInOverlay(p);
+                        let pOvTop = nodeOverlayTop(p);
+                        if (nodeInOverlay(c) != pInOv || nodeOverlayTop(c) != pOvTop) {
+                            propagateOverlayFlags(tree, childId, pInOv, pOvTop)
+                        }
                     };
                     vecPush(nodeEnsureChildren(p), childId);
+                    if (parentId == tree.overlayRootId && !(nodeOverlayTop(c))) {
+                        placeOverlayChildBeforeTop(tree, childId)
+                    };
                     let cSlop = nodeSubtreeSlopMargin(c);
                     if (cSlop > 0.0) {
                         propagateSlopMarginUp(tree, parentId, cSlop)
                     };
-                    markNodeLayoutDirty(tree, parentId)
+                    markNodeLayoutDirty(tree, parentId);
+                    true
                 }
             },
-            _ -> (),
+            _ -> false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Attach a freshly allocated detached node verified against `childTree` identity and `childGen`.
+/// Rejects foreign-tree, stale-generation, dead, already-mounted, and cyclic nodes before mutating topology.
+pub def treeAttachDetachedView(
+    targetTree: UiTree,
+    parentId: Int,
+    childTree: UiTree,
+    childId: Int,
+    childGen: Int
+): Bool = {
+    if (childId < 0 || childGen <= 0 || parentId < 0 || !(sameTree(targetTree, childTree))) {
+        false
+    } else {
+        match treeGetGen(targetTree, childId, childGen) {
+            Some(c) if (nodeParent(c) < 0) -> treeReparentChild(targetTree, parentId, childId),
+            _ -> false,
         }
     }
 }

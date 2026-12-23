@@ -14,7 +14,7 @@ use carafe.geom.{
     Align, AlignStart, AlignStretch,
     maxFloat
 }
-use carafe.reactive.{Env, withEnvFrameInReactor}
+use carafe.reactive.{Env, envFrameDepth, envFrameHasKey, withEnvFrameInReactor}
 use carafe.signal.{
     Signal, Live, Owner, compatReactor, signal, get, set, setEq, batch, untracked, bindLive,
     ownerNew, withOwner, onCleanup, disposeOwner
@@ -22,10 +22,10 @@ use carafe.signal.{
 use carafe.text.TextSpan
 use carafe.paint.Painter
 use carafe.tree.{
-    UiTree, TreeNode, treeGet, treeAllocDetachedNode, treeAddChild, treeReparentChild,
-    treeDisposeNode, treeClearChildren, treeSetChildren, treeRootId, treeOverlayRootId,
-    nodeChildrenOpt, nodeEnsureOwner, nodeOwnOwner, clearNodeOwnOwner,
-    nodeInOverlay, nodeOverlayTop, nodeOwner, nodeText, nodeRichSpans, nodeImageUrl,
+    UiTree, TreeNode, treeGet, treeGetGen, treeAllocDetachedNode, treeAddChild, treeAttachDetachedView,
+    treeDisposeNode, treeClearChildren, treeSetChildren, treeRootId, treeOverlayRootId, treeMountEnvFrame,
+    nodeChildrenOpt, nodeEnsureOwner, nodeOwnOwner, clearNodeOwnOwner, nodeGen, nodeParent,
+    nodeInOverlay, nodeOverlayTop, nodeOwner, nodeText, nodeRichSpans, nodeImageUrl, nodeVisible,
     setNodeDir, setNodeAlign, setNodeWidth, setNodeHeight, setNodeMinH,
     setNodeScrollable, setNodeScrollXEnabled, setNodeClip,
     setNodeHasText, setNodeText, setNodeWrapCacheValid, setNodeIntrinsicValid,
@@ -39,7 +39,7 @@ pub use carafe.viewport.{
     SizeClass, Compact, Regular, Expanded,
     SafeEdges, SafeNone, SafeTop, SafeBottom, SafeHoriz, SafeAll, SafeCustom,
     SafeAreaInsets, Viewport,
-    viewportSignal, viewport, peekViewport, sizeClass, provideViewport
+    viewportKey, viewportSignal, viewport, peekViewport, sizeClass, provideViewport
 }
 
 // ============================================================================
@@ -53,6 +53,7 @@ pub effect Build {
     def currentOwner(): Owner,
     def inOverlay(): Bool,
     def overlayTop(): Bool,
+    def track(id: Int, gen: Int): Void,
 }
 
 /// L1 tail-resumptive effect for imperative item emission inside `buildList`.
@@ -100,13 +101,64 @@ pub def runBuild(
         effect Build.currentOwner() -> resume(owner),
         effect Build.inOverlay() -> resume(inOverlay),
         effect Build.overlayTop() -> resume(overlayTop),
+        effect Build.track(_, _) -> resume(()),
     })
 
+/// Execute a view-returning build scope and dispose any detached nodes allocated inside `body`
+/// that were neither attached to a container nor returned as the scope result.
+pub def runBuildView(
+    tree: UiTree,
+    owner: Owner,
+    inOverlay: Bool,
+    overlayTop: Bool,
+    body: () -> View / {Build | e}
+): View / e = {
+    let allocated: Vec (Int, Int) = vecNew();
+    let result = withOwner(owner, () -> match body() {
+        effect Build.tree() -> resume(tree),
+        effect Build.currentOwner() -> resume(owner),
+        effect Build.inOverlay() -> resume(inOverlay),
+        effect Build.overlayTop() -> resume(overlayTop),
+        effect Build.track(id, gen) -> {
+            vecPush(allocated, (id, gen));
+            resume(())
+        },
+    });
+    let n = vecLen(allocated);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(allocated, @i) {
+            Some((aid, agen)) -> {
+                if (!(aid == result.id && agen == result.gen)) {
+                    match treeGetGen(tree, aid, agen) {
+                        Some(an) if (nodeParent(an) < 0) -> treeDisposeNode(tree, aid),
+                        _ -> (),
+                    }
+                }
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    result
+}
+
 /// Mount a root vNext `View` expression into `tree`'s root node using L1 `Build` + `Env`.
-/// Disposes any previously mounted root children and root lazy owner before building.
+/// Disposes any previously mounted root children and root mount `Owner` (leaving Runtime-level
+/// subscriptions on `nodeOwner(root)` intact), cleans up orphan detached nodes, and preserves
+/// `treeMountEnvFrame(tree)` when the caller did not supply an explicit `provideViewport`.
 pub def mount(tree: UiTree, build: () -> View / {Build, Env}): View / Env = {
+    let rootGen = cell 0;
+    let callerEnv = Env.frame();
+    let effEnv = if (envFrameHasKey(callerEnv, viewportKey)) {
+        callerEnv
+    } else {
+        let mf = treeMountEnvFrame(tree);
+        if (envFrameDepth(mf) > 0) mf else callerEnv
+    };
     match treeGet(tree, treeRootId(tree)) {
         Some(root) -> {
+            rootGen <- nodeGen(root);
             treeClearChildren(tree, treeRootId(tree));
             treeClearChildren(tree, treeOverlayRootId(tree));
             match nodeOwnOwner(root) {
@@ -116,14 +168,16 @@ pub def mount(tree: UiTree, build: () -> View / {Build, Env}): View / Env = {
                 },
                 None -> (),
             };
-            let child = runBuild(tree, nodeOwner(root), false, false, build);
-            if (child.id >= 0) {
-                treeReparentChild(tree, treeRootId(tree), child.id)
-            }
+            let mountOwn = nodeEnsureOwner(root);
+            let child = withEnvFrameInReactor(compatReactor(), effEnv, () ->
+                runBuildView(tree, mountOwn, false, false, build)
+            );
+            let _ = treeAttachDetachedView(tree, treeRootId(tree), child.tree, child.id, child.gen);
+            ()
         },
         None -> (),
     };
-    View { tree: tree, id: treeRootId(tree) }
+    View { tree: tree, id: treeRootId(tree), gen: @rootGen }
 }
 
 // ============================================================================
@@ -137,9 +191,8 @@ pub concept Children c {
 
 instance Children View {
     def attachChildren(parent: View, child: View): Void / Build = {
-        if (child.id >= 0) {
-            treeReparentChild(parent.tree, parent.id, child.id)
-        }
+        let _ = treeAttachDetachedView(parent.tree, parent.id, child.tree, child.id, child.gen);
+        ()
     }
 }
 
@@ -171,13 +224,15 @@ def allocDetached(): View / Build = {
     let inOv = Build.inOverlay();
     let ovTop = Build.overlayTop();
     let nid = treeAllocDetachedNode(t, ow, inOv, ovTop);
-    View { tree: t, id: nid }
+    let gen = match treeGet(t, nid) { Some(n) -> nodeGen(n), None -> 0 };
+    Build.track(nid, gen);
+    View { tree: t, id: nid, gen: gen }
 }
 
-/// Zero-allocation empty placeholder `View` (`id = -1`).
+/// Zero-allocation empty placeholder `View` (`id = -1`, `gen = 0`).
 /// Passing `empty()` into `col([...])`/`row([...])`/`stack([...])` creates zero arena nodes,
 /// adds zero child entries, and contributes zero flex gap.
-pub def empty(): View / Build = View { tree: Build.tree(), id: -1 }
+pub def empty(): View / Build = View { tree: Build.tree(), id: -1, gen: 0 }
 
 /// Whether `v` is the zero-allocation `empty()` placeholder.
 pub def isEmptyView(v: View): Bool = v.id < 0
@@ -339,7 +394,6 @@ pub def (Live s Bool) => when(cond: s, render: () -> View / {Build, Env}): View 
                         prev <- Some(flag);
                         treeClearChildren(slot.tree, slot.id);
                         disposeBranch();
-                        setNodeVisible(n, flag);
                         if (flag) {
                             let subOwn = ownerNew();
                             branchOwn <- Some(subOwn);
@@ -347,12 +401,13 @@ pub def (Live s Bool) => when(cond: s, render: () -> View / {Build, Env}): View 
                             let ovTop = nodeOverlayTop(n);
                             let child = untracked(() ->
                                 withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                                    runBuild(slot.tree, subOwn, inOv, ovTop, render)
+                                    runBuildView(slot.tree, subOwn, inOv, ovTop, render)
                                 )
                             );
-                            if (child.id >= 0) {
-                                treeReparentChild(slot.tree, slot.id, child.id)
-                            }
+                            let attached = treeAttachDetachedView(slot.tree, slot.id, child.tree, child.id, child.gen);
+                            setNodeVisible(n, attached)
+                        } else {
+                            setNodeVisible(n, false)
                         };
                         markNodeLayoutDirty(slot.tree, slot.id)
                     }
@@ -399,12 +454,11 @@ pub def (Live s a, Eq a) => switchView(src: s, render: a -> View / {Build, Env})
                         let ovTop = nodeOverlayTop(n);
                         let child = untracked(() ->
                             withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                                runBuild(slot.tree, subOwn, inOv, ovTop, () -> render(val))
+                                runBuildView(slot.tree, subOwn, inOv, ovTop, () -> render(val))
                             )
                         );
-                        if (child.id >= 0) {
-                            treeReparentChild(slot.tree, slot.id, child.id)
-                        };
+                        let attached = treeAttachDetachedView(slot.tree, slot.id, child.tree, child.id, child.gen);
+                        setNodeVisible(n, attached);
                         markNodeLayoutDirty(slot.tree, slot.id)
                     }
                 })
@@ -476,12 +530,11 @@ def (Live s (List a), Eq k, Hash k) => eachImpl(
                                             let ovTop = nodeOverlayTop(itemNode);
                                             let child = untracked(() ->
                                                 withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                                                    runBuild(slot.tree, itemOwn, inOv, ovTop, () -> renderItem(itemSig))
+                                                    runBuildView(slot.tree, itemOwn, inOv, ovTop, () -> renderItem(itemSig))
                                                 )
                                             );
-                                            if (child.id >= 0) {
-                                                treeReparentChild(slot.tree, nid, child.id)
-                                            }
+                                            let attached = treeAttachDetachedView(slot.tree, nid, child.tree, child.id, child.gen);
+                                            setNodeVisible(itemNode, attached)
                                         },
                                         None -> (),
                                     };
@@ -517,6 +570,23 @@ def (Live s (List a), Eq k, Hash k) => eachImpl(
                 cache <- nextMap;
                 if (@structureChanged) {
                     treeSetChildren(slot.tree, slot.id, nextOrder)
+                };
+                let anyVisible = cell false;
+                let nOrd = vecLen(nextOrder);
+                let oi = cell 0;
+                while (@oi < nOrd && !(@anyVisible)) {
+                    match vecGet(nextOrder, @oi) {
+                        Some(cid) -> match treeGet(slot.tree, cid) {
+                            Some(cn) if (nodeVisible(cn)) -> anyVisible <- true,
+                            _ -> (),
+                        },
+                        None -> (),
+                    };
+                    oi <- @oi + 1
+                };
+                if (nodeVisible(n) != @anyVisible) {
+                    setNodeVisible(n, @anyVisible);
+                    markNodeLayoutDirty(slot.tree, slot.id)
                 }
             })))
         },
