@@ -19432,7 +19432,19 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     assert(vecLen(treeSelMenuItems(selT.rt.tree)) == 0);
     assert(carafe.geom.rectIsEmpty(treeSelStartHandleRect(selT.rt.tree)));
 
-    // Close animated modal -> exit lock marks selPaintDirty & settle restores toolbar & handles
+    // Close animated modal -> exit lock marks selPaintDirty & mid-exit reopen hides toolbar on first frame
+    modalOpen := false;
+    assert(carafe.tree.treeSelPaintDirty(selT.rt.tree));
+    let _ = testerStep(selT);
+    assert(vecLen(treeSelMenuItems(selT.rt.tree)) > 0);
+    let reopenBase0 = testerBaseRepaintCount(selT);
+    modalOpen := true;
+    assert(carafe.tree.treeSelPaintDirty(selT.rt.tree));
+    let _ = testerStep(selT);
+    assert(treeHasSelection(selT.rt.tree));
+    assert(vecLen(treeSelMenuItems(selT.rt.tree)) == 0);
+    assert(carafe.geom.rectIsEmpty(treeSelStartHandleRect(selT.rt.tree)));
+    assert(testerBaseRepaintCount(selT) == reopenBase0);
     modalOpen := false;
     assert(carafe.tree.treeSelPaintDirty(selT.rt.tree));
     let _ = testerSettleAnims(selT);
@@ -19489,18 +19501,34 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     assert(vecLen(treeSelMenuItems(hostT.rt.tree)) > 0);
     assert(!(carafe.geom.rectIsEmpty(treeSelStartHandleRect(hostT.rt.tree))));
 
-    // ── B. navIsAnimating / navIsAnimatingSignal across push, pop, swipe, unmount & remount ──
+    // ── B. navIsAnimating / navIsAnimatingSignal (read-only Memo Bool) full lifecycle ──
+    let expectAnimLog = (log: Vec Bool, expected: List Bool) -> {
+        let idx = cell 0;
+        let rem = cell expected;
+        while (true) {
+            match @rem {
+                Nil -> break,
+                Cons(ev, rest) -> {
+                    assert(match vecGet(log, @idx) { Some(av) -> av == ev, None -> false });
+                    idx <- @idx + 1;
+                    rem <- rest
+                },
+            }
+        };
+        assert(vecLen(log) == @idx)
+    };
     setReducedMotion(false);
     let navCtrl = navController("A");
     let animLog: Vec Bool = vecNew();
     let animShow = signal(true);
     let obsOwn = carafe.signal.ownerNew();
     carafe.signal.withOwner(obsOwn, () -> {
-        let _ = carafe.signal.effect(() -> vecPush(animLog, get(navIsAnimatingSignal(navCtrl))));
+        let _ = carafe.signal.effect(() -> vecPush(animLog, carafe.signal.getMemo(navIsAnimatingSignal(navCtrl))));
         ()
     });
     assert(!navIsAnimating(navCtrl));
-    assert(vecLen(animLog) == 1);
+    assert(!(carafe.reactive.peekMemo(navIsAnimatingSignal(navCtrl))));
+    expectAnimLog(animLog, [false]);
 
     let navT = testerNewDsl(400.0, 720.0, () ->
         dsl.switchView(animShow, visible ->
@@ -19515,16 +19543,18 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     );
     let _ = testerStep(navT);
     assert(!navIsAnimating(navCtrl));
+    expectAnimLog(animLog, [false]);
 
     // Push: false -> true -> false
     navPush(navCtrl, "B");
     let _ = testerStep(navT);
     testerAdvanceMs(navT, 40);
     assert(navIsAnimating(navCtrl));
-    assert(peek(navIsAnimatingSignal(navCtrl)));
+    assert(carafe.reactive.peekMemo(navIsAnimatingSignal(navCtrl)));
     let _ = testerSettleAnims(navT);
     assert(!navIsAnimating(navCtrl));
-    assert(!peek(navIsAnimatingSignal(navCtrl)));
+    assert(!(carafe.reactive.peekMemo(navIsAnimatingSignal(navCtrl))));
+    expectAnimLog(animLog, [false, true, false]);
 
     // Interactive swipe drag keeps navIsAnimating == false (zero signal churn); completing pop flips true -> false
     assert(navSwipeBegin(navCtrl));
@@ -19539,6 +19569,7 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     assert(navIsAnimating(navCtrl));
     let _ = testerSettleAnims(navT);
     assert(!navIsAnimating(navCtrl));
+    expectAnimLog(animLog, [false, true, false, true, false]);
 
     // Pop: false -> true -> false
     navPush(navCtrl, "B");
@@ -19550,6 +19581,7 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     assert(navIsAnimating(navCtrl));
     let _ = testerSettleAnims(navT);
     assert(!navIsAnimating(navCtrl));
+    expectAnimLog(animLog, [false, true, false, true, false, true, false, true, false]);
 
     // Unmount mid-push -> onCleanup clears navIsAnimating back to false; remount initializes false
     navPush(navCtrl, "C");
@@ -19559,10 +19591,11 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     animShow := false;
     let _ = testerStep(navT);
     assert(!navIsAnimating(navCtrl));
-    assert(!peek(navIsAnimatingSignal(navCtrl)));
+    assert(!(carafe.reactive.peekMemo(navIsAnimatingSignal(navCtrl))));
     animShow := true;
     let _ = testerStep(navT);
     assert(!navIsAnimating(navCtrl));
+    expectAnimLog(animLog, [false, true, false, true, false, true, false, true, false, true, false]);
 
     // Unmount mid-pop -> onCleanup clears navIsAnimating back to false
     let _ = testerSettleAnims(navT);
@@ -19573,7 +19606,125 @@ def testWave4BMicrofixSelectionNavPopover(): Void = {
     animShow := false;
     let _ = testerStep(navT);
     assert(!navIsAnimating(navCtrl));
+    expectAnimLog(animLog, [false, true, false, true, false, true, false, true, false, true, false, true, false]);
     carafe.signal.disposeOwner(obsOwn);
+
+    // Re-entrant navPush("C") synchronously inside effect on true -> false (from push completion)
+    let rePushCtrl = navController("A");
+    let rePushFired = cell false;
+    let rePushPrev = cell false;
+    let rePushLog: Vec Bool = vecNew();
+    let rePushOwn = carafe.signal.ownerNew();
+    carafe.signal.withOwner(rePushOwn, () -> {
+        let _ = carafe.signal.effect(() -> {
+            let cur = carafe.signal.getMemo(navIsAnimatingSignal(rePushCtrl));
+            vecPush(rePushLog, cur);
+            if (@rePushPrev && !cur && !(@rePushFired)) {
+                rePushFired <- true;
+                navPush(rePushCtrl, "C")
+            };
+            rePushPrev <- cur
+        });
+        ()
+    });
+    let rePushT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(rePushCtrl, NavSpec { ..navSpec(), durationMs: 180.0 }, r ->
+            dsl.emptyBox() |> fill |> testId("mf-repush-" + r)
+        )
+    );
+    let _ = testerStep(rePushT);
+    navPush(rePushCtrl, "B");
+    let _ = testerSettleAnims(rePushT);
+    testerAdvanceMs(rePushT, 400);
+    let _ = testerStep(rePushT);
+    assert(@rePushFired);
+    assert(navCurrent(rePushCtrl) == "C");
+    assert(!navIsAnimating(rePushCtrl));
+    assert(navSwipeBegin(rePushCtrl));
+    assert(!navSwipeEnd(rePushCtrl, 0.0, false, true));
+    let _ = testerSettleAnims(rePushT);
+    expectAnimLog(rePushLog, [false, true, false, true, false]);
+    carafe.signal.disposeOwner(rePushOwn);
+
+    // Re-entrant navPush("C") synchronously inside effect on true -> false (from pop completion)
+    let rePopCtrl = navController("A");
+    let rePopArm = cell false;
+    let rePopFired = cell false;
+    let rePopPrev = cell false;
+    let rePopLog: Vec Bool = vecNew();
+    let rePopOwn = carafe.signal.ownerNew();
+    carafe.signal.withOwner(rePopOwn, () -> {
+        let _ = carafe.signal.effect(() -> {
+            let cur = carafe.signal.getMemo(navIsAnimatingSignal(rePopCtrl));
+            vecPush(rePopLog, cur);
+            if (@rePopArm && @rePopPrev && !cur && !(@rePopFired)) {
+                rePopFired <- true;
+                navPush(rePopCtrl, "C")
+            };
+            rePopPrev <- cur
+        });
+        ()
+    });
+    let rePopT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(rePopCtrl, NavSpec { ..navSpec(), durationMs: 180.0 }, r ->
+            dsl.emptyBox() |> fill |> testId("mf-repop-" + r)
+        )
+    );
+    let _ = testerStep(rePopT);
+    navPush(rePopCtrl, "B");
+    let _ = testerSettleAnims(rePopT);
+    rePopArm <- true;
+    assert(navPop(rePopCtrl));
+    let _ = testerSettleAnims(rePopT);
+    testerAdvanceMs(rePopT, 400);
+    let _ = testerStep(rePopT);
+    assert(@rePopFired);
+    assert(navCurrent(rePopCtrl) == "C");
+    assert(!navIsAnimating(rePopCtrl));
+    assert(navSwipeBegin(rePopCtrl));
+    assert(!navSwipeEnd(rePopCtrl, 0.0, false, true));
+    let _ = testerSettleAnims(rePopT);
+    expectAnimLog(rePopLog, [false, true, false, true, false, true, false]);
+    carafe.signal.disposeOwner(rePopOwn);
+
+    // Interruptions: navReplace during push & navReset during swipe-completed pop
+    let intCtrl = navController("A");
+    let intLog: Vec Bool = vecNew();
+    let intOwn = carafe.signal.ownerNew();
+    carafe.signal.withOwner(intOwn, () -> {
+        let _ = carafe.signal.effect(() -> vecPush(intLog, carafe.signal.getMemo(navIsAnimatingSignal(intCtrl))));
+        ()
+    });
+    let intT = testerNewDsl(400.0, 720.0, () ->
+        navigationStack(intCtrl, NavSpec { ..navSpec(), durationMs: 220.0 }, r ->
+            dsl.emptyBox() |> fill |> testId("mf-int-" + r)
+        )
+    );
+    let _ = testerStep(intT);
+    navPush(intCtrl, "B");
+    let _ = testerStep(intT);
+    testerAdvanceMs(intT, 40);
+    assert(navIsAnimating(intCtrl));
+    navReplace(intCtrl, "B2");
+    let _ = testerSettleAnims(intT);
+    assert(navCurrent(intCtrl) == "B2");
+    assert(!navIsAnimating(intCtrl));
+    assert(navSwipeBegin(intCtrl));
+    navSwipeMove(intCtrl, 0.45);
+    let _ = testerStep(intT);
+    assert(navSwipeEnd(intCtrl, 0.45, true, false));
+    let _ = testerStep(intT);
+    testerAdvanceMs(intT, 40);
+    assert(navIsAnimating(intCtrl));
+    navReset(intCtrl, ["R", "S"]);
+    let _ = testerSettleAnims(intT);
+    assert(navCurrent(intCtrl) == "S" && navDepth(intCtrl) == 2);
+    assert(!navIsAnimating(intCtrl));
+    assert(navSwipeBegin(intCtrl));
+    assert(!navSwipeEnd(intCtrl, 0.0, false, true));
+    let _ = testerSettleAnims(intT);
+    expectAnimLog(intLog, [false, true, false, true, false]);
+    carafe.signal.disposeOwner(intOwn);
 
     // ── C. carafe.overlay.popover open first frame does ZERO Base repaints ──
     setReducedMotion(false);
