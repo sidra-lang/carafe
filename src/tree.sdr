@@ -1,0 +1,2840 @@
+// Carafe Layer 1 (`carafe.tree`):
+// Single-source-of-truth Slim-Facet retained node arena with opaque public handles,
+// zero-allocation lazy Option facets (WasmGC `ref.null`), shared parent `Owner` with
+// lazy per-node child `Owner` for leak-free local `treeClearChildren`, immutable node
+// generations with fresh `TreeNode` allocation on slot recycle, and Z3-proved integer
+// arena/generation invariants.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecSet, vecClear}
+use carafe.geom.{
+    Rect, Edges, AxisSize, SizeFit, SizeFixed,
+    Direction, DirCol, DirRow, DirStack,
+    Align, AlignStart,
+    Justify, JustifyStart,
+    CursorKind, CursorDefault,
+    EnterKeyHint, EnterKeyDefault, SwipeEdge, EdgeLeft, EdgeSwipeEvent, PinchEvent,
+    rect, rectZero, edgesZero, edgesTRBL, minFloat, maxFloat, clampFloat
+}
+use carafe.async.PickedFile
+use carafe.color.{Color, colorFromRaw, transparent}
+use carafe.signal.{Owner, ownerNew, ownerChildOf, sameOwner, disposeOwner, notifyDirty}
+use carafe.text.{
+    FontSpec, EmphasisMode, EmphItalic, fontSans, TextMeasurer, measurerClear,
+    VisualLine, TextEdit, editNew, TextSpan, SpanStyle
+}
+use carafe.paint.{Painter, PaintSegment, Shadow}
+
+// ── Public shared data types ───────────────────────────────────────────────
+
+/// Active compositor scroll override passed into `paintTreeUnified` for zero-upload concurrent scroll + layer animation.
+pub data CompScrollSpec {
+    scrollNodeId: Int,
+    scrollInOverlay: Bool,
+    scrollClip: Rect,
+    scrollDeltaY: Float,
+    scrollVboY: Float,
+    scrollThumbY: Float,
+}
+
+/// Active overlay horizontal slide override passed into `paintTreeUnified`.
+pub data OvSlideSpec {
+    dx: Float,
+    scrimAlpha: Float,
+}
+
+/// Cached laid-out inline rich text run relative to a node's `innerRect` origin.
+pub data RichRun {
+    text: String,
+    sourceText: String,
+    style: SpanStyle,
+    cjkEmph: Bool,
+    dx: Float,
+    dy: Float,
+    w: Float,
+    leadPx: Float,
+    trailGap: Float,
+    lineIdx: Int,
+    startByte: Int,
+    endByte: Int,
+}
+
+/// Payload format delivered to a custom `SelectionAction` callback.
+pub data SelActionFormat {
+    SelFmtPlain,
+    SelFmtMarkdown,
+    SelFmtHtml,
+} : Eq
+
+/// Custom action item displayed in the floating selection edit menu when text is selected.
+pub data SelectionAction {
+    actionLabel: String,
+    keepSelection: Bool,
+    actionFormat: SelActionFormat,
+    onTrigger: String -> Void,
+}
+
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedPlainText)` and dismisses the selection.
+pub def selectionAction(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
+    actionLabel: label,
+    keepSelection: false,
+    actionFormat: SelFmtPlain,
+    onTrigger: onTrigger,
+}
+
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedPlainText)` while preserving the active selection.
+pub def selectionActionKeep(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
+    actionLabel: label,
+    keepSelection: true,
+    actionFormat: SelFmtPlain,
+    onTrigger: onTrigger,
+}
+
+/// Construct a `SelectionAction` that triggers `onTrigger(selectedMarkdown)` and dismisses the selection.
+pub def selectionActionMarkdown(label: String, onTrigger: String -> Void): SelectionAction = SelectionAction {
+    actionLabel: label,
+    keepSelection: false,
+    actionFormat: SelFmtMarkdown,
+    onTrigger: onTrigger,
+}
+
+/// Semantic block role attached to selectable text nodes for rich HTML and Markdown clipboard export.
+pub data TextBlockRole {
+    RolePlain,
+    RoleParagraph,
+    RoleHeading(Int),
+    RoleListItem { ordered: Bool, itemNum: Int, depth: Int, checked: Option Bool },
+    RoleQuote(Int),
+    RoleCalloutTitle(String),
+    RoleCodeBlock(String),
+    RoleTableCell { isHeader: Bool, rowIdx: Int, colIdx: Int },
+} : Eq
+
+/// Internal dispatch tag for an item in the laid-out floating selection edit menu.
+pub data SelMenuActionKind {
+    SelActCopy,
+    SelActAll,
+    SelActCut,
+    SelActPaste,
+    SelActCustom(SelectionAction),
+}
+
+/// Single laid-out button in the floating selection edit menu.
+pub data SelMenuItem {
+    itemLabel: String,
+    itemRect: Rect,
+    itemHitRect: Rect,
+    itemKind: SelMenuActionKind,
+}
+
+/// Cached visual layout of a single Selection Toolbar button for smooth exit fade/scale.
+pub data SelMenuSnapItem {
+    label: String,
+    ix: Float,
+    iw: Float,
+    padL: Float,
+    padR: Float,
+}
+
+/// Cached visual snapshot of the Selection Toolbar for non-interactive smooth exit transitions.
+pub data SelMenuSnapshot {
+    bx: Float,
+    by: Float,
+    barW: Float,
+    barH: Float,
+    barRadius: Float,
+    placeAbove: Bool,
+    dark: Bool,
+    items: Vec SelMenuSnapItem,
+}
+
+/// Cached visual snapshot of the Selection Magnifier (Loupe) for smooth exit transitions.
+pub data SelLoupeSnapshot {
+    px: Float,
+    py: Float,
+    pillW: Float,
+    pillH: Float,
+    dark: Bool,
+    handleCol: Color,
+    beforeTxt: String,
+    afterTxt: String,
+    magFont: FontSpec,
+    selLeftW: Float,
+    selRightW: Float,
+}
+
+/// Active desktop text-selection drag granularity (character, word via double-click, paragraph via triple-click).
+pub data SelGranularity {
+    SelChar,
+    SelWord,
+    SelParagraph,
+} : Eq
+
+// ── Opaque Public Handles ──────────────────────────────────────────────────
+
+/// Generation-stamped handle referencing a retained node slot in a `UiTree`.
+pub opaque data NodeId {
+    id: Int,
+    gen: Int,
+} : Eq
+
+/// Construct a generation-stamped `NodeId`.
+pub def nodeIdNew(id: Int, gen: Int): NodeId = NodeId { id: id, gen: gen }
+
+/// Raw slot index inside `NodeId`.
+pub def nodeIdRaw(nid: NodeId): Int = nid.id
+
+/// Immutable generation stamp inside `NodeId`.
+pub def nodeIdGen(nid: NodeId): Int = nid.gen
+
+/// Opaque handle to a retained `UiTree`.
+pub opaque data TreeHandle {
+    tree: UiTree,
+}
+
+/// Wrap a `UiTree` in an opaque `TreeHandle`.
+pub def treeHandleNew(tree: UiTree): TreeHandle = TreeHandle { tree: tree }
+
+/// Opaque handle to a promoted compositor layer.
+pub opaque data LayerHandle {
+    tree: UiTree,
+    id: Int,
+    gen: Int,
+}
+
+/// Wrap a live promoted node in an opaque `LayerHandle`.
+pub def layerHandleNew(tree: UiTree, id: Int, gen: Int): LayerHandle =
+    LayerHandle { tree: tree, id: id, gen: gen }
+
+/// Raw node index of a `LayerHandle`.
+pub def layerHandleId(h: LayerHandle): Int = h.id
+
+/// Generation stamp of a `LayerHandle`.
+pub def layerHandleGen(h: LayerHandle): Int = h.gen
+
+/// Whether `h` still refers to a live, matching-generation promoted layer.
+pub def layerHandleValid(h: LayerHandle): Bool = match treeGetGen(h.tree, h.id, h.gen) {
+    Some(n) -> nodeIsLayer(n),
+    None -> false,
+}
+
+/// Opaque generation-checked view handle bound to a `UiTree` and `NodeId`.
+pub opaque data TreeView {
+    tree: UiTree,
+    nodeId: NodeId,
+}
+
+/// Construct a `TreeView` for `(tree, id)` capturing the current slot generation.
+pub def treeViewFor(tree: UiTree, id: Int): Option TreeView = match treeGet(tree, id) {
+    Some(n) if (nodeAlive(n)) -> Some(TreeView { tree: tree, nodeId: NodeId { id: nodeIdOf(n), gen: nodeGen(n) } }),
+    _ -> None,
+}
+
+/// Stable `NodeId` held by a `TreeView`.
+pub def treeViewId(tv: TreeView): NodeId = tv.nodeId
+
+/// Resolve a `TreeView` to its live `TreeNode` (returns `None` if disposed or slot recycled).
+pub def treeViewResolve(tv: TreeView): Option TreeNode =
+    treeGetGen(tv.tree, tv.nodeId.id, tv.nodeId.gen)
+
+// ── Verified Integer Arena / Generation Contracts (Z3-proved) ─────────────
+
+/// Verify that `id` is within `[0, len)`.
+pub verified def arenaSlotValid(len: Int, id: Int): Bool
+    ensures ok -> ok == (id >= 0 && id < len)
+= id >= 0 && id < len
+
+/// Verify that a slot is live and matches `expectedGen`.
+pub verified def arenaGenMatches(alive: Bool, slotGen: Int, expectedGen: Int): Bool
+    ensures ok -> ok == (alive && slotGen == expectedGen)
+= alive && slotGen == expectedGen
+
+/// Compute the strictly increasing next generation for a recycled arena slot.
+pub verified def arenaNextGen(prevGen: Int): Int
+    requires prevGen >= 0 && prevGen < 2147483647
+    ensures g -> g > prevGen && g >= 1
+= prevGen + 1
+
+/// Verify that a child index is within `[0, len)`.
+pub verified def childIndexValid(len: Int, idx: Int): Bool
+    ensures ok -> ok == (idx >= 0 && idx < len)
+= idx >= 0 && idx < len
+
+/// Clamp a child index into `[0, max(0, len - 1)]`.
+pub verified def clampChildIndex(len: Int, idx: Int): Int
+    requires len >= 0
+    ensures r -> r >= 0 && (len == 0 || r < len)
+= if (len == 0) 0 else if (idx < 0) 0 else if (idx >= len) len - 1 else idx
+
+/// Verify that a subtree generation counter strictly advances.
+pub verified def bumpTreeGen(prevGen: Int): Int
+    requires prevGen >= 0 && prevGen < 2147483647
+    ensures g -> g > prevGen && g >= 1
+= prevGen + 1
+
+// ── Slim-Facet Storage: 3 Coarse Records + 7 Lazy Option Facets ────────────
+
+data LayoutStyle {
+    visible: Bool,
+    dir: Direction,
+    width: AxisSize,
+    height: AxisSize,
+    minW: Float,
+    minH: Float,
+    maxW: Float,
+    maxH: Float,
+    pad: Edges,
+    gap: Float,
+    align: Align,
+    justify: Justify,
+    clip: Bool,
+}
+
+def defaultLayoutStyle: LayoutStyle = LayoutStyle {
+    visible: true,
+    dir: DirCol,
+    width: SizeFit,
+    height: SizeFit,
+    minW: 0.0,
+    minH: 0.0,
+    maxW: 999999.0,
+    maxH: 999999.0,
+    pad: edgesZero(),
+    gap: 0.0,
+    align: AlignStart,
+    justify: JustifyStart,
+    clip: false,
+}
+
+data VisualStyle {
+    bg: Color,
+    hoverBg: Color,
+    activeBg: Color,
+    borderColor: Color,
+    focusBorderColor: Color,
+    borders: Edges,
+    radius: Float,
+    shadows: List Shadow,
+    customBg: Bool,
+    customBorderColor: Bool,
+    customFocusBorderColor: Bool,
+    customTextColor: Bool,
+    opacity: Float,
+    offsetX: Float,
+    offsetY: Float,
+    scale: Float,
+    pointerEvents: Bool,
+    pointerEventsSelf: Bool,
+    cursor: CursorKind,
+}
+
+def defaultVisualStyle: VisualStyle = VisualStyle {
+    bg: transparent(),
+    hoverBg: transparent(),
+    activeBg: transparent(),
+    borderColor: transparent(),
+    focusBorderColor: transparent(),
+    borders: edgesZero(),
+    radius: 0.0,
+    shadows: Nil,
+    customBg: false,
+    customBorderColor: false,
+    customFocusBorderColor: false,
+    customTextColor: false,
+    opacity: 1.0,
+    offsetX: 0.0,
+    offsetY: 0.0,
+    scale: 1.0,
+    pointerEvents: true,
+    pointerEventsSelf: true,
+    cursor: CursorDefault,
+}
+
+data ComputedBox {
+    subtreeSlopMargin: Float,
+    subtreeLayoutDirty: Bool,
+    subtreePaintDirty: Bool,
+    fitCached: Bool,
+    fitNeedW: Bool,
+    layoutValid: Bool,
+    fitW: Float,
+    fitH: Float,
+    layoutRect: Rect,
+    innerRect: Rect,
+    fitHGen: Int,
+    fitHCacheW: Float,
+    fitHCacheVal: Float,
+}
+
+def defaultComputedBox: ComputedBox = ComputedBox {
+    subtreeSlopMargin: 0.0,
+    subtreeLayoutDirty: true,
+    subtreePaintDirty: true,
+    fitCached: false,
+    fitNeedW: false,
+    layoutValid: false,
+    fitW: 0.0,
+    fitH: 0.0,
+    layoutRect: rectZero(),
+    innerRect: rectZero(),
+    fitHGen: 0,
+    fitHCacheW: -1.0,
+    fitHCacheVal: 0.0,
+}
+
+data TextFacet {
+    hasText: Cell Bool,
+    text: Cell String,
+    font: Cell FontSpec,
+    lineHeightRatio: Cell Float,
+    textColor: Cell Color,
+    wrap: Cell Bool,
+    maxLines: Cell Int,
+    autospace: Cell Bool,
+    selectable: Cell Bool,
+    blockRole: Cell TextBlockRole,
+    selectionColor: Cell Color,
+    selectionHandleColor: Cell Color,
+    selectionActions: Cell (List SelectionAction),
+    hasRichText: Cell Bool,
+    richSpans: Cell (List TextSpan),
+    richCodeBg: Cell Color,
+    richCodeFg: Cell Color,
+    richCodeBare: Cell Bool,
+    richCodeScale: Cell Float,
+    richEmphasisMode: Cell EmphasisMode,
+    richEmphasisColor: Cell Color,
+    richLinkColor: Cell Color,
+    richMutedColor: Cell Color,
+    richAccentColor: Cell Color,
+    richLinkHits: Cell (Vec (Rect, String)),
+    richHoveredHit: Cell Int,
+    richPressedHit: Cell Int,
+    onLinkClick: Cell (Option (String -> Bool)),
+    visualLines: Cell (Vec VisualLine),
+    wrapCacheValid: Cell Bool,
+    wrapCacheW: Cell Float,
+    wrapCacheText: Cell String,
+    wrapCacheFont: Cell FontSpec,
+    wrapCacheMaxLines: Cell Int,
+    wrapCacheAutospace: Cell Bool,
+    phWrapCache: Cell (Option (String, FontSpec, Float, Vec VisualLine)),
+    richRuns: Cell (Vec RichRun),
+    richCacheValid: Cell Bool,
+    richCacheW: Cell Float,
+    richCacheH: Cell Float,
+    richCacheFont: Cell FontSpec,
+    richCacheLineHeight: Cell Float,
+    richCacheAutospace: Cell Bool,
+    intrinsicValid: Cell Bool,
+    intrinsicText: Cell String,
+    intrinsicFont: Cell FontSpec,
+    intrinsicLineHeight: Cell Float,
+    intrinsicAutospace: Cell Bool,
+    intrinsicW: Cell Float,
+    intrinsicH: Cell Float,
+}
+
+def makeTextFacet(): TextFacet = TextFacet {
+    hasText: cell false,
+    text: cell "",
+    font: cell fontSans(14.0),
+    lineHeightRatio: cell 0.0,
+    textColor: cell colorFromRaw(0x18181BFF),
+    wrap: cell false,
+    maxLines: cell 0,
+    autospace: cell true,
+    selectable: cell false,
+    blockRole: cell RolePlain,
+    selectionColor: cell colorFromRaw(0x007AFF33),
+    selectionHandleColor: cell transparent(),
+    selectionActions: cell Nil,
+    hasRichText: cell false,
+    richSpans: cell Nil,
+    richCodeBg: cell colorFromRaw(0xF4F4F6FF),
+    richCodeFg: cell transparent(),
+    richCodeBare: cell false,
+    richCodeScale: cell 0.89,
+    richEmphasisMode: cell EmphItalic,
+    richEmphasisColor: cell transparent(),
+    richLinkColor: cell colorFromRaw(0x1D4ED8FF),
+    richMutedColor: cell colorFromRaw(0x52525BFF),
+    richAccentColor: cell colorFromRaw(0x1D4ED8FF),
+    richLinkHits: cell vecNew(),
+    richHoveredHit: cell -1,
+    richPressedHit: cell -1,
+    onLinkClick: cell None,
+    visualLines: cell vecNew(),
+    wrapCacheValid: cell false,
+    wrapCacheW: cell -1.0,
+    wrapCacheText: cell "",
+    wrapCacheFont: cell fontSans(14.0),
+    wrapCacheMaxLines: cell 0,
+    wrapCacheAutospace: cell true,
+    phWrapCache: cell None,
+    richRuns: cell vecNew(),
+    richCacheValid: cell false,
+    richCacheW: cell -1.0,
+    richCacheH: cell 0.0,
+    richCacheFont: cell fontSans(14.0),
+    richCacheLineHeight: cell 0.0,
+    richCacheAutospace: cell true,
+    intrinsicValid: cell false,
+    intrinsicText: cell "",
+    intrinsicFont: cell fontSans(14.0),
+    intrinsicLineHeight: cell 0.0,
+    intrinsicAutospace: cell true,
+    intrinsicW: cell 0.0,
+    intrinsicH: cell 0.0,
+}
+
+data InputFacet {
+    isTextInput: Cell Bool,
+    multiline: Cell Bool,
+    submitOnEnter: Cell Bool,
+    enterKeyHint: Cell EnterKeyHint,
+    inputScrollY: Cell Float,
+    caretScrollPending: Cell Bool,
+    placeholder: Cell String,
+    placeholderColor: Cell Color,
+    caretColor: Cell Color,
+    editState: Cell TextEdit,
+    onEditChange: Cell (Option (String -> Void)),
+    onEditSubmit: Cell (Option (String -> Void)),
+}
+
+def makeInputFacet(): InputFacet = InputFacet {
+    isTextInput: cell false,
+    multiline: cell false,
+    submitOnEnter: cell false,
+    enterKeyHint: cell EnterKeyDefault,
+    inputScrollY: cell 0.0,
+    caretScrollPending: cell false,
+    placeholder: cell "",
+    placeholderColor: cell colorFromRaw(0x9CA3AFFF),
+    caretColor: cell colorFromRaw(0x007AFFFF),
+    editState: cell editNew(""),
+    onEditChange: cell None,
+    onEditSubmit: cell None,
+}
+
+data ScrollFacet {
+    scrollable: Cell Bool,
+    isVirtualScroll: Cell Bool,
+    scrollXEnabled: Cell Bool,
+    scrollY: Cell Float,
+    scrollX: Cell Float,
+    contentH: Cell Float,
+    contentW: Cell Float,
+    stickToBottom: Cell Bool,
+    pinnedBottom: Cell Bool,
+    suppressAnchorOnce: Cell Bool,
+    onScrollChange: Cell (Option ((Float, Float) -> Void)),
+    onTopPull: Cell (Option (() -> Void)),
+    anchorRows: Cell (Option (Int, Int, Float -> Void)),
+    onInnerHeightChange: Cell (Option (Float -> Void)),
+    scrollbarTrackRect: Cell Rect,
+}
+
+def makeScrollFacet(): ScrollFacet = ScrollFacet {
+    scrollable: cell false,
+    isVirtualScroll: cell false,
+    scrollXEnabled: cell false,
+    scrollY: cell 0.0,
+    scrollX: cell 0.0,
+    contentH: cell 0.0,
+    contentW: cell 0.0,
+    stickToBottom: cell false,
+    pinnedBottom: cell true,
+    suppressAnchorOnce: cell false,
+    onScrollChange: cell None,
+    onTopPull: cell None,
+    anchorRows: cell None,
+    onInnerHeightChange: cell None,
+    scrollbarTrackRect: cell rectZero(),
+}
+
+data MediaFacet {
+    imageUrl: Cell String,
+    imageFit: Cell Int,
+    hasIcon: Cell Bool,
+    iconPath: Cell String,
+    iconViewBox: Cell Float,
+    iconStrokeWidth: Cell Float,
+    iconFlags: Cell Int,
+    customIconStroke: Cell Bool,
+    customPaint: Cell (Option ((Painter, Rect) -> Void)),
+    customPaintCacheable: Cell Bool,
+}
+
+def makeMediaFacet(): MediaFacet = MediaFacet {
+    imageUrl: cell "",
+    imageFit: cell 0,
+    hasIcon: cell false,
+    iconPath: cell "",
+    iconViewBox: cell 24.0,
+    iconStrokeWidth: cell 1.5,
+    iconFlags: cell 0,
+    customIconStroke: cell false,
+    customPaint: cell None,
+    customPaintCacheable: cell false,
+}
+
+data GestureFacet {
+    focusable: Cell Bool,
+    focusWithin: Cell Bool,
+    onClick: Cell (Option (() -> Void)),
+    onDoubleTap: Cell (Option ((Float, Float) -> Void)),
+    onHoverChange: Cell (Option (Bool -> Void)),
+    onPointerMove: Cell (Option ((Float, Float) -> Void)),
+    onKeyDown: Cell (Option ((String, Bool, Bool) -> Bool)),
+    onDragStart: Cell (Option ((Float, Float) -> Void)),
+    onDrag: Cell (Option ((Float, Float, Float, Float) -> Void)),
+    onPinch: Cell (Option (PinchEvent -> Void)),
+    onWheel: Cell (Option ((Float, Float, Float, Float) -> Bool)),
+    edgeSwipeActive: Cell Bool,
+    edgeSwipeBidirectional: Cell Bool,
+    edgeSwipeEdge: Cell SwipeEdge,
+    edgeSwipeZone: Cell Float,
+    edgeSwipeTravel: Cell Float,
+    edgeSwipeOpen: Cell Bool,
+    onEdgeSwipe: Cell (Option (EdgeSwipeEvent -> Void)),
+    filePickActive: Cell Bool,
+    filePickAccept: Cell String,
+    filePickMultiple: Cell Bool,
+    filePickMaxBytes: Cell Int,
+    onFilePick: Cell (Option (PickedFile -> Void)),
+    filePasteActive: Cell Bool,
+    filePasteMaxBytes: Cell Int,
+    onFilePaste: Cell (Option (PickedFile -> Void)),
+}
+
+def makeGestureFacet(): GestureFacet = GestureFacet {
+    focusable: cell false,
+    focusWithin: cell false,
+    onClick: cell None,
+    onDoubleTap: cell None,
+    onHoverChange: cell None,
+    onPointerMove: cell None,
+    onKeyDown: cell None,
+    onDragStart: cell None,
+    onDrag: cell None,
+    onPinch: cell None,
+    onWheel: cell None,
+    edgeSwipeActive: cell false,
+    edgeSwipeBidirectional: cell false,
+    edgeSwipeEdge: cell EdgeLeft,
+    edgeSwipeZone: cell 56.0,
+    edgeSwipeTravel: cell 288.0,
+    edgeSwipeOpen: cell false,
+    onEdgeSwipe: cell None,
+    filePickActive: cell false,
+    filePickAccept: cell "",
+    filePickMultiple: cell true,
+    filePickMaxBytes: cell 0,
+    onFilePick: cell None,
+    filePasteActive: cell false,
+    filePasteMaxBytes: cell 0,
+    onFilePaste: cell None,
+}
+
+data LayerFacet {
+    lastDirtyPaintFrame: Cell Int,
+    dirtyPaintStreak: Cell Int,
+    paintCache: Cell (Option PaintSegment),
+    isOverlayScrim: Cell Bool,
+    isLayer: Cell Bool,
+    autoPromotedLayer: Cell Bool,
+    layerContentDirty: Cell Bool,
+    layerContentGen: Cell Int,
+    layerGlobalPaintGen: Cell Int,
+    layerLastBounds: Cell Rect,
+    layerTightBounds: Cell Rect,
+    layerDocBounds: Cell Rect,
+    layerBakeX: Cell Float,
+    layerBakeY: Cell Float,
+    layerBakeHasClip: Cell Bool,
+    layerBakeScrollClip: Cell Rect,
+    layerBakeDocY0: Cell Float,
+    layerBakeDocY1: Cell Float,
+    layerEmpty: Cell Bool,
+    layerHasScrollY: Cell Bool,
+    layerChildLayers: Vec Int,
+}
+
+def makeLayerFacet(): LayerFacet = LayerFacet {
+    lastDirtyPaintFrame: cell -100,
+    dirtyPaintStreak: cell 0,
+    paintCache: cell None,
+    isOverlayScrim: cell false,
+    isLayer: cell false,
+    autoPromotedLayer: cell false,
+    layerContentDirty: cell true,
+    layerContentGen: cell 0,
+    layerGlobalPaintGen: cell 0,
+    layerLastBounds: cell rectZero(),
+    layerTightBounds: cell rectZero(),
+    layerDocBounds: cell rectZero(),
+    layerBakeX: cell 0.0,
+    layerBakeY: cell 0.0,
+    layerBakeHasClip: cell false,
+    layerBakeScrollClip: cell rectZero(),
+    layerBakeDocY0: cell 0.0,
+    layerBakeDocY1: cell 0.0,
+    layerEmpty: cell false,
+    layerHasScrollY: cell false,
+    layerChildLayers: vecNew(),
+}
+
+data MetaFacet {
+    tag: Cell String,
+    ariaLabel: Cell String,
+    hitSlop: Cell Edges,
+    minHitW: Cell Float,
+    minHitH: Cell Float,
+    ownOwner: Cell (Option Owner),
+}
+
+def makeMetaFacet(): MetaFacet = MetaFacet {
+    tag: cell "",
+    ariaLabel: cell "",
+    hitSlop: cell edgesZero(),
+    minHitW: cell 0.0,
+    minHitH: cell 0.0,
+    ownOwner: cell None,
+}
+
+data FacetBag {
+    text: Cell (Option TextFacet),
+    input: Cell (Option InputFacet),
+    scroll: Cell (Option ScrollFacet),
+    media: Cell (Option MediaFacet),
+    gesture: Cell (Option GestureFacet),
+    layer: Cell (Option LayerFacet),
+    meta: Cell (Option MetaFacet),
+}
+
+def makeFacetBag(): FacetBag = FacetBag {
+    text: cell None,
+    input: cell None,
+    scroll: cell None,
+    media: cell None,
+    gesture: cell None,
+    layer: cell None,
+    meta: cell None,
+}
+
+/// Single-source-of-truth Slim-Facet retained UI node.
+/// Static nodes allocate only 6 `Cell`s (vs ~180 legacy `Cell`s) and share their parent `Owner`;
+/// `children` and all 7 specialized facets stay `None` (`ref.null` in WasmGC) until needed.
+/// `gen`, `parent`, `inOverlay`, and `overlayTop` are immutable after creation; slot recycling
+/// constructs a brand new `TreeNode` with bumped `gen` and fresh `Cell`s.
+pub opaque data TreeNode {
+    id: Int,
+    gen: Int,
+    parent: Int,
+    inOverlay: Bool,
+    overlayTop: Bool,
+    ownsOwner: Bool,
+    owner: Owner,
+    alive: Cell Bool,
+    layout: Cell LayoutStyle,
+    visual: Cell VisualStyle,
+    box: Cell ComputedBox,
+    children: Cell (Option (Vec Int)),
+    facets: Cell (Option FacetBag),
+}
+
+/// Complete retained UI tree, overlay root, interaction/drag state, and dirty flags.
+pub opaque data UiTree {
+    nodes: Vec TreeNode,
+    freeIds: Vec Int,
+    rootId: Int,
+    overlayRootId: Int,
+    measurer: TextMeasurer,
+    bgColor: Cell Color,
+    viewportW: Cell Float,
+    viewportH: Cell Float,
+    safeAreaTop: Cell Float,
+    safeAreaRight: Cell Float,
+    safeAreaBottom: Cell Float,
+    safeAreaLeft: Cell Float,
+    dpr: Cell Float,
+    layoutDirty: Cell Bool,
+    layoutFullDirty: Cell Bool,
+    layoutGen: Cell Int,
+    imeStateGen: Cell Int,
+    paintDirty: Cell Bool,
+    rootPaintDirty: Cell Bool,
+    overlayPaintDirty: Cell Bool,
+    selPaintDirty: Cell Bool,
+    layersDirty: Cell Bool,
+    compositorDirty: Cell Bool,
+    baseContentGen: Cell Int,
+    overlayContentGen: Cell Int,
+    selContentGen: Cell Int,
+    selEmpty: Cell Bool,
+    nextLayerContentGen: Cell Int,
+    rootPromotedLayers: Vec Int,
+    overlayPromotedLayers: Vec Int,
+    disposedLayers: Vec Int,
+    compScrollActive: Cell Bool,
+    activeLayerCollect: Cell (Option (Vec Int)),
+    layerRootPaintId: Cell Int,
+    globalPaintGen: Cell Int,
+    paintFrameSeq: Cell Int,
+    hoveredId: Cell Int,
+    hoverChain: Vec Int,
+    hoverChainScratch: Vec Int,
+    pressedId: Cell Int,
+    focusedId: Cell Int,
+    cursorKind: Cell CursorKind,
+    caretBlinkOn: Cell Bool,
+    caretTrackpadActive: Cell Bool,
+    caretFloatProg: Cell Float,
+    caretVisX: Cell Float,
+    caretVisY: Cell Float,
+    caretVisH: Cell Float,
+    caretVisInit: Cell Bool,
+    caretVisNodeId: Cell Int,
+    caretPrevStepMs: Cell Float,
+    scrollBarColor: Cell Color,
+    onOverlayDismiss: Cell (Option (() -> Void)),
+    overlayDismissStack: Cell (Vec (Int, () -> Void)),
+    hitSlopCount: Cell Int,
+    dragMode: Cell Int,
+    dragNodeId: Cell Int,
+    dragScrollXNodeId: Cell Int,
+    dragScrollYNodeId: Cell Int,
+    dragAxisLock: Cell Int,
+    dragTopPullFired: Cell Bool,
+    dragStartX: Cell Float,
+    dragStartY: Cell Float,
+    dragGrabOffX: Cell Float,
+    dragGrabOffY: Cell Float,
+    dragLastX: Cell Float,
+    dragLastY: Cell Float,
+    dragInitScrollX: Cell Float,
+    dragInitScrollY: Cell Float,
+    touchMoved: Cell Bool,
+    touchInputMode: Cell Bool,
+    touchScrolling: Cell Bool,
+    longPressPendingMove: Cell Bool,
+    pinchActive: Cell Bool,
+    pinchNodeId: Cell Int,
+    pinchPrevCx: Cell Float,
+    pinchPrevCy: Cell Float,
+    pinchPrevSpan: Cell Float,
+    pinchSuppressTap: Cell Bool,
+    desktopSelMenuVisible: Cell Bool,
+    pendingFocusIme: Cell Bool,
+    caretToolbarVisible: Cell Bool,
+    nativeInputEditMenu: Cell Bool,
+    editMenuGen: Cell Int,
+    selScopeId: Cell Int,
+    selAnchorNodeId: Cell Int,
+    selAnchorByte: Cell Int,
+    selFocusNodeId: Cell Int,
+    selFocusByte: Cell Int,
+    selMultiActive: Cell Bool,
+    selNodes: Vec Int,
+    selGranularity: Cell SelGranularity,
+    selAnchorRangeLo: Cell Int,
+    selAnchorRangeHi: Cell Int,
+    lastClickTargetId: Cell Int,
+    lastClickCount: Cell Int,
+    selStartHandleRect: Cell Rect,
+    selEndHandleRect: Cell Rect,
+    caretHandleRect: Cell Rect,
+    selStartKnobCenterX: Cell Float,
+    selStartKnobCenterY: Cell Float,
+    selStartBarX: Cell Float,
+    selStartBarMidY: Cell Float,
+    selEndKnobCenterX: Cell Float,
+    selEndKnobCenterY: Cell Float,
+    selEndBarX: Cell Float,
+    selEndBarMidY: Cell Float,
+    caretKnobCenterX: Cell Float,
+    caretKnobCenterY: Cell Float,
+    caretBarX: Cell Float,
+    caretBarMidY: Cell Float,
+    selMenuItems: Vec SelMenuItem,
+    selMenuRect: Cell Rect,
+    selectionBarHoveredIdx: Cell Int,
+    selectionBarPressedIdx: Cell Int,
+    selectionCopyRect: Cell Rect,
+    selectionAllRect: Cell Rect,
+    selectionCutRect: Cell Rect,
+    selectionPasteRect: Cell Rect,
+    selectionCopyNodeId: Cell Int,
+    selMenuAnimWant: Cell Bool,
+    selMenuAnimActive: Cell Bool,
+    selMenuAnimEntering: Cell Bool,
+    selMenuAnimProg: Cell Float,
+    selMenuAnimFrom: Cell Float,
+    selMenuAnimStartMs: Cell Float,
+    selMenuAnimDurMs: Cell Float,
+    selMenuSnap: Cell (Option SelMenuSnapshot),
+    selLoupeAnimWant: Cell Bool,
+    selLoupeAnimActive: Cell Bool,
+    selLoupeAnimEntering: Cell Bool,
+    selLoupeAnimProg: Cell Float,
+    selLoupeAnimFrom: Cell Float,
+    selLoupeAnimStartMs: Cell Float,
+    selLoupeAnimDurMs: Cell Float,
+    selLoupeRect: Cell Rect,
+    selLoupeVisY: Cell Float,
+    selLoupeVisInit: Cell Bool,
+    selLoupePrevStepMs: Cell Float,
+    selLoupeSnap: Cell (Option SelLoupeSnapshot),
+    edgeSwipePhase: Cell Int,
+    edgeSwipeNodeId: Cell Int,
+    edgeSwipeBidirectional: Cell Bool,
+    edgeSwipeHitId: Cell Int,
+    edgeSwipeEdge: Cell SwipeEdge,
+    edgeSwipeIsClose: Cell Bool,
+    edgeSwipeTravel: Cell Float,
+    edgeSwipeStartX: Cell Float,
+    edgeSwipeStartY: Cell Float,
+    edgeSwipeLastDx: Cell Float,
+    edgeSwipeLastProgress: Cell Float,
+}
+
+def ensureFacetBag(n: TreeNode): FacetBag = match @n.facets {
+    Some(b) -> b,
+    None -> {
+        let b = makeFacetBag();
+        n.facets <- Some(b);
+        b
+    },
+}
+
+def ensureTextFacet(n: TreeNode): TextFacet = {
+    let b = ensureFacetBag(n);
+    match @b.text {
+        Some(f) -> f,
+        None -> {
+            let f = makeTextFacet();
+            b.text <- Some(f);
+            f
+        },
+    }
+}
+
+def ensureInputFacet(n: TreeNode): InputFacet = {
+    let b = ensureFacetBag(n);
+    match @b.input {
+        Some(f) -> f,
+        None -> {
+            let f = makeInputFacet();
+            b.input <- Some(f);
+            f
+        },
+    }
+}
+
+def ensureScrollFacet(n: TreeNode): ScrollFacet = {
+    let b = ensureFacetBag(n);
+    match @b.scroll {
+        Some(f) -> f,
+        None -> {
+            let f = makeScrollFacet();
+            b.scroll <- Some(f);
+            f
+        },
+    }
+}
+
+def ensureMediaFacet(n: TreeNode): MediaFacet = {
+    let b = ensureFacetBag(n);
+    match @b.media {
+        Some(f) -> f,
+        None -> {
+            let f = makeMediaFacet();
+            b.media <- Some(f);
+            f
+        },
+    }
+}
+
+def ensureGestureFacet(n: TreeNode): GestureFacet = {
+    let b = ensureFacetBag(n);
+    match @b.gesture {
+        Some(f) -> f,
+        None -> {
+            let f = makeGestureFacet();
+            b.gesture <- Some(f);
+            f
+        },
+    }
+}
+
+def ensureLayerFacet(n: TreeNode): LayerFacet = {
+    let b = ensureFacetBag(n);
+    match @b.layer {
+        Some(f) -> f,
+        None -> {
+            let f = makeLayerFacet();
+            b.layer <- Some(f);
+            f
+        },
+    }
+}
+
+def ensureMetaFacet(n: TreeNode): MetaFacet = {
+    let b = ensureFacetBag(n);
+    match @b.meta {
+        Some(f) -> f,
+        None -> {
+            let f = makeMetaFacet();
+            b.meta <- Some(f);
+            f
+        },
+    }
+}
+
+// ── TreeNode Header, Lazy Owner & Lazy Children Accessors ──────────────────
+
+pub def nodeIdOf(n: TreeNode): Int = n.id
+pub def nodeGen(n: TreeNode): Int = n.gen
+pub def nodeParent(n: TreeNode): Int = n.parent
+pub def nodeInOverlay(n: TreeNode): Bool = n.inOverlay
+pub def nodeOverlayTop(n: TreeNode): Bool = n.overlayTop
+pub def nodeOwner(n: TreeNode): Owner = n.owner
+pub def nodeAlive(n: TreeNode): Bool = @n.alive
+pub def setNodeAlive(n: TreeNode, v: Bool): Void = n.alive <- v
+pub def nodeHasFacets(n: TreeNode): Bool = match @n.facets { Some(_) -> true, None -> false }
+pub def nodeHasMetaFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.meta { Some(_) -> true, None -> false }, None -> false }
+pub def nodeHasTextFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(_) -> true, None -> false }, None -> false }
+pub def nodeHasInputFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.input { Some(_) -> true, None -> false }, None -> false }
+pub def nodeHasScrollFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(_) -> true, None -> false }, None -> false }
+pub def nodeHasMediaFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.media { Some(_) -> true, None -> false }, None -> false }
+pub def nodeHasGestureFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(_) -> true, None -> false }, None -> false }
+pub def nodeHasLayerFacet(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(_) -> true, None -> false }, None -> false }
+
+/// Lazily allocate a per-node child `Owner` parented to `n.owner` when a reactive binding
+/// or cleanup attaches to `n`. Guarantees static nodes pay zero `Owner` allocation while
+/// local `treeClearChildren` disposes 100% of deleted child subscriptions.
+pub def nodeEnsureOwner(n: TreeNode): Owner = {
+    let m = ensureMetaFacet(n);
+    match @m.ownOwner {
+        Some(ow) -> ow,
+        None -> {
+            let ow = ownerChildOf(n.owner);
+            m.ownOwner <- Some(ow);
+            ow
+        },
+    }
+}
+
+/// Optional per-node child `Owner` (returns `None` for static nodes with zero bindings).
+pub def nodeOwnOwner(n: TreeNode): Option Owner = match @n.facets {
+    Some(b) -> match @b.meta {
+        Some(m) -> @m.ownOwner,
+        None -> None,
+    },
+    None -> None,
+}
+
+/// Number of children without allocating when empty.
+pub def nodeChildCount(n: TreeNode): Int = match @n.children {
+    Some(chs) -> vecLen(chs),
+    None -> 0,
+}
+
+/// Read child ID at `idx` without allocating when empty.
+pub def nodeChildAt(n: TreeNode, idx: Int): Option Int = match @n.children {
+    Some(chs) -> vecGet(chs, idx),
+    None -> None,
+}
+
+/// Read optional child vector directly (never allocates a shared empty `Vec`).
+pub def nodeChildrenOpt(n: TreeNode): Option (Vec Int) = @n.children
+
+/// Return `n`'s private child vector, allocating a fresh `Vec` lazily if absent.
+pub def nodeEnsureChildren(n: TreeNode): Vec Int = match @n.children {
+    Some(chs) -> chs,
+    None -> {
+        let chs: Vec Int = vecNew();
+        n.children <- Some(chs);
+        chs
+    },
+}
+
+/// Replace `n`'s child list (`None` when empty so no empty `Vec` is retained).
+pub def setNodeChildrenVec(n: TreeNode, chs: Vec Int): Void =
+    if (vecLen(chs) == 0) { n.children <- None } else { n.children <- Some(chs) }
+
+/// Clear `n`'s child list slot (caller disposes children first).
+pub def clearNodeChildrenSlot(n: TreeNode): Void = n.children <- None
+
+/// Release all lazy facets on a disposed node.
+pub def clearNodeFacets(n: TreeNode): Void = n.facets <- None
+
+// ── LayoutStyle Accessors ───────────────────────────────────────────────────
+pub def nodeVisible(n: TreeNode): Bool = (@n.layout).visible
+pub def setNodeVisible(n: TreeNode, v: Bool): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, visible: v } }
+pub def nodeDir(n: TreeNode): Direction = (@n.layout).dir
+pub def setNodeDir(n: TreeNode, v: Direction): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, dir: v } }
+pub def nodeWidth(n: TreeNode): AxisSize = (@n.layout).width
+pub def setNodeWidth(n: TreeNode, v: AxisSize): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, width: v } }
+pub def nodeHeight(n: TreeNode): AxisSize = (@n.layout).height
+pub def setNodeHeight(n: TreeNode, v: AxisSize): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, height: v } }
+pub def nodeMinW(n: TreeNode): Float = (@n.layout).minW
+pub def setNodeMinW(n: TreeNode, v: Float): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, minW: v } }
+pub def nodeMinH(n: TreeNode): Float = (@n.layout).minH
+pub def setNodeMinH(n: TreeNode, v: Float): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, minH: v } }
+pub def nodeMaxW(n: TreeNode): Float = (@n.layout).maxW
+pub def setNodeMaxW(n: TreeNode, v: Float): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, maxW: v } }
+pub def nodeMaxH(n: TreeNode): Float = (@n.layout).maxH
+pub def setNodeMaxH(n: TreeNode, v: Float): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, maxH: v } }
+pub def nodePad(n: TreeNode): Edges = (@n.layout).pad
+pub def setNodePad(n: TreeNode, v: Edges): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, pad: v } }
+pub def nodeGap(n: TreeNode): Float = (@n.layout).gap
+pub def setNodeGap(n: TreeNode, v: Float): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, gap: v } }
+pub def nodeAlign(n: TreeNode): Align = (@n.layout).align
+pub def setNodeAlign(n: TreeNode, v: Align): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, align: v } }
+pub def nodeJustify(n: TreeNode): Justify = (@n.layout).justify
+pub def setNodeJustify(n: TreeNode, v: Justify): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, justify: v } }
+pub def nodeClip(n: TreeNode): Bool = (@n.layout).clip
+pub def setNodeClip(n: TreeNode, v: Bool): Void = { let r = @n.layout; n.layout <- LayoutStyle { ..r, clip: v } }
+
+// ── VisualStyle Accessors ───────────────────────────────────────────────────
+pub def nodeBg(n: TreeNode): Color = (@n.visual).bg
+pub def setNodeBg(n: TreeNode, v: Color): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, bg: v } }
+pub def nodeHoverBg(n: TreeNode): Color = (@n.visual).hoverBg
+pub def setNodeHoverBg(n: TreeNode, v: Color): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, hoverBg: v } }
+pub def nodeActiveBg(n: TreeNode): Color = (@n.visual).activeBg
+pub def setNodeActiveBg(n: TreeNode, v: Color): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, activeBg: v } }
+pub def nodeBorderColor(n: TreeNode): Color = (@n.visual).borderColor
+pub def setNodeBorderColor(n: TreeNode, v: Color): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, borderColor: v } }
+pub def nodeFocusBorderColor(n: TreeNode): Color = (@n.visual).focusBorderColor
+pub def setNodeFocusBorderColor(n: TreeNode, v: Color): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, focusBorderColor: v } }
+pub def nodeBorders(n: TreeNode): Edges = (@n.visual).borders
+pub def setNodeBorders(n: TreeNode, v: Edges): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, borders: v } }
+pub def nodeRadius(n: TreeNode): Float = (@n.visual).radius
+pub def setNodeRadius(n: TreeNode, v: Float): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, radius: v } }
+pub def nodeShadows(n: TreeNode): List Shadow = (@n.visual).shadows
+pub def setNodeShadows(n: TreeNode, v: List Shadow): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, shadows: v } }
+pub def nodeCustomBg(n: TreeNode): Bool = (@n.visual).customBg
+pub def setNodeCustomBg(n: TreeNode, v: Bool): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, customBg: v } }
+pub def nodeCustomBorderColor(n: TreeNode): Bool = (@n.visual).customBorderColor
+pub def setNodeCustomBorderColor(n: TreeNode, v: Bool): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, customBorderColor: v } }
+pub def nodeCustomFocusBorderColor(n: TreeNode): Bool = (@n.visual).customFocusBorderColor
+pub def setNodeCustomFocusBorderColor(n: TreeNode, v: Bool): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, customFocusBorderColor: v } }
+pub def nodeCustomTextColor(n: TreeNode): Bool = (@n.visual).customTextColor
+pub def setNodeCustomTextColor(n: TreeNode, v: Bool): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, customTextColor: v } }
+pub def nodeOpacity(n: TreeNode): Float = (@n.visual).opacity
+pub def setNodeOpacity(n: TreeNode, v: Float): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, opacity: v } }
+pub def nodeOffsetX(n: TreeNode): Float = (@n.visual).offsetX
+pub def setNodeOffsetX(n: TreeNode, v: Float): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, offsetX: v } }
+pub def nodeOffsetY(n: TreeNode): Float = (@n.visual).offsetY
+pub def setNodeOffsetY(n: TreeNode, v: Float): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, offsetY: v } }
+pub def nodeScale(n: TreeNode): Float = (@n.visual).scale
+pub def setNodeScale(n: TreeNode, v: Float): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, scale: v } }
+pub def nodePointerEvents(n: TreeNode): Bool = (@n.visual).pointerEvents
+pub def setNodePointerEvents(n: TreeNode, v: Bool): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, pointerEvents: v } }
+pub def nodePointerEventsSelf(n: TreeNode): Bool = (@n.visual).pointerEventsSelf
+pub def setNodePointerEventsSelf(n: TreeNode, v: Bool): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, pointerEventsSelf: v } }
+pub def nodeCursor(n: TreeNode): CursorKind = (@n.visual).cursor
+pub def setNodeCursor(n: TreeNode, v: CursorKind): Void = { let r = @n.visual; n.visual <- VisualStyle { ..r, cursor: v } }
+
+// ── ComputedBox Accessors ───────────────────────────────────────────────────
+pub def nodeSubtreeSlopMargin(n: TreeNode): Float = (@n.box).subtreeSlopMargin
+pub def setNodeSubtreeSlopMargin(n: TreeNode, v: Float): Void = { let r = @n.box; n.box <- ComputedBox { ..r, subtreeSlopMargin: v } }
+pub def nodeSubtreeLayoutDirty(n: TreeNode): Bool = (@n.box).subtreeLayoutDirty
+pub def setNodeSubtreeLayoutDirty(n: TreeNode, v: Bool): Void = { let r = @n.box; n.box <- ComputedBox { ..r, subtreeLayoutDirty: v } }
+pub def nodeSubtreePaintDirty(n: TreeNode): Bool = (@n.box).subtreePaintDirty
+pub def setNodeSubtreePaintDirty(n: TreeNode, v: Bool): Void = { let r = @n.box; n.box <- ComputedBox { ..r, subtreePaintDirty: v } }
+pub def nodeFitCached(n: TreeNode): Bool = (@n.box).fitCached
+pub def setNodeFitCached(n: TreeNode, v: Bool): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitCached: v } }
+pub def nodeFitNeedW(n: TreeNode): Bool = (@n.box).fitNeedW
+pub def setNodeFitNeedW(n: TreeNode, v: Bool): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitNeedW: v } }
+pub def nodeLayoutValid(n: TreeNode): Bool = (@n.box).layoutValid
+pub def setNodeLayoutValid(n: TreeNode, v: Bool): Void = { let r = @n.box; n.box <- ComputedBox { ..r, layoutValid: v } }
+pub def nodeFitW(n: TreeNode): Float = (@n.box).fitW
+pub def setNodeFitW(n: TreeNode, v: Float): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitW: v } }
+pub def nodeFitH(n: TreeNode): Float = (@n.box).fitH
+pub def setNodeFitH(n: TreeNode, v: Float): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitH: v } }
+pub def nodeLayoutRect(n: TreeNode): Rect = (@n.box).layoutRect
+pub def setNodeLayoutRect(n: TreeNode, v: Rect): Void = { let r = @n.box; n.box <- ComputedBox { ..r, layoutRect: v } }
+pub def nodeInnerRect(n: TreeNode): Rect = (@n.box).innerRect
+pub def setNodeInnerRect(n: TreeNode, v: Rect): Void = { let r = @n.box; n.box <- ComputedBox { ..r, innerRect: v } }
+pub def nodeFitHGen(n: TreeNode): Int = (@n.box).fitHGen
+pub def setNodeFitHGen(n: TreeNode, v: Int): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitHGen: v } }
+pub def nodeFitHCacheW(n: TreeNode): Float = (@n.box).fitHCacheW
+pub def setNodeFitHCacheW(n: TreeNode, v: Float): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitHCacheW: v } }
+pub def nodeFitHCacheVal(n: TreeNode): Float = (@n.box).fitHCacheVal
+pub def setNodeFitHCacheVal(n: TreeNode, v: Float): Void = { let r = @n.box; n.box <- ComputedBox { ..r, fitHCacheVal: v } }
+
+/// Batch-update `layoutRect`, `innerRect`, and `layoutValid` in a single `ComputedBox` write.
+pub def setNodeRectsAndValid(n: TreeNode, lr: Rect, ir: Rect, valid: Bool): Void = {
+    let b = @n.box;
+    n.box <- ComputedBox { ..b, layoutRect: lr, innerRect: ir, layoutValid: valid }
+}
+
+/// Batch-update `fitW`, `fitH`, `fitCached`, `fitNeedW` in a single `ComputedBox` write.
+pub def setNodeFitCache(n: TreeNode, fw: Float, fh: Float, cached: Bool, needW: Bool): Void = {
+    let b = @n.box;
+    n.box <- ComputedBox { ..b, fitW: fw, fitH: fh, fitCached: cached, fitNeedW: needW }
+}
+
+/// Batch-update `fitHGen`, `fitHCacheW`, `fitHCacheVal` in a single `ComputedBox` write.
+pub def setNodeFitHCache(n: TreeNode, g: Int, w: Float, val: Float): Void = {
+    let b = @n.box;
+    n.box <- ComputedBox { ..b, fitHGen: g, fitHCacheW: w, fitHCacheVal: val }
+}
+
+/// Batch-update `width` and `height` in a single `LayoutStyle` write.
+pub def setNodeWidthHeight(n: TreeNode, w: AxisSize, h: AxisSize): Void = {
+    let l = @n.layout;
+    n.layout <- LayoutStyle { ..l, width: w, height: h }
+}
+
+// ── TextFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeHasText(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.hasText, None -> false }, None -> false }
+pub def setNodeHasText(n: TreeNode, v: Bool): Void = if (v) { let f = ensureTextFacet(n); f.hasText <- true } else match @n.facets { Some(b) -> match @b.text { Some(f) -> f.hasText <- false, None -> () }, None -> () }
+pub def nodeText(n: TreeNode): String = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.text, None -> "" }, None -> "" }
+pub def setNodeText(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.text { Some(f) -> f.text <- "", None -> () }, None -> () } else { let f = ensureTextFacet(n); f.text <- v }
+pub def nodeFont(n: TreeNode): FontSpec = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.font, None -> fontSans(14.0) }, None -> fontSans(14.0) }
+pub def setNodeFont(n: TreeNode, v: FontSpec): Void = { let f = ensureTextFacet(n); f.font <- v }
+pub def nodeLineHeightRatio(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.lineHeightRatio, None -> 0.0 }, None -> 0.0 }
+pub def setNodeLineHeightRatio(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.text { Some(f) -> f.lineHeightRatio <- 0.0, None -> () }, None -> () } else { let f = ensureTextFacet(n); f.lineHeightRatio <- v }
+pub def nodeTextColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.textColor, None -> colorFromRaw(0x18181BFF) }, None -> colorFromRaw(0x18181BFF) }
+pub def setNodeTextColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.textColor <- v }
+pub def nodeWrap(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrap, None -> false }, None -> false }
+pub def setNodeWrap(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.wrap <- v }
+pub def nodeMaxLines(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.maxLines, None -> 0 }, None -> 0 }
+pub def setNodeMaxLines(n: TreeNode, v: Int): Void = { let f = ensureTextFacet(n); f.maxLines <- v }
+pub def nodeAutospace(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.autospace, None -> true }, None -> true }
+pub def setNodeAutospace(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.autospace <- v }
+pub def nodeSelectable(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.selectable, None -> false }, None -> false }
+pub def setNodeSelectable(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.selectable <- v }
+pub def nodeBlockRole(n: TreeNode): TextBlockRole = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.blockRole, None -> RolePlain }, None -> RolePlain }
+pub def setNodeBlockRole(n: TreeNode, v: TextBlockRole): Void = { let f = ensureTextFacet(n); f.blockRole <- v }
+pub def nodeSelectionColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.selectionColor, None -> colorFromRaw(0x007AFF33) }, None -> colorFromRaw(0x007AFF33) }
+pub def setNodeSelectionColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.selectionColor <- v }
+pub def nodeSelectionHandleColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.selectionHandleColor, None -> transparent() }, None -> transparent() }
+pub def setNodeSelectionHandleColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.selectionHandleColor <- v }
+pub def nodeSelectionActions(n: TreeNode): List SelectionAction = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.selectionActions, None -> Nil }, None -> Nil }
+pub def setNodeSelectionActions(n: TreeNode, v: List SelectionAction): Void = { let f = ensureTextFacet(n); f.selectionActions <- v }
+pub def nodeHasRichText(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.hasRichText, None -> false }, None -> false }
+pub def setNodeHasRichText(n: TreeNode, v: Bool): Void = if (v) { let f = ensureTextFacet(n); f.hasRichText <- true } else match @n.facets { Some(b) -> match @b.text { Some(f) -> f.hasRichText <- false, None -> () }, None -> () }
+pub def nodeRichSpans(n: TreeNode): List TextSpan = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richSpans, None -> Nil }, None -> Nil }
+pub def setNodeRichSpans(n: TreeNode, v: List TextSpan): Void = { let f = ensureTextFacet(n); f.richSpans <- v }
+pub def nodeRichCodeBg(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCodeBg, None -> colorFromRaw(0xF4F4F6FF) }, None -> colorFromRaw(0xF4F4F6FF) }
+pub def setNodeRichCodeBg(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.richCodeBg <- v }
+pub def nodeRichCodeFg(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCodeFg, None -> transparent() }, None -> transparent() }
+pub def setNodeRichCodeFg(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.richCodeFg <- v }
+pub def nodeRichCodeBare(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCodeBare, None -> false }, None -> false }
+pub def setNodeRichCodeBare(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.richCodeBare <- v }
+pub def nodeRichCodeScale(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCodeScale, None -> 0.89 }, None -> 0.89 }
+pub def setNodeRichCodeScale(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.richCodeScale <- v }
+pub def nodeRichEmphasisMode(n: TreeNode): EmphasisMode = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richEmphasisMode, None -> EmphItalic }, None -> EmphItalic }
+pub def setNodeRichEmphasisMode(n: TreeNode, v: EmphasisMode): Void = { let f = ensureTextFacet(n); f.richEmphasisMode <- v }
+pub def nodeRichEmphasisColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richEmphasisColor, None -> transparent() }, None -> transparent() }
+pub def setNodeRichEmphasisColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.richEmphasisColor <- v }
+pub def nodeRichLinkColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richLinkColor, None -> colorFromRaw(0x1D4ED8FF) }, None -> colorFromRaw(0x1D4ED8FF) }
+pub def setNodeRichLinkColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.richLinkColor <- v }
+pub def nodeRichMutedColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richMutedColor, None -> colorFromRaw(0x52525BFF) }, None -> colorFromRaw(0x52525BFF) }
+pub def setNodeRichMutedColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.richMutedColor <- v }
+pub def nodeRichAccentColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richAccentColor, None -> colorFromRaw(0x1D4ED8FF) }, None -> colorFromRaw(0x1D4ED8FF) }
+pub def setNodeRichAccentColor(n: TreeNode, v: Color): Void = { let f = ensureTextFacet(n); f.richAccentColor <- v }
+pub def nodeRichLinkHitsLen(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecLen(@f.richLinkHits), None -> 0 }, None -> 0 }
+pub def nodeRichLinkHitsAt(n: TreeNode, i: Int): Option (Rect, String) = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecGet(@f.richLinkHits, i), None -> None }, None -> None }
+pub def nodeRichLinkHitsClear(n: TreeNode): Void = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecClear(@f.richLinkHits), None -> () }, None -> () }
+pub def nodeRichLinkHitsPush(n: TreeNode, v: (Rect, String)): Void = { let f = ensureTextFacet(n); vecPush(@f.richLinkHits, v) }
+pub def nodeRichLinkHitsMut(n: TreeNode): Vec (Rect, String) = { let f = ensureTextFacet(n); @f.richLinkHits }
+pub def setNodeRichLinkHits(n: TreeNode, v: Vec (Rect, String)): Void = { let f = ensureTextFacet(n); f.richLinkHits <- v }
+pub def nodeRichHoveredHit(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richHoveredHit, None -> -1 }, None -> -1 }
+pub def setNodeRichHoveredHit(n: TreeNode, v: Int): Void = { let f = ensureTextFacet(n); f.richHoveredHit <- v }
+pub def nodeRichPressedHit(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richPressedHit, None -> -1 }, None -> -1 }
+pub def setNodeRichPressedHit(n: TreeNode, v: Int): Void = { let f = ensureTextFacet(n); f.richPressedHit <- v }
+pub def nodeOnLinkClick(n: TreeNode): Option (String -> Bool) = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.onLinkClick, None -> None }, None -> None }
+pub def setNodeOnLinkClick(n: TreeNode, v: Option (String -> Bool)): Void = match v { None -> match @n.facets { Some(b) -> match @b.text { Some(f) -> f.onLinkClick <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureTextFacet(n); f.onLinkClick <- v } }
+pub def nodeVisualLinesLen(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecLen(@f.visualLines), None -> 0 }, None -> 0 }
+pub def nodeVisualLinesAt(n: TreeNode, i: Int): Option VisualLine = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecGet(@f.visualLines, i), None -> None }, None -> None }
+pub def nodeVisualLinesClear(n: TreeNode): Void = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecClear(@f.visualLines), None -> () }, None -> () }
+pub def nodeVisualLinesPush(n: TreeNode, v: VisualLine): Void = { let f = ensureTextFacet(n); vecPush(@f.visualLines, v) }
+pub def nodeVisualLinesMut(n: TreeNode): Vec VisualLine = { let f = ensureTextFacet(n); @f.visualLines }
+pub def setNodeVisualLines(n: TreeNode, v: Vec VisualLine): Void = { let f = ensureTextFacet(n); f.visualLines <- v }
+pub def nodeWrapCacheValid(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrapCacheValid, None -> false }, None -> false }
+pub def setNodeWrapCacheValid(n: TreeNode, v: Bool): Void = if (v) { let f = ensureTextFacet(n); f.wrapCacheValid <- true } else match @n.facets { Some(b) -> match @b.text { Some(f) -> f.wrapCacheValid <- false, None -> () }, None -> () }
+pub def nodeWrapCacheW(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrapCacheW, None -> -1.0 }, None -> -1.0 }
+pub def setNodeWrapCacheW(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.wrapCacheW <- v }
+pub def nodeWrapCacheText(n: TreeNode): String = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrapCacheText, None -> "" }, None -> "" }
+pub def setNodeWrapCacheText(n: TreeNode, v: String): Void = { let f = ensureTextFacet(n); f.wrapCacheText <- v }
+pub def nodeWrapCacheFont(n: TreeNode): FontSpec = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrapCacheFont, None -> fontSans(14.0) }, None -> fontSans(14.0) }
+pub def setNodeWrapCacheFont(n: TreeNode, v: FontSpec): Void = { let f = ensureTextFacet(n); f.wrapCacheFont <- v }
+pub def nodeWrapCacheMaxLines(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrapCacheMaxLines, None -> 0 }, None -> 0 }
+pub def setNodeWrapCacheMaxLines(n: TreeNode, v: Int): Void = { let f = ensureTextFacet(n); f.wrapCacheMaxLines <- v }
+pub def nodeWrapCacheAutospace(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.wrapCacheAutospace, None -> true }, None -> true }
+pub def setNodeWrapCacheAutospace(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.wrapCacheAutospace <- v }
+pub def nodePhWrapCache(n: TreeNode): Option (String, FontSpec, Float, Vec VisualLine) = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.phWrapCache, None -> None }, None -> None }
+pub def setNodePhWrapCache(n: TreeNode, v: Option (String, FontSpec, Float, Vec VisualLine)): Void = match v { None -> match @n.facets { Some(b) -> match @b.text { Some(f) -> f.phWrapCache <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureTextFacet(n); f.phWrapCache <- v } }
+pub def nodeRichRunsLen(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecLen(@f.richRuns), None -> 0 }, None -> 0 }
+pub def nodeRichRunsAt(n: TreeNode, i: Int): Option RichRun = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecGet(@f.richRuns, i), None -> None }, None -> None }
+pub def nodeRichRunsClear(n: TreeNode): Void = match @n.facets { Some(b) -> match @b.text { Some(f) -> vecClear(@f.richRuns), None -> () }, None -> () }
+pub def nodeRichRunsPush(n: TreeNode, v: RichRun): Void = { let f = ensureTextFacet(n); vecPush(@f.richRuns, v) }
+pub def nodeRichRunsMut(n: TreeNode): Vec RichRun = { let f = ensureTextFacet(n); @f.richRuns }
+pub def setNodeRichRuns(n: TreeNode, v: Vec RichRun): Void = { let f = ensureTextFacet(n); f.richRuns <- v }
+pub def nodeRichCacheValid(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCacheValid, None -> false }, None -> false }
+pub def setNodeRichCacheValid(n: TreeNode, v: Bool): Void = if (v) { let f = ensureTextFacet(n); f.richCacheValid <- true } else match @n.facets { Some(b) -> match @b.text { Some(f) -> f.richCacheValid <- false, None -> () }, None -> () }
+pub def nodeRichCacheW(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCacheW, None -> -1.0 }, None -> -1.0 }
+pub def setNodeRichCacheW(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.richCacheW <- v }
+pub def nodeRichCacheH(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCacheH, None -> 0.0 }, None -> 0.0 }
+pub def setNodeRichCacheH(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.richCacheH <- v }
+pub def nodeRichCacheFont(n: TreeNode): FontSpec = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCacheFont, None -> fontSans(14.0) }, None -> fontSans(14.0) }
+pub def setNodeRichCacheFont(n: TreeNode, v: FontSpec): Void = { let f = ensureTextFacet(n); f.richCacheFont <- v }
+pub def nodeRichCacheLineHeight(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCacheLineHeight, None -> 0.0 }, None -> 0.0 }
+pub def setNodeRichCacheLineHeight(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.richCacheLineHeight <- v }
+pub def nodeRichCacheAutospace(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.richCacheAutospace, None -> true }, None -> true }
+pub def setNodeRichCacheAutospace(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.richCacheAutospace <- v }
+pub def nodeIntrinsicValid(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicValid, None -> false }, None -> false }
+pub def setNodeIntrinsicValid(n: TreeNode, v: Bool): Void = if (v) { let f = ensureTextFacet(n); f.intrinsicValid <- true } else match @n.facets { Some(b) -> match @b.text { Some(f) -> f.intrinsicValid <- false, None -> () }, None -> () }
+pub def nodeIntrinsicText(n: TreeNode): String = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicText, None -> "" }, None -> "" }
+pub def setNodeIntrinsicText(n: TreeNode, v: String): Void = { let f = ensureTextFacet(n); f.intrinsicText <- v }
+pub def nodeIntrinsicFont(n: TreeNode): FontSpec = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicFont, None -> fontSans(14.0) }, None -> fontSans(14.0) }
+pub def setNodeIntrinsicFont(n: TreeNode, v: FontSpec): Void = { let f = ensureTextFacet(n); f.intrinsicFont <- v }
+pub def nodeIntrinsicLineHeight(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicLineHeight, None -> 0.0 }, None -> 0.0 }
+pub def setNodeIntrinsicLineHeight(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.intrinsicLineHeight <- v }
+pub def nodeIntrinsicAutospace(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicAutospace, None -> true }, None -> true }
+pub def setNodeIntrinsicAutospace(n: TreeNode, v: Bool): Void = { let f = ensureTextFacet(n); f.intrinsicAutospace <- v }
+pub def nodeIntrinsicW(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicW, None -> 0.0 }, None -> 0.0 }
+pub def setNodeIntrinsicW(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.intrinsicW <- v }
+pub def nodeIntrinsicH(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.text { Some(f) -> @f.intrinsicH, None -> 0.0 }, None -> 0.0 }
+pub def setNodeIntrinsicH(n: TreeNode, v: Float): Void = { let f = ensureTextFacet(n); f.intrinsicH <- v }
+
+// ── InputFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeIsTextInput(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.isTextInput, None -> false }, None -> false }
+pub def setNodeIsTextInput(n: TreeNode, v: Bool): Void = if (v) { let f = ensureInputFacet(n); f.isTextInput <- true } else match @n.facets { Some(b) -> match @b.input { Some(f) -> f.isTextInput <- false, None -> () }, None -> () }
+pub def nodeMultiline(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.multiline, None -> false }, None -> false }
+pub def setNodeMultiline(n: TreeNode, v: Bool): Void = if (v) { let f = ensureInputFacet(n); f.multiline <- true } else match @n.facets { Some(b) -> match @b.input { Some(f) -> f.multiline <- false, None -> () }, None -> () }
+pub def nodeSubmitOnEnter(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.submitOnEnter, None -> false }, None -> false }
+pub def setNodeSubmitOnEnter(n: TreeNode, v: Bool): Void = if (v) { let f = ensureInputFacet(n); f.submitOnEnter <- true } else match @n.facets { Some(b) -> match @b.input { Some(f) -> f.submitOnEnter <- false, None -> () }, None -> () }
+pub def nodeEnterKeyHint(n: TreeNode): EnterKeyHint = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.enterKeyHint, None -> EnterKeyDefault }, None -> EnterKeyDefault }
+pub def setNodeEnterKeyHint(n: TreeNode, v: EnterKeyHint): Void = { let f = ensureInputFacet(n); f.enterKeyHint <- v }
+pub def nodeInputScrollY(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.inputScrollY, None -> 0.0 }, None -> 0.0 }
+pub def setNodeInputScrollY(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.input { Some(f) -> f.inputScrollY <- 0.0, None -> () }, None -> () } else { let f = ensureInputFacet(n); f.inputScrollY <- v }
+pub def nodeCaretScrollPending(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.caretScrollPending, None -> false }, None -> false }
+pub def setNodeCaretScrollPending(n: TreeNode, v: Bool): Void = { let f = ensureInputFacet(n); f.caretScrollPending <- v }
+pub def nodePlaceholder(n: TreeNode): String = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.placeholder, None -> "" }, None -> "" }
+pub def setNodePlaceholder(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.input { Some(f) -> f.placeholder <- "", None -> () }, None -> () } else { let f = ensureInputFacet(n); f.placeholder <- v }
+pub def nodePlaceholderColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.placeholderColor, None -> colorFromRaw(0x9CA3AFFF) }, None -> colorFromRaw(0x9CA3AFFF) }
+pub def setNodePlaceholderColor(n: TreeNode, v: Color): Void = { let f = ensureInputFacet(n); f.placeholderColor <- v }
+pub def nodeCaretColor(n: TreeNode): Color = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.caretColor, None -> colorFromRaw(0x007AFFFF) }, None -> colorFromRaw(0x007AFFFF) }
+pub def setNodeCaretColor(n: TreeNode, v: Color): Void = { let f = ensureInputFacet(n); f.caretColor <- v }
+pub def nodeEditState(n: TreeNode): TextEdit = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.editState, None -> editNew("") }, None -> editNew("") }
+pub def setNodeEditState(n: TreeNode, v: TextEdit): Void = { let f = ensureInputFacet(n); f.editState <- v }
+pub def nodeOnEditChange(n: TreeNode): Option (String -> Void) = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.onEditChange, None -> None }, None -> None }
+pub def setNodeOnEditChange(n: TreeNode, v: Option (String -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.input { Some(f) -> f.onEditChange <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureInputFacet(n); f.onEditChange <- v } }
+pub def nodeOnEditSubmit(n: TreeNode): Option (String -> Void) = match @n.facets { Some(b) -> match @b.input { Some(f) -> @f.onEditSubmit, None -> None }, None -> None }
+pub def setNodeOnEditSubmit(n: TreeNode, v: Option (String -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.input { Some(f) -> f.onEditSubmit <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureInputFacet(n); f.onEditSubmit <- v } }
+
+// ── ScrollFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeScrollable(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.scrollable, None -> false }, None -> false }
+pub def setNodeScrollable(n: TreeNode, v: Bool): Void = if (v) { let f = ensureScrollFacet(n); f.scrollable <- true } else match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.scrollable <- false, None -> () }, None -> () }
+pub def nodeIsVirtualScroll(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.isVirtualScroll, None -> false }, None -> false }
+pub def setNodeIsVirtualScroll(n: TreeNode, v: Bool): Void = if (v) { let f = ensureScrollFacet(n); f.isVirtualScroll <- true } else match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.isVirtualScroll <- false, None -> () }, None -> () }
+pub def nodeScrollXEnabled(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.scrollXEnabled, None -> false }, None -> false }
+pub def setNodeScrollXEnabled(n: TreeNode, v: Bool): Void = if (v) { let f = ensureScrollFacet(n); f.scrollXEnabled <- true } else match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.scrollXEnabled <- false, None -> () }, None -> () }
+pub def nodeScrollY(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.scrollY, None -> 0.0 }, None -> 0.0 }
+pub def setNodeScrollY(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.scrollY <- 0.0, None -> () }, None -> () } else { let f = ensureScrollFacet(n); f.scrollY <- v }
+pub def nodeScrollX(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.scrollX, None -> 0.0 }, None -> 0.0 }
+pub def setNodeScrollX(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.scrollX <- 0.0, None -> () }, None -> () } else { let f = ensureScrollFacet(n); f.scrollX <- v }
+pub def nodeContentH(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.contentH, None -> 0.0 }, None -> 0.0 }
+pub def setNodeContentH(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.contentH <- 0.0, None -> () }, None -> () } else { let f = ensureScrollFacet(n); f.contentH <- v }
+pub def nodeContentW(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.contentW, None -> 0.0 }, None -> 0.0 }
+pub def setNodeContentW(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.contentW <- 0.0, None -> () }, None -> () } else { let f = ensureScrollFacet(n); f.contentW <- v }
+pub def nodeStickToBottom(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.stickToBottom, None -> false }, None -> false }
+pub def setNodeStickToBottom(n: TreeNode, v: Bool): Void = if (v) { let f = ensureScrollFacet(n); f.stickToBottom <- true } else match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.stickToBottom <- false, None -> () }, None -> () }
+pub def nodePinnedBottom(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.pinnedBottom, None -> true }, None -> true }
+pub def setNodePinnedBottom(n: TreeNode, v: Bool): Void = { let f = ensureScrollFacet(n); f.pinnedBottom <- v }
+pub def nodeSuppressAnchorOnce(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.suppressAnchorOnce, None -> false }, None -> false }
+pub def setNodeSuppressAnchorOnce(n: TreeNode, v: Bool): Void = { let f = ensureScrollFacet(n); f.suppressAnchorOnce <- v }
+pub def nodeOnScrollChange(n: TreeNode): Option ((Float, Float) -> Void) = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.onScrollChange, None -> None }, None -> None }
+pub def setNodeOnScrollChange(n: TreeNode, v: Option ((Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.onScrollChange <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureScrollFacet(n); f.onScrollChange <- v } }
+pub def nodeOnTopPull(n: TreeNode): Option (() -> Void) = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.onTopPull, None -> None }, None -> None }
+pub def setNodeOnTopPull(n: TreeNode, v: Option (() -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.onTopPull <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureScrollFacet(n); f.onTopPull <- v } }
+pub def nodeAnchorRows(n: TreeNode): Option (Int, Int, Float -> Void) = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.anchorRows, None -> None }, None -> None }
+pub def setNodeAnchorRows(n: TreeNode, v: Option (Int, Int, Float -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.anchorRows <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureScrollFacet(n); f.anchorRows <- v } }
+pub def nodeOnInnerHeightChange(n: TreeNode): Option (Float -> Void) = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.onInnerHeightChange, None -> None }, None -> None }
+pub def setNodeOnInnerHeightChange(n: TreeNode, v: Option (Float -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.onInnerHeightChange <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureScrollFacet(n); f.onInnerHeightChange <- v } }
+pub def nodeScrollbarTrackRect(n: TreeNode): Rect = match @n.facets { Some(b) -> match @b.scroll { Some(f) -> @f.scrollbarTrackRect, None -> rectZero() }, None -> rectZero() }
+pub def setNodeScrollbarTrackRect(n: TreeNode, v: Rect): Void = if (v == rectZero()) match @n.facets { Some(b) -> match @b.scroll { Some(f) -> f.scrollbarTrackRect <- rectZero(), None -> () }, None -> () } else { let f = ensureScrollFacet(n); f.scrollbarTrackRect <- v }
+
+// ── MediaFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeImageUrl(n: TreeNode): String = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.imageUrl, None -> "" }, None -> "" }
+pub def setNodeImageUrl(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.media { Some(f) -> f.imageUrl <- "", None -> () }, None -> () } else { let f = ensureMediaFacet(n); f.imageUrl <- v }
+pub def nodeImageFit(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.imageFit, None -> 0 }, None -> 0 }
+pub def setNodeImageFit(n: TreeNode, v: Int): Void = { let f = ensureMediaFacet(n); f.imageFit <- v }
+pub def nodeHasIcon(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.hasIcon, None -> false }, None -> false }
+pub def setNodeHasIcon(n: TreeNode, v: Bool): Void = if (v) { let f = ensureMediaFacet(n); f.hasIcon <- true } else match @n.facets { Some(b) -> match @b.media { Some(f) -> f.hasIcon <- false, None -> () }, None -> () }
+pub def nodeIconPath(n: TreeNode): String = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.iconPath, None -> "" }, None -> "" }
+pub def setNodeIconPath(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.media { Some(f) -> f.iconPath <- "", None -> () }, None -> () } else { let f = ensureMediaFacet(n); f.iconPath <- v }
+pub def nodeIconViewBox(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.iconViewBox, None -> 24.0 }, None -> 24.0 }
+pub def setNodeIconViewBox(n: TreeNode, v: Float): Void = { let f = ensureMediaFacet(n); f.iconViewBox <- v }
+pub def nodeIconStrokeWidth(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.iconStrokeWidth, None -> 1.5 }, None -> 1.5 }
+pub def setNodeIconStrokeWidth(n: TreeNode, v: Float): Void = { let f = ensureMediaFacet(n); f.iconStrokeWidth <- v }
+pub def nodeIconFlags(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.iconFlags, None -> 0 }, None -> 0 }
+pub def setNodeIconFlags(n: TreeNode, v: Int): Void = { let f = ensureMediaFacet(n); f.iconFlags <- v }
+pub def nodeCustomIconStroke(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.customIconStroke, None -> false }, None -> false }
+pub def setNodeCustomIconStroke(n: TreeNode, v: Bool): Void = { let f = ensureMediaFacet(n); f.customIconStroke <- v }
+pub def nodeCustomPaint(n: TreeNode): Option ((Painter, Rect) -> Void) = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.customPaint, None -> None }, None -> None }
+pub def setNodeCustomPaint(n: TreeNode, v: Option ((Painter, Rect) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.media { Some(f) -> f.customPaint <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureMediaFacet(n); f.customPaint <- v } }
+pub def nodeCustomPaintCacheable(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.media { Some(f) -> @f.customPaintCacheable, None -> false }, None -> false }
+pub def setNodeCustomPaintCacheable(n: TreeNode, v: Bool): Void = { let f = ensureMediaFacet(n); f.customPaintCacheable <- v }
+
+// ── GestureFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeFocusable(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.focusable, None -> false }, None -> false }
+pub def setNodeFocusable(n: TreeNode, v: Bool): Void = if (v) { let f = ensureGestureFacet(n); f.focusable <- true } else match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.focusable <- false, None -> () }, None -> () }
+pub def nodeFocusWithin(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.focusWithin, None -> false }, None -> false }
+pub def setNodeFocusWithin(n: TreeNode, v: Bool): Void = if (v) { let f = ensureGestureFacet(n); f.focusWithin <- true } else match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.focusWithin <- false, None -> () }, None -> () }
+pub def nodeOnClick(n: TreeNode): Option (() -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onClick, None -> None }, None -> None }
+pub def setNodeOnClick(n: TreeNode, v: Option (() -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onClick <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onClick <- v } }
+pub def nodeOnDoubleTap(n: TreeNode): Option ((Float, Float) -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onDoubleTap, None -> None }, None -> None }
+pub def setNodeOnDoubleTap(n: TreeNode, v: Option ((Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onDoubleTap <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onDoubleTap <- v } }
+pub def nodeOnHoverChange(n: TreeNode): Option (Bool -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onHoverChange, None -> None }, None -> None }
+pub def setNodeOnHoverChange(n: TreeNode, v: Option (Bool -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onHoverChange <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onHoverChange <- v } }
+pub def nodeOnPointerMove(n: TreeNode): Option ((Float, Float) -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onPointerMove, None -> None }, None -> None }
+pub def setNodeOnPointerMove(n: TreeNode, v: Option ((Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onPointerMove <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onPointerMove <- v } }
+pub def nodeOnKeyDown(n: TreeNode): Option ((String, Bool, Bool) -> Bool) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onKeyDown, None -> None }, None -> None }
+pub def setNodeOnKeyDown(n: TreeNode, v: Option ((String, Bool, Bool) -> Bool)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onKeyDown <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onKeyDown <- v } }
+pub def nodeOnDragStart(n: TreeNode): Option ((Float, Float) -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onDragStart, None -> None }, None -> None }
+pub def setNodeOnDragStart(n: TreeNode, v: Option ((Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onDragStart <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onDragStart <- v } }
+pub def nodeOnDrag(n: TreeNode): Option ((Float, Float, Float, Float) -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onDrag, None -> None }, None -> None }
+pub def setNodeOnDrag(n: TreeNode, v: Option ((Float, Float, Float, Float) -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onDrag <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onDrag <- v } }
+pub def nodeOnPinch(n: TreeNode): Option (PinchEvent -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onPinch, None -> None }, None -> None }
+pub def setNodeOnPinch(n: TreeNode, v: Option (PinchEvent -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onPinch <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onPinch <- v } }
+pub def nodeOnWheel(n: TreeNode): Option ((Float, Float, Float, Float) -> Bool) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onWheel, None -> None }, None -> None }
+pub def setNodeOnWheel(n: TreeNode, v: Option ((Float, Float, Float, Float) -> Bool)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onWheel <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onWheel <- v } }
+pub def nodeEdgeSwipeActive(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.edgeSwipeActive, None -> false }, None -> false }
+pub def setNodeEdgeSwipeActive(n: TreeNode, v: Bool): Void = if (v) { let f = ensureGestureFacet(n); f.edgeSwipeActive <- true } else match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.edgeSwipeActive <- false, None -> () }, None -> () }
+pub def nodeEdgeSwipeBidirectional(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.edgeSwipeBidirectional, None -> false }, None -> false }
+pub def setNodeEdgeSwipeBidirectional(n: TreeNode, v: Bool): Void = { let f = ensureGestureFacet(n); f.edgeSwipeBidirectional <- v }
+pub def nodeEdgeSwipeEdge(n: TreeNode): SwipeEdge = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.edgeSwipeEdge, None -> EdgeLeft }, None -> EdgeLeft }
+pub def setNodeEdgeSwipeEdge(n: TreeNode, v: SwipeEdge): Void = { let f = ensureGestureFacet(n); f.edgeSwipeEdge <- v }
+pub def nodeEdgeSwipeZone(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.edgeSwipeZone, None -> 56.0 }, None -> 56.0 }
+pub def setNodeEdgeSwipeZone(n: TreeNode, v: Float): Void = { let f = ensureGestureFacet(n); f.edgeSwipeZone <- v }
+pub def nodeEdgeSwipeTravel(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.edgeSwipeTravel, None -> 288.0 }, None -> 288.0 }
+pub def setNodeEdgeSwipeTravel(n: TreeNode, v: Float): Void = { let f = ensureGestureFacet(n); f.edgeSwipeTravel <- v }
+pub def nodeEdgeSwipeOpen(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.edgeSwipeOpen, None -> false }, None -> false }
+pub def setNodeEdgeSwipeOpen(n: TreeNode, v: Bool): Void = { let f = ensureGestureFacet(n); f.edgeSwipeOpen <- v }
+pub def nodeOnEdgeSwipe(n: TreeNode): Option (EdgeSwipeEvent -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onEdgeSwipe, None -> None }, None -> None }
+pub def setNodeOnEdgeSwipe(n: TreeNode, v: Option (EdgeSwipeEvent -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onEdgeSwipe <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onEdgeSwipe <- v } }
+pub def nodeFilePickActive(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.filePickActive, None -> false }, None -> false }
+pub def setNodeFilePickActive(n: TreeNode, v: Bool): Void = if (v) { let f = ensureGestureFacet(n); f.filePickActive <- true } else match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.filePickActive <- false, None -> () }, None -> () }
+pub def nodeFilePickAccept(n: TreeNode): String = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.filePickAccept, None -> "" }, None -> "" }
+pub def setNodeFilePickAccept(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.filePickAccept <- "", None -> () }, None -> () } else { let f = ensureGestureFacet(n); f.filePickAccept <- v }
+pub def nodeFilePickMultiple(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.filePickMultiple, None -> true }, None -> true }
+pub def setNodeFilePickMultiple(n: TreeNode, v: Bool): Void = { let f = ensureGestureFacet(n); f.filePickMultiple <- v }
+pub def nodeFilePickMaxBytes(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.filePickMaxBytes, None -> 0 }, None -> 0 }
+pub def setNodeFilePickMaxBytes(n: TreeNode, v: Int): Void = { let f = ensureGestureFacet(n); f.filePickMaxBytes <- v }
+pub def nodeOnFilePick(n: TreeNode): Option (PickedFile -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onFilePick, None -> None }, None -> None }
+pub def setNodeOnFilePick(n: TreeNode, v: Option (PickedFile -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onFilePick <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onFilePick <- v } }
+pub def nodeFilePasteActive(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.filePasteActive, None -> false }, None -> false }
+pub def setNodeFilePasteActive(n: TreeNode, v: Bool): Void = if (v) { let f = ensureGestureFacet(n); f.filePasteActive <- true } else match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.filePasteActive <- false, None -> () }, None -> () }
+pub def nodeFilePasteMaxBytes(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.filePasteMaxBytes, None -> 0 }, None -> 0 }
+pub def setNodeFilePasteMaxBytes(n: TreeNode, v: Int): Void = { let f = ensureGestureFacet(n); f.filePasteMaxBytes <- v }
+pub def nodeOnFilePaste(n: TreeNode): Option (PickedFile -> Void) = match @n.facets { Some(b) -> match @b.gesture { Some(f) -> @f.onFilePaste, None -> None }, None -> None }
+pub def setNodeOnFilePaste(n: TreeNode, v: Option (PickedFile -> Void)): Void = match v { None -> match @n.facets { Some(b) -> match @b.gesture { Some(f) -> f.onFilePaste <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureGestureFacet(n); f.onFilePaste <- v } }
+
+// ── LayerFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeLastDirtyPaintFrame(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.lastDirtyPaintFrame, None -> -100 }, None -> -100 }
+pub def setNodeLastDirtyPaintFrame(n: TreeNode, v: Int): Void = { let f = ensureLayerFacet(n); f.lastDirtyPaintFrame <- v }
+pub def nodeDirtyPaintStreak(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.dirtyPaintStreak, None -> 0 }, None -> 0 }
+pub def setNodeDirtyPaintStreak(n: TreeNode, v: Int): Void = if (v == 0) match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.dirtyPaintStreak <- 0, None -> () }, None -> () } else { let f = ensureLayerFacet(n); f.dirtyPaintStreak <- v }
+pub def nodePaintCache(n: TreeNode): Option PaintSegment = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.paintCache, None -> None }, None -> None }
+pub def setNodePaintCache(n: TreeNode, v: Option PaintSegment): Void = match v { None -> match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.paintCache <- None, None -> () }, None -> () }, Some(_) -> { let f = ensureLayerFacet(n); f.paintCache <- v } }
+pub def nodeIsOverlayScrim(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.isOverlayScrim, None -> false }, None -> false }
+pub def setNodeIsOverlayScrim(n: TreeNode, v: Bool): Void = if (v) { let f = ensureLayerFacet(n); f.isOverlayScrim <- true } else match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.isOverlayScrim <- false, None -> () }, None -> () }
+pub def nodeIsLayer(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.isLayer, None -> false }, None -> false }
+pub def setNodeIsLayer(n: TreeNode, v: Bool): Void = if (v) { let f = ensureLayerFacet(n); f.isLayer <- true } else match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.isLayer <- false, None -> () }, None -> () }
+pub def nodeAutoPromotedLayer(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.autoPromotedLayer, None -> false }, None -> false }
+pub def setNodeAutoPromotedLayer(n: TreeNode, v: Bool): Void = if (v) { let f = ensureLayerFacet(n); f.autoPromotedLayer <- true } else match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.autoPromotedLayer <- false, None -> () }, None -> () }
+pub def nodeLayerContentDirty(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerContentDirty, None -> true }, None -> true }
+pub def setNodeLayerContentDirty(n: TreeNode, v: Bool): Void = { let f = ensureLayerFacet(n); f.layerContentDirty <- v }
+pub def nodeLayerContentGen(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerContentGen, None -> 0 }, None -> 0 }
+pub def setNodeLayerContentGen(n: TreeNode, v: Int): Void = { let f = ensureLayerFacet(n); f.layerContentGen <- v }
+pub def nodeLayerGlobalPaintGen(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerGlobalPaintGen, None -> 0 }, None -> 0 }
+pub def setNodeLayerGlobalPaintGen(n: TreeNode, v: Int): Void = { let f = ensureLayerFacet(n); f.layerGlobalPaintGen <- v }
+pub def nodeLayerLastBounds(n: TreeNode): Rect = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerLastBounds, None -> rectZero() }, None -> rectZero() }
+pub def setNodeLayerLastBounds(n: TreeNode, v: Rect): Void = { let f = ensureLayerFacet(n); f.layerLastBounds <- v }
+pub def nodeLayerTightBounds(n: TreeNode): Rect = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerTightBounds, None -> rectZero() }, None -> rectZero() }
+pub def setNodeLayerTightBounds(n: TreeNode, v: Rect): Void = { let f = ensureLayerFacet(n); f.layerTightBounds <- v }
+pub def nodeLayerDocBounds(n: TreeNode): Rect = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerDocBounds, None -> rectZero() }, None -> rectZero() }
+pub def setNodeLayerDocBounds(n: TreeNode, v: Rect): Void = { let f = ensureLayerFacet(n); f.layerDocBounds <- v }
+pub def nodeLayerBakeX(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerBakeX, None -> 0.0 }, None -> 0.0 }
+pub def setNodeLayerBakeX(n: TreeNode, v: Float): Void = { let f = ensureLayerFacet(n); f.layerBakeX <- v }
+pub def nodeLayerBakeY(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerBakeY, None -> 0.0 }, None -> 0.0 }
+pub def setNodeLayerBakeY(n: TreeNode, v: Float): Void = { let f = ensureLayerFacet(n); f.layerBakeY <- v }
+pub def nodeLayerBakeHasClip(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerBakeHasClip, None -> false }, None -> false }
+pub def setNodeLayerBakeHasClip(n: TreeNode, v: Bool): Void = { let f = ensureLayerFacet(n); f.layerBakeHasClip <- v }
+pub def nodeLayerBakeScrollClip(n: TreeNode): Rect = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerBakeScrollClip, None -> rectZero() }, None -> rectZero() }
+pub def setNodeLayerBakeScrollClip(n: TreeNode, v: Rect): Void = { let f = ensureLayerFacet(n); f.layerBakeScrollClip <- v }
+pub def nodeLayerBakeDocY0(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerBakeDocY0, None -> 0.0 }, None -> 0.0 }
+pub def setNodeLayerBakeDocY0(n: TreeNode, v: Float): Void = { let f = ensureLayerFacet(n); f.layerBakeDocY0 <- v }
+pub def nodeLayerBakeDocY1(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerBakeDocY1, None -> 0.0 }, None -> 0.0 }
+pub def setNodeLayerBakeDocY1(n: TreeNode, v: Float): Void = { let f = ensureLayerFacet(n); f.layerBakeDocY1 <- v }
+pub def nodeLayerEmpty(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerEmpty, None -> false }, None -> false }
+pub def setNodeLayerEmpty(n: TreeNode, v: Bool): Void = if (v) { let f = ensureLayerFacet(n); f.layerEmpty <- true } else match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.layerEmpty <- false, None -> () }, None -> () }
+pub def nodeLayerHasScrollY(n: TreeNode): Bool = match @n.facets { Some(b) -> match @b.layer { Some(f) -> @f.layerHasScrollY, None -> false }, None -> false }
+pub def setNodeLayerHasScrollY(n: TreeNode, v: Bool): Void = if (v) { let f = ensureLayerFacet(n); f.layerHasScrollY <- true } else match @n.facets { Some(b) -> match @b.layer { Some(f) -> f.layerHasScrollY <- false, None -> () }, None -> () }
+pub def nodeLayerChildLayersLen(n: TreeNode): Int = match @n.facets { Some(b) -> match @b.layer { Some(f) -> vecLen(f.layerChildLayers), None -> 0 }, None -> 0 }
+pub def nodeLayerChildLayersAt(n: TreeNode, i: Int): Option Int = match @n.facets { Some(b) -> match @b.layer { Some(f) -> vecGet(f.layerChildLayers, i), None -> None }, None -> None }
+pub def nodeLayerChildLayersClear(n: TreeNode): Void = match @n.facets { Some(b) -> match @b.layer { Some(f) -> vecClear(f.layerChildLayers), None -> () }, None -> () }
+pub def nodeLayerChildLayersPush(n: TreeNode, v: Int): Void = { let f = ensureLayerFacet(n); vecPush(f.layerChildLayers, v) }
+pub def nodeLayerChildLayersMut(n: TreeNode): Vec Int = { let f = ensureLayerFacet(n); f.layerChildLayers }
+
+// ── MetaFacet Lazy Accessors ────────────────────────────────────────────
+pub def nodeTag(n: TreeNode): String = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.tag, None -> "" }, None -> "" }
+pub def setNodeTag(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.meta { Some(f) -> f.tag <- "", None -> () }, None -> () } else { let f = ensureMetaFacet(n); f.tag <- v }
+pub def nodeAriaLabel(n: TreeNode): String = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.ariaLabel, None -> "" }, None -> "" }
+pub def setNodeAriaLabel(n: TreeNode, v: String): Void = if (strLen(v) == 0) match @n.facets { Some(b) -> match @b.meta { Some(f) -> f.ariaLabel <- "", None -> () }, None -> () } else { let f = ensureMetaFacet(n); f.ariaLabel <- v }
+pub def nodeHitSlop(n: TreeNode): Edges = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.hitSlop, None -> edgesZero() }, None -> edgesZero() }
+pub def setNodeHitSlopEdges(n: TreeNode, v: Edges): Void = { let f = ensureMetaFacet(n); f.hitSlop <- v }
+pub def nodeMinHitW(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.minHitW, None -> 0.0 }, None -> 0.0 }
+pub def setNodeMinHitW(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.meta { Some(f) -> f.minHitW <- 0.0, None -> () }, None -> () } else { let f = ensureMetaFacet(n); f.minHitW <- v }
+pub def nodeMinHitH(n: TreeNode): Float = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.minHitH, None -> 0.0 }, None -> 0.0 }
+pub def setNodeMinHitH(n: TreeNode, v: Float): Void = if (v == 0.0) match @n.facets { Some(b) -> match @b.meta { Some(f) -> f.minHitH <- 0.0, None -> () }, None -> () } else { let f = ensureMetaFacet(n); f.minHitH <- v }
+pub def nodeOwnOwner(n: TreeNode): Option Owner = match @n.facets { Some(b) -> match @b.meta { Some(f) -> @f.ownOwner, None -> None }, None -> None }
+pub def setNodeOwnOwner(n: TreeNode, v: Option Owner): Void = { let f = ensureMetaFacet(n); f.ownOwner <- v }
+
+// ── UiTree Accessors ───────────────────────────────────────────────────────
+pub def treeNodes(tree: UiTree): Vec TreeNode = tree.nodes
+pub def treeFreeIds(tree: UiTree): Vec Int = tree.freeIds
+pub def treeRootId(tree: UiTree): Int = tree.rootId
+pub def treeOverlayRootId(tree: UiTree): Int = tree.overlayRootId
+pub def treeMeasurer(tree: UiTree): TextMeasurer = tree.measurer
+pub def treeBgColor(tree: UiTree): Color = @tree.bgColor
+pub def setTreeBgColor(tree: UiTree, v: Color): Void = tree.bgColor <- v
+pub def treeViewportW(tree: UiTree): Float = @tree.viewportW
+pub def setTreeViewportW(tree: UiTree, v: Float): Void = tree.viewportW <- v
+pub def treeViewportH(tree: UiTree): Float = @tree.viewportH
+pub def setTreeViewportH(tree: UiTree, v: Float): Void = tree.viewportH <- v
+pub def treeSafeAreaTop(tree: UiTree): Float = @tree.safeAreaTop
+pub def setTreeSafeAreaTop(tree: UiTree, v: Float): Void = tree.safeAreaTop <- v
+pub def treeSafeAreaRight(tree: UiTree): Float = @tree.safeAreaRight
+pub def setTreeSafeAreaRight(tree: UiTree, v: Float): Void = tree.safeAreaRight <- v
+pub def treeSafeAreaBottom(tree: UiTree): Float = @tree.safeAreaBottom
+pub def setTreeSafeAreaBottom(tree: UiTree, v: Float): Void = tree.safeAreaBottom <- v
+pub def treeSafeAreaLeft(tree: UiTree): Float = @tree.safeAreaLeft
+pub def setTreeSafeAreaLeft(tree: UiTree, v: Float): Void = tree.safeAreaLeft <- v
+pub def treeDpr(tree: UiTree): Float = @tree.dpr
+pub def setTreeDpr(tree: UiTree, v: Float): Void = tree.dpr <- v
+pub def treeLayoutDirty(tree: UiTree): Bool = @tree.layoutDirty
+pub def setTreeLayoutDirty(tree: UiTree, v: Bool): Void = tree.layoutDirty <- v
+pub def treeLayoutFullDirty(tree: UiTree): Bool = @tree.layoutFullDirty
+pub def setTreeLayoutFullDirty(tree: UiTree, v: Bool): Void = tree.layoutFullDirty <- v
+pub def treeLayoutGen(tree: UiTree): Int = @tree.layoutGen
+pub def setTreeLayoutGen(tree: UiTree, v: Int): Void = tree.layoutGen <- v
+pub def treeImeStateGen(tree: UiTree): Int = @tree.imeStateGen
+pub def setTreeImeStateGen(tree: UiTree, v: Int): Void = tree.imeStateGen <- v
+pub def treePaintDirty(tree: UiTree): Bool = @tree.paintDirty
+pub def setTreePaintDirty(tree: UiTree, v: Bool): Void = tree.paintDirty <- v
+pub def treeRootPaintDirty(tree: UiTree): Bool = @tree.rootPaintDirty
+pub def setTreeRootPaintDirty(tree: UiTree, v: Bool): Void = tree.rootPaintDirty <- v
+pub def treeOverlayPaintDirty(tree: UiTree): Bool = @tree.overlayPaintDirty
+pub def setTreeOverlayPaintDirty(tree: UiTree, v: Bool): Void = tree.overlayPaintDirty <- v
+pub def treeSelPaintDirty(tree: UiTree): Bool = @tree.selPaintDirty
+pub def setTreeSelPaintDirty(tree: UiTree, v: Bool): Void = tree.selPaintDirty <- v
+pub def treeLayersDirty(tree: UiTree): Bool = @tree.layersDirty
+pub def setTreeLayersDirty(tree: UiTree, v: Bool): Void = tree.layersDirty <- v
+pub def treeCompositorDirty(tree: UiTree): Bool = @tree.compositorDirty
+pub def setTreeCompositorDirty(tree: UiTree, v: Bool): Void = tree.compositorDirty <- v
+pub def treeBaseContentGen(tree: UiTree): Int = @tree.baseContentGen
+pub def setTreeBaseContentGen(tree: UiTree, v: Int): Void = tree.baseContentGen <- v
+pub def treeOverlayContentGen(tree: UiTree): Int = @tree.overlayContentGen
+pub def setTreeOverlayContentGen(tree: UiTree, v: Int): Void = tree.overlayContentGen <- v
+pub def treeSelContentGen(tree: UiTree): Int = @tree.selContentGen
+pub def setTreeSelContentGen(tree: UiTree, v: Int): Void = tree.selContentGen <- v
+pub def treeSelEmpty(tree: UiTree): Bool = @tree.selEmpty
+pub def setTreeSelEmpty(tree: UiTree, v: Bool): Void = tree.selEmpty <- v
+pub def treeNextLayerContentGen(tree: UiTree): Int = @tree.nextLayerContentGen
+pub def setTreeNextLayerContentGen(tree: UiTree, v: Int): Void = tree.nextLayerContentGen <- v
+pub def treeRootPromotedLayers(tree: UiTree): Vec Int = tree.rootPromotedLayers
+pub def treeOverlayPromotedLayers(tree: UiTree): Vec Int = tree.overlayPromotedLayers
+pub def treeDisposedLayers(tree: UiTree): Vec Int = tree.disposedLayers
+pub def treeCompScrollActive(tree: UiTree): Bool = @tree.compScrollActive
+pub def setTreeCompScrollActive(tree: UiTree, v: Bool): Void = tree.compScrollActive <- v
+pub def treeActiveLayerCollect(tree: UiTree): Option (Vec Int) = @tree.activeLayerCollect
+pub def setTreeActiveLayerCollect(tree: UiTree, v: Option (Vec Int)): Void = tree.activeLayerCollect <- v
+pub def treeLayerRootPaintId(tree: UiTree): Int = @tree.layerRootPaintId
+pub def setTreeLayerRootPaintId(tree: UiTree, v: Int): Void = tree.layerRootPaintId <- v
+pub def treeGlobalPaintGen(tree: UiTree): Int = @tree.globalPaintGen
+pub def setTreeGlobalPaintGen(tree: UiTree, v: Int): Void = tree.globalPaintGen <- v
+pub def treePaintFrameSeq(tree: UiTree): Int = @tree.paintFrameSeq
+pub def setTreePaintFrameSeq(tree: UiTree, v: Int): Void = tree.paintFrameSeq <- v
+pub def treeHoveredId(tree: UiTree): Int = @tree.hoveredId
+pub def setTreeHoveredId(tree: UiTree, v: Int): Void = tree.hoveredId <- v
+pub def treeHoverChain(tree: UiTree): Vec Int = tree.hoverChain
+pub def treeHoverChainScratch(tree: UiTree): Vec Int = tree.hoverChainScratch
+pub def treePressedId(tree: UiTree): Int = @tree.pressedId
+pub def setTreePressedId(tree: UiTree, v: Int): Void = tree.pressedId <- v
+pub def treeFocusedId(tree: UiTree): Int = @tree.focusedId
+pub def setTreeFocusedId(tree: UiTree, v: Int): Void = tree.focusedId <- v
+pub def treeCursorKind(tree: UiTree): CursorKind = @tree.cursorKind
+pub def setTreeCursorKind(tree: UiTree, v: CursorKind): Void = tree.cursorKind <- v
+pub def treeCaretBlinkOn(tree: UiTree): Bool = @tree.caretBlinkOn
+pub def setTreeCaretBlinkOn(tree: UiTree, v: Bool): Void = tree.caretBlinkOn <- v
+pub def treeCaretTrackpadActive(tree: UiTree): Bool = @tree.caretTrackpadActive
+pub def setTreeCaretTrackpadActive(tree: UiTree, v: Bool): Void = tree.caretTrackpadActive <- v
+pub def treeCaretFloatProg(tree: UiTree): Float = @tree.caretFloatProg
+pub def setTreeCaretFloatProg(tree: UiTree, v: Float): Void = tree.caretFloatProg <- v
+pub def treeCaretVisX(tree: UiTree): Float = @tree.caretVisX
+pub def setTreeCaretVisX(tree: UiTree, v: Float): Void = tree.caretVisX <- v
+pub def treeCaretVisY(tree: UiTree): Float = @tree.caretVisY
+pub def setTreeCaretVisY(tree: UiTree, v: Float): Void = tree.caretVisY <- v
+pub def treeCaretVisH(tree: UiTree): Float = @tree.caretVisH
+pub def setTreeCaretVisH(tree: UiTree, v: Float): Void = tree.caretVisH <- v
+pub def treeCaretVisInit(tree: UiTree): Bool = @tree.caretVisInit
+pub def setTreeCaretVisInit(tree: UiTree, v: Bool): Void = tree.caretVisInit <- v
+pub def treeCaretVisNodeId(tree: UiTree): Int = @tree.caretVisNodeId
+pub def setTreeCaretVisNodeId(tree: UiTree, v: Int): Void = tree.caretVisNodeId <- v
+pub def treeCaretPrevStepMs(tree: UiTree): Float = @tree.caretPrevStepMs
+pub def setTreeCaretPrevStepMs(tree: UiTree, v: Float): Void = tree.caretPrevStepMs <- v
+pub def treeScrollBarColor(tree: UiTree): Color = @tree.scrollBarColor
+pub def setTreeScrollBarColor(tree: UiTree, v: Color): Void = tree.scrollBarColor <- v
+pub def treeOnOverlayDismiss(tree: UiTree): Option (() -> Void) = @tree.onOverlayDismiss
+pub def setTreeOnOverlayDismiss(tree: UiTree, v: Option (() -> Void)): Void = tree.onOverlayDismiss <- v
+pub def treeOverlayDismissStack(tree: UiTree): Vec (Int, () -> Void) = @tree.overlayDismissStack
+pub def setTreeOverlayDismissStack(tree: UiTree, v: Vec (Int, () -> Void)): Void = tree.overlayDismissStack <- v
+pub def treeHitSlopCount(tree: UiTree): Int = @tree.hitSlopCount
+pub def setTreeHitSlopCount(tree: UiTree, v: Int): Void = tree.hitSlopCount <- v
+pub def treeDragMode(tree: UiTree): Int = @tree.dragMode
+pub def setTreeDragMode(tree: UiTree, v: Int): Void = tree.dragMode <- v
+pub def treeDragNodeId(tree: UiTree): Int = @tree.dragNodeId
+pub def setTreeDragNodeId(tree: UiTree, v: Int): Void = tree.dragNodeId <- v
+pub def treeDragScrollXNodeId(tree: UiTree): Int = @tree.dragScrollXNodeId
+pub def setTreeDragScrollXNodeId(tree: UiTree, v: Int): Void = tree.dragScrollXNodeId <- v
+pub def treeDragScrollYNodeId(tree: UiTree): Int = @tree.dragScrollYNodeId
+pub def setTreeDragScrollYNodeId(tree: UiTree, v: Int): Void = tree.dragScrollYNodeId <- v
+pub def treeDragAxisLock(tree: UiTree): Int = @tree.dragAxisLock
+pub def setTreeDragAxisLock(tree: UiTree, v: Int): Void = tree.dragAxisLock <- v
+pub def treeDragTopPullFired(tree: UiTree): Bool = @tree.dragTopPullFired
+pub def setTreeDragTopPullFired(tree: UiTree, v: Bool): Void = tree.dragTopPullFired <- v
+pub def treeDragStartX(tree: UiTree): Float = @tree.dragStartX
+pub def setTreeDragStartX(tree: UiTree, v: Float): Void = tree.dragStartX <- v
+pub def treeDragStartY(tree: UiTree): Float = @tree.dragStartY
+pub def setTreeDragStartY(tree: UiTree, v: Float): Void = tree.dragStartY <- v
+pub def treeDragGrabOffX(tree: UiTree): Float = @tree.dragGrabOffX
+pub def setTreeDragGrabOffX(tree: UiTree, v: Float): Void = tree.dragGrabOffX <- v
+pub def treeDragGrabOffY(tree: UiTree): Float = @tree.dragGrabOffY
+pub def setTreeDragGrabOffY(tree: UiTree, v: Float): Void = tree.dragGrabOffY <- v
+pub def treeDragLastX(tree: UiTree): Float = @tree.dragLastX
+pub def setTreeDragLastX(tree: UiTree, v: Float): Void = tree.dragLastX <- v
+pub def treeDragLastY(tree: UiTree): Float = @tree.dragLastY
+pub def setTreeDragLastY(tree: UiTree, v: Float): Void = tree.dragLastY <- v
+pub def treeDragInitScrollX(tree: UiTree): Float = @tree.dragInitScrollX
+pub def setTreeDragInitScrollX(tree: UiTree, v: Float): Void = tree.dragInitScrollX <- v
+pub def treeDragInitScrollY(tree: UiTree): Float = @tree.dragInitScrollY
+pub def setTreeDragInitScrollY(tree: UiTree, v: Float): Void = tree.dragInitScrollY <- v
+pub def treeTouchMoved(tree: UiTree): Bool = @tree.touchMoved
+pub def setTreeTouchMoved(tree: UiTree, v: Bool): Void = tree.touchMoved <- v
+pub def treeTouchInputMode(tree: UiTree): Bool = @tree.touchInputMode
+pub def setTreeTouchInputMode(tree: UiTree, v: Bool): Void = tree.touchInputMode <- v
+pub def treeTouchScrolling(tree: UiTree): Bool = @tree.touchScrolling
+pub def setTreeTouchScrolling(tree: UiTree, v: Bool): Void = tree.touchScrolling <- v
+pub def treeLongPressPendingMove(tree: UiTree): Bool = @tree.longPressPendingMove
+pub def setTreeLongPressPendingMove(tree: UiTree, v: Bool): Void = tree.longPressPendingMove <- v
+pub def treePinchActive(tree: UiTree): Bool = @tree.pinchActive
+pub def setTreePinchActive(tree: UiTree, v: Bool): Void = tree.pinchActive <- v
+pub def treePinchNodeId(tree: UiTree): Int = @tree.pinchNodeId
+pub def setTreePinchNodeId(tree: UiTree, v: Int): Void = tree.pinchNodeId <- v
+pub def treePinchPrevCx(tree: UiTree): Float = @tree.pinchPrevCx
+pub def setTreePinchPrevCx(tree: UiTree, v: Float): Void = tree.pinchPrevCx <- v
+pub def treePinchPrevCy(tree: UiTree): Float = @tree.pinchPrevCy
+pub def setTreePinchPrevCy(tree: UiTree, v: Float): Void = tree.pinchPrevCy <- v
+pub def treePinchPrevSpan(tree: UiTree): Float = @tree.pinchPrevSpan
+pub def setTreePinchPrevSpan(tree: UiTree, v: Float): Void = tree.pinchPrevSpan <- v
+pub def treePinchSuppressTap(tree: UiTree): Bool = @tree.pinchSuppressTap
+pub def setTreePinchSuppressTap(tree: UiTree, v: Bool): Void = tree.pinchSuppressTap <- v
+pub def treeDesktopSelMenuVisible(tree: UiTree): Bool = @tree.desktopSelMenuVisible
+pub def setTreeDesktopSelMenuVisible(tree: UiTree, v: Bool): Void = tree.desktopSelMenuVisible <- v
+pub def treePendingFocusIme(tree: UiTree): Bool = @tree.pendingFocusIme
+pub def setTreePendingFocusIme(tree: UiTree, v: Bool): Void = tree.pendingFocusIme <- v
+pub def treeCaretToolbarVisible(tree: UiTree): Bool = @tree.caretToolbarVisible
+pub def setTreeCaretToolbarVisible(tree: UiTree, v: Bool): Void = tree.caretToolbarVisible <- v
+pub def treeNativeInputEditMenu(tree: UiTree): Bool = @tree.nativeInputEditMenu
+pub def setTreeNativeInputEditMenu(tree: UiTree, v: Bool): Void = tree.nativeInputEditMenu <- v
+pub def treeEditMenuGen(tree: UiTree): Int = @tree.editMenuGen
+pub def setTreeEditMenuGen(tree: UiTree, v: Int): Void = tree.editMenuGen <- v
+pub def treeSelScopeId(tree: UiTree): Int = @tree.selScopeId
+pub def setTreeSelScopeId(tree: UiTree, v: Int): Void = tree.selScopeId <- v
+pub def treeSelAnchorNodeId(tree: UiTree): Int = @tree.selAnchorNodeId
+pub def setTreeSelAnchorNodeId(tree: UiTree, v: Int): Void = tree.selAnchorNodeId <- v
+pub def treeSelAnchorByte(tree: UiTree): Int = @tree.selAnchorByte
+pub def setTreeSelAnchorByte(tree: UiTree, v: Int): Void = tree.selAnchorByte <- v
+pub def treeSelFocusNodeId(tree: UiTree): Int = @tree.selFocusNodeId
+pub def setTreeSelFocusNodeId(tree: UiTree, v: Int): Void = tree.selFocusNodeId <- v
+pub def treeSelFocusByte(tree: UiTree): Int = @tree.selFocusByte
+pub def setTreeSelFocusByte(tree: UiTree, v: Int): Void = tree.selFocusByte <- v
+pub def treeSelMultiActive(tree: UiTree): Bool = @tree.selMultiActive
+pub def setTreeSelMultiActive(tree: UiTree, v: Bool): Void = tree.selMultiActive <- v
+pub def treeSelNodes(tree: UiTree): Vec Int = tree.selNodes
+pub def treeSelGranularity(tree: UiTree): SelGranularity = @tree.selGranularity
+pub def setTreeSelGranularity(tree: UiTree, v: SelGranularity): Void = tree.selGranularity <- v
+pub def treeSelAnchorRangeLo(tree: UiTree): Int = @tree.selAnchorRangeLo
+pub def setTreeSelAnchorRangeLo(tree: UiTree, v: Int): Void = tree.selAnchorRangeLo <- v
+pub def treeSelAnchorRangeHi(tree: UiTree): Int = @tree.selAnchorRangeHi
+pub def setTreeSelAnchorRangeHi(tree: UiTree, v: Int): Void = tree.selAnchorRangeHi <- v
+pub def treeLastClickTargetId(tree: UiTree): Int = @tree.lastClickTargetId
+pub def setTreeLastClickTargetId(tree: UiTree, v: Int): Void = tree.lastClickTargetId <- v
+pub def treeLastClickCount(tree: UiTree): Int = @tree.lastClickCount
+pub def setTreeLastClickCount(tree: UiTree, v: Int): Void = tree.lastClickCount <- v
+pub def treeSelStartHandleRect(tree: UiTree): Rect = @tree.selStartHandleRect
+pub def setTreeSelStartHandleRect(tree: UiTree, v: Rect): Void = tree.selStartHandleRect <- v
+pub def treeSelEndHandleRect(tree: UiTree): Rect = @tree.selEndHandleRect
+pub def setTreeSelEndHandleRect(tree: UiTree, v: Rect): Void = tree.selEndHandleRect <- v
+pub def treeCaretHandleRect(tree: UiTree): Rect = @tree.caretHandleRect
+pub def setTreeCaretHandleRect(tree: UiTree, v: Rect): Void = tree.caretHandleRect <- v
+pub def treeSelStartKnobCenterX(tree: UiTree): Float = @tree.selStartKnobCenterX
+pub def setTreeSelStartKnobCenterX(tree: UiTree, v: Float): Void = tree.selStartKnobCenterX <- v
+pub def treeSelStartKnobCenterY(tree: UiTree): Float = @tree.selStartKnobCenterY
+pub def setTreeSelStartKnobCenterY(tree: UiTree, v: Float): Void = tree.selStartKnobCenterY <- v
+pub def treeSelStartBarX(tree: UiTree): Float = @tree.selStartBarX
+pub def setTreeSelStartBarX(tree: UiTree, v: Float): Void = tree.selStartBarX <- v
+pub def treeSelStartBarMidY(tree: UiTree): Float = @tree.selStartBarMidY
+pub def setTreeSelStartBarMidY(tree: UiTree, v: Float): Void = tree.selStartBarMidY <- v
+pub def treeSelEndKnobCenterX(tree: UiTree): Float = @tree.selEndKnobCenterX
+pub def setTreeSelEndKnobCenterX(tree: UiTree, v: Float): Void = tree.selEndKnobCenterX <- v
+pub def treeSelEndKnobCenterY(tree: UiTree): Float = @tree.selEndKnobCenterY
+pub def setTreeSelEndKnobCenterY(tree: UiTree, v: Float): Void = tree.selEndKnobCenterY <- v
+pub def treeSelEndBarX(tree: UiTree): Float = @tree.selEndBarX
+pub def setTreeSelEndBarX(tree: UiTree, v: Float): Void = tree.selEndBarX <- v
+pub def treeSelEndBarMidY(tree: UiTree): Float = @tree.selEndBarMidY
+pub def setTreeSelEndBarMidY(tree: UiTree, v: Float): Void = tree.selEndBarMidY <- v
+pub def treeCaretKnobCenterX(tree: UiTree): Float = @tree.caretKnobCenterX
+pub def setTreeCaretKnobCenterX(tree: UiTree, v: Float): Void = tree.caretKnobCenterX <- v
+pub def treeCaretKnobCenterY(tree: UiTree): Float = @tree.caretKnobCenterY
+pub def setTreeCaretKnobCenterY(tree: UiTree, v: Float): Void = tree.caretKnobCenterY <- v
+pub def treeCaretBarX(tree: UiTree): Float = @tree.caretBarX
+pub def setTreeCaretBarX(tree: UiTree, v: Float): Void = tree.caretBarX <- v
+pub def treeCaretBarMidY(tree: UiTree): Float = @tree.caretBarMidY
+pub def setTreeCaretBarMidY(tree: UiTree, v: Float): Void = tree.caretBarMidY <- v
+pub def treeSelMenuItems(tree: UiTree): Vec SelMenuItem = tree.selMenuItems
+pub def treeSelMenuRect(tree: UiTree): Rect = @tree.selMenuRect
+pub def setTreeSelMenuRect(tree: UiTree, v: Rect): Void = tree.selMenuRect <- v
+pub def treeSelectionBarHoveredIdx(tree: UiTree): Int = @tree.selectionBarHoveredIdx
+pub def setTreeSelectionBarHoveredIdx(tree: UiTree, v: Int): Void = tree.selectionBarHoveredIdx <- v
+pub def treeSelectionBarPressedIdx(tree: UiTree): Int = @tree.selectionBarPressedIdx
+pub def setTreeSelectionBarPressedIdx(tree: UiTree, v: Int): Void = tree.selectionBarPressedIdx <- v
+pub def treeSelectionCopyRect(tree: UiTree): Rect = @tree.selectionCopyRect
+pub def setTreeSelectionCopyRect(tree: UiTree, v: Rect): Void = tree.selectionCopyRect <- v
+pub def treeSelectionAllRect(tree: UiTree): Rect = @tree.selectionAllRect
+pub def setTreeSelectionAllRect(tree: UiTree, v: Rect): Void = tree.selectionAllRect <- v
+pub def treeSelectionCutRect(tree: UiTree): Rect = @tree.selectionCutRect
+pub def setTreeSelectionCutRect(tree: UiTree, v: Rect): Void = tree.selectionCutRect <- v
+pub def treeSelectionPasteRect(tree: UiTree): Rect = @tree.selectionPasteRect
+pub def setTreeSelectionPasteRect(tree: UiTree, v: Rect): Void = tree.selectionPasteRect <- v
+pub def treeSelectionCopyNodeId(tree: UiTree): Int = @tree.selectionCopyNodeId
+pub def setTreeSelectionCopyNodeId(tree: UiTree, v: Int): Void = tree.selectionCopyNodeId <- v
+pub def treeSelMenuAnimWant(tree: UiTree): Bool = @tree.selMenuAnimWant
+pub def setTreeSelMenuAnimWant(tree: UiTree, v: Bool): Void = tree.selMenuAnimWant <- v
+pub def treeSelMenuAnimActive(tree: UiTree): Bool = @tree.selMenuAnimActive
+pub def setTreeSelMenuAnimActive(tree: UiTree, v: Bool): Void = tree.selMenuAnimActive <- v
+pub def treeSelMenuAnimEntering(tree: UiTree): Bool = @tree.selMenuAnimEntering
+pub def setTreeSelMenuAnimEntering(tree: UiTree, v: Bool): Void = tree.selMenuAnimEntering <- v
+pub def treeSelMenuAnimProg(tree: UiTree): Float = @tree.selMenuAnimProg
+pub def setTreeSelMenuAnimProg(tree: UiTree, v: Float): Void = tree.selMenuAnimProg <- v
+pub def treeSelMenuAnimFrom(tree: UiTree): Float = @tree.selMenuAnimFrom
+pub def setTreeSelMenuAnimFrom(tree: UiTree, v: Float): Void = tree.selMenuAnimFrom <- v
+pub def treeSelMenuAnimStartMs(tree: UiTree): Float = @tree.selMenuAnimStartMs
+pub def setTreeSelMenuAnimStartMs(tree: UiTree, v: Float): Void = tree.selMenuAnimStartMs <- v
+pub def treeSelMenuAnimDurMs(tree: UiTree): Float = @tree.selMenuAnimDurMs
+pub def setTreeSelMenuAnimDurMs(tree: UiTree, v: Float): Void = tree.selMenuAnimDurMs <- v
+pub def treeSelMenuSnap(tree: UiTree): Option SelMenuSnapshot = @tree.selMenuSnap
+pub def setTreeSelMenuSnap(tree: UiTree, v: Option SelMenuSnapshot): Void = tree.selMenuSnap <- v
+pub def treeSelLoupeAnimWant(tree: UiTree): Bool = @tree.selLoupeAnimWant
+pub def setTreeSelLoupeAnimWant(tree: UiTree, v: Bool): Void = tree.selLoupeAnimWant <- v
+pub def treeSelLoupeAnimActive(tree: UiTree): Bool = @tree.selLoupeAnimActive
+pub def setTreeSelLoupeAnimActive(tree: UiTree, v: Bool): Void = tree.selLoupeAnimActive <- v
+pub def treeSelLoupeAnimEntering(tree: UiTree): Bool = @tree.selLoupeAnimEntering
+pub def setTreeSelLoupeAnimEntering(tree: UiTree, v: Bool): Void = tree.selLoupeAnimEntering <- v
+pub def treeSelLoupeAnimProg(tree: UiTree): Float = @tree.selLoupeAnimProg
+pub def setTreeSelLoupeAnimProg(tree: UiTree, v: Float): Void = tree.selLoupeAnimProg <- v
+pub def treeSelLoupeAnimFrom(tree: UiTree): Float = @tree.selLoupeAnimFrom
+pub def setTreeSelLoupeAnimFrom(tree: UiTree, v: Float): Void = tree.selLoupeAnimFrom <- v
+pub def treeSelLoupeAnimStartMs(tree: UiTree): Float = @tree.selLoupeAnimStartMs
+pub def setTreeSelLoupeAnimStartMs(tree: UiTree, v: Float): Void = tree.selLoupeAnimStartMs <- v
+pub def treeSelLoupeAnimDurMs(tree: UiTree): Float = @tree.selLoupeAnimDurMs
+pub def setTreeSelLoupeAnimDurMs(tree: UiTree, v: Float): Void = tree.selLoupeAnimDurMs <- v
+pub def treeSelLoupeRect(tree: UiTree): Rect = @tree.selLoupeRect
+pub def setTreeSelLoupeRect(tree: UiTree, v: Rect): Void = tree.selLoupeRect <- v
+pub def treeSelLoupeVisY(tree: UiTree): Float = @tree.selLoupeVisY
+pub def setTreeSelLoupeVisY(tree: UiTree, v: Float): Void = tree.selLoupeVisY <- v
+pub def treeSelLoupeVisInit(tree: UiTree): Bool = @tree.selLoupeVisInit
+pub def setTreeSelLoupeVisInit(tree: UiTree, v: Bool): Void = tree.selLoupeVisInit <- v
+pub def treeSelLoupePrevStepMs(tree: UiTree): Float = @tree.selLoupePrevStepMs
+pub def setTreeSelLoupePrevStepMs(tree: UiTree, v: Float): Void = tree.selLoupePrevStepMs <- v
+pub def treeSelLoupeSnap(tree: UiTree): Option SelLoupeSnapshot = @tree.selLoupeSnap
+pub def setTreeSelLoupeSnap(tree: UiTree, v: Option SelLoupeSnapshot): Void = tree.selLoupeSnap <- v
+pub def treeEdgeSwipePhase(tree: UiTree): Int = @tree.edgeSwipePhase
+pub def setTreeEdgeSwipePhase(tree: UiTree, v: Int): Void = tree.edgeSwipePhase <- v
+pub def treeEdgeSwipeNodeId(tree: UiTree): Int = @tree.edgeSwipeNodeId
+pub def setTreeEdgeSwipeNodeId(tree: UiTree, v: Int): Void = tree.edgeSwipeNodeId <- v
+pub def treeEdgeSwipeBidirectional(tree: UiTree): Bool = @tree.edgeSwipeBidirectional
+pub def setTreeEdgeSwipeBidirectional(tree: UiTree, v: Bool): Void = tree.edgeSwipeBidirectional <- v
+pub def treeEdgeSwipeHitId(tree: UiTree): Int = @tree.edgeSwipeHitId
+pub def setTreeEdgeSwipeHitId(tree: UiTree, v: Int): Void = tree.edgeSwipeHitId <- v
+pub def treeEdgeSwipeEdge(tree: UiTree): SwipeEdge = @tree.edgeSwipeEdge
+pub def setTreeEdgeSwipeEdge(tree: UiTree, v: SwipeEdge): Void = tree.edgeSwipeEdge <- v
+pub def treeEdgeSwipeIsClose(tree: UiTree): Bool = @tree.edgeSwipeIsClose
+pub def setTreeEdgeSwipeIsClose(tree: UiTree, v: Bool): Void = tree.edgeSwipeIsClose <- v
+pub def treeEdgeSwipeTravel(tree: UiTree): Float = @tree.edgeSwipeTravel
+pub def setTreeEdgeSwipeTravel(tree: UiTree, v: Float): Void = tree.edgeSwipeTravel <- v
+pub def treeEdgeSwipeStartX(tree: UiTree): Float = @tree.edgeSwipeStartX
+pub def setTreeEdgeSwipeStartX(tree: UiTree, v: Float): Void = tree.edgeSwipeStartX <- v
+pub def treeEdgeSwipeStartY(tree: UiTree): Float = @tree.edgeSwipeStartY
+pub def setTreeEdgeSwipeStartY(tree: UiTree, v: Float): Void = tree.edgeSwipeStartY <- v
+pub def treeEdgeSwipeLastDx(tree: UiTree): Float = @tree.edgeSwipeLastDx
+pub def setTreeEdgeSwipeLastDx(tree: UiTree, v: Float): Void = tree.edgeSwipeLastDx <- v
+pub def treeEdgeSwipeLastProgress(tree: UiTree): Float = @tree.edgeSwipeLastProgress
+pub def setTreeEdgeSwipeLastProgress(tree: UiTree, v: Float): Void = tree.edgeSwipeLastProgress <- v
+
+// ── Node Construction & Arena Operations ───────────────────────────────────
+
+def makeTreeNode(id: Int, parentId: Int, owner: Owner, ownsOwner: Bool, gen: Int, inOverlay: Bool, overlayTop: Bool): TreeNode =
+    TreeNode {
+        id: id,
+        gen: gen,
+        parent: parentId,
+        inOverlay: inOverlay,
+        overlayTop: overlayTop,
+        ownsOwner: ownsOwner,
+        owner: owner,
+        alive: cell true,
+        layout: cell defaultLayoutStyle,
+        visual: cell defaultVisualStyle,
+        box: cell defaultComputedBox,
+        children: cell None,
+        facets: cell None,
+    }
+
+/// Create a fresh retained `UiTree` with root node `0` and floating overlay root `1`.
+pub def treeNew(measurer: TextMeasurer, w: Float, h: Float, bg: Color): UiTree = {
+    let nodes: Vec TreeNode = vecNew();
+    let root = makeTreeNode(0, -1, ownerNew(), true, 1, false, false);
+    setNodeWidthHeight(root, SizeFixed(w), SizeFixed(h));
+    vecPush(nodes, root);
+
+    let overlay = makeTreeNode(1, -1, ownerNew(), true, 1, true, false);
+    let ol = @overlay.layout;
+    overlay.layout <- LayoutStyle { ..ol, dir: DirStack, width: SizeFixed(w), height: SizeFixed(h) };
+    vecPush(nodes, overlay);
+
+    UiTree {
+        nodes: nodes,
+        freeIds: vecNew(),
+        rootId: 0,
+        overlayRootId: 1,
+        measurer: measurer,
+        bgColor: cell bg,
+        viewportW: cell w,
+        viewportH: cell h,
+        safeAreaTop: cell 0.0,
+        safeAreaRight: cell 0.0,
+        safeAreaBottom: cell 0.0,
+        safeAreaLeft: cell 0.0,
+        dpr: cell 1.0,
+        layoutDirty: cell true,
+        layoutFullDirty: cell true,
+        layoutGen: cell 0,
+        imeStateGen: cell 1,
+        paintDirty: cell true,
+        rootPaintDirty: cell true,
+        overlayPaintDirty: cell true,
+        selPaintDirty: cell true,
+        layersDirty: cell true,
+        compositorDirty: cell true,
+        baseContentGen: cell 0,
+        overlayContentGen: cell 0,
+        selContentGen: cell 0,
+        selEmpty: cell true,
+        nextLayerContentGen: cell 1,
+        rootPromotedLayers: vecNew(),
+        overlayPromotedLayers: vecNew(),
+        disposedLayers: vecNew(),
+        compScrollActive: cell false,
+        activeLayerCollect: cell None,
+        layerRootPaintId: cell -1,
+        globalPaintGen: cell 1,
+        paintFrameSeq: cell 0,
+        hoveredId: cell -1,
+        hoverChain: vecNew(),
+        hoverChainScratch: vecNew(),
+        pressedId: cell -1,
+        focusedId: cell -1,
+        cursorKind: cell CursorDefault,
+        caretBlinkOn: cell true,
+        caretTrackpadActive: cell false,
+        caretFloatProg: cell 0.0,
+        caretVisX: cell 0.0,
+        caretVisY: cell 0.0,
+        caretVisH: cell 0.0,
+        caretVisInit: cell false,
+        caretVisNodeId: cell -1,
+        caretPrevStepMs: cell 0.0,
+        scrollBarColor: cell colorFromRaw(0x94A3B888),
+        onOverlayDismiss: cell None,
+        overlayDismissStack: cell vecNew(),
+        hitSlopCount: cell 0,
+        dragMode: cell 0,
+        dragNodeId: cell -1,
+        dragScrollXNodeId: cell -1,
+        dragScrollYNodeId: cell -1,
+        dragAxisLock: cell 0,
+        dragTopPullFired: cell false,
+        dragStartX: cell 0.0,
+        dragStartY: cell 0.0,
+        dragGrabOffX: cell 0.0,
+        dragGrabOffY: cell 0.0,
+        dragLastX: cell 0.0,
+        dragLastY: cell 0.0,
+        dragInitScrollX: cell 0.0,
+        dragInitScrollY: cell 0.0,
+        touchMoved: cell false,
+        touchInputMode: cell false,
+        touchScrolling: cell false,
+        longPressPendingMove: cell false,
+        pinchActive: cell false,
+        pinchNodeId: cell -1,
+        pinchPrevCx: cell 0.0,
+        pinchPrevCy: cell 0.0,
+        pinchPrevSpan: cell 0.0,
+        pinchSuppressTap: cell false,
+        desktopSelMenuVisible: cell false,
+        pendingFocusIme: cell false,
+        caretToolbarVisible: cell false,
+        nativeInputEditMenu: cell false,
+        editMenuGen: cell 0,
+        selScopeId: cell -1,
+        selAnchorNodeId: cell -1,
+        selAnchorByte: cell 0,
+        selFocusNodeId: cell -1,
+        selFocusByte: cell 0,
+        selMultiActive: cell false,
+        selNodes: vecNew(),
+        selGranularity: cell SelChar,
+        selAnchorRangeLo: cell 0,
+        selAnchorRangeHi: cell 0,
+        lastClickTargetId: cell -1,
+        lastClickCount: cell 0,
+        selStartHandleRect: cell rectZero(),
+        selEndHandleRect: cell rectZero(),
+        caretHandleRect: cell rectZero(),
+        selStartKnobCenterX: cell 0.0,
+        selStartKnobCenterY: cell 0.0,
+        selStartBarX: cell 0.0,
+        selStartBarMidY: cell 0.0,
+        selEndKnobCenterX: cell 0.0,
+        selEndKnobCenterY: cell 0.0,
+        selEndBarX: cell 0.0,
+        selEndBarMidY: cell 0.0,
+        caretKnobCenterX: cell 0.0,
+        caretKnobCenterY: cell 0.0,
+        caretBarX: cell 0.0,
+        caretBarMidY: cell 0.0,
+        selMenuItems: vecNew(),
+        selMenuRect: cell rectZero(),
+        selectionBarHoveredIdx: cell -1,
+        selectionBarPressedIdx: cell -1,
+        selectionCopyRect: cell rectZero(),
+        selectionAllRect: cell rectZero(),
+        selectionCutRect: cell rectZero(),
+        selectionPasteRect: cell rectZero(),
+        selectionCopyNodeId: cell -1,
+        selMenuAnimWant: cell false,
+        selMenuAnimActive: cell false,
+        selMenuAnimEntering: cell false,
+        selMenuAnimProg: cell 0.0,
+        selMenuAnimFrom: cell 0.0,
+        selMenuAnimStartMs: cell 0.0,
+        selMenuAnimDurMs: cell 160.0,
+        selMenuSnap: cell None,
+        selLoupeAnimWant: cell false,
+        selLoupeAnimActive: cell false,
+        selLoupeAnimEntering: cell false,
+        selLoupeAnimProg: cell 0.0,
+        selLoupeAnimFrom: cell 0.0,
+        selLoupeAnimStartMs: cell 0.0,
+        selLoupeAnimDurMs: cell 145.0,
+        selLoupeRect: cell rectZero(),
+        selLoupeVisY: cell 0.0,
+        selLoupeVisInit: cell false,
+        selLoupePrevStepMs: cell 0.0,
+        selLoupeSnap: cell None,
+        edgeSwipePhase: cell 0,
+        edgeSwipeNodeId: cell -1,
+        edgeSwipeBidirectional: cell false,
+        edgeSwipeHitId: cell -1,
+        edgeSwipeEdge: cell EdgeLeft,
+        edgeSwipeIsClose: cell false,
+        edgeSwipeTravel: cell 288.0,
+        edgeSwipeStartX: cell 0.0,
+        edgeSwipeStartY: cell 0.0,
+        edgeSwipeLastDx: cell 0.0,
+        edgeSwipeLastProgress: cell 0.0,
+    }
+}
+
+/// Fetch node by raw integer ID (bounds-checked with SMT-proved `arenaSlotValid`).
+pub def treeGet(tree: UiTree, id: Int): Option TreeNode =
+    if (arenaSlotValid(vecLen(tree.nodes), id)) vecGet(tree.nodes, id) else None
+
+/// Fetch live node only if its immutable slot generation matches `expectedGen` (guards against recycled IDs).
+pub def treeGetGen(tree: UiTree, id: Int, expectedGen: Int): Option TreeNode =
+    match treeGet(tree, id) {
+        Some(n) if (arenaGenMatches(@n.alive, n.gen, expectedGen)) -> Some(n),
+        _ -> None,
+    }
+
+/// Reserve a distinct compositor layer ID for a horizontal scrollbar thumb.
+pub def thumbLayerId(id: Int): Int = 0x40000000 + id
+
+/// Whether `n` defines a horizontally scrollable layer with active overflow.
+pub def hasHorizontalLayer(n: TreeNode): Bool =
+    nodeScrollXEnabled(n) && !(nodeScrollable(n)) && !(nodeIsLayer(n))
+    && nodeContentW(n) > nodeInnerRect(n).w && nodeChildCount(n) > 0
+    && !(nodeHasText(n) || nodeHasRichText(n) || nodeIsTextInput(n)) && strLen(nodeImageUrl(n)) == 0
+
+/// Maximum outward hit-slop/min-target expansion margin of `n` itself.
+pub def nodeSelfSlopMargin(n: TreeNode): Float = {
+    let sl = nodeHitSlop(n);
+    let eMax = maxFloat(maxFloat(sl.top, sl.bottom), maxFloat(sl.left, sl.right));
+    let mMax = maxFloat(nodeMinHitW(n), nodeMinHitH(n)) * 0.5;
+    maxFloat(eMax, mMax)
+}
+
+/// Whether `n` has any non-zero hit-slop or minimum hit-target expansion.
+pub def nodeHasHitExpansion(n: TreeNode): Bool = nodeSelfSlopMargin(n) > 0.0
+
+/// Propagate hit-slop margin upward to ancestors so hit-testing skips clean subtrees in O(1).
+pub def propagateSlopMarginUp(tree: UiTree, startId: Int, margin: Float): Void = {
+    if (margin > 0.0) {
+        let cur = cell startId;
+        while (@cur >= 0) {
+            match treeGet(tree, @cur) {
+                Some(an) -> {
+                    if (nodeSubtreeSlopMargin(an) >= margin) {
+                        cur <- -1
+                    } else {
+                        setNodeSubtreeSlopMargin(an, margin);
+                        cur <- an.parent
+                    }
+                },
+                None -> cur <- -1,
+            }
+        }
+    }
+}
+
+/// Walk ancestors from `id` upward looking for the nearest horizontally-scrollable container
+/// that actually overflows its viewport (`contentW > inner.w + 0.5`).
+pub def findScrollAncestorX(tree: UiTree, id: Int): Int = {
+    let cur = cell id;
+    let found = cell (-1);
+    while (@cur >= 0 && @found < 0) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (nodeScrollXEnabled(n) && nodeContentW(n) > nodeInnerRect(n).w + 0.5) {
+                    found <- n.id
+                } else {
+                    cur <- n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+def isLayoutBoundary(p: TreeNode): Bool =
+    nodeLayoutValid(p)
+    && match nodeWidth(p) { SizeFit -> false, _ -> true }
+    && match nodeHeight(p) { SizeFit -> false, _ -> true }
+    && (nodeDir(p) == DirStack || nodeChildCount(p) <= 1)
+
+def isSelfSizedNode(n: TreeNode): Bool =
+    nodeLayoutValid(n)
+    && match nodeWidth(n) { SizeFit -> false, _ -> true }
+    && match nodeHeight(n) { SizeFit -> false, _ -> true }
+
+def findIsolatedLayerBoundary(tree: UiTree, id: Int): Option (TreeNode, TreeNode) = {
+    let cur = cell id;
+    let found: Cell (Option (TreeNode, TreeNode)) = cell None;
+    while (@cur >= 0 && match @found { None -> true, Some(_) -> false }) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (nodeIsLayer(n) && n.id != tree.rootId && n.id != tree.overlayRootId) {
+                    let pid = n.parent;
+                    match treeGet(tree, pid) {
+                        Some(p) if (isLayoutBoundary(p) || (id != n.id && isSelfSizedNode(n))) -> found <- Some((n, p)),
+                        _ -> cur <- pid,
+                    }
+                } else {
+                    cur <- n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+/// Find the nearest enclosing promoted compositor layer above or equal to `id`.
+pub def findEnclosingPromotedLayer(tree: UiTree, id: Int): Option TreeNode = {
+    let cur = cell id;
+    let found: Cell (Option TreeNode) = cell None;
+    while (@cur >= 0 && match @found { None -> true, Some(_) -> false }) {
+        match treeGet(tree, @cur) {
+            Some(n) -> {
+                if (nodeIsLayer(n) && n.id != tree.rootId && n.id != tree.overlayRootId) {
+                    found <- Some(n)
+                } else {
+                    cur <- n.parent
+                }
+            },
+            None -> cur <- -1,
+        }
+    };
+    @found
+}
+
+/// Mark full tree layout + paint dirty (forces full-tree re-measure & re-layout).
+pub def markLayoutDirty(tree: UiTree): Void = {
+    tree.layoutDirty <- true;
+    tree.layoutFullDirty <- true;
+    tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
+    tree.layersDirty <- true;
+    tree.globalPaintGen <- @tree.globalPaintGen + 1;
+    notifyDirty()
+}
+
+/// Mark a single node and its ancestor chain layout-dirty so clean sibling subtrees are skipped in O(1).
+pub def markNodeLayoutDirty(tree: UiTree, id: Int): Void = {
+    let isOv = match treeGet(tree, id) {
+        Some(n) -> n.inOverlay,
+        None -> false,
+    };
+    match findIsolatedLayerBoundary(tree, id) {
+        Some((layerNode, parentBoundary)) -> {
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        let b = @n.box;
+                        n.box <- ComputedBox { ..b, subtreeLayoutDirty: true, subtreePaintDirty: true, fitCached: false, fitHGen: 0 };
+                        if (nodeIsLayer(n)) {
+                            setNodeLayerContentDirty(n, true)
+                        };
+                        if (n.id == layerNode.id) {
+                            cur <- -1
+                        } else {
+                            cur <- n.parent
+                        }
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            setNodeLayerContentDirty(layerNode, true);
+            let up = cell parentBoundary.id;
+            while (@up >= 0) {
+                match treeGet(tree, @up) {
+                    Some(an) -> {
+                        if (nodeSubtreeLayoutDirty(an)) {
+                            up <- -1
+                        } else {
+                            setNodeSubtreeLayoutDirty(an, true);
+                            up <- an.parent
+                        }
+                    },
+                    None -> up <- -1,
+                }
+            };
+            tree.layoutDirty <- true;
+            tree.paintDirty <- true;
+            tree.layersDirty <- true;
+            notifyDirty()
+        },
+        None -> {
+            let treeWasDirty = @tree.layoutDirty;
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        if (nodeIsLayer(n)) {
+                            setNodeLayerContentDirty(n, true);
+                            tree.layersDirty <- true
+                        };
+                        let b = @n.box;
+                        if (treeWasDirty && b.layoutValid && b.subtreeLayoutDirty && b.subtreePaintDirty && !(b.fitCached) && b.fitHGen == 0) {
+                            cur <- -1
+                        } else {
+                            n.box <- ComputedBox { ..b, subtreeLayoutDirty: true, subtreePaintDirty: true, fitCached: false, fitHGen: 0 };
+                            cur <- n.parent
+                        }
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            tree.layoutDirty <- true;
+            tree.paintDirty <- true;
+            if (isOv) {
+                tree.overlayPaintDirty <- true
+            } else {
+                tree.rootPaintDirty <- true
+            };
+            notifyDirty()
+        },
+    }
+}
+
+/// Mark tree paint dirty across all layers (no re-layout needed).
+pub def markPaintDirty(tree: UiTree): Void = {
+    tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
+    tree.layersDirty <- true;
+    tree.globalPaintGen <- @tree.globalPaintGen + 1;
+    notifyDirty()
+}
+
+/// Mark only the overlay/selection layer paint-dirty so the base layer is reused in O(1).
+pub def markOverlayPaintDirty(tree: UiTree): Void = {
+    tree.paintDirty <- true;
+    tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
+    notifyDirty()
+}
+
+/// Mark only the top selection/caret layer paint-dirty (zero Base or Overlay repaints!).
+pub def markSelectionPaintDirty(tree: UiTree): Void = {
+    tree.paintDirty <- true;
+    tree.selPaintDirty <- true;
+    notifyDirty()
+}
+
+/// Accumulated scroll offset `(sx, sy)` from strictly enclosing scrollable ancestors of `id`.
+pub def ancestorScrollOffset(tree: UiTree, id: Int): (Float, Float) = {
+    let sx = cell 0.0;
+    let sy = cell 0.0;
+    let cur = cell match treeGet(tree, id) {
+        Some(n) -> n.parent,
+        None -> -1,
+    };
+    while (@cur >= 0) {
+        match treeGet(tree, @cur) {
+            Some(anc) -> {
+                if (nodeScrollXEnabled(anc)) { sx <- @sx + nodeScrollX(anc) };
+                if (nodeScrollable(anc)) { sy <- @sy + nodeScrollY(anc) };
+                cur <- anc.parent
+            },
+            None -> cur <- -1,
+        }
+    };
+    (@sx, @sy)
+}
+
+/// Screen-space `layoutRect` of `n` (deducting all ancestor scroll offsets).
+pub def nodeScreenLayoutRect(tree: UiTree, n: TreeNode): Rect = {
+    let (sx, sy) = ancestorScrollOffset(tree, n.id);
+    let r = nodeLayoutRect(n);
+    if (sx == 0.0 && sy == 0.0) r else rect(r.x - sx, r.y - sy, r.w, r.h)
+}
+
+/// Screen-space `innerRect` of `n` (deducting all ancestor scroll offsets).
+pub def nodeScreenInnerRect(tree: UiTree, n: TreeNode): Rect = {
+    let (sx, sy) = ancestorScrollOffset(tree, n.id);
+    let r = nodeInnerRect(n);
+    if (sx == 0.0 && sy == 0.0) r else rect(r.x - sx, r.y - sy, r.w, r.h)
+}
+
+/// Screen-space `scrollbarTrackRect` of `n` (deducting all ancestor scroll offsets).
+pub def nodeScreenScrollbarTrackRect(tree: UiTree, n: TreeNode): Rect = {
+    let (sx, sy) = ancestorScrollOffset(tree, n.id);
+    let r = nodeScrollbarTrackRect(n);
+    if (sx == 0.0 && sy == 0.0) r else rect(r.x - sx, r.y - sy, r.w, r.h)
+}
+
+/// Whether `n` (expanded for small transforms) intersects all clipping/scrollable ancestors and the viewport (strictly O(D)).
+pub def nodeInVisibleViewport(tree: UiTree, n: TreeNode): Bool = {
+    if (!(@n.alive) || !(nodeVisible(n))) {
+        false
+    } else if (!(nodeLayoutValid(n)) || @tree.layoutDirty) {
+        true
+    } else {
+        let chain: Vec Int = vecNew();
+        let cur = cell n.parent;
+        while (@cur >= 0) {
+            vecPush(chain, @cur);
+            match treeGet(tree, @cur) {
+                Some(a) -> cur <- a.parent,
+                None -> cur <- -1,
+            }
+        };
+        let inComp = @tree.compScrollActive;
+        let vw = @tree.viewportW;
+        let vh = @tree.viewportH;
+        let hasVp = vw > 0.0 && vh > 0.0;
+        let vpMarginY = if (inComp) minFloat(1200.0, vh * 3.0) else 0.0;
+        let clipX0 = cell (if (hasVp) 0.0 else -1000000.0);
+        let clipY0 = cell (if (hasVp) (0.0 - vpMarginY) else -1000000.0);
+        let clipX1 = cell (if (hasVp) vw else 1000000.0);
+        let clipY1 = cell (if (hasVp) (vh + vpMarginY) else 1000000.0);
+        let sx = cell 0.0;
+        let sy = cell 0.0;
+        let vis = cell true;
+        let idx = cell (vecLen(chain) - 1);
+        while (@idx >= 0 && @vis) {
+            match vecGet(chain, @idx) {
+                Some(aid) -> match treeGet(tree, aid) {
+                    Some(a) -> {
+                        if (!(@a.alive) || !(nodeVisible(a))) {
+                            vis <- false
+                        } else {
+                            if (nodeScrollable(a) || nodeClip(a)) {
+                                let rawAr = nodeLayoutRect(a);
+                                let ax0 = rawAr.x - @sx;
+                                let ay0 = rawAr.y - @sy;
+                                let marginY = if (inComp && nodeScrollable(a) && !(nodeIsVirtualScroll(a))) minFloat(1200.0, rawAr.h * 3.0) else 0.0;
+                                if (ax0 > @clipX0) { clipX0 <- ax0 };
+                                if (ay0 - marginY > @clipY0) { clipY0 <- ay0 - marginY };
+                                if (ax0 + rawAr.w < @clipX1) { clipX1 <- ax0 + rawAr.w };
+                                if (ay0 + rawAr.h + marginY < @clipY1) { clipY1 <- ay0 + rawAr.h + marginY };
+                                if (@clipX1 <= @clipX0 || @clipY1 <= @clipY0) { vis <- false }
+                            };
+                            if (nodeScrollXEnabled(a)) { sx <- @sx + nodeScrollX(a) };
+                            if (nodeScrollable(a)) { sy <- @sy + nodeScrollY(a) }
+                        }
+                    },
+                    None -> vis <- false,
+                },
+                None -> (),
+            };
+            idx <- @idx - 1
+        };
+        if (@vis) {
+            let rawR = nodeLayoutRect(n);
+            let nx = rawR.x - @sx;
+            let ny = rawR.y - @sy;
+            let ox = nodeOffsetX(n);
+            let oy = nodeOffsetY(n);
+            let pad = 64.0;
+            let rx0 = minFloat(nx, nx + ox) - pad;
+            let rx1 = maxFloat(nx + rawR.w, nx + rawR.w + ox) + pad;
+            let ry0 = minFloat(ny, ny + oy) - pad;
+            let ry1 = maxFloat(ny + rawR.h, ny + rawR.h + oy) + pad;
+            !(rx1 <= @clipX0 || rx0 >= @clipX1 || ry1 <= @clipY0 || ry0 >= @clipY1)
+        } else {
+            false
+        }
+    }
+}
+
+/// Update dirty flags after a scroll offset change.
+pub def markScrollOffsetDirty(tree: UiTree, n: TreeNode, changedY: Bool): Void = {
+    if (!changedY && hasHorizontalLayer(n)) {
+        tree.compositorDirty <- true;
+        if (@tree.selMultiActive || findScrollAncestorX(tree, @tree.focusedId) == n.id) {
+            tree.selPaintDirty <- true
+        };
+        notifyDirty()
+    } else {
+        markNodePaintDirty(tree, n.id)
+    }
+}
+
+/// Mark ONLY a promoted compositor layer's transform/opacity dirty (0 layout, 0 Base repaint, 0 layer content repaint!).
+pub def markLayerTransformDirty(tree: UiTree, id: Int): Void = {
+    match treeGet(tree, id) {
+        Some(n) if (@n.alive && nodeIsLayer(n) && id != tree.rootId && id != tree.overlayRootId) -> {
+            if (nodeInVisibleViewport(tree, n)) {
+                tree.compositorDirty <- true;
+                notifyDirty()
+            }
+        },
+        _ -> markNodePaintDirty(tree, id),
+    }
+}
+
+/// Promote a node into an independent Compositor Layer.
+pub def promoteNodeLayer(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
+    Some(n) if (@n.alive && id != tree.rootId && id != tree.overlayRootId && !(nodeScrollable(n))) -> {
+        setNodeAutoPromotedLayer(n, false);
+        if (!(nodeIsLayer(n))) {
+            if (nodeLayoutValid(n)) { markNodePaintDirty(tree, id) };
+            setNodeIsLayer(n, true);
+            setNodeLayerContentDirty(n, true);
+            tree.layersDirty <- true
+        }
+    },
+    _ -> (),
+}
+
+/// Rejoin the surrounding paint owner and release the temporary layer cache.
+pub def demoteNodeLayer(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
+    Some(n) if (@n.alive && nodeIsLayer(n) && id != tree.rootId && id != tree.overlayRootId) -> {
+        setNodeIsLayer(n, false);
+        setNodeAutoPromotedLayer(n, false);
+        nodeLayerChildLayersClear(n);
+        vecPush(tree.disposedLayers, id + 16);
+        tree.layersDirty <- true;
+        markNodePaintDirty(tree, id)
+    },
+    _ -> (),
+}
+
+/// Mark only the owning layer (promoted layer, `overlay`, or `root`) of `id` paint-dirty.
+pub def markNodePaintDirty(tree: UiTree, id: Int): Void = {
+    tree.paintDirty <- true;
+    match findEnclosingPromotedLayer(tree, id) {
+        Some(layerNode) -> {
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        setNodeSubtreePaintDirty(n, true);
+                        if (nodeHasLayerFacet(n)) { setNodePaintCache(n, None) };
+                        if (n.id == layerNode.id) { cur <- -1 } else { cur <- n.parent }
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            setNodeLayerContentDirty(layerNode, true);
+            tree.layersDirty <- true;
+            notifyDirty()
+        },
+        None -> {
+            let cur = cell id;
+            while (@cur >= 0) {
+                match treeGet(tree, @cur) {
+                    Some(n) -> {
+                        setNodeSubtreePaintDirty(n, true);
+                        if (nodeHasLayerFacet(n)) { setNodePaintCache(n, None) };
+                        cur <- n.parent
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            match treeGet(tree, id) {
+                Some(n) if (n.inOverlay) -> tree.overlayPaintDirty <- true,
+                _ -> tree.rootPaintDirty <- true,
+            };
+            notifyDirty()
+        },
+    }
+}
+
+/// Whether `overlayRootId` currently has at least one alive, visible floating overlay child.
+pub def hasVisibleOverlay(tree: UiTree): Bool = match treeGet(tree, tree.overlayRootId) {
+    Some(ov) -> {
+        let len = nodeChildCount(ov);
+        let i = cell 0;
+        let found = cell false;
+        while (@i < len && !(@found)) {
+            match nodeChildAt(ov, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (@cn.alive && nodeVisible(cn)) -> found <- true,
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    },
+    None -> false,
+}
+
+/// Whether `overlayRootId` currently has at least one alive, visible *interactive* overlay child.
+pub def hasInteractiveOverlay(tree: UiTree): Bool = match treeGet(tree, tree.overlayRootId) {
+    Some(ov) -> {
+        let len = nodeChildCount(ov);
+        let i = cell 0;
+        let found = cell false;
+        while (@i < len && !(@found)) {
+            match nodeChildAt(ov, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (@cn.alive && nodeVisible(cn) && nodePointerEvents(cn) && nodePointerEventsSelf(cn)) -> found <- true,
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        @found
+    },
+    None -> false,
+}
+
+/// Sync `tree.onOverlayDismiss` to the topmost callback in `tree.overlayDismissStack`.
+pub def syncTopOverlayDismiss(tree: UiTree): Void = {
+    let stk = @tree.overlayDismissStack;
+    let n = vecLen(stk);
+    if (n > 0) {
+        match vecGet(stk, n - 1) {
+            Some((_, cb)) -> tree.onOverlayDismiss <- Some(cb),
+            None -> tree.onOverlayDismiss <- None,
+        }
+    } else {
+        tree.onOverlayDismiss <- None
+    }
+}
+
+/// Register (or promote to top) an overlay dismiss callback keyed by its mounted overlay container `nodeId`.
+pub def pushOverlayDismiss(tree: UiTree, nodeId: Int, cb: () -> Void): Void = {
+    let old = @tree.overlayDismissStack;
+    let next: Vec (Int, () -> Void) = vecNew();
+    let n = vecLen(old);
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(old, @i) {
+            Some((id, f)) if (id != nodeId) -> vecPush(next, (id, f)),
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    vecPush(next, (nodeId, cb));
+    tree.overlayDismissStack <- next;
+    syncTopOverlayDismiss(tree)
+}
+
+/// Remove the dismiss callback for `nodeId` and restore the previous topmost overlay's dismiss callback.
+pub def removeOverlayDismiss(tree: UiTree, nodeId: Int): Void = {
+    let old = @tree.overlayDismissStack;
+    let n = vecLen(old);
+    if (n > 0) {
+        let next: Vec (Int, () -> Void) = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(old, @i) {
+                Some((id, f)) if (id != nodeId) -> vecPush(next, (id, f)),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        tree.overlayDismissStack <- next;
+        syncTopOverlayDismiss(tree)
+    }
+}
+
+def treeAllocNode(tree: UiTree, parentId: Int, owner: Owner, inOverlay: Bool, overlayTop: Bool): Int = {
+    let owns = match treeGet(tree, parentId) {
+        Some(p) -> !(sameOwner(p.owner, owner)),
+        None -> true,
+    };
+    let id = match vecPop(tree.freeIds) {
+        Some(recycledId) -> {
+            let nextGen = match treeGet(tree, recycledId) {
+                Some(oldNode) -> if (oldNode.gen < 2147483647) arenaNextGen(oldNode.gen) else 1,
+                None -> 1,
+            };
+            // Fresh TreeNode + fresh Cells on recycle: impossible for stale handles to write into new generation!
+            let node = makeTreeNode(recycledId, parentId, owner, owns, nextGen, inOverlay, overlayTop);
+            vecSet(tree.nodes, recycledId, node);
+            recycledId
+        },
+        None -> {
+            let newId = vecLen(tree.nodes);
+            let node = makeTreeNode(newId, parentId, owner, owns, 1, inOverlay, overlayTop);
+            vecPush(tree.nodes, node);
+            newId
+        },
+    };
+    match treeGet(tree, parentId) {
+        Some(p) -> vecPush(nodeEnsureChildren(p), id),
+        None -> (),
+    };
+    markNodeLayoutDirty(tree, parentId);
+    id
+}
+
+/// Allocate an overlay container under `overlayRootId`.
+pub def treeAddOverlayChild(tree: UiTree, owner: Owner, isTop: Bool): Int = {
+    let id = treeAllocNode(tree, tree.overlayRootId, owner, true, isTop);
+    if (!isTop) {
+        match treeGet(tree, tree.overlayRootId) {
+            Some(ov) -> match @ov.children {
+                Some(chs) -> {
+                    let n = vecLen(chs);
+                    let firstTop = cell (-1);
+                    let i = cell 0;
+                    while (@i < n - 1 && @firstTop < 0) {
+                        match vecGet(chs, @i) {
+                            Some(cid) -> match treeGet(tree, cid) {
+                                Some(cn) if (cn.overlayTop) -> firstTop <- @i,
+                                _ -> (),
+                            },
+                            None -> (),
+                        };
+                        i <- @i + 1
+                    };
+                    if (@firstTop >= 0) {
+                        let reordered: Vec Int = vecNew();
+                        let j = cell 0;
+                        while (@j < n - 1) {
+                            if (@j == @firstTop) {
+                                vecPush(reordered, id)
+                            };
+                            match vecGet(chs, @j) {
+                                Some(cid) -> vecPush(reordered, cid),
+                                None -> (),
+                            };
+                            j <- @j + 1
+                        };
+                        ov.children <- Some(reordered)
+                    }
+                },
+                None -> (),
+            },
+            None -> (),
+        }
+    };
+    id
+}
+
+/// Whether `nodeId` is occluded by a visible interactive overlay layer stacked above it.
+pub def isNodeOccludedByOverlay(tree: UiTree, nodeId: Int): Bool = match treeGet(tree, nodeId) {
+    None -> false,
+    Some(n) -> if (!(n.inOverlay)) {
+        hasInteractiveOverlay(tree)
+    } else match treeGet(tree, tree.overlayRootId) {
+        None -> false,
+        Some(ov) -> {
+            let cur = cell nodeId;
+            let topOv = cell (-1);
+            while (@cur >= 0 && @topOv < 0) {
+                match treeGet(tree, @cur) {
+                    Some(cn) -> {
+                        if (cn.parent == tree.overlayRootId) {
+                            topOv <- @cur
+                        } else {
+                            cur <- cn.parent
+                        }
+                    },
+                    None -> cur <- -1,
+                }
+            };
+            if (@topOv < 0) {
+                false
+            } else {
+                let len = nodeChildCount(ov);
+                let passed = cell false;
+                let covered = cell false;
+                let i = cell 0;
+                while (@i < len && !(@covered)) {
+                    match nodeChildAt(ov, @i) {
+                        Some(cid) -> {
+                            if (cid == @topOv) {
+                                passed <- true
+                            } else if (@passed) {
+                                match treeGet(tree, cid) {
+                                    Some(cn) if (@cn.alive && nodeVisible(cn) && nodePointerEvents(cn) && nodePointerEventsSelf(cn)) -> covered <- true,
+                                    _ -> (),
+                                }
+                            }
+                        },
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                @covered
+            }
+        },
+    },
+}
+
+/// Allocate a new retained child node under `parentId` sharing `owner` (recycles slots with fresh `TreeNode` & bumped `gen`).
+pub def treeAddChild(tree: UiTree, parentId: Int, owner: Owner): Int = {
+    let parentInOv = match treeGet(tree, parentId) {
+        Some(p) -> p.inOverlay,
+        None -> false,
+    };
+    treeAllocNode(tree, parentId, owner, parentInOv, false)
+}
+
+/// Recursively dispose a node subtree: disposes any per-node lazy `ownOwner` (leak-free on local
+/// `treeClearChildren`!), preserves shared parent `Owner`s, clears heavy facets, and recycles slots.
+pub def treeDisposeNode(tree: UiTree, id: Int): Void = match treeGet(tree, id) {
+    Some(n) -> if (@n.alive) {
+        n.alive <- false;
+        let b = @n.box;
+        n.box <- ComputedBox { ..b, layoutValid: false, fitCached: false, subtreePaintDirty: true };
+        if (nodeScrollXEnabled(n)) { vecPush(tree.disposedLayers, thumbLayerId(id)) };
+        if ((nodeIsLayer(n) || nodeScrollXEnabled(n)) && id != tree.rootId && id != tree.overlayRootId) {
+            vecPush(tree.disposedLayers, id + 16)
+        };
+        if (@tree.hoveredId == id) { tree.hoveredId <- -1 };
+        let hcLen = vecLen(tree.hoverChain);
+        if (hcLen > 0) {
+            let wi = cell 0;
+            let ri = cell 0;
+            while (@ri < hcLen) {
+                match vecGet(tree.hoverChain, @ri) {
+                    Some(hid) if (hid != id) -> {
+                        if (@wi != @ri) { vecSet(tree.hoverChain, @wi, hid) };
+                        wi <- @wi + 1
+                    },
+                    _ -> (),
+                };
+                ri <- @ri + 1
+            };
+            while (vecLen(tree.hoverChain) > @wi) {
+                let _ = vecPop(tree.hoverChain);
+                ()
+            }
+        };
+        if (@tree.pressedId == id) { tree.pressedId <- -1 };
+        if (@tree.focusedId == id) { tree.focusedId <- -1; tree.imeStateGen <- @tree.imeStateGen + 1 };
+        if (@tree.selectionCopyNodeId == id) { tree.selectionCopyNodeId <- -1 };
+        if (@tree.selScopeId == id) { tree.selScopeId <- -1 };
+        if (@tree.selAnchorNodeId == id) { tree.selAnchorNodeId <- -1 };
+        if (@tree.selFocusNodeId == id) { tree.selFocusNodeId <- -1 };
+        if (@tree.lastClickTargetId == id) {
+            tree.lastClickTargetId <- -1;
+            tree.lastClickCount <- 0
+        };
+        if (@tree.dragNodeId == id) {
+            tree.dragNodeId <- -1;
+            tree.dragMode <- 0
+        };
+        if (@tree.edgeSwipeNodeId == id) {
+            tree.edgeSwipeNodeId <- -1;
+            tree.edgeSwipePhase <- 0;
+            tree.edgeSwipeBidirectional <- false;
+            tree.edgeSwipeHitId <- -1
+        };
+        match @n.children {
+            Some(chs) -> {
+                let len = vecLen(chs);
+                let i = cell 0;
+                while (@i < len) {
+                    match vecGet(chs, @i) {
+                        Some(cid) -> treeDisposeNode(tree, cid),
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                n.children <- None
+            },
+            None -> (),
+        };
+        // Dispose this node's lazy child Owner (always), and its primary Owner ONLY when it
+        // owns a dedicated dynamic-boundary scope (never kills a shared parent Owner!).
+        match nodeOwnOwner(n) {
+            Some(ow) -> disposeOwner(ow),
+            None -> (),
+        };
+        if (n.ownsOwner) {
+            disposeOwner(n.owner)
+        };
+        if (nodeHasHitExpansion(n) && @tree.hitSlopCount > 0) {
+            tree.hitSlopCount <- @tree.hitSlopCount - 1
+        };
+        // Release all 7 lazy facets (text/input/scroll/media/gesture/layer/meta) immediately for GC.
+        n.facets <- None;
+        if (id != tree.rootId && id != tree.overlayRootId) {
+            vecPush(tree.freeIds, id)
+        }
+    },
+    None -> (),
+}
+
+/// Remove and dispose all children of `parentId` (local container cleanup disposes every child's
+/// lazy `ownOwner` and releases its `children` slot to `None`).
+pub def treeClearChildren(tree: UiTree, parentId: Int): Void = match treeGet(tree, parentId) {
+    Some(p) -> {
+        match @p.children {
+            Some(chs) -> {
+                let len = vecLen(chs);
+                let i = cell 0;
+                while (@i < len) {
+                    match vecGet(chs, @i) {
+                        Some(cid) -> treeDisposeNode(tree, cid),
+                        None -> (),
+                    };
+                    i <- @i + 1
+                };
+                p.children <- None
+            },
+            None -> (),
+        };
+        markNodeLayoutDirty(tree, parentId)
+    },
+    None -> (),
+}
+
+/// Replace `parentId`'s child order list directly (used by keyed `each` / `virtualList` reconciliation).
+pub def treeSetChildren(tree: UiTree, parentId: Int, nextChildren: Vec Int): Void = match treeGet(tree, parentId) {
+    Some(p) -> {
+        let len = vecLen(nextChildren);
+        setNodeChildrenVec(p, nextChildren);
+        let maxM = cell 0.0;
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(nextChildren, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) -> {
+                        let cm = nodeSubtreeSlopMargin(cn);
+                        if (cm > @maxM) { maxM <- cm }
+                    },
+                    None -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@maxM > 0.0) { propagateSlopMarginUp(tree, parentId, @maxM) };
+        markNodeLayoutDirty(tree, parentId)
+    },
+    None -> (),
+}
+
+/// Clear cached text measurements and invalidate all text/rich-text layout & wrap caches in `tree`.
+pub def treeInvalidateTextMetrics(tree: UiTree): Void = {
+    measurerClear(tree.measurer);
+    let nCount = vecLen(tree.nodes);
+    let i = cell 0;
+    while (@i < nCount) {
+        match vecGet(tree.nodes, @i) {
+            Some(n) if (@n.alive) -> {
+                if (nodeHasTextFacet(n)) {
+                    setNodeWrapCacheValid(n, false);
+                    setNodeRichCacheValid(n, false);
+                    setNodeIntrinsicValid(n, false);
+                    setNodePhWrapCache(n, None)
+                };
+                if (nodeHasLayerFacet(n)) {
+                    setNodePaintCache(n, None);
+                    setNodeLayerContentDirty(n, true)
+                };
+                let b = @n.box;
+                n.box <- ComputedBox {
+                    ..b,
+                    fitCached: false,
+                    fitHGen: 0,
+                    layoutValid: false,
+                    subtreeLayoutDirty: true,
+                    subtreePaintDirty: true,
+                }
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    tree.layoutDirty <- true;
+    tree.layoutFullDirty <- true;
+    tree.paintDirty <- true;
+    tree.rootPaintDirty <- true;
+    tree.overlayPaintDirty <- true;
+    tree.selPaintDirty <- true;
+    tree.layersDirty <- true;
+    tree.globalPaintGen <- @tree.globalPaintGen + 1;
+    notifyDirty()
+}
+
