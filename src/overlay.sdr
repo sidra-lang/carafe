@@ -12,15 +12,17 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.control.{(|>)}
 use carafe.geom.{
-    DirStack, SizeGrow, AlignMid, JustifyMid,
-    CursorPointer, CursorNotAllowed, minFloat, maxFloat
+    Edges, DirCol, DirStack, SizeFit, SizeFixed, SizeGrow, AlignMid, JustifyStart, JustifyMid, JustifyEnd,
+    CursorPointer, CursorNotAllowed, minFloat, maxFloat, clampFloat
 }
-use carafe.color.{Color, transparent, withAlpha}
+use carafe.color.{Color, colorA, transparent, withAlpha}
+use carafe.reactive.{Env, EnvKey, envKeyNew, readEnvInFrame, provideEnvInReactor, withEnvFrameInReactor}
 use carafe.signal.{
-    Signal, ScopeSnapshot, Owner, signal, get, peek, (:=), effect, untracked, ownerNew, withOwner, onCleanup,
+    Signal, Live, ScopeSnapshot, Owner, compatReactor, signal, get, peek, setEq, (:=), effect, bindLive, untracked,
+    ownerNew, ownerChild, withOwner, onCleanup, disposeOwner,
     registerScopeContext, pushScopeDepth, popScopeDepth, captureScope, withScope
 }
-use carafe.anim.{Instant, easeOut, getAnim}
+use carafe.anim.{Anim, Instant, easeOut, springSnappy, springGentle, animValue, animToThen, animSnap, getAnim, peekAnim, reducedMotion, animNowMs}
 use carafe.async.{setTimeout, clearTimer}
 use carafe.flex.{
     UiTree, treeGet, treeAddOverlayChild, treeDisposeNode,
@@ -28,20 +30,43 @@ use carafe.flex.{
 }
 use carafe.view.{
     View, PopoverAnchor, PopoverAlign, PopoverStart, PopoverCenter, PopoverEnd,
-    popoverAnchor, bindAnchor, currentBuildTree, withBuildScope, allocNode, withNode,
+    popoverAnchor, bindAnchor, anchorRect, currentBuildTree, withBuildScope, allocNode, withNode,
     col, row, stack, emptyBox, spacer, text, when,
     presentOverlay, presentAnchoredOverlayWithThreshold, buildAnchoredOverlaySurface,
-    fill, fillW, grow, width, height, minWidth, minHeight, maxWidth, pad, padXY, padTRBL, gap,
-    alignStart, alignMid, alignStretch, justifyMid, justifyEnd,
+    fill, fillW, grow, width, height, minWidth, minHeight, maxWidth, maxHeight, pad, padXY, padTRBL, gap,
+    safeArea, keyboardAvoiding,
+    alignStart, alignMid, alignStretch, justifyStart, justifyMid, justifyEnd,
     bg, hoverBg, activeBg, border, borderTRBL, focusBorder, radius, shadows, clip,
     opacity, offsetY, scale, pointerEvents, pointerPassThrough,
-    size, lineHeight, weight, bold, mono, wrap, maxLines, ink, onClick, cursor, ariaLabel, testId
+    size, lineHeight, weight, bold, mono, wrap, maxLines, ink, onClick, onDrag, onDragCancel, onDragEnd, cursor, ariaLabel, testId
 }
+use carafe.dsl.{
+    Build, empty as dslEmpty, col as dslCol, row as dslRow, stack as dslStack,
+    emptyBox as dslEmptyBox, text as dslText, switchView as dslSwitchView,
+    runBuildViewAndAttach
+}
+use carafe.viewport.{Compact, SafeBottom, viewportSignal}
+use carafe.scroll.{snapDetent, projectLanding}
+use carafe.motion.{
+    AutoLayer, TransitionSpec, slideUpTransition, scaleTransition,
+    autoLayerNew, autoLayerTryBegin, autoLayerSnapshot, autoLayerLerp, layerMotionEndpoint,
+    autoLayerResetTransform, autoLayerEnd, clearFocusInSubtree
+}
+use carafe.focus.withFocusScope
 use carafe.icon.{IconSpec, icon, iconSize, iconClose}
 use carafe.theme.{KitTheme, useTheme, peekTheme}
 use carafe.app.{safeAreaInsetsSignal, keyboardHeightSignal}
 use carafe.tree.{
-    nodeEnsureChildren, nodeEnsureOwner, nodeOwner, setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeJustify, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth, treeOverlayRootId, treeViewportH, treeViewportW
+    nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeOwner, nodeIsInLogicalSubtree,
+    setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeInert, setNodeJustify,
+    setNodeHasIcon, setNodeIconFlags, setNodeIconPath, setNodeIconStrokeWidth, setNodeIconViewBox,
+    setNodeLogicalOverlayParent, setNodeMaxH, setNodePad,
+    setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth,
+    treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen,
+    registerPostLayoutHook, unregisterPostLayoutHook,
+    treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, pushOverlayDismissWithPriority,
+    treeOverlayRootId, treeSafeAreaBottom, treeSafeAreaLeft, treeSafeAreaRight, treeSafeAreaTop,
+    treeViewportH, treeViewportW
 }
 
 // ============================================================================
@@ -1452,4 +1477,1168 @@ pub def confirmDialog(open: Signal Bool, opts: ConfirmOptions): View = {
         didConfirm <- false;
         renderConfirmBody(opts, close, didConfirm)
     })
+}
+
+// ============================================================================
+// Wave 2A: Unified Lifecycle-Aware Animated Overlays (4 Orthogonal Primitives)
+// ============================================================================
+
+/// Natural Z-order stratification for managed overlays (`Toast` > `AlertModal` > `SheetPopover` > `NavigationOverlay`).
+pub data OverlayPriority {
+    NavigationOverlay,
+    SheetPopover,
+    AlertModal,
+    Toast,
+} : Eq
+
+/// Integer Z-order rank corresponding to `OverlayPriority`.
+pub def overlayPriorityRank(p: OverlayPriority): Int = match p {
+    NavigationOverlay -> 10,
+    SheetPopover -> 20,
+    AlertModal -> 30,
+    Toast -> 40,
+}
+
+// ── SMT-Proved Integer Pixel Popover Flip / Clamp Kernel ────────────────────
+
+/// Clamp integer coordinate/size strictly inside `[lo, hi]` when `lo <= hi`.
+pub verified def clampIntBounds(val: Int, lo: Int, hi: Int): Int
+    requires lo <= hi
+    ensures r -> r >= lo && r <= hi
+= if (val < lo) lo else if (val > hi) hi else val
+
+/// Compute bounded popover panel width in integer logical pixels.
+pub verified def popoverPanelWInt(preferredW: Int, vpW: Int, minLeft: Int, minRight: Int): Int
+    requires preferredW >= 0 && preferredW <= 1000000
+        && vpW >= 0 && vpW <= 1000000
+        && minLeft >= 0 && minLeft <= 1000000
+        && minRight >= 0 && minRight <= 1000000
+    ensures w -> w >= 0 && (vpW >= minLeft + minRight ==> w <= vpW - minLeft - minRight)
+= {
+    let avail = if (vpW > minLeft + minRight) vpW - minLeft - minRight else 0;
+    if (preferredW <= avail) preferredW else avail
+}
+
+/// Compute horizontal left X (integer logical pixels) for an anchored popover clamped strictly inside viewport bounds.
+/// `alignMode`: `0` = Start, `1` = Center, `2` = End.
+pub verified def popoverClampXInt(
+    anchorX: Int,
+    anchorW: Int,
+    panelW: Int,
+    vpW: Int,
+    minLeft: Int,
+    minRight: Int,
+    alignMode: Int
+): Int
+    requires anchorX >= -1000000 && anchorX <= 1000000
+        && anchorW >= 0 && anchorW <= 1000000
+        && panelW >= 0 && panelW <= 1000000
+        && vpW >= 0 && vpW <= 1000000
+        && minLeft >= 0 && minLeft <= 1000000
+        && minRight >= 0 && minRight <= 1000000
+    ensures lx -> lx >= minLeft && (minLeft + panelW + minRight <= vpW ==> lx + panelW <= vpW - minRight)
+= {
+    let maxLeft = if (vpW - panelW - minRight >= minLeft) vpW - panelW - minRight else minLeft;
+    let rawX = if (alignMode == 1) anchorX + (anchorW - panelW) / 2
+               else if (alignMode == 2) anchorX + anchorW - panelW
+               else anchorX;
+    clampIntBounds(rawX, minLeft, maxLeft)
+}
+
+/// Decide whether an anchored popover should flip above the anchor in integer logical pixels.
+pub verified def popoverFlipBelowInt(
+    anchorY: Int,
+    anchorH: Int,
+    vpH: Int,
+    minTop: Int,
+    minBot: Int,
+    gapY: Int,
+    flipThreshold: Int
+): Bool
+    requires anchorY >= -1000000 && anchorY <= 1000000
+        && anchorH >= 0 && anchorH <= 1000000
+        && vpH >= 0 && vpH <= 1000000
+        && minTop >= 0 && minTop <= 1000000
+        && minBot >= 0 && minBot <= 1000000
+        && gapY >= 0 && gapY <= 1000000
+        && flipThreshold >= 0 && flipThreshold <= 1000000
+    ensures flip -> (!flip || ((vpH - (anchorY + anchorH + gapY) - minBot < flipThreshold)
+        && (anchorY - gapY - minTop > vpH - (anchorY + anchorH + gapY) - minBot)))
+= {
+    let rawBelow = vpH - (anchorY + anchorH + gapY) - minBot;
+    let spaceBelow = if (rawBelow > 0) rawBelow else 0;
+    let rawAbove = anchorY - gapY - minTop;
+    let spaceAbove = if (rawAbove > 0) rawAbove else 0;
+    spaceBelow < flipThreshold && spaceAbove > spaceBelow
+}
+
+/// Compute non-negative vertical available height in integer logical pixels bounded inside `[0, vpH]`.
+pub verified def popoverVerticalAvailInt(
+    vpH: Int,
+    minTop: Int,
+    minBot: Int,
+    anchorEdgeY: Int,
+    gapY: Int,
+    flipAbove: Bool
+): Int
+    requires vpH >= 0 && vpH <= 1000000
+        && minTop >= 0 && minTop <= 1000000
+        && minBot >= 0 && minBot <= 1000000
+        && anchorEdgeY >= -1000000 && anchorEdgeY <= 1000000
+        && gapY >= 0 && gapY <= 1000000
+    ensures ah -> ah >= 0 && ah <= vpH
+= {
+    let maxPad = if (vpH > minTop + minBot) vpH - minTop - minBot else 0;
+    if (flipAbove) {
+        let rawBp = vpH - anchorEdgeY + gapY;
+        let bp = clampIntBounds(rawBp, minBot, minBot + maxPad);
+        let rem = vpH - bp - minTop;
+        if (rem > 0) rem else 0
+    } else {
+        let rawTp = anchorEdgeY + gapY;
+        let tp = clampIntBounds(rawTp, minTop, minTop + maxPad);
+        let rem = vpH - tp - minBot;
+        if (rem > 0) rem else 0
+    }
+}
+
+def max(a: Int, b: Int): Int = if (a >= b) a else b
+
+def roundPxInt(v: Float): Int =
+    if (v >= 0.0) floatToInt(v + 0.5) else floatToInt(v - 0.5)
+
+def alignToMode(align: PopoverAlign): Int = match align {
+    PopoverStart -> 0,
+    PopoverCenter -> 1,
+    PopoverEnd -> 2,
+}
+
+def computePopoverGeomFloat(
+    t: UiTree,
+    anchor: PopoverAnchor,
+    align: PopoverAlign,
+    preferredW: Float,
+    flipThresholdH: Float,
+    gapY: Float,
+    margin: Float
+): (Float, Float, Float, Float, Bool, Float, Float) = {
+    let vpW = maxFloat(1.0, treeViewportW(t));
+    let vpH = maxFloat(1.0, treeViewportH(t));
+    let saTop = maxFloat(0.0, treeSafeAreaTop(t));
+    let saRight = maxFloat(0.0, treeSafeAreaRight(t));
+    let saBottom = maxFloat(0.0, treeSafeAreaBottom(t));
+    let saLeft = maxFloat(0.0, treeSafeAreaLeft(t));
+    let minTopI = clampIntBounds(roundPxInt(maxFloat(0.0, margin) + saTop), 0, 1000000);
+    let minBotI = clampIntBounds(roundPxInt(maxFloat(0.0, margin) + saBottom), 0, 1000000);
+    let minLeftI = clampIntBounds(roundPxInt(maxFloat(0.0, margin) + saLeft), 0, 1000000);
+    let minRightI = clampIntBounds(roundPxInt(maxFloat(0.0, margin) + saRight), 0, 1000000);
+    let vpWI = clampIntBounds(roundPxInt(vpW), 1, 1000000);
+    let vpHI = clampIntBounds(roundPxInt(vpH), 1, 1000000);
+    let gapI = clampIntBounds(roundPxInt(maxFloat(0.0, gapY)), 0, 1000000);
+    let flipI = clampIntBounds(roundPxInt(maxFloat(64.0, flipThresholdH)), 64, 1000000);
+    let prefWI = clampIntBounds(roundPxInt(maxFloat(80.0, preferredW)), 0, 1000000);
+    let panelWI = popoverPanelWInt(prefWI, vpWI, minLeftI, minRightI);
+    let mode = alignToMode(align);
+    let (leftXI, topPadI, botPadI, flipAbove, availHI) = match anchorRect(anchor) {
+        Some(ar) -> {
+            let ax = clampIntBounds(roundPxInt(ar.x), -1000000, 1000000);
+            let ay = clampIntBounds(roundPxInt(ar.y), -1000000, 1000000);
+            let aw = clampIntBounds(roundPxInt(ar.w), 0, 1000000);
+            let ah = clampIntBounds(roundPxInt(ar.h), 0, 1000000);
+            let ayEnd = clampIntBounds(ay + ah, -1000000, 1000000);
+            let lx = popoverClampXInt(ax, aw, panelWI, vpWI, minLeftI, minRightI, mode);
+            let flip = popoverFlipBelowInt(ay, ah, vpHI, minTopI, minBotI, gapI, flipI);
+            let maxPad = if (vpHI > minTopI + minBotI) vpHI - minTopI - minBotI else 0;
+            if (flip) {
+                let bp = clampIntBounds(vpHI - ay + gapI, minBotI, minBotI + maxPad);
+                let avail = popoverVerticalAvailInt(vpHI, minTopI, minBotI, ay, gapI, true);
+                (lx, minTopI, bp, true, max(64, avail))
+            } else {
+                let tp = clampIntBounds(ayEnd + gapI, minTopI, minTopI + maxPad);
+                let avail = popoverVerticalAvailInt(vpHI, minTopI, minBotI, ayEnd, gapI, false);
+                (lx, tp, minBotI, false, max(64, avail))
+            }
+        },
+        None -> {
+            let lx = popoverClampXInt(minLeftI, max(0, vpWI - minLeftI - minRightI), panelWI, vpWI, minLeftI, minRightI, mode);
+            let maxPad = if (vpHI > minTopI + minBotI) vpHI - minTopI - minBotI else 0;
+            let tp = clampIntBounds(max(minTopI, 54 + roundPxInt(saTop)), minTopI, minTopI + maxPad);
+            let tpEdge = clampIntBounds(tp - gapI, -1000000, 1000000);
+            let avail = popoverVerticalAvailInt(vpHI, minTopI, minBotI, tpEdge, gapI, false);
+            (lx, tp, minBotI, false, max(64, avail))
+        },
+    };
+    let rightPadI = max(minRightI, vpWI - leftXI - panelWI);
+    (intToFloat(leftXI), intToFloat(topPadI), intToFloat(rightPadI), intToFloat(botPadI), flipAbove, intToFloat(max(80, panelWI)), intToFloat(availHI))
+}
+
+// ── Lifecycle-Aware Animated Overlay Slot ───────────────────────────────────
+
+/// L1 `EnvKey` linking nested overlays to their logical enclosing overlay slot
+/// (`(parentNodeId, parentNodeGen, childParentLockSyncCallbacks)`).
+def activeOverlayParentKey: EnvKey (Option (Int, Int, Vec (Bool -> Void))) =
+    envKeyNew(compatReactor(), () -> None)
+
+/// Clear focus if it currently lives outside the newly activated interactive overlay `overlayId`.
+def clearBackgroundFocusOutside(t: UiTree, overlayId: Int): Void = {
+    let fid = treeFocusedId(t);
+    if (fid >= 0 && !(nodeIsInLogicalSubtree(t, fid, overlayId))) {
+        setTreeFocusedId(t, -1);
+        setTreeImeStateGen(t, treeImeStateGen(t) + 1)
+    }
+}
+
+/// Resolve effective Z-order priority for a new overlay slot.
+/// When a `SheetPopover` opens while an `AlertModal` is active, it automatically nests cleanly
+/// above that modal (`topModalPrio + 1`, clamped `< Toast = 40`) without dismissing the modal.
+def resolveEffectiveOverlayPriority(tree: UiTree, base: OverlayPriority): Int = {
+    let baseRank = overlayPriorityRank(base);
+    match base {
+        SheetPopover -> {
+            let topModal = treeTopActiveOverlayPriority(tree, overlayPriorityRank(AlertModal), overlayPriorityRank(Toast));
+            if (topModal >= overlayPriorityRank(AlertModal)) {
+                if (topModal < 39) topModal + 1 else 39
+            } else {
+                baseRank
+            }
+        },
+        _ -> baseRank,
+    }
+}
+
+def removeOverlayChildRef(t: UiTree, childId: Int): Void =
+    match treeGet(t, treeOverlayRootId(t)) {
+        Some(ov) -> {
+            let old = nodeEnsureChildren(ov);
+            let kept: Vec Int = vecNew();
+            let n = vecLen(old);
+            let i = cell 0;
+            while (@i < n) {
+                match vecGet(old, @i) {
+                    Some(cid) if (cid != childId) -> vecPush(kept, cid),
+                    _ -> (),
+                };
+                i <- @i + 1
+            };
+            setNodeChildrenVec(ov, kept)
+        },
+        None -> (),
+    }
+
+/// Lifecycle-Aware Animated Slot hosted directly under `overlayRootId` (zero base-tree repaints).
+/// - Tracks explicit `closing` state; during exit animation immediately removes Escape dismiss entry,
+///   locks `pointerEvents = false` + `inert = true`, and clears focus inside the exiting subtree.
+/// - Seamlessly reverses transform & progress if reopened mid-exit (zero unmount, zero flicker).
+/// - Disposes `branchOwn` and demotes `AutoLayer` cleanly once exit finishes or parent unmounts.
+def (Live s Bool) => mountAnimatedOverlaySlot(
+    open: s,
+    priority: OverlayPriority,
+    passThrough: Bool,
+    spec: TransitionSpec,
+    onDismiss: Option (() -> Void),
+    render: (Anim Float, () -> Void) -> View / {Build, Env}
+): View / {Build, Env} = {
+    let anchor = dslEmptyBox();
+    let t = anchor.tree;
+    let capturedEnv = Env.frame();
+    let parentOvOpt = readEnvInFrame(capturedEnv, activeOverlayParentKey);
+    let isTop = priority == Toast;
+    let mountedId: Cell Int = cell (-1);
+    let mountedGen: Cell Int = cell 0;
+    let activePrio: Cell Int = cell overlayPriorityRank(priority);
+    let closing: Cell Bool = cell false;
+    let wantOpen: Cell Bool = cell false;
+    let first: Cell Bool = cell true;
+    let runGen: Cell Int = cell 0;
+    let runOwn: Cell (Option Owner) = cell None;
+    let branchOwn: Cell (Option Owner) = cell None;
+    let layerCell: Cell (Option AutoLayer) = cell None;
+    let childSyncsCell: Cell (Vec (Bool -> Void)) = cell vecNew();
+    let prog = animValue(0.0);
+
+    let cancelRun = () -> match @runOwn {
+        Some(ro) -> {
+            runOwn <- None;
+            disposeOwner(ro)
+        },
+        None -> (),
+    };
+
+    let cascadeChildren = (locked: Bool) -> {
+        let cs = @childSyncsCell;
+        let n = vecLen(cs);
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(cs, @i) {
+                Some(fn) -> fn(locked),
+                None -> (),
+            };
+            i <- @i + 1
+        }
+    };
+
+    let lockSlotForExit = (mid: Int, mgen: Int) -> {
+        closing <- true;
+        removeOverlayDismiss(t, mid);
+        cascadeChildren(true);
+        match treeGetGen(t, mid, mgen) {
+            Some(onode) -> {
+                if (spec.disablePointerOnExit) {
+                    setNodePointerEvents(onode, false);
+                    setNodePointerEventsSelf(onode, false);
+                    setNodeInert(onode, true);
+                    clearFocusInSubtree(t, mid)
+                }
+            },
+            None -> (),
+        }
+    };
+
+    let unlockSlotForReopen = (mid: Int, mgen: Int) -> {
+        closing <- false;
+        match treeGetGen(t, mid, mgen) {
+            Some(onode) -> {
+                setNodePointerEvents(onode, true);
+                setNodePointerEventsSelf(onode, !passThrough);
+                setNodeInert(onode, false);
+                if (!passThrough) {
+                    clearBackgroundFocusOutside(t, mid)
+                };
+                match onDismiss {
+                    Some(cb) -> pushOverlayDismissWithPriority(t, mid, @activePrio, cb),
+                    None -> (),
+                }
+            },
+            None -> (),
+        };
+        cascadeChildren(false)
+    };
+
+    let unmount = () -> {
+        let mid = @mountedId;
+        let mgen = @mountedGen;
+        closing <- false;
+        cascadeChildren(true);
+        childSyncsCell <- vecNew();
+        if (mid >= 0) {
+            match @layerCell {
+                Some(al) -> {
+                    layerCell <- None;
+                    autoLayerEnd(al)
+                },
+                None -> (),
+            };
+            match @branchOwn {
+                Some(bo) -> {
+                    branchOwn <- None;
+                    disposeOwner(bo)
+                },
+                None -> (),
+            };
+            match treeGetGen(t, mid, mgen) {
+                Some(_) -> {
+                    removeOverlayDismiss(t, mid);
+                    treeDisposeNode(t, mid);
+                    removeOverlayChildRef(t, mid);
+                    markNodeLayoutDirty(t, treeOverlayRootId(t))
+                },
+                None -> removeOverlayDismiss(t, mid),
+            };
+            mountedId <- -1;
+            mountedGen <- 0
+        }
+    };
+
+    let mountFresh = (anchorOwn: Owner, initialProgress: Float) -> {
+        let effPrio = resolveEffectiveOverlayPriority(t, priority);
+        let nid = treeAddOverlayChildWithPriority(t, anchorOwn, effPrio, isTop);
+        match treeGet(t, nid) {
+            Some(onode) -> {
+                let ngen = nodeGen(onode);
+                setNodeDir(onode, DirStack);
+                setNodeWidth(onode, SizeGrow(1.0));
+                setNodeHeight(onode, SizeGrow(1.0));
+                setNodeAlign(onode, AlignMid);
+                setNodeJustify(onode, JustifyMid);
+                setNodePointerEvents(onode, true);
+                setNodePointerEventsSelf(onode, !passThrough);
+                setNodeInert(onode, false);
+                setNodeOverlayPriority(onode, effPrio);
+                match parentOvOpt {
+                    Some((pId, pGen, pChildren)) -> {
+                        setNodeLogicalOverlayParent(onode, pId, pGen);
+                        let capGen = ngen;
+                        vecPush(pChildren, (locked: Bool) -> {
+                            if (@mountedId == nid && @mountedGen == capGen) {
+                                if (locked) {
+                                    if (!(@closing)) {
+                                        lockSlotForExit(nid, capGen)
+                                    }
+                                } else if (@wantOpen && @closing) {
+                                    unlockSlotForReopen(nid, capGen)
+                                }
+                            }
+                        })
+                    },
+                    None -> (),
+                };
+                mountedId <- nid;
+                mountedGen <- ngen;
+                activePrio <- effPrio;
+                closing <- false;
+                let myChildSyncs: Vec (Bool -> Void) = vecNew();
+                childSyncsCell <- myChildSyncs;
+                if (!passThrough) {
+                    clearBackgroundFocusOutside(t, nid)
+                };
+                let al = autoLayerNew(View { tree: t, id: nid, gen: ngen });
+                layerCell <- Some(al);
+                match onDismiss {
+                    Some(cb) -> pushOverlayDismissWithPriority(t, nid, effPrio, cb),
+                    None -> (),
+                };
+                let subOwn = ownerNew();
+                branchOwn <- Some(subOwn);
+                animSnap(prog, initialProgress);
+                let closeFn = match onDismiss {
+                    Some(cb) -> cb,
+                    None -> () -> (),
+                };
+                let _ = untracked(() ->
+                    withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                        provideEnvInReactor(compatReactor(), activeOverlayParentKey, () -> Some((nid, ngen, myChildSyncs)), () ->
+                            withFocusScope(nid, ngen, () ->
+                                runBuildViewAndAttach(t, nid, subOwn, true, isTop, () -> render(prog, closeFn))
+                            )
+                        )
+                    )
+                );
+                markNodeLayoutDirty(t, treeOverlayRootId(t))
+            },
+            None -> (),
+        }
+    };
+
+    let _ = match treeGetGen(t, anchor.id, anchor.gen) {
+        Some(an) -> {
+            setNodeVisible(an, false);
+            let anOwn = nodeEnsureOwner(an);
+            withOwner(anOwn, () -> {
+                onCleanup(() -> {
+                    runGen <- @runGen + 1;
+                    cancelRun();
+                    unmount()
+                });
+                bindLive(open, flag -> {
+                    let isFirst = @first;
+                    first <- false;
+                    let prevWant = @wantOpen;
+                    wantOpen <- flag;
+                    if (isFirst) {
+                        if (flag) {
+                            mountFresh(anOwn, 1.0)
+                        } else {
+                            animSnap(prog, 0.0)
+                        }
+                    } else if (flag != prevWant) {
+                        let myGen = @runGen + 1;
+                        runGen <- myGen;
+                        cancelRun();
+                        if (flag) {
+                            let wasUnmounted = @mountedId < 0;
+                            if (wasUnmounted) {
+                                mountFresh(anOwn, 0.0)
+                            } else {
+                                // Mid-exit reopen: symmetrically unlock self AND still-open logical descendants.
+                                unlockSlotForReopen(@mountedId, @mountedGen)
+                            };
+                            match @layerCell {
+                                Some(al) -> {
+                                    let startT = if (wasUnmounted) layerMotionEndpoint(spec.enterStyle) else autoLayerSnapshot(al);
+                                    let endT = (1.0, 0.0, 0.0, 1.0);
+                                    if (reducedMotion() || spec.enter == Instant || !(autoLayerTryBegin(al))) {
+                                        animSnap(prog, 1.0);
+                                        autoLayerResetTransform(al);
+                                        autoLayerEnd(al)
+                                    } else {
+                                        let curP = if (wasUnmounted) 0.0 else clampFloat(0.0, 1.0, peekAnim(prog));
+                                        autoLayerLerp(al, startT, endT, 0.0);
+                                        let ro = withOwner(anOwn, () -> ownerChild());
+                                        runOwn <- Some(ro);
+                                        withOwner(ro, () -> {
+                                            let seg = animValue(0.0);
+                                            bindLive(() -> getAnim(seg), u -> {
+                                                if (@runGen == myGen) {
+                                                    autoLayerLerp(al, startT, endT, u);
+                                                    animSnap(prog, curP + (1.0 - curP) * clampFloat(0.0, 1.0, u))
+                                                }
+                                            });
+                                            animToThen(seg, 1.0, spec.enter, () -> {
+                                                if (@runGen == myGen && @wantOpen) {
+                                                    cancelRun();
+                                                    animSnap(prog, 1.0);
+                                                    autoLayerResetTransform(al);
+                                                    autoLayerEnd(al)
+                                                }
+                                            })
+                                        })
+                                    }
+                                },
+                                None -> animSnap(prog, 1.0),
+                            }
+                        } else if (@mountedId >= 0) {
+                            let mid = @mountedId;
+                            let mgen = @mountedGen;
+                            lockSlotForExit(mid, mgen);
+                            match @layerCell {
+                                Some(al) -> {
+                                    let startT = autoLayerSnapshot(al);
+                                    let endT = layerMotionEndpoint(spec.exitStyle);
+                                    if (reducedMotion() || spec.exit == Instant || !(autoLayerTryBegin(al))) {
+                                        animSnap(prog, 0.0);
+                                        unmount()
+                                    } else {
+                                        let curP = clampFloat(0.0, 1.0, peekAnim(prog));
+                                        autoLayerLerp(al, startT, endT, 0.0);
+                                        let ro = withOwner(anOwn, () -> ownerChild());
+                                        runOwn <- Some(ro);
+                                        withOwner(ro, () -> {
+                                            let seg = animValue(0.0);
+                                            bindLive(() -> getAnim(seg), u -> {
+                                                if (@runGen == myGen) {
+                                                    autoLayerLerp(al, startT, endT, u);
+                                                    animSnap(prog, curP * (1.0 - clampFloat(0.0, 1.0, u)))
+                                                }
+                                            });
+                                            animToThen(seg, 1.0, spec.exit, () -> {
+                                                if (@runGen == myGen && !(@wantOpen)) {
+                                                    cancelRun();
+                                                    animSnap(prog, 0.0);
+                                                    unmount()
+                                                }
+                                            })
+                                        })
+                                    }
+                                },
+                                None -> unmount(),
+                            }
+                        }
+                    }
+                })
+            })
+        },
+        None -> (),
+    };
+    anchor
+}
+
+// ── 1. Unified Animated Popover ─────────────────────────────────────────────
+
+/// Specification for the unified lifecycle-aware animated `popover`.
+pub data PopoverSpec {
+    align: PopoverAlign,
+    panelWidth: Float,
+    flipThreshold: Float,
+    gapY: Float,
+    margin: Float,
+    scrimColor: Color,
+    panelTestId: String,
+    scrimTestId: String,
+    transition: TransitionSpec,
+}
+
+/// Default `PopoverSpec` with smooth snappy scale/fade transition and exit pointer lockout.
+pub def popoverSpec(): PopoverSpec = PopoverSpec {
+    align: PopoverStart,
+    panelWidth: 260.0,
+    flipThreshold: 180.0,
+    gapY: 6.0,
+    margin: 8.0,
+    scrimColor: transparent(),
+    panelTestId: "carafe-popover-panel",
+    scrimTestId: "carafe-popover-scrim",
+    transition: scaleTransition(0.97, springSnappy(), easeOut(120.0)),
+}
+
+def buildAnchoredPopoverSurfaceDsl(
+    t: UiTree,
+    anchor: PopoverAnchor,
+    align: PopoverAlign,
+    preferredW: Float,
+    flipThresholdH: Float,
+    gapY: Float,
+    margin: Float,
+    scrimColor: Color,
+    panelTestId: String,
+    scrimTestId: String,
+    close: () -> Void,
+    content: Float -> View / {Build, Env}
+): View / {Build, Env} = {
+    let (leftX0, topPad0, rightPad0, botPad0, flipAbove0, panelW0, availH0) =
+        computePopoverGeomFloat(t, anchor, align, preferredW, flipThresholdH, gapY, margin);
+    let lastLx: Cell Float = cell leftX0;
+    let lastTp: Cell Float = cell topPad0;
+    let lastRp: Cell Float = cell rightPad0;
+    let lastBp: Cell Float = cell botPad0;
+    let lastFlip: Cell Bool = cell flipAbove0;
+    let lastPw: Cell Float = cell panelW0;
+    let lastAh: Cell Float = cell availH0;
+    let panel0 = dslCol([content(availH0)])
+        |> width(panelW0)
+        |> maxHeight(availH0)
+        |> alignStretch
+        |> themeFloatingSurface
+        |> clip
+        |> onClick(() -> ());
+    let panel = if (strLen(panelTestId) > 0) panel0 |> testId(panelTestId) else panel0;
+    let placed0 = dslCol([panel])
+        |> fill
+        |> alignStart
+        |> (if (flipAbove0) justifyEnd else justifyStart)
+        |> padTRBL(topPad0, rightPad0, botPad0, leftX0)
+        |> onClick(close);
+    let placed = if (strLen(scrimTestId) > 0) placed0 |> testId(scrimTestId) else placed0;
+    let hookId = registerPostLayoutHook(t, placed.id, placed.gen, () -> {
+        let (lx, tp, rp, bp, flip, pw, ah) =
+            computePopoverGeomFloat(t, anchor, align, preferredW, flipThresholdH, gapY, margin);
+        let changed = lx != @lastLx || tp != @lastTp || rp != @lastRp || bp != @lastBp
+            || flip != @lastFlip || pw != @lastPw || ah != @lastAh;
+        if (changed) {
+            lastLx <- lx; lastTp <- tp; lastRp <- rp; lastBp <- bp;
+            lastFlip <- flip; lastPw <- pw; lastAh <- ah;
+            match treeGetGen(t, placed.id, placed.gen) {
+                Some(pn) -> {
+                    setNodePad(pn, Edges { top: tp, right: rp, bottom: bp, left: lx });
+                    setNodeJustify(pn, if (flip) JustifyEnd else JustifyStart)
+                },
+                None -> (),
+            };
+            match treeGetGen(t, panel.id, panel.gen) {
+                Some(pan) -> {
+                    setNodeWidth(pan, SizeFixed(pw));
+                    setNodeMaxH(pan, ah)
+                },
+                None -> (),
+            };
+            true
+        } else false
+    });
+    let _ = match treeGetGen(t, placed.id, placed.gen) {
+        Some(pn) -> withOwner(nodeEnsureOwner(pn), () -> onCleanup(() -> unregisterPostLayoutHook(t, hookId, placed.id, placed.gen))),
+        None -> (),
+    };
+    let scrimLayer = if (colorA(scrimColor) > 0) {
+        dslEmptyBox() |> fill |> bg(scrimColor) |> pointerEvents(false)
+    } else {
+        dslEmpty()
+    };
+    dslStack([scrimLayer, placed]) |> fill
+}
+
+/// Unified animated anchored popover (`Live s Bool`, integer-pixel SMT-verified flip/clamp,
+/// post-base-layout anchor sync on initial open, exit `pointerEvents` + `inert` + focus lockout,
+/// seamless mid-exit reversal, and automatic nesting above active modals via `OverlayPriority`).
+pub def (Live s Bool) => popover(
+    open: s,
+    anchor: PopoverAnchor,
+    spec: PopoverSpec,
+    onClose: () -> Void,
+    content: (() -> Void, Float) -> View / {Build, Env}
+): View / {Build, Env} =
+    mountAnimatedOverlaySlot(
+        open,
+        SheetPopover,
+        false,
+        spec.transition,
+        Some(onClose),
+        (_prog, close) -> buildAnchoredPopoverSurfaceDsl(
+            Build.tree(), anchor, spec.align, spec.panelWidth, spec.flipThreshold,
+            spec.gapY, spec.margin, spec.scrimColor, spec.panelTestId, spec.scrimTestId,
+            close, availH -> content(close, availH)
+        )
+    )
+
+// ── 2. Unified Animated Modal ───────────────────────────────────────────────
+
+/// Specification for the unified lifecycle-aware animated `modal`.
+pub data ModalSpec {
+    title: String,
+    maxWidth: Float,
+    showClose: Bool,
+    dismissOnBackdrop: Bool,
+    scrimColor: Option Color,
+    panelTestId: String,
+    backdropTestId: String,
+    transition: TransitionSpec,
+}
+
+/// Default `ModalSpec` (`440px` max width, header close button, smooth scale/fade transition).
+pub def modalSpec(title: String): ModalSpec = ModalSpec {
+    title: title,
+    maxWidth: 440.0,
+    showClose: true,
+    dismissOnBackdrop: true,
+    scrimColor: None,
+    panelTestId: "carafe-modal-panel",
+    backdropTestId: "carafe-modal-backdrop",
+    transition: scaleTransition(0.96, springGentle(), easeOut(140.0)),
+}
+
+/// Unified animated centered modal (`Live s Bool`, `AlertModal` priority, exit `pointerEvents` +
+/// `inert` + focus lockout, seamless mid-exit reversal, and supports nested secondary `popover`s above it).
+pub def (Live s Bool) => modal(
+    open: s,
+    spec: ModalSpec,
+    onClose: () -> Void,
+    content: (() -> Void, Float, Float) -> View / {Build, Env}
+): View / {Build, Env} =
+    mountAnimatedOverlaySlot(
+        open,
+        AlertModal,
+        false,
+        spec.transition,
+        Some(onClose),
+        (_prog, close) -> {
+            let t = Build.tree();
+            let vpW = maxFloat(1.0, treeViewportW(t));
+            let vpH = maxFloat(1.0, treeViewportH(t));
+            let maxW = maxFloat(240.0, vpW - 32.0);
+            let maxH = maxFloat(160.0, vpH - 48.0);
+            let panelW = minFloat(maxFloat(240.0, spec.maxWidth), maxW);
+            let th = useTheme();
+            let scrim = match spec.scrimColor { Some(c) -> c, None -> th.floating.scrim };
+            let bd0 = dslEmptyBox() |> fill |> bg(scrim);
+            let bd1 = if (spec.dismissOnBackdrop) bd0 |> onClick(close) else bd0;
+            let bd = if (strLen(spec.backdropTestId) > 0) bd1 |> testId(spec.backdropTestId) else bd1;
+            let header = if (strLen(spec.title) > 0 || spec.showClose) {
+                let closeBtn = if (spec.showClose) {
+                    let icSpec = iconClose();
+                    let icView = dslEmptyBox() |> width(15.0) |> height(15.0) |> ink(() -> (useTheme()).colors.inkMuted);
+                    let _ = withNode(icView, icn -> {
+                        setNodeHasIcon(icn, true);
+                        setNodeIconPath(icn, icSpec.path);
+                        setNodeIconViewBox(icn, icSpec.viewBox);
+                        setNodeIconStrokeWidth(icn, icSpec.strokeWidth);
+                        setNodeIconFlags(icn, icSpec.flags)
+                    });
+                    dslRow([icView])
+                        |> minWidth(() -> (useTheme()).metrics.iconBtnMin)
+                        |> minHeight(() -> (useTheme()).metrics.iconBtnMin)
+                        |> alignMid
+                        |> justifyMid
+                        |> hoverBg(() -> (useTheme()).colors.surfaceHover)
+                        |> activeBg(() -> (useTheme()).colors.surfaceActive)
+                        |> radius(() -> (useTheme()).metrics.radiusSm)
+                        |> cursor(CursorPointer)
+                        |> ariaLabel("Close")
+                        |> onClick(close)
+                        |> testId("carafe-modal-close")
+                } else dslEmpty();
+                dslRow([
+                    dslText(spec.title)
+                        |> grow(1.0)
+                        |> minWidth(0.0)
+                        |> maxLines(1)
+                        |> size(() -> (useTheme()).metrics.fontLg)
+                        |> bold
+                        |> ink(() -> (useTheme()).colors.ink),
+                    closeBtn,
+                ])
+                    |> fillW
+                    |> padTRBL(14.0, 14.0, 12.0, 18.0)
+                    |> gap(8.0)
+                    |> alignMid
+                    |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> (useTheme()).tokens.borderSubtle)
+            } else dslEmpty();
+            let body = dslCol([content(close, panelW - 36.0, maxFloat(80.0, maxH - 72.0))])
+                |> fillW
+                |> pad(18.0)
+                |> gap(12.0)
+                |> alignStretch;
+            let panel0 = dslCol([header, body])
+                |> width(panelW)
+                |> maxHeight(maxH)
+                |> alignStretch
+                |> themeFloatingSurface
+                |> clip
+                |> onClick(() -> ());
+            let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
+            dslStack([bd, panel]) |> fill |> alignMid |> justifyMid
+        }
+    )
+
+// ── 3. Unified Adaptive Sheet (Compact Bottom Sheet <-> Regular Popover) ────
+
+/// Specification for `adaptiveSheet`.
+pub data SheetSpec {
+    desktopWidth: Float,
+    desktopAlign: PopoverAlign,
+    flipThreshold: Float,
+    gapY: Float,
+    margin: Float,
+    detents: List Float,
+    initialDetentIdx: Int,
+    showHandle: Bool,
+    dismissOnBackdrop: Bool,
+    scrimColor: Option Color,
+    panelTestId: String,
+    scrimTestId: String,
+    transition: TransitionSpec,
+}
+
+/// Default `SheetSpec` (`360px` desktop popover, `[0.5, 0.9]` mobile detents, drag handle enabled).
+pub def sheetSpec(): SheetSpec = SheetSpec {
+    desktopWidth: 360.0,
+    desktopAlign: PopoverEnd,
+    flipThreshold: 200.0,
+    gapY: 6.0,
+    margin: 8.0,
+    detents: [0.5, 0.9],
+    initialDetentIdx: 0,
+    showHandle: true,
+    dismissOnBackdrop: true,
+    scrimColor: None,
+    panelTestId: "carafe-sheet-panel",
+    scrimTestId: "carafe-sheet-scrim",
+    transition: slideUpTransition(28.0, springGentle(), easeOut(160.0)),
+}
+
+def detentsToVec(ds: List Float): Vec Float = {
+    let out: Vec Float = vecNew();
+    let cur = cell ds;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(d, rest) -> {
+                vecPush(out, clampFloat(0.15, 0.98, d));
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    if (vecLen(out) == 0) {
+        vecPush(out, 0.6)
+    };
+    out
+}
+
+/// Adaptive floating surface switching automatically via reactive `SizeClass`:
+/// - `Compact`: Bottom Sheet with drag handle, `snapDetent` inertia detent snapping, swipe-to-dismiss,
+///   and `safeArea(SafeBottom)` + `keyboardAvoiding(0.0)` padding.
+/// - `Regular` / `Expanded`: Anchored `Popover` using the integer-pixel SMT-verified flip/clamp kernel.
+pub def (Live s Bool) => adaptiveSheet(
+    open: s,
+    anchor: PopoverAnchor,
+    spec: SheetSpec,
+    onClose: () -> Void,
+    content: (() -> Void, Float, Float) -> View / {Build, Env}
+): View / {Build, Env} = {
+    let detentVec = detentsToVec(spec.detents);
+    let initIdx = if (spec.initialDetentIdx >= 0 && spec.initialDetentIdx < vecLen(detentVec)) spec.initialDetentIdx else 0;
+    let initFrac = match vecGet(detentVec, initIdx) { Some(f) -> f, None -> 0.6 };
+    let sheetFracSig: Signal Float = signal(initFrac);
+    let dragOffY: Signal Float = signal(0.0);
+    let lastDragDy: Cell Float = cell 0.0;
+    let resetDrag = () -> {
+        lastDragDy <- 0.0;
+        let _ = setEq(dragOffY, 0.0);
+        ()
+    };
+
+    mountAnimatedOverlaySlot(
+        open,
+        SheetPopover,
+        false,
+        spec.transition,
+        Some(() -> { resetDrag(); onClose() }),
+        (_prog, close) -> {
+            let t = Build.tree();
+            let vpSig = viewportSignal();
+            dslSwitchView(() -> (get(vpSig)).sizeClass == Compact, isCompact -> {
+                resetDrag();
+                if (isCompact) {
+                    let vpH = maxFloat(240.0, treeViewportH(t));
+                    let vpW = maxFloat(240.0, treeViewportW(t));
+                    let th = useTheme();
+                    let scrim = match spec.scrimColor { Some(c) -> c, None -> th.floating.scrim };
+                    let bd0 = dslEmptyBox() |> fill |> bg(scrim);
+                    let bd1 = if (spec.dismissOnBackdrop) bd0 |> onClick(close) else bd0;
+                    let bd = if (strLen(spec.scrimTestId) > 0) bd1 |> testId(spec.scrimTestId) else bd1;
+                    let handle = if (spec.showHandle) {
+                        dslCol([
+                            dslEmptyBox()
+                                |> width(36.0)
+                                |> height(4.0)
+                                |> radius(2.0)
+                                |> bg(() -> (useTheme()).tokens.borderSubtle),
+                        ])
+                            |> fillW
+                            |> height(24.0)
+                            |> alignMid
+                            |> justifyMid
+                            |> onDrag(
+                                (_sx, _sy) -> { lastDragDy <- 0.0; () },
+                                (_sx, sy, _x, y) -> {
+                                    let dy = y - sy;
+                                    lastDragDy <- dy;
+                                    let _ = setEq(dragOffY, maxFloat(-60.0, dy));
+                                    ()
+                                }
+                            )
+                            |> onDragCancel(resetDrag)
+                            |> onDragEnd((_ex, _ey) -> {
+                                let releaseDy = @lastDragDy;
+                                resetDrag();
+                                let curH = maxFloat(240.0, treeViewportH(t)) * peek(sheetFracSig);
+                                let effVpH = maxFloat(240.0, treeViewportH(t));
+                                let projectedH = projectLanding(curH - releaseDy, 0.0 - releaseDy * 3.0);
+                                if (releaseDy > effVpH * 0.22 || projectedH < effVpH * 0.14) {
+                                    close()
+                                } else {
+                                    let pxDetents: Vec Float = vecNew();
+                                    let n = vecLen(detentVec);
+                                    let i = cell 0;
+                                    while (@i < n) {
+                                        match vecGet(detentVec, @i) {
+                                            Some(fr) -> vecPush(pxDetents, effVpH * fr),
+                                            None -> (),
+                                        };
+                                        i <- @i + 1
+                                    };
+                                    match snapDetent(curH - releaseDy, 0.0 - releaseDy * 3.0, pxDetents) {
+                                        Some(best) -> match vecGet(detentVec, best) {
+                                            Some(fr) -> { let _ = setEq(sheetFracSig, fr); () },
+                                            None -> (),
+                                        },
+                                        None -> (),
+                                    }
+                                }
+                            })
+                            |> testId("carafe-sheet-handle")
+                    } else dslEmpty();
+                    let body = dslCol([content(close, vpW - 24.0, vpH * peek(sheetFracSig) - 36.0)])
+                        |> fillW
+                        |> grow(1.0)
+                        |> minHeight(0.0)
+                        |> padXY(12.0, 8.0)
+                        |> alignStretch;
+                    let panel0 = dslCol([handle, body])
+                        |> fillW
+                        |> height(() -> maxFloat(160.0, maxFloat(240.0, treeViewportH(t)) * get(sheetFracSig)))
+                        |> offsetY(() -> get(dragOffY))
+                        |> safeArea(SafeBottom)
+                        |> keyboardAvoiding(0.0)
+                        |> alignStretch
+                        |> themeFloatingSurface
+                        |> clip
+                        |> onClick(() -> ());
+                    let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
+                    onCleanup(resetDrag);
+                    dslStack([bd, dslCol([panel]) |> fill |> alignStretch |> justifyEnd]) |> fill
+                } else {
+                    buildAnchoredPopoverSurfaceDsl(
+                        t, anchor, spec.desktopAlign, spec.desktopWidth, spec.flipThreshold,
+                        spec.gapY, spec.margin, transparent(), spec.panelTestId, spec.scrimTestId,
+                        close, availH -> content(close, spec.desktopWidth, availH)
+                    )
+                }
+            }) |> fill
+        }
+    )
+}
+
+// ── 4. Unified Animated ToastHost (Per-Instance Controller, Zero Singleton) ──
+
+/// Per-instance toast notification controller (zero global mutable state).
+pub opaque data ToastController {
+    nextId: Cell Int,
+    timerId: Cell Int,
+    deadlineMs: Cell Float,
+    activeItem: Signal (Option ToastItem),
+    activeIdSig: Signal Int,
+    isOpen: Signal Bool,
+}
+
+/// Create an isolated `ToastController` instance.
+pub def toastController(): ToastController = ToastController {
+    nextId: cell 1,
+    timerId: cell (-1),
+    deadlineMs: cell (-1.0),
+    activeItem: signal(None),
+    activeIdSig: signal(0),
+    isOpen: signal(false),
+}
+
+def cancelCtrlToastTimer(ctrl: ToastController): Void = {
+    let tid = @ctrl.timerId;
+    if (tid >= 0) {
+        clearTimer(tid);
+        ctrl.timerId <- -1
+    }
+}
+
+/// Dismiss the active toast in `ctrl` (triggers smooth exit animation).
+pub def dismissToastInCtrl(ctrl: ToastController): Void = {
+    cancelCtrlToastTimer(ctrl);
+    ctrl.deadlineMs <- -1.0;
+    ctrl.isOpen := false
+}
+
+def scheduleCtrlToastExpiry(ctrl: ToastController, tid: Int): Void = {
+    cancelCtrlToastTimer(ctrl);
+    let dl = @ctrl.deadlineMs;
+    if (dl >= 0.0 && peek(ctrl.isOpen) && peek(ctrl.activeIdSig) == tid) {
+        let remF = dl - animNowMs();
+        if (remF <= 0.0) {
+            dismissToastInCtrl(ctrl)
+        } else {
+            let remMs = max(1, roundPxInt(remF));
+            ctrl.timerId <- setTimeout(remMs, () -> {
+                match peek(ctrl.activeItem) {
+                    Some(it) if (it.toastId == tid) -> dismissToastInCtrl(ctrl),
+                    _ -> (),
+                }
+            })
+        }
+    }
+}
+
+/// Show a toast notification in `ctrl` with optional auto-dismiss timer and action button.
+pub def showToastIn(ctrl: ToastController, message: String, opts: ToastOptions): Int = {
+    cancelCtrlToastTimer(ctrl);
+    let tid = @ctrl.nextId;
+    ctrl.nextId <- tid + 1;
+    ctrl.activeItem := Some(ToastItem {
+        toastId: tid,
+        toastMessage: message,
+        toastTone: opts.tone,
+        toastActionLabel: opts.actionLabel,
+        toastOnAction: opts.onAction,
+    });
+    let _ = setEq(ctrl.activeIdSig, tid);
+    ctrl.isOpen := true;
+    if (opts.durationMs > 0) {
+        ctrl.deadlineMs <- animNowMs() + intToFloat(opts.durationMs);
+        scheduleCtrlToastExpiry(ctrl, tid)
+    } else {
+        ctrl.deadlineMs <- -1.0
+    };
+    tid
+}
+
+/// Read-only signal of the latest toast payload in `ctrl`.
+pub def toastItemSignal(ctrl: ToastController): Signal (Option ToastItem) = ctrl.activeItem
+
+/// Read-only signal indicating whether a toast is currently shown in `ctrl`.
+pub def toastOpenSignal(ctrl: ToastController): Signal Bool = ctrl.isOpen
+
+def defaultToastViewDsl(item: ToastItem, dismiss: () -> Void): View / {Build, Env} = {
+    let isDanger = item.toastTone == ToastDanger;
+    let isSuccess = item.toastTone == ToastSuccess;
+    let hasAction = strLen(item.toastActionLabel) > 0;
+    let dot = if (isDanger || isSuccess) {
+        dslEmptyBox()
+            |> width(6.0)
+            |> height(6.0)
+            |> radius(3.0)
+            |> bg(() -> {
+                let th = useTheme();
+                if (isDanger) th.colors.danger else th.colors.success
+            })
+    } else dslEmpty();
+    let msg = dslText(item.toastMessage)
+        |> maxLines(1)
+        |> size(() -> (useTheme()).metrics.fontSm)
+        |> weight(500)
+        |> ink(() -> {
+            let th = useTheme();
+            if (isDanger) th.colors.danger else th.tokens.primaryInk
+        })
+        |> testId("carafe-toast-message");
+    let act = if (hasAction) {
+        dslRow([
+            dslText(item.toastActionLabel)
+                |> maxLines(1)
+                |> size(() -> (useTheme()).metrics.fontSm)
+                |> weight(600)
+                |> ink(() -> {
+                    let th = useTheme();
+                    if (isDanger) th.colors.danger else th.colors.accent
+                }),
+        ])
+            |> height(() -> (useTheme()).metrics.controlSmH)
+            |> padXY(10.0, 0.0)
+            |> alignMid
+            |> justifyMid
+            |> hoverBg(() -> {
+                let th = useTheme();
+                if (isDanger) th.tokens.dangerBorder else withAlpha(th.tokens.primaryInk, 28)
+            })
+            |> radius(() -> (useTheme()).metrics.radiusSm)
+            |> cursor(CursorPointer)
+            |> onClick(() -> {
+                dismiss();
+                match item.toastOnAction {
+                    Some(cb) -> cb(),
+                    None -> (),
+                }
+            })
+            |> testId("carafe-toast-action")
+    } else dslEmpty();
+    dslRow([dot, msg, act])
+        |> minHeight(() -> (useTheme()).metrics.controlMdH + 2.0)
+        |> padTRBL(4.0, if (hasAction) 6.0 else 14.0, 4.0, 14.0)
+        |> gap(10.0)
+        |> alignMid
+        |> bg(() -> {
+            let th = useTheme();
+            if (isDanger) th.tokens.dangerSoft else th.tokens.primary
+        })
+        |> border(if (isDanger) 1.0 else 0.0, () -> (useTheme()).tokens.dangerBorder)
+        |> radius(() -> (useTheme()).metrics.radiusMd)
+        |> shadows(() -> (useTheme()).floating.panelShadows)
+        |> testId("carafe-toast")
+}
+
+/// Unified animated `toastHost` with `Toast` priority (40), pass-through hit testing,
+/// bottom `safeArea(SafeBottom)` + `keyboardAvoiding(0.0)` lifting, and exit lockout.
+pub def toastHost(
+    ctrl: ToastController,
+    renderToast: Option ((ToastItem, () -> Void) -> View / {Build, Env})
+): View / {Build, Env} = {
+    let slot = mountAnimatedOverlaySlot(
+        ctrl.isOpen,
+        Toast,
+        true,
+        slideUpTransition(16.0, springSnappy(), easeOut(140.0)),
+        None,
+        (_prog, _close) -> {
+            let dismiss = () -> dismissToastInCtrl(ctrl);
+            let pill = dslSwitchView(ctrl.activeIdSig, _tid -> match peek(ctrl.activeItem) {
+                Some(item) -> match renderToast {
+                    Some(fn) -> fn(item, dismiss),
+                    None -> defaultToastViewDsl(item, dismiss),
+                },
+                None -> dslEmpty(),
+            });
+            dslCol([pill])
+                |> fill
+                |> alignMid
+                |> justifyEnd
+                |> padTRBL(12.0, 16.0, 24.0, 16.0)
+                |> safeArea(SafeBottom)
+                |> keyboardAvoiding(0.0)
+                |> pointerPassThrough
+        }
+    );
+    let _ = match treeGetGen(slot.tree, slot.id, slot.gen) {
+        Some(n) -> withOwner(nodeEnsureOwner(n), () -> {
+            // Resume remaining expiry deadline when remounting a host with an active timed toast.
+            if (peek(ctrl.isOpen) && @ctrl.deadlineMs >= 0.0) {
+                scheduleCtrlToastExpiry(ctrl, peek(ctrl.activeIdSig))
+            };
+            onCleanup(() -> cancelCtrlToastTimer(ctrl))
+        }),
+        None -> (),
+    };
+    slot
 }
