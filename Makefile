@@ -8,16 +8,18 @@ check:
 
 verify:
 	sidra verify --timeout 15000
+	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/layout_geom_verify.sdr
+	sidra verify --pkg carafe=./src --timeout 15000 --float-model real --equiv caretCompScrollFastEq=caretCompScrollSpecEq verify/comp_scroll_equiv.sdr
 
 verify-protocol:
-	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_drag_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_resize_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_swipe_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/overlay_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/focus_protocol.sdr --protocol --steps 6
-	sidra verify --pkg carafe=./src --timeout 30000 verify/anim_transition_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_drag_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_resize_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_swipe_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/overlay_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/focus_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/anim_transition_protocol.sdr --protocol --induction
 
 test:
 	sidra test

@@ -43,9 +43,14 @@ Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS
      - `make check-host-budget` reports line counts as non-failing info and checks for forbidden scroll/gesture patterns in `host/web/carafe.js`.
    - Any PR touching `host/` must explicitly justify why the change is strictly OS/WebGL2/DOM-specific and cannot live in pure Sidra.
 3. **Verify-First (Formal Verification Default Gate)**:
-   - Whenever adding or refactoring pure geometry, layout, scroll math, virtual-list windowing, navigation stack, overlay state machines, or index/slice boundary logic, default to annotating functions with `verified def` (with `requires`/`ensures`/`invariant`/`modifies`) or extracting a pure state kernel checked with `sidra verify --protocol --steps N` (see `verify/list_protocol.sdr`).
-   - Treat `sidra verify` as a mandatory delivery gate alongside `sidra check` and `sidra test`.
-4. **Framework-First Unified Primitives & 120Hz Compositor-First Hot Path**:
+   - Whenever adding or refactoring pure geometry, layout, scroll math, virtual-list windowing, navigation stack, overlay state machines, or index/slice boundary logic, default to annotating functions with `verified def` (with `requires`/`ensures`/`invariant`/`modifies`) or extracting a pure state kernel checked with `sidra verify --protocol --induction` (see `verify/list_protocol.sdr`).
+   - Exact layout geometry invariants use `sidra verify --float-model real` (e.g. `verify/layout_geom_verify.sdr`), and compositor fast-path vs full-relayout equivalence uses `sidra verify --float-model real --equiv fast=spec` (e.g. `verify/comp_scroll_equiv.sdr`), always wired directly to production kernels (single source of truth).
+   - Treat `make verify` (including `--float-model real` + `--equiv`) and `make verify-protocol` (`--induction` ∞-step proofs) as mandatory delivery gates alongside `sidra check` and `sidra test`.
+4. **Axial Grow Semantics (Zero Cross-Axis Footguns)**:
+   - `grow(w)` sets `growMain` strictly along the parent container's **main axis** (horizontal in `row`, vertical in `col`, both in `stack`), leaving the cross axis untouched (`SizeFit` by default so `row(alignMid)` vertically centers and `col(alignMid)` horizontally centers).
+   - Prefer explicit axial modifiers when intent is fixed: `growW(w)` (horizontal only), `growH(w)` (vertical only), `growBoth(w)` (explicit both axes). Explicit `width`/`height`/`fillW`/`fillH`/`growW`/`growH`/`growBoth` always override their axis regardless of modifier order.
+   - `spacer()` uses `growMain = 1.0` so it absorbs remaining main-axis space without inflating cross-axis bounds.
+5. **Framework-First Unified Primitives & 120Hz Compositor-First Hot Path**:
    - Generalize reusable transitions, continuous gestures, page/overlay slides, and scroll-state persistence as unified Carafe primitives (`AutoLayer`, `crossfadeReveal`, `popover`/`modal`/`adaptiveSheet`, `navigationStack`, `virtualList`); never push per-screen frame-by-frame animation state machines or local workarounds onto downstream apps.
    - Every continuous frame-driven interaction (scrolling, finger drag, tab/page transitions, overlay/zoom motion) must share the same GPU compositor fast path (`DirtyComposite` / layer transforms + 120Hz interactive drag cadence) across both interactive drag and inertia/easing frames, demoting cleanly back to Base Layer 0 at rest — never triggering per-frame `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base/page layers (isolate concurrent header chrome in fixed-size layers).
    - Every new or modified continuous interaction/transition path must ship with regression tests asserting both zero per-frame Base/page relayout & rebuild during motion and cross-transition state invariants (scroll persistence, zero blank first frame, preview-to-settled alignment).
@@ -62,8 +67,8 @@ Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
-MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
-MACOSX_DEPLOYMENT_TARGET=14.0 make verify-protocol
+MACOSX_DEPLOYMENT_TARGET=14.0 make verify          # IEEE contracts + --float-model real geometry + --equiv compScroll
+MACOSX_DEPLOYMENT_TARGET=14.0 make verify-protocol # 8 protocols with --induction (∞-step proofs)
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 make check-host-budget
 make showcase-web && node tests/web_wasm_smoke.mjs

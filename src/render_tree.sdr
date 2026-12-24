@@ -2132,62 +2132,258 @@ def emitPromotedList(
     }
 }
 
+/// Pure decision record for Layer 2 (`layerId = 2`, Selection / Caret) compositor scroll tracking.
+pub data SelLayerScrollDecision {
+    targetId: Int,
+    scrollOwnerId: Int,
+    inOverlay: Bool,
+    clip: Rect,
+} : Eq
+
+/// Pure GPU Layer 2 compositor flags & scroll uniform decision.
+pub data SelLayerPaintSpec {
+    flags: Int,
+    scClip: Rect,
+    scDx: Float,
+    scTy: Float,
+} : Eq
+
+/// Pure clipped caret geometry returned by both the GPU `compScroll` fast path and
+/// the full-relayout reference path (verified equivalent under `--float-model real --equiv`).
+pub data CaretClippedGeom {
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    clipX: Float,
+    clipY: Float,
+    clipW: Float,
+    clipH: Float,
+    visible: Bool,
+} : Eq
+
+/// Exact GPU `compScroll` delta matching `app.sdr:scrollSpec` (`vboScrollY - visualY`).
+pub def compScrollDelta(vboScrollY: Float, visualY: Float): Float = vboScrollY - visualY
+
+/// Exact caret screen Y coordinate at scroll offset `scrollY`.
+pub def caretScreenYAtScroll(docY: Float, scrollY: Float): Float = docY - scrollY
+
+/// Pure GPU `compScroll` fast path: caret baked at `scrollY`, shifted by
+/// `compScrollDelta(scrollY, scrollY + compScrollY)`, then clipped to `scrollClip`.
+pub def caretCompScrollFast(
+    caretDocX: Float,
+    caretDocY: Float,
+    caretW: Float,
+    caretH: Float,
+    scrollY: Float,
+    compScrollY: Float,
+    scrollClip: Rect
+): CaretClippedGeom = {
+    let bakedY = caretScreenYAtScroll(caretDocY, scrollY);
+    let deltaY = compScrollDelta(scrollY, scrollY + compScrollY);
+    let screenY = bakedY + deltaY;
+    let clipped = rectIntersect(rect(caretDocX, screenY, caretW, caretH), scrollClip);
+    CaretClippedGeom {
+        x: caretDocX,
+        y: screenY,
+        w: caretW,
+        h: caretH,
+        clipX: clipped.x,
+        clipY: clipped.y,
+        clipW: clipped.w,
+        clipH: clipped.h,
+        visible: !rectIsEmpty(clipped),
+    }
+}
+
+/// Pure full-relayout reference path: caret laid out directly at `scrollY + compScrollY`,
+/// then clipped to `scrollClip`.
+pub def caretCompScrollSpec(
+    caretDocX: Float,
+    caretDocY: Float,
+    caretW: Float,
+    caretH: Float,
+    scrollY: Float,
+    compScrollY: Float,
+    scrollClip: Rect
+): CaretClippedGeom = {
+    let screenY = caretScreenYAtScroll(caretDocY, scrollY + compScrollY);
+    let clipped = rectIntersect(rect(caretDocX, screenY, caretW, caretH), scrollClip);
+    CaretClippedGeom {
+        x: caretDocX,
+        y: screenY,
+        w: caretW,
+        h: caretH,
+        clipX: clipped.x,
+        clipY: clipped.y,
+        clipW: clipped.w,
+        clipH: clipped.h,
+        visible: !rectIsEmpty(clipped),
+    }
+}
+
+/// Pure decision kernel for `selLayerScrollMeta` (single source of truth).
+/// Statically proves that a single non-occluded scrollable ancestor with a non-empty clip
+/// emits exact `(targetId, ownerId, ownerInOverlay, ownerClip)`, while menu/loupe/exit-anim,
+/// cross-container selections, occlusion, or empty clips disable Layer 2 scroll tracking.
+pub verified def resolveSelLayerScrollMeta(
+    menuExiting: Bool,
+    loupeExiting: Bool,
+    mayDrawLoupe: Bool,
+    mayDrawMenu: Bool,
+    targetId: Int,
+    owner1: Int,
+    owner2: Int,
+    occluded1: Bool,
+    occluded2: Bool,
+    ownerInOverlay: Bool,
+    ownerClip: Rect,
+    ownerClipEmpty: Bool,
+    vp: Rect
+): SelLayerScrollDecision
+    requires isFinite(ownerClip.x) && isFinite(ownerClip.y) && isFinite(ownerClip.w) && isFinite(ownerClip.h)
+    ensures r ->
+        ((menuExiting || loupeExiting || mayDrawLoupe || mayDrawMenu) ==> r.scrollOwnerId == -1)
+        && ((owner1 < 0 || owner1 != owner2 || occluded1 || occluded2 || ownerClipEmpty) ==> r.scrollOwnerId == -1)
+        && ((!menuExiting && !loupeExiting && !mayDrawLoupe && !mayDrawMenu
+             && owner1 >= 0 && owner1 == owner2 && !occluded1 && !occluded2 && !ownerClipEmpty)
+            ==> (r.targetId == targetId
+                 && r.scrollOwnerId == owner1
+                 && r.inOverlay == ownerInOverlay
+                 && r.clip.x == ownerClip.x && r.clip.y == ownerClip.y
+                 && r.clip.w == ownerClip.w && r.clip.h == ownerClip.h))
+= {
+    if (!menuExiting && !loupeExiting && !mayDrawLoupe && !mayDrawMenu
+        && owner1 >= 0 && owner1 == owner2 && !occluded1 && !occluded2 && !ownerClipEmpty) {
+        SelLayerScrollDecision {
+            targetId: targetId,
+            scrollOwnerId: owner1,
+            inOverlay: ownerInOverlay,
+            clip: ownerClip,
+        }
+    } else {
+        SelLayerScrollDecision {
+            targetId: -1,
+            scrollOwnerId: -1,
+            inOverlay: false,
+            clip: vp,
+        }
+    }
+}
+
+/// Pure Layer 2 (`layerId = 2`) compositor flag & scroll uniform kernel (single source of truth).
+/// Statically proves `layerFlagInScroll()` (`32`), plane isolation (`layerFlagInOverlay()` `64`),
+/// overlay slide precedence (`8 | 16`), and exact `compScroll` offset/clip forwarding (`2`).
+pub verified def resolveSelLayerFlags(
+    selScrollOwnerId: Int,
+    selInOv: Bool,
+    hasOvSlide: Bool,
+    ovDx: Float,
+    ovScrim: Float,
+    vpH: Float,
+    hasCompScroll: Bool,
+    csInOv: Bool,
+    csIsAncestor: Bool,
+    csClip: Rect,
+    csDeltaY: Float,
+    csThumbY: Float
+): SelLayerPaintSpec
+    requires isFinite(csClip.x) && isFinite(csClip.y) && isFinite(csClip.w) && isFinite(csClip.h)
+        && isFinite(csDeltaY) && isFinite(csThumbY)
+    ensures s ->
+        (selScrollOwnerId < 0 ==> s.flags == 0)
+        && (selScrollOwnerId >= 0 ==> ((s.flags & 32) != 0))
+        && (selScrollOwnerId >= 0 ==> (((s.flags & 64) != 0) <==> selInOv))
+        && ((selScrollOwnerId >= 0 && hasOvSlide && selInOv) ==> (((s.flags & 8) != 0) && ((s.flags & 16) != 0) && ((s.flags & 2) == 0)))
+        && ((selScrollOwnerId >= 0 && !(hasOvSlide && selInOv) && hasCompScroll && csInOv == selInOv && csIsAncestor)
+            ==> (((s.flags & 2) != 0)
+                 && s.scClip.x == csClip.x && s.scClip.y == csClip.y
+                 && s.scClip.w == csClip.w && s.scClip.h == csClip.h
+                 && s.scDx == csDeltaY && s.scTy == csThumbY))
+        && ((selScrollOwnerId >= 0 && !(hasOvSlide && selInOv) && !(hasCompScroll && csInOv == selInOv && csIsAncestor))
+            ==> ((s.flags & 2) == 0))
+= {
+    if (selScrollOwnerId >= 0) {
+        let baseF = layerFlagInScroll() | (if (selInOv) layerFlagInOverlay() else 0);
+        if (hasOvSlide && selInOv) {
+            SelLayerPaintSpec {
+                flags: baseF | layerFlagOverlaySlide() | layerFlagAnimating(),
+                scClip: Rect { x: 0.0, y: 0.0, w: -1.0, h: vpH },
+                scDx: ovDx,
+                scTy: ovScrim,
+            }
+        } else if (hasCompScroll && csInOv == selInOv && csIsAncestor) {
+            SelLayerPaintSpec {
+                flags: baseF | layerFlagHasScroll(),
+                scClip: csClip,
+                scDx: csDeltaY,
+                scTy: csThumbY,
+            }
+        } else {
+            SelLayerPaintSpec {
+                flags: baseF,
+                scClip: rectZero(),
+                scDx: 0.0,
+                scTy: 0.0,
+            }
+        }
+    } else {
+        SelLayerPaintSpec {
+            flags: 0,
+            scClip: rectZero(),
+            scDx: 0.0,
+            scTy: 0.0,
+        }
+    }
+}
+
 /// Resolve compositor scroll/slide tracking metadata for Layer 2 (`layerId = 2`, Selection / Caret).
 /// Returns `(targetNodeId, scrollOwnerId, inOverlay, layerClip)` when every primitive emitted into
 /// Layer 2 belongs strictly to one scrollable ancestor (and no floating edit menu, loupe, or exit
 /// animation is active). Keeps the caret and selection handles pixel-locked to scrolling content at
 /// 120Hz via GPU scroll uniforms without repainting Base/Overlay/Layer 2.
-def selLayerScrollMeta(tree: UiTree, vp: Rect): (Int, Int, Bool, Rect) = {
+def selLayerScrollMeta(tree: UiTree, vp: Rect): SelLayerScrollDecision = {
     let menuExiting = (carafe.tree.treeSelMenuAnim(tree)).active && (carafe.tree.treeSelMenuAnim(tree)).prog > 0.004;
     let loupeExiting = (carafe.tree.treeSelLoupeAnim(tree)).active && (carafe.tree.treeSelLoupeAnim(tree)).prog > 0.004;
-    if (menuExiting || loupeExiting) {
-        (-1, -1, false, vp)
+    let dm = treeDragMode(tree);
+    let isTouchSel = treeTouchInputMode(tree) || dm == 5 || dm == 6;
+    let mayDrawLoupe = (dm == 5 || dm == 6 || dm == 7) && !(treeLongPressPendingMove(tree));
+    if (menuExiting || loupeExiting || mayDrawLoupe) {
+        resolveSelLayerScrollMeta(menuExiting, loupeExiting, mayDrawLoupe, false, -1, -1, -1, false, false, false, vp, true, vp)
     } else {
-        let dm = treeDragMode(tree);
-        let isTouchSel = treeTouchInputMode(tree) || dm == 5 || dm == 6;
-        let mayDrawLoupe = (dm == 5 || dm == 6 || dm == 7) && !(treeLongPressPendingMove(tree));
-        if (mayDrawLoupe) {
-            (-1, -1, false, vp)
-        } else {
-            match activeSelectionEndpoints(tree) {
-                Some((startNode, _, endNode, _)) -> {
-                    let sId = nodeIdOf(startNode);
-                    let eId = nodeIdOf(endNode);
-                    let mayDrawMenu = (isTouchSel && !(treeTouchScrolling(tree))) || (!isTouchSel && treeDesktopSelMenuVisible(tree));
-                    let o1 = findScrollAncestorY(tree, sId);
-                    let o2 = findScrollAncestorY(tree, eId);
-                    if (!mayDrawMenu && o1 >= 0 && o1 == o2 && !isNodeOccludedByOverlay(tree, sId) && !isNodeOccludedByOverlay(tree, eId)) {
-                        match treeGet(tree, o1) {
-                            Some(on) -> {
-                                let clip = rectIntersect(nodeEffectiveClip(tree, o1), nodeScreenLayoutRect(tree, on));
-                                if (!rectIsEmpty(clip)) (sId, o1, nodeInOverlay(on), clip) else (-1, -1, false, vp)
-                            },
-                            None -> (-1, -1, false, vp),
-                        }
-                    } else {
-                        (-1, -1, false, vp)
+        match activeSelectionEndpoints(tree) {
+            Some((startNode, _, endNode, _)) -> {
+                let sId = nodeIdOf(startNode);
+                let eId = nodeIdOf(endNode);
+                let mayDrawMenu = (isTouchSel && !(treeTouchScrolling(tree))) || (!isTouchSel && treeDesktopSelMenuVisible(tree));
+                let o1 = findScrollAncestorY(tree, sId);
+                let o2 = findScrollAncestorY(tree, eId);
+                let occ1 = isNodeOccludedByOverlay(tree, sId);
+                let occ2 = isNodeOccludedByOverlay(tree, eId);
+                match treeGet(tree, o1) {
+                    Some(on) -> {
+                        let clip = rectIntersect(nodeEffectiveClip(tree, o1), nodeScreenLayoutRect(tree, on));
+                        resolveSelLayerScrollMeta(false, false, false, mayDrawMenu, sId, o1, o2, occ1, occ2, nodeInOverlay(on), clip, rectIsEmpty(clip), vp)
+                    },
+                    None -> resolveSelLayerScrollMeta(false, false, false, mayDrawMenu, sId, -1, o2, occ1, occ2, false, vp, true, vp),
+                }
+            },
+            None -> match treeGet(tree, treeFocusedId(tree)) {
+                Some(fn) if (nodeEffectiveVisible(tree, fn) && nodeIsTextInput(fn)) -> {
+                    let mayDrawMenu = treeTouchInputMode(tree) && treeCaretToolbarVisible(tree) && !(treeTouchScrolling(tree)) && !(treeNativeInputEditMenu(tree));
+                    let fid = nodeIdOf(fn);
+                    let oid = findScrollAncestorY(tree, fid);
+                    let occ = isNodeOccludedByOverlay(tree, fid);
+                    match treeGet(tree, oid) {
+                        Some(on) -> {
+                            let clip = rectIntersect(nodeEffectiveClip(tree, oid), nodeScreenLayoutRect(tree, on));
+                            resolveSelLayerScrollMeta(false, false, false, mayDrawMenu, fid, oid, oid, occ, occ, nodeInOverlay(on), clip, rectIsEmpty(clip), vp)
+                        },
+                        None -> resolveSelLayerScrollMeta(false, false, false, mayDrawMenu, fid, -1, -1, occ, occ, false, vp, true, vp),
                     }
                 },
-                None -> match treeGet(tree, treeFocusedId(tree)) {
-                    Some(fn) if (nodeEffectiveVisible(tree, fn) && nodeIsTextInput(fn) && !isNodeOccludedByOverlay(tree, nodeIdOf(fn))) -> {
-                        let mayDrawMenu = treeTouchInputMode(tree) && treeCaretToolbarVisible(tree) && !(treeTouchScrolling(tree)) && !(treeNativeInputEditMenu(tree));
-                        let fid = nodeIdOf(fn);
-                        let oid = findScrollAncestorY(tree, fid);
-                        if (!mayDrawMenu && oid >= 0) {
-                            match treeGet(tree, oid) {
-                                Some(on) -> {
-                                    let clip = rectIntersect(nodeEffectiveClip(tree, oid), nodeScreenLayoutRect(tree, on));
-                                    if (!rectIsEmpty(clip)) (fid, oid, nodeInOverlay(on), clip) else (-1, -1, false, vp)
-                                },
-                                None -> (-1, -1, false, vp),
-                            }
-                        } else {
-                            (-1, -1, false, vp)
-                        }
-                    },
-                    _ -> (-1, -1, false, vp),
-                },
-            }
+                _ -> resolveSelLayerScrollMeta(false, false, false, false, -1, -1, -1, false, false, false, vp, true, vp),
+            },
         }
     }
 }
@@ -2306,20 +2502,27 @@ pub def paintTreeUnified(
     };
 
     // 4. Top Selection / Caret Layer (`layerId = 2`)
-    let (selTargetId, selScrollOwnerId, selInOv, selClip) = selLayerScrollMeta(tree, vp);
-    let (selFlags, selScClip, selScDx, selScTy) = if (selScrollOwnerId >= 0) {
-        let baseF = layerFlagInScroll() | (if (selInOv) layerFlagInOverlay() else 0);
-        match ovSlide {
-            Some(os) if (selInOv) -> (baseF | layerFlagOverlaySlide() | layerFlagAnimating(), Rect { x: 0.0, y: 0.0, w: -1.0, h: h }, os.dx, os.scrimAlpha),
-            _ -> match compScroll {
-                Some(cs) if (cs.scrollInOverlay == selInOv && isAncestorOf(tree, cs.scrollNodeId, selTargetId)) ->
-                    (baseF | layerFlagHasScroll(), cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
-                _ -> (baseF, rectZero(), 0.0, 0.0),
-            },
-        }
-    } else {
-        (0, rectZero(), 0.0, 0.0)
+    let selMeta = selLayerScrollMeta(tree, vp);
+    let selTargetId = selMeta.targetId;
+    let selScrollOwnerId = selMeta.scrollOwnerId;
+    let selInOv = selMeta.inOverlay;
+    let selClip = selMeta.clip;
+    let (hasOvSlide, ovDx, ovScrim) = match ovSlide {
+        Some(os) -> (true, os.dx, os.scrimAlpha),
+        None -> (false, 0.0, 0.0),
     };
+    let (hasCompScroll, csInOv, csIsAncestor, csClip, csDeltaY, csThumbY) = match compScroll {
+        Some(cs) -> (true, cs.scrollInOverlay, selScrollOwnerId >= 0 && isAncestorOf(tree, cs.scrollNodeId, selTargetId), cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
+        None -> (false, false, false, rectZero(), 0.0, 0.0),
+    };
+    let selSpec = resolveSelLayerFlags(
+        selScrollOwnerId, selInOv, hasOvSlide, ovDx, ovScrim, h,
+        hasCompScroll, csInOv, csIsAncestor, csClip, csDeltaY, csThumbY
+    );
+    let selFlags = selSpec.flags;
+    let selScClip = selSpec.scClip;
+    let selScDx = selSpec.scDx;
+    let selScTy = selSpec.scTy;
     let selCached = !forceBase
         && !(treeSelPaintDirty(tree))
         && !(treeRootPaintDirty(tree))
