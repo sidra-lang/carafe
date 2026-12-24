@@ -163,6 +163,102 @@ pub def activeFocusScopeKey: EnvKey (Int, Int) =
 pub def withFocusScope(scopeId: Int, scopeGen: Int, body: () -> a / {Env | e}): a / {Env | e} =
     provideEnvInReactor(compatReactor(), activeFocusScopeKey, () -> (scopeId, scopeGen), body)
 
+/// Pure responder gate checking whether a shortcut/nav owner can receive events under overlay occlusion.
+pub verified def focusOwnerAllowed(
+    nodeActive: Bool,
+    topOvExists: Bool,
+    topOvPrio: Int,
+    ownerIsRoot: Bool,
+    ownerInTopOverlay: Bool
+): Bool
+    ensures ok -> (!nodeActive ==> !ok)
+        && (topOvExists && topOvPrio >= 20 && ownerIsRoot ==> !ok)
+        && (topOvExists && topOvPrio >= 20 && !ownerInTopOverlay ==> !ok)
+= if (!nodeActive) false
+  else if (!topOvExists || topOvPrio < 20) true
+  else (!ownerIsRoot && ownerInTopOverlay)
+
+/// Pure priority arbitration for back / `Escape` dispatch:
+/// `[Top Active Overlay] -> [Scoped Shortcut] -> [NavigationStack Pop] -> [NotHandled]`.
+pub verified def focusBackDispatchOutcome(
+    overlayDismissed: Bool,
+    shortcutConsumed: Bool,
+    navPopped: Bool
+): DispatchOutcome
+    ensures o -> match o {
+        ConsumedOverlay -> overlayDismissed,
+        ConsumedShortcut -> !overlayDismissed && shortcutConsumed,
+        ConsumedNavPop -> !overlayDismissed && !shortcutConsumed && navPopped,
+        NotHandled -> !overlayDismissed && !shortcutConsumed && !navPopped,
+        ConsumedFocusOrSelection -> false,
+    }
+= if (overlayDismissed) ConsumedOverlay
+  else if (shortcutConsumed) ConsumedShortcut
+  else if (navPopped) ConsumedNavPop
+  else NotHandled
+
+/// Wrap focus traversal index cleanly within `[0, count - 1]`.
+pub verified def focusCycleIndex(cur: Int, count: Int, forward: Bool): Int
+    requires count >= 1 && cur >= 0 && cur < count
+    ensures next -> next >= 0 && next < count
+        && (count == 1 ==> next == 0)
+        && (forward && cur < count - 1 ==> next == cur + 1)
+        && (!forward && cur > 0 ==> next == cur - 1)
+= if (count == 1) 0
+  else if (forward) { if (cur + 1 < count) cur + 1 else 0 }
+  else { if (cur > 0) cur - 1 else count - 1 }
+
+/// Compute next valid LIFO reverse scan index (`-1` signals exhausted).
+pub verified def focusLifoNextIdx(curIdx: Int, len: Int): Int
+    requires len >= 0 && curIdx < len
+    ensures next -> next >= -1 && next < curIdx || (curIdx <= -1 && next == -1)
+= if (curIdx <= 0) -1 else curIdx - 1
+
+/// Pure focus responder chain control state (for bounded model checking).
+pub data FocusChainState {
+    overlayOpen: Bool,
+    overlayPrio: Int,
+    overlayDismissable: Bool,
+    navDepth: Int,
+    lastOutcome: Int, // 0=None, 1=Overlay, 2=Shortcut, 3=NavPop, 4=NotHandled
+} : Eq
+
+/// Initial focus chain state.
+pub def focusChainInit(): FocusChainState = FocusChainState {
+    overlayOpen: false,
+    overlayPrio: 0,
+    overlayDismissable: false,
+    navDepth: 1,
+    lastOutcome: 0,
+}
+
+/// Dispatch a back/escape step through the priority chain.
+pub def focusChainDispatchBack(
+    s: FocusChainState,
+    hasOverlayShortcut: Bool,
+    hasRootShortcut: Bool
+): FocusChainState = {
+    let ovDismiss = s.overlayOpen && s.overlayDismissable;
+    let ovShortcutOk = focusOwnerAllowed(hasOverlayShortcut, s.overlayOpen, s.overlayPrio, false, true);
+    let rootShortcutOk = focusOwnerAllowed(hasRootShortcut, s.overlayOpen, s.overlayPrio, true, false);
+    let scConsumed = !ovDismiss && (ovShortcutOk || rootShortcutOk);
+    let navOk = !ovDismiss && !scConsumed && s.navDepth > 1 && focusOwnerAllowed(true, s.overlayOpen, s.overlayPrio, true, false);
+    let out = focusBackDispatchOutcome(ovDismiss, scConsumed, navOk);
+    let outCode = match out {
+        ConsumedOverlay -> 1,
+        ConsumedShortcut -> 2,
+        ConsumedNavPop -> 3,
+        _ -> 4,
+    };
+    FocusChainState {
+        overlayOpen: if (ovDismiss) false else s.overlayOpen,
+        overlayPrio: if (ovDismiss) 0 else s.overlayPrio,
+        overlayDismissable: if (ovDismiss) false else s.overlayDismissable,
+        navDepth: if (navOk) s.navDepth - 1 else s.navDepth,
+        lastOutcome: outCode,
+    }
+}
+
 def shortcutOwnerActive(tree: UiTree, ownerId: Int, ownerGen: Int): Bool = {
     let topOv = treeTopInteractiveOverlayRoot(tree);
     let nodeActive = if (ownerId < 0) true
@@ -170,19 +266,13 @@ def shortcutOwnerActive(tree: UiTree, ownerId: Int, ownerGen: Int): Bool = {
             Some(n) -> nodeEffectiveInteractive(tree, n),
             None -> false,
         };
-    if (!nodeActive) false
-    else if (topOv < 0) true
-    else {
-        let topPrio = match treeGet(tree, topOv) {
+    let topPrio = if (topOv < 0) 0
+        else match treeGet(tree, topOv) {
             Some(tn) -> nodeEffectiveOverlayPriority(tn),
             None -> 0,
         };
-        if (topPrio >= 20) {
-            ownerId >= 0 && nodeIsInLogicalSubtree(tree, ownerId, topOv)
-        } else {
-            true
-        }
-    }
+    let inTopOv = ownerId >= 0 && topOv >= 0 && nodeIsInLogicalSubtree(tree, ownerId, topOv);
+    focusOwnerAllowed(nodeActive, topOv >= 0, topPrio, ownerId < 0, inTopOv)
 }
 
 /// Dispatch `(key, shift, cmd)` against registered scoped shortcuts in LIFO order.
@@ -276,8 +366,9 @@ pub def onScopedShortcut(chord: KeyChord, handler: () -> Bool): Void / Build = {
 /// Dispatch a platform back / `popstate` action strictly following the unified Responder priority:
 /// `[Top Active Overlay] -> [Scoped Escape Shortcut] -> [Active NavigationStack Pop]`.
 /// (Input/selection clearing is handled in `carafe.headless.handleKeyDown` for keyboard `Escape`.)
-pub def dispatchBackAction(tree: UiTree): DispatchOutcome =
-    if (dispatchTopOverlayDismiss(tree)) ConsumedOverlay
-    else if (dispatchScopedShortcut(tree, "Escape", false, false)) ConsumedShortcut
-    else if (dispatchNavPop(tree)) ConsumedNavPop
-    else NotHandled
+pub def dispatchBackAction(tree: UiTree): DispatchOutcome = {
+    let ovDismissed = dispatchTopOverlayDismiss(tree);
+    let scConsumed = if (ovDismissed) false else dispatchScopedShortcut(tree, "Escape", false, false);
+    let navPopped = if (ovDismissed || scConsumed) false else dispatchNavPop(tree);
+    focusBackDispatchOutcome(ovDismissed, scConsumed, navPopped)
+}

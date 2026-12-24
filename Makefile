@@ -7,10 +7,16 @@ check:
 	sidra check
 
 verify:
-	sidra verify
+	sidra verify --timeout 15000
 
 verify-protocol:
 	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_drag_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_resize_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_swipe_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/overlay_protocol.sdr --protocol --steps 6
+	sidra verify --pkg carafe=./src --timeout 30000 verify/focus_protocol.sdr --protocol --steps 6
 
 test:
 	sidra test

@@ -60,6 +60,92 @@ pub def setNodeMinHitTarget(tree: UiTree, id: Int, minW: Float, minH: Float): Vo
     None -> (),
 }
 
+// ============================================================================
+// SMT-Proved Hit-Test, Slop Expansion & Boundary Kernels
+// ============================================================================
+
+/// Integer-coordinate rect containment check (`[rx, rx + rw) x [ry, ry + rh)`).
+pub verified def hitRectContainsInt(rx: Int, ry: Int, rw: Int, rh: Int, px: Int, py: Int): Bool
+    requires rw >= 0 && rh >= 0
+    ensures ok -> (ok <==> (px >= rx && px < rx + rw && py >= ry && py < ry + rh))
+= px >= rx && px < rx + rw && py >= ry && py < ry + rh
+
+/// Non-negative hit-slop / min-target expansion check: guaranteed superset of the core rect.
+pub verified def hitSlopExpandedContainsInt(
+    rx: Int, ry: Int, rw: Int, rh: Int,
+    slL: Int, slT: Int, slR: Int, slB: Int,
+    px: Int, py: Int
+): Bool
+    requires rx >= -10000000 && rx <= 10000000
+        && ry >= -10000000 && ry <= 10000000
+        && rw >= 0 && rw <= 10000000
+        && rh >= 0 && rh <= 10000000
+        && slL >= 0 && slL <= 10000000
+        && slT >= 0 && slT <= 10000000
+        && slR >= 0 && slR <= 10000000
+        && slB >= 0 && slB <= 10000000
+        && px >= -10000000 && px <= 10000000
+        && py >= -10000000 && py <= 10000000
+    ensures ok -> (hitRectContainsInt(rx, ry, rw, rh, px, py) ==> ok)
+= px >= rx - slL && px < rx + rw + slR && py >= ry - slT && py < ry + rh + slB
+
+/// Non-negative Manhattan (L1) distance from `(px, py)` to integer rect `[rx, rx + rw] x [ry, ry + rh]`
+/// (zero iff `(px, py)` lies inside or on the boundary of the rect; fast `QF_BV` proof).
+pub verified def hitDistL1ToRectInt(rx: Int, ry: Int, rw: Int, rh: Int, px: Int, py: Int): Int
+    requires rw >= 0 && rh >= 0
+        && rx >= -1000000 && rx <= 1000000 && ry >= -1000000 && ry <= 1000000
+        && rw <= 1000000 && rh <= 1000000
+        && px >= -1000000 && px <= 1000000 && py >= -1000000 && py <= 1000000
+    ensures d -> d >= 0 && ((px >= rx && px <= rx + rw && py >= ry && py <= ry + rh) <==> d == 0)
+= {
+    let dx = if (px < rx) rx - px else if (px > rx + rw) px - (rx + rw) else 0;
+    let dy = if (py < ry) ry - py else if (py > ry + rh) py - (ry + rh) else 0;
+    dx + dy
+}
+
+/// Interactive hit-test eligibility gate (hidden, inert, pointerEvents=false, or zero-opacity nodes never match).
+pub verified def hitNodeInteractiveGate(
+    effectiveVisible: Bool,
+    inert: Bool,
+    pointerEvents: Bool,
+    opacityPositive: Bool
+): Bool
+    ensures ok -> (!effectiveVisible ==> !ok) && (inert ==> !ok) && (!pointerEvents ==> !ok) && (!opacityPositive ==> !ok)
+= effectiveVisible && !inert && pointerEvents && opacityPositive
+
+/// Arbitration rule deciding whether a slop hit should replace an exact hit.
+pub verified def hitShouldPreferSlopTarget(
+    hasSlop: Bool,
+    slopDiffersFromExact: Bool,
+    hasTapOwner: Bool,
+    slopIsDescOfTapOwner: Bool
+): Bool
+    ensures ok -> (!hasSlop ==> !ok)
+        && (!slopDiffersFromExact ==> !ok)
+        && (hasTapOwner && !slopIsDescOfTapOwner ==> !ok)
+= hasSlop && slopDiffersFromExact && (!hasTapOwner || slopIsDescOfTapOwner)
+
+/// Clamp rich-text hit row index safely into `[0, maxRow]` with zero division-by-zero risk.
+pub verified def hitClampRowIndexInt(localY: Int, lineH: Int, maxRow: Int): Int
+    requires maxRow >= 0 && lineH >= 0
+    ensures r -> r >= 0 && r <= maxRow
+= if (localY < 0 || lineH == 0) 0
+  else {
+      let raw = localY / lineH;
+      if (raw < 0) 0 else if (raw > maxRow) maxRow else raw
+  }
+
+/// Compute fenced code block backtick count (always `>= 3` and strictly greater than `maxRun`).
+pub verified def hitFenceBacktickLen(maxRun: Int): Int
+    requires maxRun >= 0 && maxRun < 1000000
+    ensures f -> f >= 3 && f > maxRun
+= if (maxRun + 1 >= 3) maxRun + 1 else 3
+
+/// Whether a container clips hit-testing to its own bounds.
+pub verified def hitShouldClipChild(isClip: Bool, isScrollY: Bool, isScrollX: Bool): Bool
+    ensures ok -> (ok <==> (isClip || isScrollY || isScrollX))
+= isClip || isScrollY || isScrollX
+
 def distSqToRect(r: Rect, px: Float, py: Float): Float = {
     let dx = if (px < r.x) r.x - px else if (px > r.x + r.w) px - (r.x + r.w) else 0.0;
     let dy = if (py < r.y) r.y - py else if (py > r.y + r.h) py - (r.y + r.h) else 0.0;
@@ -103,7 +189,7 @@ def hitTestSlopRec(
     bestDist: Cell Float
 ): Void = match treeGet(tree, id) {
     None -> (),
-    Some(n) -> if (!(nodeEffectiveVisible(tree, n)) || nodeInert(n) || !(nodePointerEvents(n)) || nodeOpacity(n) <= 0.001) ()
+    Some(n) -> if (!(hitNodeInteractiveGate(nodeEffectiveVisible(tree, n), nodeInert(n), nodePointerEvents(n), nodeOpacity(n) > 0.001))) ()
     else {
         let margin = nodeSubtreeSlopMargin(n);
         if (margin <= 0.0 || !rectContains(clipRect, px, py)) ()
@@ -179,13 +265,13 @@ def hitTestBranch(tree: UiTree, cid: Int, px: Float, py: Float, vp: Rect): Int =
             let bestDist = cell 1000000000000.0;
             hitTestSlopRec(tree, cid, px, py, vp, 0.0, 0.0, 1.0, bestId, bestDist);
             let sl = @bestId;
-            if (sl >= 0 && sl != ex) {
-                if (tapOwner < 0) sl
-                else if (sl != tapOwner && isAncestorOf(tree, tapOwner, sl)) sl
-                else ex
-            } else {
-                ex
-            }
+            let preferSlop = hitShouldPreferSlopTarget(
+                sl >= 0,
+                sl != ex,
+                tapOwner >= 0,
+                tapOwner >= 0 && sl >= 0 && sl != tapOwner && isAncestorOf(tree, tapOwner, sl)
+            );
+            if (preferSlop) sl else ex
         }
     }
 }
@@ -201,7 +287,7 @@ def hitTestRec(
     sc: Float
 ): Int = match treeGet(tree, id) {
     None -> -1,
-    Some(n) -> if (!(nodeEffectiveVisible(tree, n)) || nodeInert(n) || !(nodePointerEvents(n)) || nodeOpacity(n) <= 0.001) -1
+    Some(n) -> if (!(hitNodeInteractiveGate(nodeEffectiveVisible(tree, n), nodeInert(n), nodePointerEvents(n), nodeOpacity(n) > 0.001))) -1
     else {
         let r = nodeLayoutRect(n);
         let ox = nodeOffsetX(n);
@@ -220,7 +306,7 @@ def hitTestRec(
             if (nCh == 0) {
                 if (nodePointerEventsSelf(n)) id else -1
             } else {
-                let nextClip = if (nodeClip(n) || nodeScrollable(n) || nodeScrollXEnabled(n)) rectIntersect(sr, clipRect) else clipRect;
+                let nextClip = if (hitShouldClipChild(nodeClip(n), nodeScrollable(n), nodeScrollXEnabled(n))) rectIntersect(sr, clipRect) else clipRect;
                 let childTx = if (nodeScrollXEnabled(n)) ntx - nsc * nodeScrollX(n) else ntx;
                 let childTy = if (nodeScrollable(n)) nty - nsc * nodeScrollY(n) else nty;
                 let i = cell (nCh - 1);
@@ -927,7 +1013,7 @@ def formatMdInlineCode(s: String): String = {
 }
 
 def formatMdCodeFence(lang: String, code: String): String = {
-    let ticks = maxInt(3, maxBacktickRun(code) + 1);
+    let ticks = hitFenceBacktickLen(maxBacktickRun(code));
     let fence = repeatStr("`", ticks);
     let n = strLen(code);
     let trailingNl = if (n > 0 && (strByteAt(code, n - 1) & 255) == 10) "" else "\n";
