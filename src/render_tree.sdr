@@ -51,7 +51,7 @@ use carafe.layout.{
     cachedVisualLines, cachedVisualLinesFor, ensureRichLayout, layoutTree
 }
 use carafe.hit.{
-    isAncestorOf, resolveSelectionActions, richBytePos, textByteScreenPosAt, textByteScreenPos,
+    isAncestorOf, findScrollAncestorY, resolveSelectionActions, richBytePos, textByteScreenPosAt, textByteScreenPos,
     nodeEffectiveClip, nodeHandleClip, activeSelectionEndpoints, loupePillH, loupeTargetYAt
 }
 
@@ -2132,6 +2132,66 @@ def emitPromotedList(
     }
 }
 
+/// Resolve compositor scroll/slide tracking metadata for Layer 2 (`layerId = 2`, Selection / Caret).
+/// Returns `(targetNodeId, scrollOwnerId, inOverlay, layerClip)` when every primitive emitted into
+/// Layer 2 belongs strictly to one scrollable ancestor (and no floating edit menu, loupe, or exit
+/// animation is active). Keeps the caret and selection handles pixel-locked to scrolling content at
+/// 120Hz via GPU scroll uniforms without repainting Base/Overlay/Layer 2.
+def selLayerScrollMeta(tree: UiTree, vp: Rect): (Int, Int, Bool, Rect) = {
+    let menuExiting = (carafe.tree.treeSelMenuAnim(tree)).active && (carafe.tree.treeSelMenuAnim(tree)).prog > 0.004;
+    let loupeExiting = (carafe.tree.treeSelLoupeAnim(tree)).active && (carafe.tree.treeSelLoupeAnim(tree)).prog > 0.004;
+    if (menuExiting || loupeExiting) {
+        (-1, -1, false, vp)
+    } else {
+        let dm = treeDragMode(tree);
+        let isTouchSel = treeTouchInputMode(tree) || dm == 5 || dm == 6;
+        let mayDrawLoupe = (dm == 5 || dm == 6 || dm == 7) && !(treeLongPressPendingMove(tree));
+        if (mayDrawLoupe) {
+            (-1, -1, false, vp)
+        } else {
+            match activeSelectionEndpoints(tree) {
+                Some((startNode, _, endNode, _)) -> {
+                    let sId = nodeIdOf(startNode);
+                    let eId = nodeIdOf(endNode);
+                    let mayDrawMenu = (isTouchSel && !(treeTouchScrolling(tree))) || (!isTouchSel && treeDesktopSelMenuVisible(tree));
+                    let o1 = findScrollAncestorY(tree, sId);
+                    let o2 = findScrollAncestorY(tree, eId);
+                    if (!mayDrawMenu && o1 >= 0 && o1 == o2 && !isNodeOccludedByOverlay(tree, sId) && !isNodeOccludedByOverlay(tree, eId)) {
+                        match treeGet(tree, o1) {
+                            Some(on) -> {
+                                let clip = rectIntersect(nodeEffectiveClip(tree, o1), nodeScreenLayoutRect(tree, on));
+                                if (!rectIsEmpty(clip)) (sId, o1, nodeInOverlay(on), clip) else (-1, -1, false, vp)
+                            },
+                            None -> (-1, -1, false, vp),
+                        }
+                    } else {
+                        (-1, -1, false, vp)
+                    }
+                },
+                None -> match treeGet(tree, treeFocusedId(tree)) {
+                    Some(fn) if (nodeEffectiveVisible(tree, fn) && nodeIsTextInput(fn) && !isNodeOccludedByOverlay(tree, nodeIdOf(fn))) -> {
+                        let mayDrawMenu = treeTouchInputMode(tree) && treeCaretToolbarVisible(tree) && !(treeTouchScrolling(tree)) && !(treeNativeInputEditMenu(tree));
+                        let fid = nodeIdOf(fn);
+                        let oid = findScrollAncestorY(tree, fid);
+                        if (!mayDrawMenu && oid >= 0) {
+                            match treeGet(tree, oid) {
+                                Some(on) -> {
+                                    let clip = rectIntersect(nodeEffectiveClip(tree, oid), nodeScreenLayoutRect(tree, on));
+                                    if (!rectIsEmpty(clip)) (fid, oid, nodeInOverlay(on), clip) else (-1, -1, false, vp)
+                                },
+                                None -> (-1, -1, false, vp),
+                            }
+                        } else {
+                            (-1, -1, false, vp)
+                        }
+                    },
+                    _ -> (-1, -1, false, vp),
+                },
+            }
+        }
+    }
+}
+
 /// Unified Retained Compositor Layer paint:
 /// Emits z-ordered `OP_LAYER_DEF` layers (`0`=Base, promoted root layers, `1`=Overlay, promoted overlay layers,
 /// `2`=Selection/Caret). Clean layers emit zero-upload `LAYER_FLAG_CACHED` headers with live transforms/scroll uniforms,
@@ -2246,6 +2306,20 @@ pub def paintTreeUnified(
     };
 
     // 4. Top Selection / Caret Layer (`layerId = 2`)
+    let (selTargetId, selScrollOwnerId, selInOv, selClip) = selLayerScrollMeta(tree, vp);
+    let (selFlags, selScClip, selScDx, selScTy) = if (selScrollOwnerId >= 0) {
+        let baseF = layerFlagInScroll() | (if (selInOv) layerFlagInOverlay() else 0);
+        match ovSlide {
+            Some(os) if (selInOv) -> (baseF | layerFlagOverlaySlide() | layerFlagAnimating(), Rect { x: 0.0, y: 0.0, w: -1.0, h: h }, os.dx, os.scrimAlpha),
+            _ -> match compScroll {
+                Some(cs) if (cs.scrollInOverlay == selInOv && isAncestorOf(tree, cs.scrollNodeId, selTargetId)) ->
+                    (baseF | layerFlagHasScroll(), cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
+                _ -> (baseF, rectZero(), 0.0, 0.0),
+            },
+        }
+    } else {
+        (0, rectZero(), 0.0, 0.0)
+    };
     let selCached = !forceBase
         && !(treeSelPaintDirty(tree))
         && !(treeRootPaintDirty(tree))
@@ -2254,16 +2328,16 @@ pub def paintTreeUnified(
     if (selCached) {
         if (!(treeSelEmpty(tree))) {
             painterEmitLayerCached(
-                p, 2, treeSelContentGen(tree), 0, vp,
-                0.0, 0.0, 1.0, 1.0, vp, rectZero(), 0.0, 0.0
+                p, 2, treeSelContentGen(tree), selFlags, vp,
+                0.0, 0.0, 1.0, 1.0, selClip, selScClip, selScDx, selScTy
             )
         }
     } else {
         let selGen = freshLayerContentGen(tree);
         setTreeSelContentGen(tree, selGen);
         let sm = painterBeginLayerInline(
-            p, 2, selGen, 0, vp,
-            0.0, 0.0, 1.0, 1.0, vp, rectZero(), 0.0, 0.0, false
+            p, 2, selGen, selFlags, vp,
+            0.0, 0.0, 1.0, 1.0, selClip, selScClip, selScDx, selScTy, false
         );
         setTreeActiveLayerCollect(tree, None);
         setTreeLayerRootPaintId(tree, -1);

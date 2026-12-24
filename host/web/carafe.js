@@ -1812,7 +1812,7 @@ export class CarafeWebGLRenderer {
       for (let i = 0; i < frameLayers.length; i++) {
         const fl = frameLayers[i], ent = fl.ent;
         if (fl.op <= 0.001 || ent.count <= 0) continue;
-        const isBase = ent.id === 0, isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromSlide = ent.id >= 16 && (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0;
+        const isBase = ent.id === 0, isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromSlide = (ent.id >= 16 || ent.id === 2) && (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0;
         const wantFbo = (isBase && hasOtherAnim && !isScroll && !baseSkipFbo && pxW <= this.atlasSize && pxH <= this.atlasSize)
           || (isOvSlide && pxW <= this.atlasSize && pxH <= this.atlasSize)
           || (!isBase && ent.id >= 16 && !isScroll && !isPromSlide && fl.bw > 0 && fl.bh > 0 && ((fl.flags & 16) !== 0 || fl.op < 0.999) && ent.count >= 2);
@@ -1851,7 +1851,7 @@ export class CarafeWebGLRenderer {
     for (let i = 0; i < frameLayers.length; i++) {
       const fl = frameLayers[i], ent = fl.ent;
       if (fl.op <= 0.001 || ent.count <= 0) continue;
-      const isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromotedSlide = ent.id >= 16 && (fl.flags & 8) !== 0;
+      const isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromotedSlide = (ent.id >= 16 || ent.id === 2) && (fl.flags & 8) !== 0;
       const isSlide = isOvSlide || isPromotedSlide;
       const isScroll = (fl.flags & 2) !== 0, s = useFbo[i];
       if (s) {
@@ -1885,7 +1885,7 @@ export class CarafeWebGLRenderer {
         this.setScrollUniform(isScroll || isSlide, scX, scY, scW, scH, snapShX, snapShY, (fl.flags & 32) !== 0);
         const snapTx = fl.sc === 1.0 ? Math.round(fl.tx * dpr) * invDpr : fl.tx;
         const snapTy = fl.sc === 1.0 ? Math.round(fl.ty * dpr) * invDpr : fl.ty;
-        const hasXf = snapTx !== 0 || snapTy !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && ent.id >= 16);
+        const hasXf = snapTx !== 0 || snapTy !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && (ent.id >= 16 || ent.id === 2));
         this.setLayerUniform(hasXf, snapTx, snapTy, fl.sc, fl.op, fl.cx, fl.cy, fl.cw, fl.ch);
         this.drawLayerBatches(ent.slot, ent.batches, isScroll ? fl.scX : 0, isScroll ? fl.scY : 0, isScroll ? fl.scW : 0, isScroll ? fl.scH : 0, isScroll ? snapShX : 0);
       }
@@ -1977,13 +1977,13 @@ export class CarafeWebGLRenderer {
     const hasPromOwner = !isSlide && this.activeFrameLayers.some(matchPromOwner);
     const next = this.activeFrameLayers.map((fl) => {
       const id = fl.ent.id;
-      const layerInOv = (id === 1) || (id >= 16 && (fl.flags & 64) !== 0);
+      const layerInOv = (id === 1) || ((id >= 16 || id === 2) && (fl.flags & 64) !== 0);
       if (layerInOv !== inOverlay) return fl;
       if (isSlide && id === 1) return { ...fl, flags: (fl.flags & ~2) | 8 | 16, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
-      if (isSlide && id >= 16) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
+      if (isSlide && (id >= 16 || id === 2)) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
       if (!isSlide && !hasPromOwner && (id === 0 || id === 1)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
       if (!isSlide && hasPromOwner && matchPromOwner(fl)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
-      if (!isSlide && id >= 16 && (fl.flags & 32) !== 0 && fl.cx >= clipX - 0.5 && fl.cy >= clipY - 0.5 && fl.cx + fl.cw <= scR + 0.5 && fl.cy + fl.ch <= scB + 0.5) {
+      if (!isSlide && (id >= 16 || id === 2) && (fl.flags & 32) !== 0 && fl.cx >= clipX - 0.5 && fl.cy >= clipY - 0.5 && fl.cx + fl.cw <= scR + 0.5 && fl.cy + fl.ch <= scB + 0.5) {
         return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
       }
       return { ...fl, flags: fl.flags & ~10, scX: 0, scY: 0, scW: 0, scH: 0, shX: 0, shY: 0 };
