@@ -34,9 +34,6 @@ use carafe.{
     iconArrowUpRight, iconExternalLink, iconInfo, iconAlertCircle, iconCheckCircle, iconSidebar, iconArchive, iconPin,
     theme, themeFor, setDarkTheme,
     spanPlain, spanBold, spanCode, spanMuted, spanAccent, spanLink,
-    heading, mutedText, selectableText, richParagraph, codeBlock, divider, card, badge, accentBadge,
-    button, primaryButton, ghostButton, textInput, textArea, submitOnEnter, onSubmit,
-    disclosure, splitPane, modal, popover, checkbox, toggle, segmented,
     Choice, Form, tabs, choicePicker, form,
     setInterval, copyText, openUrl,
     Runtime, runtimeCreate, runtimeStepFrame, runtimeSetReducedMotion, runtimeAnimStepMs, runtimeResetAnimClock,
@@ -51,22 +48,658 @@ use carafe.{
     runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseChunk, runtimeOnSseError, runtimeOnTimer,
     runtimeOnClipboard, runtimeOnImageLoaded
 }
-use carafe.kit.{
-    ScaleCompact, ScaleTouch, TabUnderline, TabPill, TabBoxed, RowHairline, RowInset,
-    withTabStyle, withRowStyle, provideTheme, useTheme,
-    place, colV, rowV,
-    BtnPrimary, BtnSubtle, BtnGhost, BtnDanger, SizeSm, SizeMd, BtnOptions, btnOptions,
-    kitButton, kitButtonWith, subtleButton, dangerButton, iconButton,
-    ListRowOptions, listRowOptions, listRowWith, sectionWith,
-    tabItemCount, segmentedTabs, searchField,
-    AsyncState, AsyncLoading, AsyncError, AsyncEmpty, AsyncReady, asyncView,
-    overlayHost, bindTrigger,
-    PopoverOptions, popoverOptions, anchoredPopover,
-    menuItem, menuItemIcon, menuItemDisabled, menuDangerIcon, menuDivider, menuShortcut,
-    iconMenuTrigger, showUndoToast,
-    ConfirmOptions, confirmOptions, showConfirm
+use carafe.theme.{
+    Theme, ThemeColors, ScaleCompact, ScaleTouch, TabUnderline, TabPill, TabBoxed, RowHairline, RowInset,
+    withTabStyle, withRowStyle, provideTheme, useTheme
 }
+use carafe.reactive.{Env, reactorEnvFrame, withEnvFrameInReactor}
+use carafe.dsl.{Build, runBuildViewAndAttach, col as dCol, row as dRow, text as dText, emptyBox as dEmptyBox, spacer as dSpacer}
+use carafe.ui.{
+    IntoView, intoView, primary, subtle, ghost, danger, sm, md,
+    buttonDyn, listRow, subtitle, rowBadge, rowPress,
+    section, tabItemCount, segmentedTabs, searchField,
+    AsyncState, AsyncLoading, AsyncError, AsyncEmpty, AsyncReady, asyncView,
+    heading, mutedText
+}
+use carafe.overlay.{
+    ToastController, toastController, toastHost, themeFloatingSurface
+}
+use carafe.signal.{Live, compatReactor, bindLive, withOwner, update, set}
+use carafe.text.{editNew, TextSpan}
+use carafe.geom.{EnterKeyHint, EnterKeyDefault, EnterKeyEnter, EnterKeySearch, CursorColResize, CursorText, edgesAll, edgesZero, edgesXY, edgesTRBL, maxFloat, minFloat, clampFloat}
+use carafe.async.{setTimeout}
+use carafe.view.{View, withNode, allocNode, scrollBoxX, richText, focusWithin, focusBorder, onDrag, activeBg, hoverBg, minWidth, cursor, ariaLabel, justifyMid, clip, selectable}
+use carafe.tree.{
+    TreeNode, RoleCodeBlock, nodeEnsureOwner, nodeCustomBg, nodeCustomBorderColor, nodeCustomFocusBorderColor, nodeCustomTextColor,
+    nodeEditState, nodeMinH, nodeMinW, nodeMultiline, nodeOpacity, nodePad, nodePlaceholder,
+    setNodeActiveBg, setNodeBg, setNodeBlockRole, setNodeBorderColor, setNodeBorders, setNodeCaretColor,
+    setNodeCaretScrollPending, setNodeCursor, setNodeEditState, setNodeEnterKeyHint, setNodeFocusBorderColor,
+    setNodeFocusable, setNodeHoverBg, setNodeIntrinsicValid, setNodeIsTextInput, setNodeMinH, setNodeMinW,
+    setNodeMultiline, setNodeOnEditChange, setNodeOnEditSubmit, setNodeOpacity, setNodePad, setNodePlaceholder,
+    setNodePlaceholderColor, setNodePointerEvents, setNodeRadius, setNodeRichAccentColor, setNodeRichCodeBg,
+    setNodeRichLinkColor, setNodeRichMutedColor, setNodeSelectionColor, setNodeSubmitOnEnter, setNodeTextColor,
+    setTreeImeStateGen, treeImeStateGen, markNodeLayoutDirty, markNodePaintDirty
+}
+use std.show.{Show, show}
 use carafe.host.envHost
+
+// ── Showcase local helpers (carafe.kit removed in Wave 6) ────────────────────
+def mountDsl(build: () -> View / {Build, Env}): View = {
+    let slot = emptyBox() |> fillW;
+    let _ = withNode(slot, n -> {
+        let own = nodeEnsureOwner(n);
+        match carafe.view.currentBuildTree() {
+            Some(tr) -> { let r = compatReactor(); let _ = withEnvFrameInReactor(r, reactorEnvFrame(r), () -> runBuildViewAndAttach(tr, slot.id, own, false, false, build)); () },
+            None -> (),
+        }
+    });
+    slot
+}
+/// Section heading text.
+def (Live s a, Show a) => s_heading(src: s): View =
+    text(src) |> size(() -> (useTheme()).metrics.fontXl) |> bold |> ink(() -> (useTheme()).colors.ink)
+
+/// Secondary muted label text.
+def (Live s a, Show a) => s_mutedText(src: s): View =
+    text(src) |> size(() -> (useTheme()).metrics.fontSm) |> ink(() -> (useTheme()).colors.inkMuted)
+
+/// Read-only wrapped text supporting mouse drag selection and `Cmd+C` copy.
+def (Live s a, Show a) => s_selectableText(src: s): View = {
+    let v = text(src) |> size(13.5) |> wrap |> selectable;
+    withNode(v, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+        setNodeTextColor(n, th.ink);
+        setNodeSelectionColor(n, th.selection);
+        markNodePaintDirty(v.tree, v.id)
+    })))
+}
+
+/// Theme-wired inline rich text (supports plain, bold, inline `code`, muted, accent, clickable links,
+/// automatic CJK/word line wrapping, and mouse/touch drag selection + copy).
+def (Live s (List TextSpan)) => richParagraph(spans: s): View = {
+    let v = richText(spans) |> fillW |> size(13.5) |> selectable;
+    withNode(v, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+        setNodeTextColor(n, th.ink);
+        setNodeRichCodeBg(n, th.surfaceAlt);
+        setNodeRichLinkColor(n, th.accent);
+        setNodeRichMutedColor(n, th.inkMuted);
+        setNodeRichAccentColor(n, th.accent);
+        setNodeSelectionColor(n, th.selection);
+        markNodePaintDirty(v.tree, v.id)
+    })))
+}
+
+/// Horizontally scrollable monospace code block with crisp 1px border and one-click Copy button.
+def (Live s String) => codeBlock(codeSrc: s): View = {
+    let copied = signal(false);
+    let latestCode = cell "";
+    col(() -> {
+        let _ = row(() -> {
+            let _ = text("code") |> size(11.5) |> mono |> ink(() -> theme().inkSubtle);
+            let _ = spacer();
+            let _ = ghostButton(
+                () -> if (get(copied)) "Copied" else "Copy",
+                () -> {
+                    copyText(@latestCode);
+                    copied := true;
+                    let _ = setTimeout(1200, () -> copied := false);
+                    ()
+                }
+            ) |> padXY(8.0, 2.0) |> testId("code-copy");
+            ()
+        })
+            |> fillW
+            |> padXY(10.0, 4.0)
+            |> alignMid
+            |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border);
+
+        let _ = scrollBoxX(() -> {
+            let tv = text(codeSrc) |> mono |> size(12.5) |> selectable |> ink(() -> theme().ink);
+            let _ = withNode(tv, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () -> {
+                setNodeBlockRole(n, RoleCodeBlock(""));
+                bindLive(codeSrc, s -> latestCode <- s);
+                bindLive(() -> theme(), (th: ThemeColors) -> {
+                    setNodeSelectionColor(n, th.selection);
+                    markNodePaintDirty(tv.tree, tv.id)
+                })
+            }));
+            ()
+        }) |> fillW |> pad(10.0);
+        ()
+    })
+        |> fillW
+        |> bg(() -> theme().surfaceAlt)
+        |> border(1.0, () -> theme().border)
+        |> radius(5.0)
+}
+
+/// Subtle 1px horizontal divider.
+def s_divider(): View =
+    emptyBox() |> fillW |> height(1.0) |> bg(() -> (useTheme()).surfaces.borderSubtle)
+
+/// Flat bordered card surface container.
+def s_card(build: () -> Void): View = {
+    let v = col(build)
+        |> fillW
+        |> pad(16.0)
+        |> gap(12.0)
+        |> alignStretch
+        |> radius(6.0);
+    withNode(v, (n: TreeNode) -> {
+        setNodeBorders(n, edgesAll(1.0));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+            setNodeBg(n, th.surface);
+            setNodeBorderColor(n, th.border);
+            markNodePaintDirty(v.tree, v.id)
+        }))
+    })
+}
+
+/// Flat crisp badge pill.
+def (Live s a, Show a) => badge(src: s): View = {
+    let v = row(() -> {
+        let _ = text(src) |> size(12.0) |> weight(500) |> ink(() -> theme().inkMuted);
+        ()
+    })
+        |> padXY(8.0, 3.0)
+        |> alignMid
+        |> radius(4.0);
+    withNode(v, (n: TreeNode) -> {
+        setNodeBorders(n, edgesAll(1.0));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+            setNodeBg(n, th.surfaceAlt);
+            setNodeBorderColor(n, th.border);
+            markNodePaintDirty(v.tree, v.id)
+        }))
+    })
+}
+
+/// Accent solid badge pill.
+def (Live s a, Show a) => accentBadge(src: s): View = {
+    let v = row(() -> {
+        let _ = text(src) |> size(12.0) |> weight(600) |> ink(() -> theme().accent);
+        ()
+    })
+        |> padXY(8.0, 3.0)
+        |> alignMid
+        |> radius(4.0);
+    withNode(v, (n: TreeNode) -> {
+        setNodeBorders(n, edgesAll(1.0));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+            setNodeBg(n, th.accentSoft);
+            setNodeBorderColor(n, th.accent);
+            markNodePaintDirty(v.tree, v.id)
+        }))
+    })
+}
+
+/// Secondary flat bordered button.
+def (Live s a, Show a) => s_button(label: s, onPress: () -> Void): View = {
+    let v = row(() -> {
+        let _ = text(label) |> size(13.5) |> weight(500) |> ink(() -> theme().ink);
+        ()
+    })
+        |> padXY(12.0, 7.0)
+        |> alignMid
+        |> justifyMid
+        |> radius(5.0)
+        |> onClick(onPress);
+    withNode(v, (n: TreeNode) -> {
+        setNodeBorders(n, edgesAll(1.0));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+            setNodeBg(n, th.surface);
+            setNodeHoverBg(n, th.surfaceHover);
+            setNodeActiveBg(n, th.surfaceActive);
+            setNodeBorderColor(n, th.border);
+            setNodeFocusBorderColor(n, th.accent);
+            markNodePaintDirty(v.tree, v.id)
+        }))
+    })
+}
+
+/// Primary solid accent button.
+def (Live s a, Show a) => primaryButton(label: s, onPress: () -> Void): View = {
+    let v = row(() -> {
+        let _ = text(label) |> size(13.5) |> weight(600) |> ink(() -> theme().accentInk);
+        ()
+    })
+        |> padXY(14.0, 7.0)
+        |> alignMid
+        |> justifyMid
+        |> radius(5.0)
+        |> onClick(onPress);
+    withNode(v, (n: TreeNode) -> {
+        setNodeBorders(n, edgesAll(1.0));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+            setNodeBg(n, th.accent);
+            setNodeHoverBg(n, th.accentHover);
+            setNodeActiveBg(n, th.accentActive);
+            setNodeBorderColor(n, th.accent);
+            setNodeFocusBorderColor(n, th.ink);
+            markNodePaintDirty(v.tree, v.id)
+        }))
+    })
+}
+
+/// Ghost button (transparent at rest, flat fill on hover).
+def (Live s a, Show a) => ghostButton(label: s, onPress: () -> Void): View = {
+    let v = row(() -> {
+        let _ = text(label) |> size(13.5) |> weight(500) |> ink(() -> theme().inkMuted);
+        ()
+    })
+        |> padXY(10.0, 6.0)
+        |> alignMid
+        |> justifyMid
+        |> bg(transparent())
+        |> radius(5.0)
+        |> onClick(onPress);
+    withNode(v, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+        setNodeHoverBg(n, th.surfaceHover);
+        setNodeActiveBg(n, th.surfaceActive);
+        markNodePaintDirty(v.tree, v.id)
+    })))
+}
+
+def (Live s String) => bindTextInputNodeStyled(v: View, sig: Signal String, placeholderSrc: s, isMultiline: Bool, styled: Bool): View = {
+    let _ = withNode(v, (n: TreeNode) -> {
+        setNodeIsTextInput(n, true);
+        setNodeMultiline(n, isMultiline);
+        setNodeEnterKeyHint(n, if (isMultiline) EnterKeyEnter else EnterKeyDefault);
+        setNodeFocusable(n, true);
+        setNodeCursor(n, CursorText);
+        let firstPh = cell true;
+        withOwner(nodeEnsureOwner(n), () -> bindLive(placeholderSrc, ph -> {
+            let wasFirst = @firstPh;
+            firstPh <- false;
+            if (nodePlaceholder(n) != ph) {
+                setNodePlaceholder(n, ph);
+                setNodeIntrinsicValid(n, false);
+                if (!wasFirst) {
+                    markNodeLayoutDirty(v.tree, v.id)
+                }
+            }
+        }));
+        setNodeEditState(n, editNew(peek(sig)));
+        setNodeOnEditChange(n, Some(next -> {
+            if (peek(sig) != next) {
+                set(sig, next)
+            }
+        }));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(sig, extVal -> {
+            let cur = nodeEditState(n);
+            if (cur.text != extVal) {
+                setNodeEditState(n, editNew(extVal));
+                setTreeImeStateGen(v.tree, treeImeStateGen(v.tree) + 1);
+                if (nodeMultiline(n)) {
+                    setNodeCaretScrollPending(n, true)
+                };
+                markNodeLayoutDirty(v.tree, v.id)
+            }
+        }));
+        withOwner(nodeEnsureOwner(n), () -> bindLive(() -> theme(), (th: ThemeColors) -> {
+            if (styled) {
+                if (!(nodeCustomBg(n))) { setNodeBg(n, th.surface)};
+                if (!(nodeCustomBorderColor(n))) { setNodeBorderColor(n, th.border)};
+                if (!(nodeCustomFocusBorderColor(n))) { setNodeFocusBorderColor(n, th.accent)}
+            };
+            if (!(nodeCustomTextColor(n))) { setNodeTextColor(n, th.ink)};
+            setNodePlaceholderColor(n, th.inkSubtle);
+            setNodeSelectionColor(n, th.selection);
+            setNodeCaretColor(n, th.accent);
+            markNodePaintDirty(v.tree, v.id)
+        }));
+        if (styled) {
+            setNodeBorders(n, edgesAll(1.0));
+            setNodePad(n, if (isMultiline) edgesXY(10.0, 8.0) else edgesXY(10.0, 5.0));
+            setNodeRadius(n, 5.0)
+        } else {
+            setNodeBg(n, transparent());
+            setNodeBorderColor(n, transparent());
+            setNodeFocusBorderColor(n, transparent());
+            setNodeBorders(n, edgesZero());
+            setNodePad(n, edgesZero());
+            setNodeRadius(n, 0.0)
+        }
+    });
+    v
+}
+
+/// Two-way bound single-line text input with real shaped hit-testing, drag selection, clipboard & CJK IME.
+/// Placeholder is polymorphic over `Live s String` (accepts static `String`, `Signal String`, or `() -> String`).
+def (Live s String) => textInput(sig: Signal String, placeholderSrc: s): View =
+    bindTextInputNodeStyled(allocNode(), sig, placeholderSrc, false, true) |> fillW |> height(34.0)
+
+/// Two-way bound multi-line text editor (`textArea`) with wrapping, Up/Down arrows, internal scroll,
+/// undo/redo (`Cmd+Z`), clipboard (`Cmd+C/X/V`), drag selection, and CJK IME.
+/// Placeholder is polymorphic over `Live s String` (accepts static `String`, `Signal String`, or `() -> String`).
+def (Live s String) => textArea(sig: Signal String, placeholderSrc: s): View =
+    bindTextInputNodeStyled(allocNode(), sig, placeholderSrc, true, true) |> fillW |> height(112.0)
+
+/// Unstyled transparent single-line text input (no default surface fill, border, padding, or radius).
+/// Ideal for embedding inside custom composite shells without theme-switch background/border overrides.
+def (Live s String) => plainTextInput(sig: Signal String, placeholderSrc: s): View =
+    bindTextInputNodeStyled(allocNode(), sig, placeholderSrc, false, false) |> fillW |> height(34.0)
+
+/// Unstyled transparent multi-line text area (no default surface fill, border, padding, or radius).
+/// Ideal for embedding inside custom chat composers or composite editors.
+def (Live s String) => plainTextArea(sig: Signal String, placeholderSrc: s): View =
+    bindTextInputNodeStyled(allocNode(), sig, placeholderSrc, true, false) |> fillW |> height(112.0)
+
+/// Configure a `textArea` so plain `Enter` submits and `Shift+Enter` inserts a newline (chat composer mode).
+def submitOnEnter(v: View): View = withNode(v, (n: TreeNode) -> {
+    setNodeSubmitOnEnter(n, true)
+})
+
+/// Set the mobile soft keyboard return/action key hint (`enterkeyhint`) on a `textInput` or `textArea`.
+def enterKeyHint(hint: EnterKeyHint): View -> View = (v: View) -> withNode(v, (n: TreeNode) -> {
+    setNodeEnterKeyHint(n, hint)
+})
+
+/// Attach `onSubmit` callback to a `textInput` or `textArea`.
+def onSubmit(cb: String -> Void): View -> View = (v: View) -> withNode(v, (n: TreeNode) -> {
+    setNodeOnEditSubmit(n, Some(cb))
+})
+
+/// Collapsible `<details>`-style disclosure panel (ideal for tool calls, handovers, and transcripts).
+def s_disclosure(title: String, defaultOpen: Bool, content: () -> Void): View = {
+    let isOpen = signal(defaultOpen);
+    col(() -> {
+        let _ = row(() -> {
+            let _ = text(() -> if (get(isOpen)) "v" else ">")
+                |> size(11.5)
+                |> mono
+                |> bold
+                |> ink(() -> theme().inkMuted);
+            let _ = text(title) |> size(13.0) |> weight(600) |> ink(() -> theme().ink);
+            let _ = spacer();
+            let _ = text(() -> if (get(isOpen)) "Collapse" else "Expand")
+                |> size(11.5)
+                |> ink(() -> theme().inkSubtle);
+            ()
+        })
+            |> fillW
+            |> padXY(12.0, 8.0)
+            |> gap(8.0)
+            |> alignMid
+            |> bg(() -> theme().surfaceAlt)
+            |> hoverBg(() -> theme().surfaceHover)
+            |> onClick(() -> isOpen ~= (b -> !b))
+            |> testId("disclosure:" + title);
+
+        let _ = present(isOpen, easeOut(160.0), easeOut(120.0), p -> {
+            let _ = col(content)
+                |> fillW
+                |> pad(12.0)
+                |> gap(8.0)
+                |> alignStretch
+                |> opacity(p)
+                |> offsetY(() -> (1.0 - getAnim(p)) * -6.0)
+                |> borderTRBL(1.0, 0.0, 0.0, 0.0, () -> theme().border);
+            ()
+        }) |> fillW;
+        ()
+    })
+        |> fillW
+        |> bg(() -> theme().surface)
+        |> border(1.0, () -> theme().border)
+        |> radius(5.0)
+        |> clip
+}
+
+/// Horizontally resizable two-pane split container with a crisp draggable divider handle.
+def s_splitPane(
+    leftWidth: Signal Float,
+    minLeft: Float,
+    maxLeft: Float,
+    leftPane: () -> Void,
+    rightPane: () -> Void
+): View = {
+    let startW = cell 0.0;
+    row(() -> {
+        let _ = col(leftPane)
+            |> width(leftWidth)
+            |> fillH
+            |> alignStretch
+            |> clip;
+
+        let _ = emptyBox()
+            |> width(5.0)
+            |> fillH
+            |> bg(() -> theme().border)
+            |> hoverBg(() -> theme().accent)
+            |> activeBg(() -> theme().accent)
+            |> cursor(CursorColResize)
+            |> onDrag(
+                (_x, _y) -> startW <- peek(leftWidth),
+                (sx, _sy, cx, _cy) -> {
+                    let next = clampFloat(minLeft, maxLeft, @startW + (cx - sx));
+                    leftWidth := next
+                }
+            )
+            |> testId("split-handle");
+
+        let _ = col(rightPane)
+            |> fill
+            |> alignStretch
+            |> clip;
+        ()
+    }) |> fill |> alignStretch
+}
+
+/// Floating centered modal dialog mounted in the top-level overlay layer.
+/// Smoothly fades & scales in/out and dismisses on backdrop click or `Escape`.
+def modal(open: Signal Bool, title: String, content: () -> Void): View =
+    presentOverlay(open, () -> open := false, springGentle(), easeOut(130.0), p -> {
+        let _ = stack(() -> {
+            // Flat translucent scrim backdrop
+            let _ = emptyBox()
+                |> fill
+                |> bg(rgba(15, 17, 21, 140))
+                |> opacity(p)
+                |> onClick(() -> open := false)
+                |> testId("modal-backdrop");
+
+            // Floating modal surface
+            let _ = col(() -> {
+                let _ = row(() -> {
+                    let _ = s_heading(title);
+                    let _ = spacer();
+                    let _ = ghostButton("Close", () -> open := false) |> testId("modal-close");
+                    ()
+                })
+                    |> fillW
+                    |> padXY(16.0, 12.0)
+                    |> alignMid
+                    |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border);
+
+                let _ = col(content)
+                    |> fillW
+                    |> pad(16.0)
+                    |> gap(12.0)
+                    |> alignStretch;
+                ()
+            })
+                |> width(460.0)
+                |> themeFloatingSurface
+                |> radius(10.0)
+                |> opacity(p)
+                |> scale(() -> 0.96 + 0.04 * getAnim(p))
+                |> offsetY(() -> (1.0 - getAnim(p)) * 8.0)
+                |> testId("modal-dialog");
+            ()
+        }) |> fill |> alignMid |> justifyMid;
+        ()
+    })
+
+/// Floating popover / menu sheet mounted in the top-level overlay layer.
+def popover(open: Signal Bool, title: String, content: () -> Void): View =
+    presentOverlay(open, () -> open := false, springSnappy(), easeOut(110.0), p -> {
+        let _ = stack(() -> {
+            let _ = emptyBox()
+                |> fill
+                |> bg(rgba(15, 17, 21, 48))
+                |> opacity(p)
+                |> onClick(() -> open := false)
+                |> testId("popover-backdrop");
+
+            let _ = col(() -> {
+                let _ = row(() -> {
+                    let _ = text(title) |> size(13.0) |> bold |> ink(() -> theme().ink);
+                    let _ = spacer();
+                    let _ = ghostButton("x", () -> open := false) |> padXY(6.0, 2.0);
+                    ()
+                })
+                    |> fillW
+                    |> padXY(12.0, 8.0)
+                    |> alignMid
+                    |> borderTRBL(0.0, 0.0, 1.0, 0.0, () -> theme().border);
+
+                let _ = col(content)
+                    |> fillW
+                    |> pad(10.0)
+                    |> gap(6.0)
+                    |> alignStretch;
+                ()
+            })
+                |> width(300.0)
+                |> themeFloatingSurface
+                |> radius(10.0)
+                |> opacity(p)
+                |> scale(() -> 0.97 + 0.03 * getAnim(p))
+                |> offsetY(() -> (1.0 - getAnim(p)) * 6.0)
+                |> testId("popover-panel");
+            ()
+        }) |> fill |> alignMid |> justifyMid;
+        ()
+    })
+
+/// Flat crisp checkbox bound to `Signal Bool`.
+def s_checkbox(label: String, checked: Signal Bool): View = {
+    let boxBg = animate(() -> if (get(checked)) theme().accent else theme().surface, easeOut(120.0));
+    let boxBorder = animate(() -> if (get(checked)) theme().accent else theme().borderStrong, easeOut(120.0));
+    row(() -> {
+        let _ = row(() -> {
+            let _ = text(() -> if (get(checked)) "x" else "")
+                |> size(11.0)
+                |> bold
+                |> ink(() -> theme().accentInk);
+            ()
+        })
+            |> width(18.0)
+            |> height(18.0)
+            |> alignMid
+            |> justifyMid
+            |> bg(boxBg)
+            |> border(1.0, boxBorder)
+            |> radius(4.0);
+        let _ = text(label) |> size(13.5) |> ink(() -> theme().ink);
+        ()
+    })
+        |> gap(8.0)
+        |> alignMid
+        |> padXY(2.0, 4.0)
+        |> onClick(() -> checked ~= (b -> !b))
+}
+
+/// Flat crisp toggle switch bound to `Signal Bool` with paint-only spring thumb slide.
+def s_toggle(label: String, on: Signal Bool): View = {
+    let knobX = animate(() -> if (get(on)) 16.0 else 0.0, springSnappy());
+    let trackBg = animate(() -> if (get(on)) theme().accent else theme().surfaceAlt, easeOut(140.0));
+    let trackBorder = animate(() -> if (get(on)) theme().accent else theme().borderStrong, easeOut(140.0));
+    let knobBg = animate(() -> if (get(on)) theme().accentInk else theme().surface, easeOut(140.0));
+    let knobBorder = animate(() -> if (get(on)) theme().accent else theme().borderStrong, easeOut(140.0));
+    row(() -> {
+        let _ = text(label) |> size(13.5) |> ink(() -> theme().ink);
+        let _ = spacer();
+        let _ = row(() -> {
+            let _ = emptyBox()
+                |> width(16.0)
+                |> height(16.0)
+                |> bg(knobBg)
+                |> border(1.0, knobBorder)
+                |> radius(3.0)
+                |> offsetX(knobX);
+            ()
+        })
+            |> width(38.0)
+            |> height(22.0)
+            |> pad(2.0)
+            |> alignMid
+            |> bg(trackBg)
+            |> border(1.0, trackBorder)
+            |> radius(4.0);
+        ()
+    })
+        |> fillW
+        |> gap(10.0)
+        |> alignMid
+        |> padXY(2.0, 4.0)
+        |> onClick(() -> on ~= (b -> !b))
+}
+
+/// Compact integer stepper (`-` / value / `+`) bound to `Signal Int`.
+def stepperInt(sig: Signal Int, minV: Int, maxV: Int, step: Int): View =
+    row(() -> {
+        let _ = s_button("-", () -> update(sig, x -> if (x - step < minV) minV else x - step)) |> padXY(10.0, 4.0);
+        let _ = row(() -> {
+            let _ = text(sig) |> size(13.5) |> mono |> ink(() -> theme().ink);
+            ()
+        }) |> minWidth(44.0) |> alignMid |> justifyMid |> padXY(8.0, 4.0);
+        let _ = s_button("+", () -> update(sig, x -> if (x + step > maxV) maxV else x + step)) |> padXY(10.0, 4.0);
+        ()
+    })
+        |> gap(4.0)
+        |> alignMid
+
+/// Compact float stepper (`-` / value / `+`) bound to `Signal Float`.
+def stepperFloat(sig: Signal Float, minV: Float, maxV: Float, step: Float): View =
+    row(() -> {
+        let _ = s_button("-", () -> update(sig, x -> maxFloat(minV, x - step))) |> padXY(10.0, 4.0);
+        let _ = row(() -> {
+            let _ = text(() -> floatToStr(get(sig))) |> size(13.5) |> mono |> ink(() -> theme().ink);
+            ()
+        }) |> minWidth(52.0) |> alignMid |> justifyMid |> padXY(8.0, 4.0);
+        let _ = s_button("+", () -> update(sig, x -> minFloat(maxV, x + step))) |> padXY(10.0, 4.0);
+        ()
+    })
+        |> gap(4.0)
+        |> alignMid
+
+/// Flat bordered segmented control bound to `Signal a`.
+def (Eq a) => s_segmented(options: List (String, a), selected: Signal a): View =
+    row(() -> {
+        let cur = cell options;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons((lbl, val), rest) -> {
+                    cur <- rest;
+                    let pillBg = animate(() -> if (get(selected) == val) theme().accent else transparent(), easeOut(130.0));
+                    let pillInk = animate(() -> if (get(selected) == val) theme().accentInk else theme().inkMuted, easeOut(130.0));
+                    let _ = row(() -> {
+                        let _ = text(lbl)
+                            |> size(13.0)
+                            |> weight(500)
+                            |> ink(pillInk);
+                        ()
+                    })
+                        |> padXY(12.0, 6.0)
+                        |> alignMid
+                        |> justifyMid
+                        |> bg(pillBg)
+                        |> hoverBg(() -> if (get(selected) == val) theme().accentHover else theme().surfaceHover)
+                        |> radius(4.0)
+                        |> onClick(() -> selected := val);
+                    ()
+                },
+                Nil -> (),
+            }
+        }
+    })
+        |> gap(2.0)
+        |> pad(3.0)
+        |> alignMid
+        |> bg(() -> theme().surfaceAlt)
+        |> border(1.0, () -> theme().border)
+        |> radius(6.0)
 
 // ============================================================================
 // Domain Types — Zero-Macro `std.generic` Choice & Form Deriving!
@@ -195,7 +828,7 @@ def buildShowcase(): Void = {
     let kitAsyncMode = signal(3);
     let kitLastAction = signal("Ready");
 
-    overlayHost(() -> {
+    let _ = stack(() -> {
     let _ = col(() -> {
         // ── Top Bar ──────────────────────────────────────────────────────────
         let _ = row(() -> {
@@ -209,8 +842,8 @@ def buildShowcase(): Void = {
             let _ = spacer();
             let _ = row(() -> {
                 let _ = ghostButton("Popover", () -> showPopover := true) |> testId("open-popover");
-                let _ = button("Modal", () -> showModal := true) |> testId("open-modal");
-                let _ = button(
+                let _ = s_button("Modal", () -> showModal := true) |> testId("open-modal");
+                let _ = s_button(
                     () -> if (get(dark)) "Light" else "Dark",
                     () -> dark ~= (b -> !b)
                 ) |> testId("theme-toggle");
@@ -226,7 +859,7 @@ def buildShowcase(): Void = {
 
         // ── Auto-Derived Generic Choice TabBar ──────────────────────────────
         let _ = row(() -> {
-            let _ = tabs(activeTab);
+            let _ = mountDsl(() -> tabs(activeTab));
             ()
         })
             |> fillW
@@ -239,9 +872,9 @@ def buildShowcase(): Void = {
                 Overview -> {
                     let _ = row(() -> {
                         let _ = col(() -> {
-                            let _ = card(() -> {
+                            let _ = s_card(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("Signals + Live 函数依赖");
+                                    let _ = s_heading("Signals + Live 函数依赖");
                                     let _ = spacer();
                                     let _ = accentBadge(() -> "Count: " + intToStr(get(count)));
                                     ()
@@ -261,8 +894,8 @@ def buildShowcase(): Void = {
 
                                 let _ = row(() -> {
                                     let _ = primaryButton("+1", () -> count += 1) |> testId("inc");
-                                    let _ = button("-1", () -> count -= 1);
-                                    let _ = button("×2", () -> count ~= (n -> n * 2));
+                                    let _ = s_button("-1", () -> count -= 1);
+                                    let _ = s_button("×2", () -> count ~= (n -> n * 2));
                                     let _ = ghostButton("Reset", () -> count := 0);
                                     let _ = spacer();
                                     let _ = row(() -> {
@@ -272,30 +905,30 @@ def buildShowcase(): Void = {
                                     ()
                                 }) |> fillW |> gap(8.0) |> alignMid;
 
-                                let _ = divider();
-                                let _ = mutedText("原生文本测量 + 选区复制 + CJK IME：");
+                                let _ = s_divider();
+                                let _ = s_mutedText("原生文本测量 + 选区复制 + CJK IME：");
                                 let _ = textInput(greeting, "输入中文或英文...") |> testId("greeting-input");
 
                                 let _ = row(() -> {
-                                    let _ = selectableText(summary) |> size(12.5) |> mono;
+                                    let _ = s_selectableText(summary) |> size(12.5) |> mono;
                                     ()
                                 }) |> fillW |> padXY(10.0, 8.0) |> bg(() -> theme().surfaceAlt) |> border(1.0, () -> theme().border) |> radius(4.0);
                                 ()
                             });
 
-                            let _ = disclosure("M2 新增能力清单（点击折叠）", true, () -> {
-                                let _ = selectableText("• 多行 textArea：换行、上下键、滚屏、Enter/Shift+Enter、Cmd+Z 撤销重做、拖拽选区与剪贴板");
-                                let _ = selectableText("• 异步与系统桥：OP_IMAGE、HTTP fetch/NSURLSession、SSE 事件流、定时器与后台唤醒重绘");
-                                let _ = selectableText("• 通用布局与控件：splitPane、modal/popover、richParagraph、codeBlock、stickToBottom 与 2000 行 virtualList");
+                            let _ = s_disclosure("M2 新增能力清单（点击折叠）", true, () -> {
+                                let _ = s_selectableText("• 多行 textArea：换行、上下键、滚屏、Enter/Shift+Enter、Cmd+Z 撤销重做、拖拽选区与剪贴板");
+                                let _ = s_selectableText("• 异步与系统桥：OP_IMAGE、HTTP fetch/NSURLSession、SSE 事件流、定时器与后台唤醒重绘");
+                                let _ = s_selectableText("• 通用布局与控件：splitPane、modal/popover、richParagraph、codeBlock、stickToBottom 与 2000 行 virtualList");
                                 ()
                             });
                             ()
                         }) |> fill |> gap(14.0) |> alignStretch;
 
                         let _ = col(() -> {
-                            let _ = card(() -> {
+                            let _ = s_card(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("三端同源架构");
+                                    let _ = s_heading("三端同源架构");
                                     let _ = spacer();
                                     let _ = badge("v0.2");
                                     ()
@@ -303,13 +936,13 @@ def buildShowcase(): Void = {
 
                                 let _ = row(() -> {
                                     let _ = col(() -> {
-                                        let _ = mutedText("渲染后端");
+                                        let _ = s_mutedText("渲染后端");
                                         let _ = text("Metal / WebGL2") |> size(14.5) |> bold |> ink(() -> theme().ink);
                                         ()
                                     }) |> fillW |> pad(10.0) |> gap(4.0) |> bg(() -> theme().surfaceAlt) |> border(1.0, () -> theme().border) |> radius(5.0);
 
                                     let _ = col(() -> {
-                                        let _ = mutedText("运行平台");
+                                        let _ = s_mutedText("运行平台");
                                         let _ = text("macOS · iOS · Web") |> size(14.5) |> bold |> ink(() -> theme().ink);
                                         ()
                                     }) |> fillW |> pad(10.0) |> gap(4.0) |> bg(() -> theme().surfaceAlt) |> border(1.0, () -> theme().border) |> radius(5.0);
@@ -320,7 +953,7 @@ def buildShowcase(): Void = {
 
                                 let _ = row(() -> {
                                     let _ = primaryButton("Loom 工作台 →", () -> activeTab := Workspace);
-                                    let _ = button("2000 行列表 →", () -> activeTab := Virtual);
+                                    let _ = s_button("2000 行列表 →", () -> activeTab := Virtual);
                                     ()
                                 }) |> gap(8.0);
                                 ()
@@ -333,14 +966,14 @@ def buildShowcase(): Void = {
                 },
 
                 Workspace -> {
-                    let _ = splitPane(
+                    let _ = s_splitPane(
                         splitW,
                         360.0,
                         780.0,
                         () -> {
                             let _ = col(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("Agent 对话与多行输入");
+                                    let _ = s_heading("Agent 对话与多行输入");
                                     let _ = spacer();
                                     let _ = ghostButton("吸底", () -> scrollToBottom(chatScroll));
                                     ()
@@ -355,7 +988,7 @@ def buildShowcase(): Void = {
                                                 let _ = ghostButton("Copy", () -> copyText((peek(msgSig)).body)) |> padXY(6.0, 2.0);
                                                 ()
                                             }) |> fillW |> alignMid;
-                                            let _ = selectableText(() -> (get(msgSig)).body);
+                                            let _ = s_selectableText(() -> (get(msgSig)).body);
                                             ()
                                         })
                                             |> fillW
@@ -367,7 +1000,7 @@ def buildShowcase(): Void = {
                                         ()
                                     }) |> gap(8.0);
 
-                                    let _ = disclosure("tool_call: sidra verify (43 fns proved)", false, () -> {
+                                    let _ = s_disclosure("tool_call: sidra verify (43 fns proved)", false, () -> {
                                         let _ = codeBlock("VERIFIED: src/carafe.sdr (43 functions, 8 obligations proved)\nALL CARAFE HEADLESS TESTS PASSED");
                                         ()
                                     });
@@ -381,7 +1014,7 @@ def buildShowcase(): Void = {
                                         |> onSubmit(_ -> sendPrompt())
                                         |> testId("chat-composer");
                                     let _ = row(() -> {
-                                        let _ = mutedText("Enter 发送 · Shift+Enter 换行 · Cmd+C/V/Z");
+                                        let _ = s_mutedText("Enter 发送 · Shift+Enter 换行 · Cmd+C/V/Z");
                                         let _ = spacer();
                                         let _ = primaryButton("发送", sendPrompt) |> testId("chat-send");
                                         ()
@@ -394,28 +1027,28 @@ def buildShowcase(): Void = {
                         },
                         () -> {
                             let _ = col(() -> {
-                                let _ = card(() -> {
+                                let _ = s_card(() -> {
                                     let _ = row(() -> {
-                                        let _ = heading("Inspector · 可拖拽分栏");
+                                        let _ = s_heading("Inspector · 可拖拽分栏");
                                         let _ = spacer();
                                         let _ = badge(() -> "tick " + intToStr(get(ticks)) + "s");
                                         ()
                                     }) |> fillW |> alignMid;
-                                    let _ = mutedText("拖动左侧 5px 分割线可实时调整工作区宽度；支持 HTTP/SSE/Timer 后台唤醒重绘。") |> wrap;
-                                    let _ = divider();
+                                    let _ = s_mutedText("拖动左侧 5px 分割线可实时调整工作区宽度；支持 HTTP/SSE/Timer 后台唤醒重绘。") |> wrap;
+                                    let _ = s_divider();
                                     let _ = row(() -> {
-                                        let _ = mutedText("左栏宽度");
+                                        let _ = s_mutedText("左栏宽度");
                                         let _ = spacer();
                                         let _ = text(() -> intToStr(floatToInt(get(splitW))) + " px") |> mono |> bold |> ink(() -> theme().accent);
                                         ()
                                     }) |> fillW |> alignMid;
-                                    let _ = divider();
-                                    let _ = mutedText("内联 OP_IMAGE 附件预览：");
+                                    let _ = s_divider();
+                                    let _ = s_mutedText("内联 OP_IMAGE 附件预览：");
                                     let _ = row(() -> {
                                         let _ = image(sampleBadgePng()) |> width(56.0) |> height(56.0) |> radius(6.0) |> imageFit(FitContain);
                                         let _ = col(() -> {
                                             let _ = text("artifact_preview.png") |> size(13.0) |> bold |> ink(() -> theme().ink);
-                                            let _ = mutedText("Metal / WebGL2 GPU 纹理直绘");
+                                            let _ = s_mutedText("Metal / WebGL2 GPU 纹理直绘");
                                             ()
                                         }) |> gap(4.0);
                                         ()
@@ -432,23 +1065,23 @@ def buildShowcase(): Void = {
 
                 AutoForm -> {
                     let _ = row(() -> {
-                        let _ = card(() -> {
+                        let _ = s_card(() -> {
                             let _ = row(() -> {
-                                let _ = heading("零宏 std.generic 自动派生表单");
+                                let _ = s_heading("零宏 std.generic 自动派生表单");
                                 let _ = spacer();
                                 let _ = accentBadge("data WorkspacePrefs : Eq, Form");
                                 ()
                             }) |> fillW |> alignMid;
                             let _ = text("仅靠一行 `form(prefs)`，编译期 KnownLabel 折叠全部字段名与枚举变体名，零宏零反射。")
                                 |> size(13.0) |> wrap |> ink(() -> theme().inkMuted);
-                            let _ = divider();
-                            let _ = form(prefs);
+                            let _ = s_divider();
+                            let _ = mountDsl(() -> form(prefs));
                             ()
                         }) |> fill;
 
-                        let _ = card(() -> {
-                            let _ = heading("实时强类型值镜像");
-                            let _ = divider();
+                        let _ = s_card(() -> {
+                            let _ = s_heading("实时强类型值镜像");
+                            let _ = s_divider();
                             let _ = col(() -> {
                                 let _ = text(() -> "darkMode:    " + (if ((get(prefs)).darkMode) "true" else "false")) |> mono |> size(13.0) |> ink(() -> theme().ink);
                                 let _ = text(() -> "fontSize:    " + floatToStr((get(prefs)).fontSize)) |> mono |> size(13.0) |> ink(() -> theme().ink);
@@ -473,16 +1106,16 @@ def buildShowcase(): Void = {
                 },
 
                 Virtual -> {
-                    let _ = card(() -> {
+                    let _ = s_card(() -> {
                         let _ = row(() -> {
-                            let _ = heading("O(visible) 虚拟列表（2,000 行）");
+                            let _ = s_heading("O(visible) 虚拟列表（2,000 行）");
                             let _ = spacer();
                             let _ = ghostButton("回顶部", () -> scrollToTop(vScroll));
-                            let _ = button("到底部", () -> scrollToBottom(vScroll));
+                            let _ = s_button("到底部", () -> scrollToBottom(vScroll));
                             ()
                         }) |> fillW |> alignMid;
-                        let _ = mutedText("仅挂载当前视口 + 上下 3 行 overscan 节点；支持滚轮、右侧滚动条拖拽与移动端触屏滑动。");
-                        let _ = divider();
+                        let _ = s_mutedText("仅挂载当前视口 + 上下 3 行 overscan 节点；支持滚轮、右侧滚动条拖拽与移动端触屏滑动。");
+                        let _ = s_divider();
                         let _ = virtualList(virtualRows, 36.0, (idx, line) -> {
                             let _ = row(() -> {
                                 let _ = text(line) |> size(13.0) |> mono |> ink(() -> theme().ink);
@@ -529,20 +1162,20 @@ def buildShowcase(): Void = {
 
                     let _ = row(() -> {
                         let _ = col(() -> {
-                            let _ = card(() -> {
+                            let _ = s_card(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("Sidra Taste 动画引擎（Anim + Live）");
+                                    let _ = s_heading("Sidra Taste 动画引擎（Anim + Live）");
                                     let _ = spacer();
                                     let _ = accentBadge("0% Idle · VSync");
                                     ()
                                 }) |> fillW |> alignMid;
 
-                                let _ = mutedText("同一个 Anim a 实现 Live (Anim a) a，直接接入 offsetX / scale / opacity / bg / radius 零重布局合成。");
+                                let _ = s_mutedText("同一个 Anim a 实现 Live (Anim a) a，直接接入 offsetX / scale / opacity / bg / radius 零重布局合成。");
 
                                 let _ = row(() -> {
-                                    let _ = segmented([("Left", 0), ("Center", 1), ("Right", 2)], motionPos);
+                                    let _ = s_segmented([("Left", 0), ("Center", 1), ("Right", 2)], motionPos);
                                     let _ = spacer();
-                                    let _ = button("抽屉 Drawer", () -> showDrawer := true) |> testId("open-drawer");
+                                    let _ = s_button("抽屉 Drawer", () -> showDrawer := true) |> testId("open-drawer");
                                     ()
                                 }) |> fillW |> alignMid;
 
@@ -571,7 +1204,7 @@ def buildShowcase(): Void = {
                                     |> border(1.0, () -> theme().border)
                                     |> radius(5.0);
 
-                                let _ = divider();
+                                let _ = s_divider();
                                 let _ = row(() -> {
                                     let _ = emptyBox()
                                         |> width(10.0)
@@ -581,17 +1214,17 @@ def buildShowcase(): Void = {
                                         |> opacity(() -> if (get(motionPulse)) 0.25 + 0.75 * getAnim(pulse) else 1.0);
                                     let _ = text("animLoop(active, 900ms, LoopPingPong)") |> size(13.0) |> mono |> ink(() -> theme().ink);
                                     let _ = spacer();
-                                    let _ = toggle("启用循环呼吸", motionPulse) |> width(170.0);
+                                    let _ = s_toggle("启用循环呼吸", motionPulse) |> width(170.0);
                                     ()
                                 }) |> fillW |> gap(10.0) |> alignMid;
 
-                                let _ = toggle("系统减弱动态效果 (reducedMotion)", motionReduced);
+                                let _ = s_toggle("系统减弱动态效果 (reducedMotion)", motionReduced);
                                 ()
                             });
 
-                            let _ = card(() -> {
+                            let _ = s_card(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("Presence 进出场过渡（可打断）");
+                                    let _ = s_heading("Presence 进出场过渡（可打断）");
                                     let _ = spacer();
                                     let _ = primaryButton(
                                         () -> if (get(motionToast)) "收起卡片" else "展开卡片",
@@ -631,9 +1264,9 @@ def buildShowcase(): Void = {
                 TypeIcons -> {
                     let _ = row(() -> {
                         let _ = col(() -> {
-                            let _ = card(() -> {
+                            let _ = s_card(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("真实基线对齐 · 浅底 Gamma / Stem Darkening");
+                                    let _ = s_heading("真实基线对齐 · 浅底 Gamma / Stem Darkening");
                                     let _ = spacer();
                                     let _ = accentBadge("Alphabetic Baseline");
                                     ()
@@ -656,10 +1289,10 @@ def buildShowcase(): Void = {
                                     spanMuted("浅灰备注 456"),
                                     spanPlain(" 共享统一基线。"),
                                 ]);
-                                let _ = divider();
+                                let _ = s_divider();
 
                                 let _ = row(() -> {
-                                    let _ = heading("tabularNums 等宽数字对齐");
+                                    let _ = s_heading("tabularNums 等宽数字对齐");
                                     let _ = spacer();
                                     let _ = row(() -> {
                                         let _ = icon(iconClock()) |> iconSize(14.0) |> ink(() -> theme().accent);
@@ -703,14 +1336,14 @@ def buildShowcase(): Void = {
                         }) |> fill |> gap(14.0) |> alignStretch;
 
                         let _ = col(() -> {
-                            let _ = card(() -> {
+                            let _ = s_card(() -> {
                                 let _ = row(() -> {
-                                    let _ = heading("统一 1.5px 光学线宽矢量图标");
+                                    let _ = s_heading("统一 1.5px 光学线宽矢量图标");
                                     let _ = spacer();
                                     let _ = badge("OP_ICON · 0 tex switch");
                                     ()
                                 }) |> fillW |> alignMid;
-                                let _ = mutedText("同步高 DPR 白模图集光栅化 + GPU O(1) 着色，跨 WebGL2 与 Metal 完全一致。") |> wrap;
+                                let _ = s_mutedText("同步高 DPR 白模图集光栅化 + GPU O(1) 着色，跨 WebGL2 与 Metal 完全一致。") |> wrap;
 
                                 let _ = row(() -> {
                                     let _ = icon(iconSearch()) |> iconSize(16.0);
@@ -754,8 +1387,8 @@ def buildShowcase(): Void = {
                                     ()
                                 }) |> gap(14.0) |> alignMid;
 
-                                let _ = divider();
-                                let _ = mutedText("跨尺寸统一 1.5px 光学线宽（12 / 14 / 16 / 20 / 24 px）：");
+                                let _ = s_divider();
+                                let _ = s_mutedText("跨尺寸统一 1.5px 光学线宽（12 / 14 / 16 / 20 / 24 px）：");
                                 let _ = row(() -> {
                                     let _ = icon(iconSparkles()) |> iconSize(12.0) |> ink(() -> theme().accent);
                                     let _ = icon(iconSparkles()) |> iconSize(14.0) |> ink(() -> theme().accent);
@@ -803,114 +1436,35 @@ def buildShowcase(): Void = {
                         }
                     });
                     provideTheme(kitThemeSig, () -> {
-                        let _ = scrollBox(() -> {
-                            let _ = colV(() -> [
-                                // Theme controls + Semantic Buttons + Anchored Popover + Confirm + Undo Toast
-                                rowV(() -> [
-                                    kitButton(BtnPrimary, () -> if (get(kitTouch)) "Scale: Touch" else "Scale: Compact", () -> kitTouch ~= (b -> !b)),
-                                    kitButton(BtnSubtle, () -> if (get(kitPillTabs)) "Skin: Pill + Inset" else "Skin: Underline + Hairline", () -> kitPillTabs ~= (b -> !b)),
-                                    anchoredPopover(
-                                        PopoverOptions { ..popoverOptions(), popoverWidth: 260.0 },
-                                        (close, _maxH) -> {
-                                            colV(() -> [
-                                                text("Anchored Popover") |> bold |> ink(() -> (useTheme()).colors.ink),
-                                                mutedText("Lazy-mounted in overlayHost with automatic flip/clamp, mutual exclusion, and Escape dismiss."),
-                                                rowV(() -> [
-                                                    spacer(),
-                                                    kitButton(BtnPrimary, "Close", close),
-                                                ]) |> fillW,
-                                            ]) |> fillW |> gap(8.0) |> place
-                                        },
-                                        tr -> kitButton(BtnGhost, "Popover", tr.toggle) |> bindTrigger(tr)
-                                    ),
-                                    dangerButton("Confirm Dialog", () -> showConfirm(ConfirmOptions {
-                                        ..confirmOptions("Archive workspace?", "You can restore archived items anytime.", () -> {
-                                            kitLastAction := "Confirmed archive";
-                                            showUndoToast("Workspace archived", "Undo", () -> kitLastAction := "Undid archive")
-                                        }),
-                                        confirmLabel: "Archive",
-                                        confirmDanger: true,
-                                    })),
-                                    spacer(),
-                                    mutedText(() -> "Last: " + get(kitLastAction)),
-                                ]) |> fillW |> gap(8.0) |> alignMid,
-
-                                // Token-driven SegmentedTabs (switches live between Underline and Pill!)
-                                segmentedTabs(
-                                    [
-                                        tabItemCount("all", "All", () -> Some(2)),
-                                        tabItemCount("active", "Active", () -> Some(1)),
-                                        tabItemCount("archived", "Archived", () -> None),
-                                    ],
-                                    kitSubTab
-                                ),
-
-                                // Theme-aware SearchField with clear button & :focus-within hairline
-                                searchField(kitQuery, "Filter items…"),
-
-                                // Open Section + ListRows with in-place ActionMenu triggers
-                                sectionWith(
-                                    "Managed Rows & In-Place Action Menus",
-                                    () -> "Zero global openSig/anchorSig boilerplate",
-                                    Some(() -> kitButtonWith(
-                                        "New",
-                                        BtnOptions { ..btnOptions(), btnVariant: BtnSubtle, btnSize: SizeSm, btnIcon: Some(iconPlus()) },
-                                        () -> showUndoToast("Created draft item", "Undo", () -> kitLastAction := "Undid create")
-                                    ) |> place),
-                                    () -> {
-                                        listRowWith(
-                                            "Carafe Kit Phase 1",
-                                            ListRowOptions {
-                                                ..listRowOptions(),
-                                                rowSubtitle: () -> "Headless primitives + token-driven components + managed portals",
-                                                rowMeta: () -> "Pure Sidra · 0 host lines",
-                                                rowBadge: () -> "Ready",
-                                                rowLeading: Some(() -> { icon(iconSparkles()) |> iconSize(15.0) |> ink(() -> (useTheme()).colors.accent) |> place }),
-                                                rowTrailing: Some(() -> {
-                                                    iconMenuTrigger(iconMoreHorizontal(), "Row actions", () -> [
-                                                        menuItemIcon(iconEdit(), "Rename", () -> kitLastAction := "Rename") |> menuShortcut("R"),
-                                                        menuItemDisabled("Pin (disabled)"),
-                                                        menuDivider(),
-                                                        menuDangerIcon(iconTrash(), "Delete", () -> showUndoToast("Deleted item", "Undo", () -> kitLastAction := "Restored item")),
-                                                    ]) |> place
-                                                }),
-                                                rowOnClick: Some(() -> kitLastAction := "Opened row 1"),
-                                            }
-                                        ) |> place;
-                                        listRowWith(
-                                            "AsyncView 4-State Switcher",
-                                            ListRowOptions {
-                                                ..listRowOptions(),
-                                                rowSubtitle: () -> "Loading / Error + Retry / Empty / Ready",
-                                                rowTrailing: Some(() -> {
-                                                    rowV(() -> [
-                                                        kitButtonWith("Load", BtnOptions { ..btnOptions(), btnSize: SizeSm }, () -> kitAsyncMode := 0),
-                                                        kitButtonWith("Err", BtnOptions { ..btnOptions(), btnSize: SizeSm }, () -> kitAsyncMode := 1),
-                                                        kitButtonWith("Empty", BtnOptions { ..btnOptions(), btnSize: SizeSm }, () -> kitAsyncMode := 2),
-                                                        kitButtonWith("Ready", BtnOptions { ..btnOptions(), btnSize: SizeSm }, () -> kitAsyncMode := 3),
-                                                    ]) |> gap(4.0) |> place
-                                                }),
-                                            }
-                                        ) |> place
-                                    }
-                                ),
-
-                                // Declarative 4-state AsyncView
-                                asyncView(
-                                    () -> {
-                                        let m = get(kitAsyncMode);
-                                        if (m == 0) AsyncLoading
-                                        else if (m == 1) AsyncError("Upstream service returned 503.")
-                                        else if (m == 2) AsyncEmpty
-                                        else AsyncReady("Loaded cleanly via declarative AsyncView.")
-                                    },
-                                    () -> { kitAsyncMode := 3; kitLastAction := "Retried async view" },
-                                    "Nothing matching filter",
-                                    (msg: String) -> { mutedText(msg) |> padXY(4.0, 8.0) |> place }
-                                ),
-                            ]) |> fillW |> maxWidth(760.0) |> gap(14.0) |> alignStretch;
-                            ()
-                        }) |> fill |> alignMid;
+                        let _ = mountDsl(() -> dCol([
+                            dRow([
+                                intoView(buttonDyn(() -> if (get(kitTouch)) "Scale: Touch" else "Scale: Compact", () -> kitTouch ~= (b -> !b)) |> primary),
+                                intoView(buttonDyn(() -> if (get(kitPillTabs)) "Skin: Pill + Inset" else "Skin: Underline + Hairline", () -> kitPillTabs ~= (b -> !b)) |> subtle),
+                                dSpacer(),
+                                mutedText(() -> "Last: " + get(kitLastAction)),
+                            ]) |> fillW |> gap(8.0) |> alignMid,
+                            intoView(segmentedTabs([
+                                tabItemCount("all", "All", () -> Some(2)),
+                                tabItemCount("active", "Active", () -> Some(1)),
+                                tabItemCount("archived", "Archived", () -> None),
+                            ], kitSubTab)),
+                            intoView(searchField(kitQuery, "Filter items…")),
+                            section("vNext Modern Kit (carafe.ui)", () -> dCol([
+                                intoView(listRow("Zero legacy kit.sdr") |> subtitle("Pure L1 carafe.dsl + T.* token lenses") |> rowBadge("vNext") |> rowPress(() -> kitLastAction := "Opened row 1")),
+                                intoView(listRow("AsyncView 4-State") |> subtitle("Loading / Error + Retry / Empty / Ready")),
+                            ]) |> fillW),
+                            asyncView(
+                                () -> {
+                                    let m = get(kitAsyncMode);
+                                    if (m == 0) AsyncLoading
+                                    else if (m == 1) AsyncError("Upstream service returned 503.")
+                                    else if (m == 2) AsyncEmpty
+                                    else AsyncReady("Loaded cleanly via declarative carafe.ui.asyncView.")
+                                },
+                                Some(() -> { kitAsyncMode := 3; kitLastAction := "Retried async view" }),
+                                (msg: String) -> mutedText(msg)
+                            ),
+                        ]) |> fillW |> maxWidth(760.0) |> gap(14.0) |> alignStretch);
                         ()
                     })
                 },
@@ -920,7 +1474,7 @@ def buildShowcase(): Void = {
 
         // ── Floating Overlays (`modal` & `popover`) ──────────────────────────
         let _ = modal(showModal, "Carafe M2 浮层模态框", () -> {
-            let _ = selectableText("该模态框挂载在独立的 overlayRootId 顶层树中，不受任何祖先 clip 或 scrollBox 裁剪，支持点击遮罩或按 Escape 关闭。");
+            let _ = s_selectableText("该模态框挂载在独立的 overlayRootId 顶层树中，不受任何祖先 clip 或 scrollBox 裁剪，支持点击遮罩或按 Escape 关闭。");
             let _ = row(() -> {
                 let _ = spacer();
                 let _ = primaryButton("知道了", () -> showModal := false);
@@ -947,13 +1501,13 @@ def buildShowcase(): Void = {
                 let _ = row(() -> {
                     let _ = col(() -> {
                         let _ = row(() -> {
-                            let _ = heading("侧边抽屉");
+                            let _ = s_heading("侧边抽屉");
                             let _ = spacer();
                             let _ = ghostButton("关闭", () -> showDrawer := false);
                             ()
                         }) |> fillW |> alignMid;
-                        let _ = divider();
-                        let _ = mutedText("使用 presentOverlay + offsetX + opacity 实现，零布局重排，退场中途再打开可平滑反向衔接。");
+                        let _ = s_divider();
+                        let _ = s_mutedText("使用 presentOverlay + offsetX + opacity 实现，零布局重排，退场中途再打开可平滑反向衔接。");
                         ()
                     })
                         |> width(280.0)
@@ -972,7 +1526,8 @@ def buildShowcase(): Void = {
         ()
     }) |> fill |> alignStretch;
     ()
-    })
+    });
+    ()
 }
 
 // ============================================================================
