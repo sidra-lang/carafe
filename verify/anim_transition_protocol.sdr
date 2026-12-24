@@ -16,75 +16,94 @@
 use carafe.motion.{
     TransitionPhase, TransIdle, TransEntering, TransOpen, TransExiting,
     TransitionState,
-    transInit, transSetOpen, transStep, transFinish, transDispose
+    transInit, transSetOpen, transStep, transFinish, transDispose,
+    transPhaseCode, transStateSame
 }
 
+// Check transition postconditions immediately per step (instead of threading 13 history fields
+// through every unrolled step multiplexer), keeping the SMT problem compact and fast.
 data ProtoState {
     s: TransitionState,
-    lastOp: Int,
-    prevPhase: TransitionPhase,
-    prevMounted: Bool,
-    prevWantOpen: Bool,
-    prevActive: Bool,
-    prevProgress: Int,
-    prevGen: Int,
-    lastOpen: Bool,
-    lastAnimated: Bool,
-    lastDisablePtr: Bool,
-    lastDtMs: Int,
-    lastDurMs: Int,
-    lastFinishGen: Int,
+    stepOk: Bool,
 } : Eq
 
-def wrap(
-    prev: TransitionState,
-    next: TransitionState,
-    op: Int,
-    openArg: Bool,
-    animArg: Bool,
-    disablePtrArg: Bool,
-    dtArg: Int,
-    durArg: Int,
-    genArg: Int
-): ProtoState = ProtoState {
-    s: next,
-    lastOp: op,
-    prevPhase: prev.phase,
-    prevMounted: prev.mounted,
-    prevWantOpen: prev.wantOpen,
-    prevActive: prev.active,
-    prevProgress: prev.progress,
-    prevGen: prev.runGen,
-    lastOpen: openArg,
-    lastAnimated: animArg,
-    lastDisablePtr: disablePtrArg,
-    lastDtMs: dtArg,
-    lastDurMs: durArg,
-    lastFinishGen: genArg,
+def protocolInit(): ProtoState = ProtoState {
+    s: transInit(false),
+    stepOk: true,
 }
 
-def protocolInit(): ProtoState = {
-    let init = transInit(false);
-    wrap(init, init, 0, false, true, true, 0, 200, 0)
+def protocolStep_setOpen(p: ProtoState, open: Bool, animated: Bool, disablePtr: Bool): ProtoState = {
+    let prev = p.s;
+    let next = transSetOpen(prev, open, animated, disablePtr);
+    let prevCode = transPhaseCode(prev.phase);
+    let nextCode = transPhaseCode(next.phase);
+    let ok = if (open == prev.wantOpen) {
+        transStateSame(next, prev)
+    } else if (open && animated) {
+        // Re-opening from TransExiting MUST preserve current progress (no flash back to 0/1000)
+        nextCode == 1 && next.active && next.mounted && !next.inert
+        && (if (prev.mounted) next.startProgress == prev.progress && next.progress == prev.progress
+            else next.startProgress == 0 && next.progress == 0)
+    } else if (!open && prev.mounted && animated) {
+        // Reversing from TransEntering/TransOpen into TransExiting MUST preserve current progress
+        nextCode == 3 && next.active && next.mounted
+        && (!disablePtr || next.inert)
+        && next.startProgress == prev.progress && next.progress == prev.progress
+    } else {
+        !next.active && (if (prevCode == 0 && !open) nextCode == 0 else true)
+    };
+    ProtoState { s: next, stepOk: p.stepOk && ok }
 }
-
-def protocolStep_setOpen(p: ProtoState, open: Bool, animated: Bool, disablePtr: Bool): ProtoState =
-    wrap(p.s, transSetOpen(p.s, open, animated, disablePtr), 1, open, animated, disablePtr, 0, 0, 0)
 
 def protocolStep_step(p: ProtoState, dtMs: Int, durationMs: Int): ProtoState
     requires dtMs >= -100 && dtMs <= 2000000 && durationMs >= 0 && durationMs <= 10000
-=
-    wrap(p.s, transStep(p.s, dtMs, durationMs), 2, false, false, false, dtMs, durationMs, 0)
+= {
+    let prev = p.s;
+    let next = transStep(prev, dtMs, durationMs);
+    let prevCode = transPhaseCode(prev.phase);
+    let nextCode = transPhaseCode(next.phase);
+    let ok = if (!prev.active) {
+        transStateSame(next, prev)
+    } else if (durationMs <= 0 || dtMs >= durationMs) {
+        // Extreme dt or zero duration MUST converge immediately and clear active flag
+        !next.active
+        && (if (prevCode == 1) nextCode == 2 && next.progress == 1000 && next.mounted
+            else if (prevCode == 3) nextCode == 0 && next.progress == 0 && !next.mounted && next.inert
+            else true)
+    } else {
+        // Monotonic progress step
+        if (prevCode == 1) next.progress >= prev.progress
+        else if (prevCode == 3) next.progress <= prev.progress
+        else true
+    };
+    ProtoState { s: next, stepOk: p.stepOk && ok }
+}
 
 def protocolStep_finish(p: ProtoState, genOffset: Int): ProtoState
     requires genOffset >= -1 && genOffset <= 1
 = {
-    let g = p.s.runGen + genOffset;
-    wrap(p.s, transFinish(p.s, g), 3, false, false, false, 0, 0, g)
+    let prev = p.s;
+    let g = prev.runGen + genOffset;
+    let next = transFinish(prev, g);
+    let prevCode = transPhaseCode(prev.phase);
+    let nextCode = transPhaseCode(next.phase);
+    let ok = if (g != prev.runGen || !prev.active) {
+        // Stale callback MUST NOT corrupt newer state
+        transStateSame(next, prev)
+    } else {
+        !next.active
+        && (if (prevCode == 1) nextCode == 2 && next.progress == 1000 && next.mounted
+            else if (prevCode == 3) nextCode == 0 && next.progress == 0 && !next.mounted && next.inert
+            else true)
+    };
+    ProtoState { s: next, stepOk: p.stepOk && ok }
 }
 
-def protocolStep_dispose(p: ProtoState): ProtoState =
-    wrap(p.s, transDispose(p.s), 4, false, false, false, 0, 0, 0)
+def protocolStep_dispose(p: ProtoState): ProtoState = {
+    let next = transDispose(p.s);
+    let ok = transPhaseCode(next.phase) == 0 && !next.mounted && !next.active && next.inert && next.progress == 0;
+    ProtoState { s: next, stepOk: p.stepOk && ok }
+}
 
 def protocolInvariant(p: ProtoState): Bool = {
     let st = p.s;
@@ -97,49 +116,5 @@ def protocolInvariant(p: ProtoState): Bool = {
         TransEntering -> st.mounted && st.wantOpen && st.active && !st.inert,
         TransExiting -> st.mounted && !st.wantOpen && st.active,
     };
-    let opOk = if (p.lastOp == 1) {
-        if (p.lastOpen == p.prevWantOpen) {
-            st.phase == p.prevPhase && st.progress == p.prevProgress && st.runGen == p.prevGen
-        } else if (p.lastOpen && p.lastAnimated) {
-            // Re-opening from TransExiting MUST preserve current progress (no flash back to 0/1000)
-            st.phase == TransEntering && st.active && st.mounted && !st.inert
-            && (if (p.prevMounted) st.startProgress == p.prevProgress && st.progress == p.prevProgress
-                else st.startProgress == 0 && st.progress == 0)
-        } else if (!p.lastOpen && p.prevMounted && p.lastAnimated) {
-            // Reversing from TransEntering/TransOpen into TransExiting MUST preserve current progress
-            st.phase == TransExiting && st.active && st.mounted
-            && (!p.lastDisablePtr || st.inert)
-            && st.startProgress == p.prevProgress && st.progress == p.prevProgress
-        } else {
-            !st.active
-        }
-    } else if (p.lastOp == 2) {
-        if (!p.prevActive) {
-            st.phase == p.prevPhase && st.progress == p.prevProgress && !st.active
-        } else if (p.lastDurMs <= 0 || p.lastDtMs >= p.lastDurMs) {
-            // Extreme dt or zero duration MUST converge immediately and clear active flag
-            !st.active
-            && (if (p.prevPhase == TransEntering) st.phase == TransOpen && st.progress == 1000 && st.mounted
-                else if (p.prevPhase == TransExiting) st.phase == TransIdle && st.progress == 0 && !st.mounted && st.inert
-                else true)
-        } else {
-            // Monotonic progress step
-            if (p.prevPhase == TransEntering) st.progress >= p.prevProgress
-            else if (p.prevPhase == TransExiting) st.progress <= p.prevProgress
-            else true
-        }
-    } else if (p.lastOp == 3) {
-        if (p.lastFinishGen != p.prevGen || !p.prevActive) {
-            // Stale callback MUST NOT corrupt newer state
-            st.phase == p.prevPhase && st.progress == p.prevProgress && st.active == p.prevActive
-        } else {
-            !st.active
-            && (if (p.prevPhase == TransEntering) st.phase == TransOpen && st.progress == 1000 && st.mounted
-                else if (p.prevPhase == TransExiting) st.phase == TransIdle && st.progress == 0 && !st.mounted && st.inert
-                else true)
-        }
-    } else if (p.lastOp == 4) {
-        st.phase == TransIdle && !st.mounted && !st.active && st.inert && st.progress == 0
-    } else true;
-    rangeOk && phaseOk && opOk
+    rangeOk && phaseOk && p.stepOk
 }
