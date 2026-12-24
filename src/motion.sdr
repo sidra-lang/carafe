@@ -10,9 +10,10 @@
 // `treeActiveLayerCount` returns to 0 at rest, on cancel, or on unmount.
 
 use std.option.{Option, Some, None}
+use std.math.isFinite
 use carafe.geom.{
     Vec2, vec2, DirCol, DirStack, AlignStretch, SizeFit, SizeFixed, SizeGrow,
-    maxFloat, clampFloat, absFloat
+    maxFloat, clampFloat, absFloat, roundInt, clampInt
 }
 use carafe.reactive.{Env, withEnvFrameInReactor}
 use carafe.signal.{
@@ -20,7 +21,8 @@ use carafe.signal.{
     ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
 }
 use carafe.anim.{
-    Anim, Motion, Instant, animValue, animTo, animToThen, animSnap, getAnim, peekAnim, reducedMotion
+    Anim, Motion, Instant, animValue, animTo, animToThen, animSnap, getAnim, peekAnim, reducedMotion,
+    animClampUnit, animClampNonNeg, animClampMin
 }
 use carafe.tree.{
     UiTree, TreeNode, treeGet, treeGetGen, treeClearChildren, treeFocusedId, setTreeFocusedId,
@@ -56,6 +58,377 @@ pub data AutoLayerState {
     AtRest,
     InMotion,
 } : Eq
+
+/// Sanitized compositor layer transform values (guaranteed finite and domain-bounded).
+pub data LayerTransform {
+    opacity: Float,
+    dx: Float,
+    dy: Float,
+    scale: Float,
+} : Eq
+
+/// Sanitized per-frame progress channels for `collapsibleRevealWith`.
+pub data CollapsibleProgress {
+    u: Float,
+    openT: Float,
+    closedT: Float,
+} : Eq
+
+/// Lifecycle phase of a declarative transition (`presence` / `crossfadeReveal` / `collapsibleReveal`).
+pub data TransitionPhase {
+    TransIdle,
+    TransEntering,
+    TransOpen,
+    TransExiting,
+} : Eq
+
+/// Pure control-plane state for animated mount/enter/open/exit transitions.
+/// Tracks permille progress (`0..1000`) and mid-flight reversal anchor (`startProgress`)
+/// as the single source of truth for both runtime motion primitives and bounded protocol checks.
+pub data TransitionState {
+    phase: TransitionPhase,
+    mounted: Bool,
+    wantOpen: Bool,
+    active: Bool,
+    inert: Bool,
+    runGen: Int,
+    progress: Int,
+    startProgress: Int,
+} : Eq
+
+// ============================================================================
+// Pure SMT-Verified Motion Clamping & Transition State Machine Kernels
+// ============================================================================
+
+/// Clamp opacity strictly to a finite value in `[0.0, 1.0]`.
+pub verified def layerMotionOpacityClamp(op: Float): Float
+    ensures r -> isFinite(r) && r >= 0.0 && r <= 1.0
+= animClampUnit(op)
+
+/// Clamp scale strictly to a finite value `>= minSc` (when `minSc` is finite).
+pub verified def layerMotionScaleClamp(sc: Float, minSc: Float): Float
+    requires isFinite(minSc)
+    ensures r -> isFinite(r) && r >= minSc
+= animClampMin(sc, minSc)
+
+/// Sanitize a translation delta to a finite value (`NaN`/`Inf` -> `0.0`).
+pub verified def layerMotionDeltaClamp(d: Float): Float
+    ensures r -> isFinite(r)
+= if (isFinite(d)) d else 0.0
+
+/// Sanitize a compositor layer transform `(opacity ∈ [0,1], finite dx/dy, scale >= 0.001)`.
+pub verified def layerTransformClamp(op: Float, dx: Float, dy: Float, sc: Float): LayerTransform
+    ensures r -> isFinite(r.opacity) && r.opacity >= 0.0 && r.opacity <= 1.0
+        && isFinite(r.dx) && isFinite(r.dy)
+        && isFinite(r.scale) && r.scale >= 0.001
+= LayerTransform {
+    opacity: animClampUnit(op),
+    dx: layerMotionDeltaClamp(dx),
+    dy: layerMotionDeltaClamp(dy),
+    scale: animClampMin(sc, 0.001),
+}
+
+/// Interpolate a collapsible reveal height, guaranteed finite and non-negative.
+pub verified def collapsibleStepHeight(startH: Float, targetH: Float, uRaw: Float): Float
+    ensures h -> isFinite(h) && h >= 0.0
+= {
+    let sh = animClampNonNeg(startH);
+    let th = animClampNonNeg(targetH);
+    let u = animClampUnit(uRaw);
+    if (u <= 0.0001) sh
+    else if (u >= 1.0) th
+    else animClampNonNeg(sh + (th - sh) * u)
+}
+
+/// Compute sanitized per-channel opacity/fade progress curves for `collapsibleRevealWith`.
+pub verified def collapsibleChannelProgress(expanding: Bool, uRaw: Float): CollapsibleProgress
+    ensures p -> isFinite(p.u) && p.u >= 0.0 && p.u <= 1.0
+        && isFinite(p.openT) && p.openT >= 0.0 && p.openT <= 1.0
+        && isFinite(p.closedT) && p.closedT >= 0.0 && p.closedT <= 1.0
+= {
+    let u = animClampUnit(uRaw);
+    if (expanding) {
+        CollapsibleProgress {
+            u: u,
+            openT: u,
+            closedT: animClampUnit(u * 1.65),
+        }
+    } else {
+        CollapsibleProgress {
+            u: u,
+            openT: animClampUnit(u * u),
+            closedT: animClampUnit((u - 0.12) / 0.88),
+        }
+    }
+}
+
+/// Clamp integer permille progress into `[0, 1000]`.
+pub verified def transClampPermille(p: Int): Int
+    ensures r -> r >= 0 && r <= 1000
+= clampInt(0, 1000, p)
+
+/// Encode a `TransitionPhase` as a canonical integer code (`0=Idle, 1=Entering, 2=Open, 3=Exiting`).
+pub verified def transPhaseCode(p: TransitionPhase): Int
+    ensures c -> c >= 0 && c <= 3
+= match p {
+    TransIdle -> 0,
+    TransEntering -> 1,
+    TransOpen -> 2,
+    TransExiting -> 3,
+}
+
+/// Structural equality helper on `TransitionState` (pure for SMT contracts).
+pub verified def transStateSame(a: TransitionState, b: TransitionState): Bool =
+    transPhaseCode(a.phase) == transPhaseCode(b.phase)
+    && a.mounted == b.mounted
+    && a.wantOpen == b.wantOpen
+    && a.active == b.active
+    && a.inert == b.inert
+    && a.runGen == b.runGen
+    && a.progress == b.progress
+    && a.startProgress == b.startProgress
+
+/// Initial resting `TransitionState` (`TransOpen` if `initiallyOpen`, otherwise `TransIdle`).
+pub verified def transInit(initiallyOpen: Bool): TransitionState
+    ensures s -> s.progress >= 0 && s.progress <= 1000
+        && s.startProgress >= 0 && s.startProgress <= 1000
+        && !s.active
+        && s.runGen == 0
+        && (initiallyOpen ==> (transPhaseCode(s.phase) == 2 && s.mounted && s.wantOpen && !s.inert && s.progress == 1000))
+        && (!initiallyOpen ==> (transPhaseCode(s.phase) == 0 && !s.mounted && !s.wantOpen && s.inert && s.progress == 0))
+= if (initiallyOpen) {
+    TransitionState {
+        phase: TransOpen,
+        mounted: true,
+        wantOpen: true,
+        active: false,
+        inert: false,
+        runGen: 0,
+        progress: 1000,
+        startProgress: 1000,
+    }
+} else {
+    TransitionState {
+        phase: TransIdle,
+        mounted: false,
+        wantOpen: false,
+        active: false,
+        inert: true,
+        runGen: 0,
+        progress: 0,
+        startProgress: 0,
+    }
+}
+
+/// Request a target open/closed state.
+/// On mid-transition reversal (`TransEntering` -> close or `TransExiting` -> open),
+/// `startProgress` and `progress` stay strictly equal to the prior `progress` (never snapping to 0/1000).
+pub verified def transSetOpen(
+    s: TransitionState,
+    open: Bool,
+    animated: Bool,
+    disablePointerOnExit: Bool
+): TransitionState
+    requires s.progress >= 0 && s.progress <= 1000
+        && s.startProgress >= 0 && s.startProgress <= 1000
+        && s.runGen >= 0 && s.runGen <= 1000000000
+    ensures next -> next.progress >= 0 && next.progress <= 1000
+        && next.startProgress >= 0 && next.startProgress <= 1000
+        && next.runGen >= 0 && next.runGen <= 1000000000
+        && (open == s.wantOpen ==> transStateSame(next, s))
+        && ((open != s.wantOpen && open && animated) ==> (
+            transPhaseCode(next.phase) == 1 && next.mounted && next.wantOpen && next.active && !next.inert
+            && (s.mounted ==> (next.startProgress == s.progress && next.progress == s.progress))
+        ))
+        && ((open != s.wantOpen && !open && s.mounted && animated) ==> (
+            transPhaseCode(next.phase) == 3 && next.mounted && !next.wantOpen && next.active
+            && (disablePointerOnExit ==> next.inert)
+            && next.startProgress == s.progress && next.progress == s.progress
+        ))
+= if (open == s.wantOpen) s
+  else {
+      let nextGen = if (s.runGen < 1000000000) s.runGen + 1 else 0;
+      if (open) {
+          if (!animated) {
+              TransitionState {
+                  phase: TransOpen,
+                  mounted: true,
+                  wantOpen: true,
+                  active: false,
+                  inert: false,
+                  runGen: nextGen,
+                  progress: 1000,
+                  startProgress: 1000,
+              }
+          } else {
+              let anchor = if (s.mounted) transClampPermille(s.progress) else 0;
+              TransitionState {
+                  phase: TransEntering,
+                  mounted: true,
+                  wantOpen: true,
+                  active: true,
+                  inert: false,
+                  runGen: nextGen,
+                  progress: anchor,
+                  startProgress: anchor,
+              }
+          }
+      } else if (!s.mounted || !animated) {
+          TransitionState {
+              phase: TransIdle,
+              mounted: false,
+              wantOpen: false,
+              active: false,
+              inert: true,
+              runGen: nextGen,
+              progress: 0,
+              startProgress: 0,
+          }
+      } else {
+          let anchor = transClampPermille(s.progress);
+          TransitionState {
+              phase: TransExiting,
+              mounted: true,
+              wantOpen: false,
+              active: true,
+              inert: disablePointerOnExit,
+              runGen: nextGen,
+              progress: anchor,
+              startProgress: anchor,
+          }
+      }
+  }
+
+/// Synchronize live eased progress (`0..1000`) into an active `TransitionState`.
+pub verified def transSyncProgress(s: TransitionState, progressPermille: Int): TransitionState
+    requires s.progress >= 0 && s.progress <= 1000
+        && s.startProgress >= 0 && s.startProgress <= 1000
+    ensures next -> next.progress >= 0 && next.progress <= 1000
+        && transPhaseCode(next.phase) == transPhaseCode(s.phase)
+        && next.mounted == s.mounted && next.active == s.active
+        && next.runGen == s.runGen && next.wantOpen == s.wantOpen && next.inert == s.inert
+        && next.startProgress == s.startProgress
+= if (!s.active) s
+  else TransitionState { ..s, progress: transClampPermille(progressPermille) }
+
+/// Step an active transition forward by `dtMs` over `durationMs`.
+/// Clamps extreme/negative `dtMs`, guarantees bounded progress, and snaps cleanly to terminal rest.
+pub verified def transStep(s: TransitionState, dtMs: Int, durationMs: Int): TransitionState
+    requires s.progress >= 0 && s.progress <= 1000
+        && s.startProgress >= 0 && s.startProgress <= 1000
+        && s.runGen >= 0 && s.runGen <= 1000000000
+    ensures next -> next.progress >= 0 && next.progress <= 1000
+        && next.startProgress >= 0 && next.startProgress <= 1000
+        && next.runGen == s.runGen
+        && (!s.active ==> transStateSame(next, s))
+        && ((s.active && transPhaseCode(s.phase) == 1 && (durationMs <= 0 || dtMs >= durationMs)) ==> (
+            transPhaseCode(next.phase) == 2 && !next.active && next.mounted && !next.inert && next.progress == 1000
+        ))
+        && ((s.active && transPhaseCode(s.phase) == 3 && (durationMs <= 0 || dtMs >= durationMs)) ==> (
+            transPhaseCode(next.phase) == 0 && !next.active && !next.mounted && next.inert && next.progress == 0
+        ))
+= if (!s.active) s
+  else {
+      let delta = if (durationMs <= 0 || dtMs >= durationMs) 1000
+                  else if (dtMs <= 0) 0
+                  else {
+                      let safeDt = if (dtMs >= 1000000) 1000000 else dtMs;
+                      let raw = (safeDt * 1000) / durationMs;
+                      if (raw > 1000) 1000 else raw
+                  };
+      match s.phase {
+          TransEntering -> {
+              if (durationMs <= 0 || s.progress + delta >= 1000) {
+                  TransitionState {
+                      phase: TransOpen,
+                      mounted: true,
+                      wantOpen: true,
+                      active: false,
+                      inert: false,
+                      runGen: s.runGen,
+                      progress: 1000,
+                      startProgress: s.startProgress,
+                  }
+              } else {
+                  TransitionState { ..s, progress: s.progress + delta }
+              }
+          },
+          TransExiting -> {
+              if (durationMs <= 0 || s.progress - delta <= 0) {
+                  TransitionState {
+                      phase: TransIdle,
+                      mounted: false,
+                      wantOpen: false,
+                      active: false,
+                      inert: true,
+                      runGen: s.runGen,
+                      progress: 0,
+                      startProgress: 0,
+                  }
+              } else {
+                  TransitionState { ..s, progress: s.progress - delta }
+              }
+          },
+          TransOpen -> TransitionState { ..s, active: false, progress: 1000 },
+          TransIdle -> TransitionState { ..s, active: false, mounted: false, inert: true, progress: 0, startProgress: 0 },
+      }
+  }
+
+/// Complete an active transition if `gen` matches `s.runGen` (stale callbacks are ignored).
+pub verified def transFinish(s: TransitionState, gen: Int): TransitionState
+    requires s.progress >= 0 && s.progress <= 1000
+        && s.startProgress >= 0 && s.startProgress <= 1000
+    ensures next -> next.progress >= 0 && next.progress <= 1000
+        && next.startProgress >= 0 && next.startProgress <= 1000
+        && ((gen != s.runGen || !s.active) ==> transStateSame(next, s))
+        && ((gen == s.runGen && s.active && transPhaseCode(s.phase) == 1) ==> (
+            transPhaseCode(next.phase) == 2 && !next.active && next.mounted && !next.inert && next.progress == 1000
+        ))
+        && ((gen == s.runGen && s.active && transPhaseCode(s.phase) == 3) ==> (
+            transPhaseCode(next.phase) == 0 && !next.active && !next.mounted && next.inert && next.progress == 0
+        ))
+= if (gen != s.runGen || !s.active) s
+  else match s.phase {
+      TransEntering -> TransitionState {
+          phase: TransOpen,
+          mounted: true,
+          wantOpen: true,
+          active: false,
+          inert: false,
+          runGen: s.runGen,
+          progress: 1000,
+          startProgress: s.startProgress,
+      },
+      TransExiting -> TransitionState {
+          phase: TransIdle,
+          mounted: false,
+          wantOpen: false,
+          active: false,
+          inert: true,
+          runGen: s.runGen,
+          progress: 0,
+          startProgress: 0,
+      },
+      TransOpen -> TransitionState { ..s, active: false, progress: 1000 },
+      TransIdle -> TransitionState { ..s, active: false, mounted: false, inert: true, progress: 0, startProgress: 0 },
+  }
+
+/// Dispose a transition cleanly, releasing active state/mount and invalidating stale callbacks.
+pub verified def transDispose(s: TransitionState): TransitionState
+    requires s.runGen >= 0 && s.runGen <= 1000000000
+    ensures next -> transPhaseCode(next.phase) == 0 && !next.mounted && !next.wantOpen
+        && !next.active && next.inert && next.progress == 0 && next.startProgress == 0
+        && next.runGen >= 0 && next.runGen <= 1000000000
+= TransitionState {
+    phase: TransIdle,
+    mounted: false,
+    wantOpen: false,
+    active: false,
+    inert: true,
+    runGen: if (s.runGen < 1000000000) s.runGen + 1 else 0,
+    progress: 0,
+    startProgress: 0,
+}
 
 /// Managed GPU compositor layer lifecycle handle (`AtRest` -> `InMotion` -> `AtRest`).
 /// Promotes only while moving, routes updates through `markLayerTransformDirty`, and
@@ -192,15 +565,16 @@ pub def autoLayerApply(al: AutoLayer, opacity: Float, dx: Float, dy: Float, scal
     if (!(@al.disposed) && @al.state == InMotion) {
         match treeGetGen(al.tree, al.nodeId, al.nodeGen) {
             Some(n) if (nodeIsLayer(n)) -> {
-                let op = clampFloat(0.0, 1.0, opacity);
-                let sc = maxFloat(0.001, scale);
+                let lt = layerTransformClamp(opacity, dx, dy, scale);
+                let op = lt.opacity;
+                let sc = lt.scale;
                 al.curOp <- op;
-                al.curDx <- dx;
-                al.curDy <- dy;
+                al.curDx <- lt.dx;
+                al.curDy <- lt.dy;
                 al.curSc <- sc;
                 setNodeOpacity(n, op);
-                setNodeOffsetX(n, dx);
-                setNodeOffsetY(n, dy);
+                setNodeOffsetX(n, lt.dx);
+                setNodeOffsetY(n, lt.dy);
                 setNodeScale(n, sc);
                 markLayerTransformDirty(al.tree, al.nodeId)
             },
@@ -215,15 +589,17 @@ pub def autoLayerSnapshot(al: AutoLayer): (Float, Float, Float, Float) =
     (@al.curOp, @al.curDx, @al.curDy, @al.curSc)
 
 /// Extract `(opacity, dx, dy, scale)` endpoint tuple from a `LayerMotion`.
-pub def layerMotionEndpoint(style: LayerMotion): (Float, Float, Float, Float) =
-    (clampFloat(0.0, 1.0, style.opacityFrom), style.offsetFrom.x, style.offsetFrom.y, maxFloat(0.01, style.scaleFrom))
+pub def layerMotionEndpoint(style: LayerMotion): (Float, Float, Float, Float) = {
+    let lt = layerTransformClamp(style.opacityFrom, style.offsetFrom.x, style.offsetFrom.y, maxFloat(0.01, style.scaleFrom));
+    (lt.opacity, lt.dx, lt.dy, layerMotionScaleClamp(lt.scale, 0.01))
+}
 
 def styleEndpoint(style: LayerMotion): (Float, Float, Float, Float) =
     layerMotionEndpoint(style)
 
 /// Interpolate and apply an `AutoLayer` transform between two `(opacity, dx, dy, scale)` tuples.
 pub def autoLayerLerp(al: AutoLayer, fromT: (Float, Float, Float, Float), toT: (Float, Float, Float, Float), t: Float): Void = {
-    let u = clampFloat(0.0, 1.0, t);
+    let u = animClampUnit(t);
     let (fo, fx, fy, fs) = fromT;
     let (to0, tx, ty, ts) = toT;
     autoLayerApply(al, fo + (to0 - fo) * u, fx + (tx - fx) * u, fy + (ty - fy) * u, fs + (ts - fs) * u)
@@ -240,12 +616,12 @@ pub def clearFocusInSubtree(tree: UiTree, slotId: Int): Void = {
 
 /// Apply a `LayerMotion` interpolation at `progress` (`0.0` = hidden endpoint, `1.0` = resting identity).
 pub def autoLayerApplyMotion(al: AutoLayer, style: LayerMotion, progress: Float): Void = {
-    let rem = 1.0 - clampFloat(0.0, 1.0, progress);
-    let opFrom = clampFloat(0.0, 1.0, style.opacityFrom);
+    let rem = 1.0 - animClampUnit(progress);
+    let opFrom = layerMotionOpacityClamp(style.opacityFrom);
     let op = 1.0 - (1.0 - opFrom) * rem;
-    let dx = style.offsetFrom.x * rem;
-    let dy = style.offsetFrom.y * rem;
-    let sc = 1.0 - (1.0 - maxFloat(0.01, style.scaleFrom)) * rem;
+    let dx = layerMotionDeltaClamp(style.offsetFrom.x) * rem;
+    let dy = layerMotionDeltaClamp(style.offsetFrom.y) * rem;
+    let sc = 1.0 - (1.0 - layerMotionScaleClamp(style.scaleFrom, 0.01)) * rem;
     autoLayerApply(al, op, dx, dy, sc)
 }
 
@@ -294,10 +670,8 @@ pub def (Live s Bool) => presence(
 ): View / {Build, Env} = {
     let slot = col(empty());
     let capturedEnv = Env.frame();
-    let mounted: Cell Bool = cell false;
-    let wantOpen: Cell Bool = cell false;
+    let trans: Cell TransitionState = cell transInit(false);
     let first: Cell Bool = cell true;
-    let runGen: Cell Int = cell 0;
     let runOwn: Cell (Option Owner) = cell None;
     let branchOwn: Cell (Option Owner) = cell None;
     let al = autoLayerNew(slot);
@@ -311,8 +685,7 @@ pub def (Live s Bool) => presence(
     };
 
     let disposeBranch = () -> {
-        if (@mounted) {
-            mounted <- false;
+        if ((@trans).mounted) {
             treeClearChildren(slot.tree, slot.id);
             match @branchOwn {
                 Some(bo) -> {
@@ -341,21 +714,21 @@ pub def (Live s Bool) => presence(
             withOwner(slotOwn, () -> {
                 let prog = animValue(0.0);
                 onCleanup(() -> {
-                    runGen <- @runGen + 1;
                     cancelRun();
                     disposeBranch();
+                    trans <- transDispose(@trans);
                     autoLayerEnd(al)
                 });
                 bindLive(open, flag -> {
                     let isFirst = @first;
                     first <- false;
-                    let prevWant = @wantOpen;
-                    wantOpen <- flag;
+                    let prevSt = @trans;
                     if (isFirst) {
+                        let initSt = transInit(flag);
+                        trans <- initSt;
                         if (flag) {
-                            mounted <- true;
                             setNodeVisible(sn, true);
-                            setNodeInert(sn, false);
+                            setNodeInert(sn, initSt.inert);
                             autoLayerResetTransform(al);
                             animSnap(prog, 1.0);
                             let subOwn = ownerNew();
@@ -371,19 +744,21 @@ pub def (Live s Bool) => presence(
                             markNodeLayoutDirty(slot.tree, slot.id)
                         } else {
                             setNodeVisible(sn, false);
-                            setNodeInert(sn, true);
+                            setNodeInert(sn, initSt.inert);
                             animSnap(prog, 0.0)
                         }
-                    } else if (flag != prevWant) {
-                        let myGen = @runGen + 1;
-                        runGen <- myGen;
+                    } else if (flag != prevSt.wantOpen) {
+                        let wasUnmounted = !prevSt.mounted;
+                        let activeMotion = if (flag) spec.enter else spec.exit;
+                        let isAnimated = !(reducedMotion()) && activeMotion != Instant;
+                        let nextSt = transSetOpen(prevSt, flag, isAnimated, spec.disablePointerOnExit);
+                        let myGen = nextSt.runGen;
+                        trans <- nextSt;
                         cancelRun();
                         if (flag) {
                             setNodeVisible(sn, true);
-                            setNodeInert(sn, false);
-                            let wasUnmounted = !(@mounted);
+                            setNodeInert(sn, nextSt.inert);
                             if (wasUnmounted) {
-                                mounted <- true;
                                 animSnap(prog, 0.0);
                                 let subOwn = ownerNew();
                                 branchOwn <- Some(subOwn);
@@ -399,26 +774,31 @@ pub def (Live s Bool) => presence(
                             };
                             let startT = if (wasUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(al);
                             let endT = (1.0, 0.0, 0.0, 1.0);
-                            if (reducedMotion() || spec.enter == Instant || !(autoLayerTryBegin(al))) {
+                            if (!isAnimated || !(autoLayerTryBegin(al))) {
+                                trans <- transFinish(nextSt, myGen);
                                 animSnap(prog, 1.0);
                                 autoLayerResetTransform(al);
                                 autoLayerEnd(al)
                             } else {
-                                let p0 = peekAnim(prog);
+                                let p0 = intToFloat(nextSt.startProgress) / 1000.0;
                                 autoLayerLerp(al, startT, endT, 0.0);
                                 let ro = withOwner(slotOwn, () -> ownerChild());
                                 runOwn <- Some(ro);
                                 withOwner(ro, () -> {
                                     let seg = animValue(0.0);
                                     bindLive(() -> getAnim(seg), u -> {
-                                        if (@runGen == myGen) {
-                                            autoLayerLerp(al, startT, endT, u);
-                                            animSnap(prog, p0 + (1.0 - p0) * clampFloat(0.0, 1.0, u))
+                                        if ((@trans).runGen == myGen) {
+                                            let uc = animClampUnit(u);
+                                            let pNext = animClampUnit(p0 + (1.0 - p0) * uc);
+                                            trans <- transSyncProgress(@trans, roundInt(pNext * 1000.0));
+                                            autoLayerLerp(al, startT, endT, uc);
+                                            animSnap(prog, pNext)
                                         }
                                     });
                                     animToThen(seg, 1.0, spec.enter, () -> {
-                                        if (@runGen == myGen) {
+                                        if ((@trans).runGen == myGen) {
                                             cancelRun();
+                                            trans <- transFinish(@trans, myGen);
                                             animSnap(prog, 1.0);
                                             autoLayerResetTransform(al);
                                             autoLayerEnd(al)
@@ -426,37 +806,42 @@ pub def (Live s Bool) => presence(
                                     })
                                 })
                             }
-                        } else if (@mounted) {
+                        } else if (prevSt.mounted) {
                             if (spec.disablePointerOnExit) {
-                                setNodeInert(sn, true);
+                                setNodeInert(sn, nextSt.inert);
                                 clearFocusInSubtree(slot.tree, slot.id)
                             };
                             let startT = autoLayerSnapshot(al);
                             let endT = styleEndpoint(spec.exitStyle);
-                            if (reducedMotion() || spec.exit == Instant || !(autoLayerTryBegin(al))) {
+                            if (!isAnimated || !(autoLayerTryBegin(al))) {
                                 animSnap(prog, 0.0);
                                 autoLayerResetTransform(al);
                                 disposeBranch();
+                                trans <- transFinish(nextSt, myGen);
                                 autoLayerEnd(al)
                             } else {
-                                let p0 = peekAnim(prog);
+                                let p0 = intToFloat(nextSt.startProgress) / 1000.0;
                                 autoLayerLerp(al, startT, endT, 0.0);
                                 let ro = withOwner(slotOwn, () -> ownerChild());
                                 runOwn <- Some(ro);
                                 withOwner(ro, () -> {
                                     let seg = animValue(0.0);
                                     bindLive(() -> getAnim(seg), u -> {
-                                        if (@runGen == myGen) {
-                                            autoLayerLerp(al, startT, endT, u);
-                                            animSnap(prog, p0 * (1.0 - clampFloat(0.0, 1.0, u)))
+                                        if ((@trans).runGen == myGen) {
+                                            let uc = animClampUnit(u);
+                                            let pNext = animClampUnit(p0 * (1.0 - uc));
+                                            trans <- transSyncProgress(@trans, roundInt(pNext * 1000.0));
+                                            autoLayerLerp(al, startT, endT, uc);
+                                            animSnap(prog, pNext)
                                         }
                                     });
                                     animToThen(seg, 1.0, spec.exit, () -> {
-                                        if (@runGen == myGen && !(@wantOpen)) {
+                                        if ((@trans).runGen == myGen && !((@trans).wantOpen)) {
                                             cancelRun();
                                             animSnap(prog, 0.0);
                                             autoLayerResetTransform(al);
                                             disposeBranch();
+                                            trans <- transFinish(@trans, myGen);
                                             autoLayerEnd(al)
                                         }
                                     })
@@ -493,10 +878,9 @@ pub def (Live s Bool) => crossfadeReveal(
     let openMounted: Cell Bool = cell false;
     let closedOwn: Cell (Option Owner) = cell None;
     let openOwn: Cell (Option Owner) = cell None;
+    let trans: Cell TransitionState = cell transInit(false);
     let runOwn: Cell (Option Owner) = cell None;
-    let runGen: Cell Int = cell 0;
     let first: Cell Bool = cell true;
-    let wantOpen: Cell Bool = cell false;
 
     let cancelRun = () -> match @runOwn {
         Some(ro) -> {
@@ -576,7 +960,7 @@ pub def (Live s Bool) => crossfadeReveal(
             withOwner(rootOwn, () -> {
                 let prog = animValue(0.0);
                 onCleanup(() -> {
-                    runGen <- @runGen + 1;
+                    trans <- transDispose(@trans);
                     cancelRun();
                     unmountSlot(closedSlot, closedMounted, closedOwn);
                     unmountSlot(openSlot, openMounted, openOwn);
@@ -586,9 +970,9 @@ pub def (Live s Bool) => crossfadeReveal(
                 bindLive(open, flag -> {
                     let isFirst = @first;
                     first <- false;
-                    let prevWant = @wantOpen;
-                    wantOpen <- flag;
+                    let prevSt = @trans;
                     if (isFirst) {
+                        trans <- transInit(flag);
                         if (flag) {
                             animSnap(prog, 1.0);
                             ensureMounted(openSlot, openMounted, openOwn, expanded);
@@ -602,12 +986,14 @@ pub def (Live s Bool) => crossfadeReveal(
                             autoLayerResetTransform(closedAl);
                             unmountSlot(openSlot, openMounted, openOwn)
                         }
-                    } else if (flag != prevWant) {
-                        let myGen = @runGen + 1;
-                        runGen <- myGen;
-                        cancelRun();
+                    } else if (flag != prevSt.wantOpen) {
                         let activeMotion = if (flag) spec.enter else spec.exit;
-                        if (reducedMotion() || activeMotion == Instant) {
+                        let isAnimated = !(reducedMotion()) && activeMotion != Instant;
+                        let nextSt = transSetOpen(prevSt, flag, isAnimated, spec.disablePointerOnExit);
+                        let myGen = nextSt.runGen;
+                        trans <- nextSt;
+                        cancelRun();
+                        if (!isAnimated) {
                             if (flag) {
                                 animSnap(prog, 1.0);
                                 ensureMounted(openSlot, openMounted, openOwn, expanded);
@@ -644,6 +1030,7 @@ pub def (Live s Bool) => crossfadeReveal(
                             let closedOk = autoLayerTryBegin(closedAl);
                             let openOk = autoLayerTryBegin(openAl);
                             if (!(closedOk && openOk)) {
+                                trans <- transFinish(nextSt, myGen);
                                 autoLayerEnd(closedAl);
                                 autoLayerEnd(openAl);
                                 if (flag) {
@@ -659,8 +1046,11 @@ pub def (Live s Bool) => crossfadeReveal(
                                 let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedAl);
                                 let closedEnd = if (flag) styleEndpoint(spec.exitStyle) else (1.0, 0.0, 0.0, 1.0);
                                 let applyCross = (u: Float) -> {
-                                    autoLayerLerp(openAl, openStart, openEnd, u);
-                                    autoLayerLerp(closedAl, closedStart, closedEnd, u)
+                                    let uc = animClampUnit(u);
+                                    let pNext = if (flag) uc else 1.0 - uc;
+                                    trans <- transSyncProgress(@trans, roundInt(pNext * 1000.0));
+                                    autoLayerLerp(openAl, openStart, openEnd, uc);
+                                    autoLayerLerp(closedAl, closedStart, closedEnd, uc)
                                 };
                                 applyCross(0.0);
                                 let ro = withOwner(rootOwn, () -> ownerChild());
@@ -668,12 +1058,14 @@ pub def (Live s Bool) => crossfadeReveal(
                                 withOwner(ro, () -> {
                                     let seg = animValue(0.0);
                                     bindLive(() -> getAnim(seg), u -> {
-                                        if (@runGen == myGen) { applyCross(u) }
+                                        if ((@trans).runGen == myGen) { applyCross(u) }
                                     });
                                     animToThen(seg, 1.0, activeMotion, () -> {
-                                        if (@runGen == myGen) {
+                                        if ((@trans).runGen == myGen) {
                                             cancelRun();
-                                            if (@wantOpen) {
+                                            let doneSt = transFinish(@trans, myGen);
+                                            trans <- doneSt;
+                                            if (doneSt.wantOpen) {
                                                 autoLayerResetTransform(openAl);
                                                 unmountSlot(closedSlot, closedMounted, closedOwn)
                                             } else {
@@ -725,10 +1117,9 @@ pub def (Live s Bool) => collapsibleRevealWith(
     let openMounted: Cell Bool = cell false;
     let closedOwn: Cell (Option Owner) = cell None;
     let openOwn: Cell (Option Owner) = cell None;
+    let trans: Cell TransitionState = cell transInit(false);
     let runOwn: Cell (Option Owner) = cell None;
-    let runGen: Cell Int = cell 0;
     let first: Cell Bool = cell true;
-    let wantOpen: Cell Bool = cell false;
     let measuredClosedH: Cell Float = cell 0.0;
     let measuredOpenH: Cell Float = cell 0.0;
     let lastFixedH: Cell Float = cell (-1.0);
@@ -843,7 +1234,7 @@ pub def (Live s Bool) => collapsibleRevealWith(
             let rootOwn = nodeEnsureOwner(rn);
             withOwner(rootOwn, () -> {
                 onCleanup(() -> {
-                    runGen <- @runGen + 1;
+                    trans <- transDispose(@trans);
                     cancelRun();
                     unmountSlot(closedSlot, closedMounted, closedOwn);
                     unmountSlot(openSlot, openMounted, openOwn);
@@ -853,9 +1244,9 @@ pub def (Live s Bool) => collapsibleRevealWith(
                 bindLive(open, flag -> {
                     let isFirst = @first;
                     first <- false;
-                    let prevWant = @wantOpen;
-                    wantOpen <- flag;
+                    let prevSt = @trans;
                     if (isFirst) {
+                        trans <- transInit(flag);
                         if (flag) {
                             ensureMounted(openSlot, openMounted, openOwn, expanded);
                             setSlotInteractive(openSlot, true);
@@ -868,9 +1259,12 @@ pub def (Live s Bool) => collapsibleRevealWith(
                             unmountSlot(openSlot, openMounted, openOwn)
                         };
                         restoreRest()
-                    } else if (flag != prevWant) {
-                        let myGen = @runGen + 1;
-                        runGen <- myGen;
+                    } else if (flag != prevSt.wantOpen) {
+                        let activeMotion = if (flag) spec.enter else spec.exit;
+                        let isAnimated = !(reducedMotion()) && activeMotion != Instant;
+                        let nextSt = transSetOpen(prevSt, flag, isAnimated, spec.disablePointerOnExit);
+                        let myGen = nextSt.runGen;
+                        trans <- nextSt;
                         cancelRun();
                         // Snapshot current measured heights before mutating branch mounts.
                         if (@closedMounted) { let _ = sampleSlotH(closedSlot, measuredClosedH); () };
@@ -881,8 +1275,7 @@ pub def (Live s Bool) => collapsibleRevealWith(
                             else if (flag) @measuredClosedH
                             else @measuredOpenH;
 
-                        let activeMotion = if (flag) spec.enter else spec.exit;
-                        if (reducedMotion() || activeMotion == Instant) {
+                        if (!isAnimated) {
                             if (flag) {
                                 ensureMounted(openSlot, openMounted, openOwn, expanded);
                                 setSlotInteractive(openSlot, true);
@@ -924,7 +1317,10 @@ pub def (Live s Bool) => collapsibleRevealWith(
                             let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedAl);
                             let closedEnd = if (flag) styleEndpoint(spec.exitStyle) else (1.0, 0.0, 0.0, 1.0);
                             let applyFrame = (uRaw: Float) -> {
-                                let u = clampFloat(0.0, 1.0, uRaw);
+                                let cp = collapsibleChannelProgress(flag, uRaw);
+                                let u = cp.u;
+                                let pNext = if (flag) u else 1.0 - u;
+                                trans <- transSyncProgress(@trans, roundInt(pNext * 1000.0));
                                 let chNow = sampleSlotH(closedSlot, measuredClosedH);
                                 let ohNow = sampleSlotH(openSlot, measuredOpenH);
                                 let targetEndH = if (flag) {
@@ -932,22 +1328,11 @@ pub def (Live s Bool) => collapsibleRevealWith(
                                 } else {
                                     if (chNow > 0.5) chNow else if (@measuredClosedH > 0.5) @measuredClosedH else 0.0
                                 };
-                                let nextH = if (u <= 0.0001) startH else startH + (targetEndH - startH) * u;
+                                let nextH = collapsibleStepHeight(startH, targetEndH, u);
                                 setAnimatedHeight(nextH);
                                 if (closedOk && openOk) {
-                                    if (flag) {
-                                        // Expand: fade summary out smoothly in first half, reveal clipped body cleanly.
-                                        let uClosedOut = clampFloat(0.0, 1.0, u * 1.65);
-                                        autoLayerLerp(closedAl, closedStart, closedEnd, uClosedOut);
-                                        autoLayerLerp(openAl, openStart, openEnd, u)
-                                    } else {
-                                        // Collapse: keep clipped body visible while height shrinks (zero white void),
-                                        // crossfading smoothly into the collapsed summary as height converges.
-                                        let uOpenOut = u * u;
-                                        let uClosedIn = clampFloat(0.0, 1.0, (u - 0.12) / 0.88);
-                                        autoLayerLerp(openAl, openStart, openEnd, uOpenOut);
-                                        autoLayerLerp(closedAl, closedStart, closedEnd, uClosedIn)
-                                    }
+                                    autoLayerLerp(closedAl, closedStart, closedEnd, cp.closedT);
+                                    autoLayerLerp(openAl, openStart, openEnd, cp.openT)
                                 };
                                 onStep(flag, u)
                             };
@@ -957,12 +1342,14 @@ pub def (Live s Bool) => collapsibleRevealWith(
                             withOwner(ro, () -> {
                                 let seg = animValue(0.0);
                                 bindLive(() -> getAnim(seg), u -> {
-                                    if (@runGen == myGen) { applyFrame(u) }
+                                    if ((@trans).runGen == myGen) { applyFrame(u) }
                                 });
                                 animToThen(seg, 1.0, activeMotion, () -> {
-                                    if (@runGen == myGen) {
+                                    if ((@trans).runGen == myGen) {
                                         cancelRun();
-                                        if (@wantOpen) {
+                                        let doneSt = transFinish(@trans, myGen);
+                                        trans <- doneSt;
+                                        if (doneSt.wantOpen) {
                                             let _ = sampleSlotH(openSlot, measuredOpenH);
                                             autoLayerResetTransform(openAl);
                                             unmountSlot(closedSlot, closedMounted, closedOwn)
@@ -974,7 +1361,7 @@ pub def (Live s Bool) => collapsibleRevealWith(
                                         autoLayerEnd(closedAl);
                                         autoLayerEnd(openAl);
                                         restoreRest();
-                                        onSettled(@wantOpen)
+                                        onSettled(doneSt.wantOpen)
                                     }
                                 })
                             })

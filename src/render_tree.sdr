@@ -5,6 +5,7 @@ use carafe.tree.{CaretVisState}
 // Depends strictly on `carafe.tree`, `carafe.layout`, and `carafe.hit` (acyclic DAG).
 
 use std.option.{Option, Some, None}
+use std.math.isFinite
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecSet, vecClear}
 use carafe.geom.{
     Rect, Edges, AxisSize, SizeFit, SizeFixed, SizeGrow, SizePercent,
@@ -30,7 +31,8 @@ use carafe.paint.{
     Painter, PaintSegment, PaintTransform, paintTransformIdentity,
     drawQuad, drawQuadFlagged, drawFillRect, drawTextRun, drawTextRunEx, drawLine, drawImage, drawIcon,
     quadFlagScrim, Shadow, drawShadow,
-    pushClip, pushHorizontalClip, popClip, currentClip, currentCullMarginY, setCullMarginY,
+    CullBand, clipHorizontalRect, overscanCullBand,
+    pushClip, pushHorizontalClip, pushClipScreenRect, popClip, currentClip, currentCullMarginY, setCullMarginY,
     currentOpacity, pushOpacity, popOpacity,
     currentTransform, pushTransform, popTransform, transformRect,
     layerFlagCached, layerFlagHasScroll, layerFlagOpaqueBg, layerFlagOverlaySlide, layerFlagAnimating, layerFlagInScroll, layerFlagInOverlay, layerFlagHasScrollContainer,
@@ -462,6 +464,128 @@ def paintChildren(tree: UiTree, p: Painter, n: TreeNode): (Bool, Int, Int) = mat
     },
 }
 
+/// Clip policy for non-scrollable clipped rows inside an overscanned vertical scroll container.
+pub data OverscanClipPolicy {
+    ClipTightVertical,
+    ClipHorizontalOnly,
+} : Eq
+
+/// Integer tag for `OverscanClipPolicy` (`0 = ClipTightVertical`, `1 = ClipHorizontalOnly`).
+pub verified def overscanClipPolicyCode(pol: OverscanClipPolicy): Int
+    ensures c -> c == 0 || c == 1
+= match pol {
+    ClipTightVertical -> 0,
+    ClipHorizontalOnly -> 1,
+}
+
+/// Whether `[innerY, innerY + innerH]` fits strictly inside a positive finite viewport `[vpY, vpY + vpH]`.
+pub verified def rectStrictlyInsideY(innerY: Float, innerH: Float, vpY: Float, vpH: Float): Bool
+    ensures ok -> (!ok || (
+        isFinite(innerY) && isFinite(innerH) && isFinite(vpY) && isFinite(vpH)
+        && innerH >= 0.0 && vpH > 0.0
+        && isFinite(innerY + innerH) && isFinite(vpY + vpH)
+        && innerY >= vpY && innerY + innerH <= vpY + vpH
+    ))
+=
+    isFinite(innerY) && isFinite(innerH) && isFinite(vpY) && isFinite(vpH)
+    && innerH >= 0.0 && vpH > 0.0
+    && isFinite(innerY + innerH) && isFinite(vpY + vpH)
+    && innerY >= vpY && innerY + innerH <= vpY + vpH
+
+/// Decide whether a clipped row inside a vertical scroll overscan band may tighten vertical clip
+/// (`ClipTightVertical` + `cullMarginY = 0`) or must keep the outer viewport's vertical clip
+/// (`ClipHorizontalOnly` + preserved overscan cull margin).
+/// Tight vertical clipping is enabled strictly when the row is vertically constrained AND completely
+/// contained within `[vpY, vpY + vpH]` — straddling and off-screen rows always keep safe overscan.
+pub verified def overscanRowClipPolicy(
+    isVertConstrained: Bool,
+    innerY: Float,
+    innerH: Float,
+    vpY: Float,
+    vpH: Float
+): OverscanClipPolicy
+    ensures pol -> match pol {
+        ClipTightVertical -> isVertConstrained
+            && isFinite(innerY) && isFinite(innerH) && isFinite(vpY) && isFinite(vpH)
+            && innerH >= 0.0 && vpH > 0.0
+            && isFinite(innerY + innerH) && isFinite(vpY + vpH)
+            && innerY >= vpY && innerY + innerH <= vpY + vpH,
+        ClipHorizontalOnly -> !isVertConstrained
+            || !isFinite(innerY) || !isFinite(innerH) || !isFinite(vpY) || !isFinite(vpH)
+            || innerH < 0.0 || vpH <= 0.0
+            || !isFinite(innerY + innerH) || !isFinite(vpY + vpH)
+            || innerY < vpY || innerY + innerH > vpY + vpH,
+    }
+=
+    if (isVertConstrained && rectStrictlyInsideY(innerY, innerH, vpY, vpH)) {
+        ClipTightVertical
+    } else {
+        ClipHorizontalOnly
+    }
+
+/// Resulting vertical overscan cull margin after applying `policy` (`0.0` iff `ClipTightVertical`).
+pub verified def overscanNextCullMarginY(policy: OverscanClipPolicy, prevMarginY: Float): Float
+    ensures m -> isFinite(m) && m >= 0.0
+        && match policy {
+            ClipTightVertical -> m == 0.0,
+            ClipHorizontalOnly -> (isFinite(prevMarginY) && prevMarginY > 0.0) ==> m == prevMarginY,
+        }
+= match policy {
+    ClipTightVertical -> 0.0,
+    ClipHorizontalOnly -> if (isFinite(prevMarginY) && prevMarginY > 0.0) prevMarginY else 0.0,
+}
+
+/// Pure clip rectangle resulting from applying `policy` to `curClip` and `screenInner`.
+/// Guarantees finite non-negative clip dimensions, preserves `curClip`'s vertical span on
+/// `ClipHorizontalOnly`, and never clips visible horizontally overlapping children to empty.
+pub verified def overscanApplyClipRect(
+    policy: OverscanClipPolicy,
+    curClip: Rect,
+    screenInner: Rect
+): Rect
+    ensures next -> isFinite(next.x) && isFinite(next.y) && isFinite(next.w) && isFinite(next.h)
+        && next.w >= 0.0 && next.h >= 0.0
+        && match policy {
+            ClipHorizontalOnly -> ((isFinite(curClip.y) && isFinite(curClip.h) && curClip.h >= 0.0)
+                    ==> (next.y == curClip.y && (next.h == curClip.h || next.h == 0.0)))
+                && ((isFinite(curClip.x) && next.w > 0.0)
+                    ==> (next.x >= curClip.x && next.h == curClip.h)),
+            ClipTightVertical -> (isFinite(curClip.x) && isFinite(curClip.y) && next.w > 0.0 && next.h > 0.0)
+                ==> (next.x >= curClip.x && next.y >= curClip.y),
+        }
+= match policy {
+    ClipHorizontalOnly -> clipHorizontalRect(curClip, screenInner),
+    ClipTightVertical -> {
+        let cx = if (isFinite(curClip.x)) curClip.x else 0.0;
+        let cy = if (isFinite(curClip.y)) curClip.y else 0.0;
+        let cw = if (isFinite(curClip.w) && curClip.w > 0.0) curClip.w else 0.0;
+        let ch = if (isFinite(curClip.h) && curClip.h > 0.0) curClip.h else 0.0;
+        let sx = if (isFinite(screenInner.x)) screenInner.x else 0.0;
+        let sy = if (isFinite(screenInner.y)) screenInner.y else 0.0;
+        let sw = if (isFinite(screenInner.w) && screenInner.w > 0.0) screenInner.w else 0.0;
+        let sh = if (isFinite(screenInner.h) && screenInner.h > 0.0) screenInner.h else 0.0;
+        let cRight = cx + cw;
+        let sRight = sx + sw;
+        let cBot = cy + ch;
+        let sBot = sy + sh;
+        if (!isFinite(cRight) || !isFinite(sRight) || !isFinite(cBot) || !isFinite(sBot)) {
+            Rect { x: cx, y: cy, w: 0.0, h: 0.0 }
+        } else {
+            let x0 = if (sx > cx) sx else cx;
+            let y0 = if (sy > cy) sy else cy;
+            let x1 = if (sRight < cRight) sRight else cRight;
+            let y1 = if (sBot < cBot) sBot else cBot;
+            let w = x1 - x0;
+            let h = y1 - y0;
+            if (!isFinite(w) || !isFinite(h) || w <= 0.0 || h <= 0.0) {
+                Rect { x: x0, y: y0, w: 0.0, h: 0.0 }
+            } else {
+                Rect { x: x0, y: y0, w: w, h: h }
+            }
+        }
+    },
+}
+
 /// Whether a non-scrollable clipped container imposes a vertical clip bound
 /// (fixed height, explicit `maxHeight`, or stacked overlay/crossfade container)
 /// that must strictly clip vertically even inside an overscanned vertical scrollBox.
@@ -571,8 +695,9 @@ def paintNodeEx(tree: UiTree, p: Painter, id: Int): (Bool, Int, Int) = match tre
             let screenR = transformRect(p, r);
             let curC = currentClip(p);
             let cMargin = currentCullMarginY(p);
-            let cullTop = curC.y - cMargin;
-            let cullBot = curC.y + curC.h + cMargin;
+            let band = overscanCullBand(curC.y, curC.h, cMargin);
+            let cullTop = band.top;
+            let cullBot = band.bot;
             let culled = !isRootOrOv
                 && !(screenR.w > 0.0 && screenR.h > 0.0 && curC.w > 0.0 && curC.h > 0.0
                     && screenR.x < curC.x + curC.w && screenR.x + screenR.w > curC.x
@@ -645,21 +770,19 @@ def paintNodeEx(tree: UiTree, p: Painter, id: Int): (Bool, Int, Int) = match tre
                 }
             } else if (prevMargin > 0.0) {
                 let screenInner = transformRect(p, inner);
-                if (isVerticalClipConstraint(n)
-                    && screenInner.y >= curC.y
-                    && screenInner.y + screenInner.h <= curC.y + curC.h) {
-                    // Height-constrained clipped box strictly inside the vertical scroll viewport:
-                    // enforce exact vertical clip so animated/fixed-height cards never bleed over siblings,
-                    // while preserving the full `inner` bounds (never truncating `q.clip` or culling
-                    // children that GPU `compScroll` later shifts into view).
-                    pushClip(p, inner);
-                    setCullMarginY(p, 0.0)
-                } else {
-                    // Inside a vertical scroll container's overscan (straddling or off-screen):
-                    // clip horizontally to `inner`, keep the scroll viewport's vertical clip and overscan
-                    // cull margin so straddling/off-screen cards emit all children intact for `compScroll`.
-                    pushHorizontalClip(p, inner)
-                }
+                let policy = overscanRowClipPolicy(
+                    isVerticalClipConstraint(n),
+                    screenInner.y,
+                    screenInner.h,
+                    curC.y,
+                    curC.h
+                );
+                // Strictly inside vertical scroll viewport + vertically constrained: enforce tight vertical
+                // clip (`cullMarginY = 0`) so fixed-height cards never bleed over siblings.
+                // Straddling or off-screen: clip horizontally only and preserve the outer vertical clip
+                // & overscan cull margin so children emit intact for GPU `compScroll`.
+                pushClipScreenRect(p, overscanApplyClipRect(policy, curC, screenInner));
+                setCullMarginY(p, overscanNextCullMarginY(policy, prevMargin))
             } else {
                 pushClip(p, inner)
             }
@@ -1732,10 +1855,7 @@ def computeLayerWorldState(
                                     let srLive = rect(sr0.x, sr0.y + liveDy, sr0.w, sr0.h);
                                     clip <- rectIntersect(curC, srLive)
                                 } else {
-                                    let x0 = if (sr0.x > curC.x) sr0.x else curC.x;
-                                    let x1 = if (sr0.x + sr0.w < curC.x + curC.w) sr0.x + sr0.w else curC.x + curC.w;
-                                    clip <- if (x1 <= x0 || curC.h <= 0.0) rect(x0, curC.y, 0.0, 0.0)
-                                            else rect(x0, curC.y, x1 - x0, curC.h)
+                                    clip <- clipHorizontalRect(curC, sr0)
                                 }
                             } else {
                                 let cr = if (nodeScrollXEnabled(a)) ar else aInner;
