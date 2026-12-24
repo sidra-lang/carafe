@@ -295,12 +295,140 @@ pub data OverlayPriority {
 } : Eq
 
 /// Integer Z-order rank corresponding to `OverlayPriority`.
-pub def overlayPriorityRank(p: OverlayPriority): Int = match p {
+pub verified def overlayPriorityRank(p: OverlayPriority): Int
+    ensures r -> r >= 10 && r <= 40
+= match p {
     NavigationOverlay -> 10,
     SheetPopover -> 20,
     AlertModal -> 30,
     Toast -> 40,
 }
+
+/// Resolve effective Z-order rank for a `SheetPopover` opened while an `AlertModal` may be active.
+/// Always lifts strictly above `topModalPrio` while staying strictly below `toastRank`.
+pub verified def resolvePopoverPriorityInt(
+    topModalPrio: Int,
+    alertRank: Int,
+    toastRank: Int,
+    baseRank: Int
+): Int
+    requires alertRank >= 10 && alertRank < toastRank && toastRank <= 100
+        && baseRank >= 10 && baseRank < alertRank
+        && topModalPrio >= 0 && topModalPrio < toastRank
+    ensures r -> r >= baseRank && r < toastRank && (topModalPrio >= alertRank ==> (r > topModalPrio || r == toastRank - 1))
+= if (topModalPrio >= alertRank) {
+    if (topModalPrio + 1 < toastRank) topModalPrio + 1 else toastRank - 1
+  } else {
+    baseRank
+  }
+
+/// Compute right padding for an anchored popover panel (never below `minRight`).
+pub verified def popoverRightPadInt(vpW: Int, leftX: Int, panelW: Int, minRight: Int): Int
+    requires vpW >= 0 && vpW <= 1000000
+        && leftX >= 0 && leftX <= 1000000
+        && panelW >= 0 && panelW <= 1000000
+        && minRight >= 0 && minRight <= 1000000
+    ensures rp -> rp >= minRight && (leftX + panelW + minRight <= vpW ==> leftX + panelW + rp == vpW)
+= {
+    let rem = vpW - leftX - panelW;
+    if (rem >= minRight) rem else minRight
+}
+
+/// Whether an overlay slot can register/fire dismiss (closing slots are locked out).
+pub verified def overlayDismissAllowed(mounted: Bool, closing: Bool, hasCallback: Bool): Bool
+    ensures ok -> (ok <==> (mounted && !closing && hasCallback))
+= mounted && !closing && hasCallback
+
+/// Pure overlay slot lifecycle kernel (single source of truth for protocol verification).
+pub data OverlaySlotState {
+    mounted: Bool,
+    wantOpen: Bool,
+    closing: Bool,
+    pointerLocked: Bool,
+    inert: Bool,
+    dismissActive: Bool,
+    priority: Int,
+    gen: Int,
+} : Eq
+
+/// Initial unmounted overlay slot state.
+pub def overlaySlotInit(): OverlaySlotState = OverlaySlotState {
+    mounted: false,
+    wantOpen: false,
+    closing: false,
+    pointerLocked: true,
+    inert: true,
+    dismissActive: false,
+    priority: 20,
+    gen: 0,
+}
+
+/// Request opening an overlay slot (mounts fresh if unmounted; unlocks symmetrically on mid-exit reopen).
+pub def overlaySlotOpen(s: OverlaySlotState, prio: Int, hasDismiss: Bool): OverlaySlotState =
+    if (!s.mounted) {
+        OverlaySlotState {
+            mounted: true,
+            wantOpen: true,
+            closing: false,
+            pointerLocked: false,
+            inert: false,
+            dismissActive: hasDismiss,
+            priority: prio,
+            gen: if (s.gen < 1000000) s.gen + 1 else s.gen,
+        }
+    } else {
+        OverlaySlotState {
+            mounted: true,
+            wantOpen: true,
+            closing: false,
+            pointerLocked: false,
+            inert: false,
+            dismissActive: hasDismiss,
+            priority: s.priority,
+            gen: s.gen,
+        }
+    }
+
+/// Request closing an overlay slot (locks pointer/inert & drops dismiss immediately on animated exit).
+pub def overlaySlotClose(s: OverlaySlotState, animated: Bool): OverlaySlotState =
+    if (!s.mounted) {
+        OverlaySlotState { ..s, wantOpen: false }
+    } else if (animated) {
+        OverlaySlotState {
+            ..s,
+            wantOpen: false,
+            closing: true,
+            pointerLocked: true,
+            inert: true,
+            dismissActive: false,
+        }
+    } else {
+        OverlaySlotState {
+            mounted: false,
+            wantOpen: false,
+            closing: false,
+            pointerLocked: true,
+            inert: true,
+            dismissActive: false,
+            priority: s.priority,
+            gen: s.gen,
+        }
+    }
+
+/// Finish an in-flight exit animation: unmounts strictly when `mounted && closing && !wantOpen`.
+pub def overlaySlotFinishExit(s: OverlaySlotState): OverlaySlotState =
+    if (s.mounted && s.closing && !s.wantOpen) {
+        OverlaySlotState {
+            mounted: false,
+            wantOpen: false,
+            closing: false,
+            pointerLocked: true,
+            inert: true,
+            dismissActive: false,
+            priority: s.priority,
+            gen: s.gen,
+        }
+    } else s
 
 // ── SMT-Proved Integer Pixel Popover Flip / Clamp Kernel ────────────────────
 
@@ -471,7 +599,7 @@ def computePopoverGeomFloat(
             (lx, tp, minBotI, false, max(64, avail))
         },
     };
-    let rightPadI = max(minRightI, vpWI - leftXI - panelWI);
+    let rightPadI = popoverRightPadInt(vpWI, leftXI, panelWI, minRightI);
     (intToFloat(leftXI), intToFloat(topPadI), intToFloat(rightPadI), intToFloat(botPadI), flipAbove, intToFloat(max(80, panelWI)), intToFloat(availHI))
 }
 
@@ -499,9 +627,11 @@ def resolveEffectiveOverlayPriority(tree: UiTree, base: OverlayPriority): Int = 
     let baseRank = overlayPriorityRank(base);
     match base {
         SheetPopover -> {
-            let topModal = treeTopActiveModalPriority(tree, overlayPriorityRank(AlertModal), overlayPriorityRank(Toast));
-            if (topModal >= overlayPriorityRank(AlertModal)) {
-                if (topModal < 39) topModal + 1 else 39
+            let alertRank = overlayPriorityRank(AlertModal);
+            let toastRank = overlayPriorityRank(Toast);
+            let topModal = treeTopActiveModalPriority(tree, alertRank, toastRank);
+            if (topModal >= 0 && topModal < toastRank) {
+                resolvePopoverPriorityInt(topModal, alertRank, toastRank, baseRank)
             } else {
                 baseRank
             }
