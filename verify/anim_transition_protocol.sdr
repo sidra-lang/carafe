@@ -1,0 +1,145 @@
+// Bounded symbolic protocol verification harness for `carafe.motion`'s
+// animated transition lifecycle & interruption-continuity state machine (`TransitionState`).
+// Verifies across arbitrary 6-step interleaved open/close/step/finish/dispose sequences:
+//   - Value range conservation (`progress ∈ [0, 1000]`, `startProgress ∈ [0, 1000]`).
+//   - Interruption continuity: mid-flight reversals (`TransEntering` -> close or
+//     `TransExiting` -> open) anchor `startProgress` and `progress` strictly at `prev.progress`,
+//     never snapping/flashing back to `0` or `1000`.
+//   - Terminal convergence & stop-frame: completing enter/exit snaps progress to `1000`/`0`
+//     and clears `active = false` (preventing idle 120Hz vsync spinning).
+//   - Zero ghost state / zero deadlock: exiting completion always unmounts and sets `inert = true`;
+//     stale generation `finish` callbacks cannot corrupt a newer transition.
+//
+// Run via:
+//   sidra verify --pkg carafe=./src --timeout 30000 verify/anim_transition_protocol.sdr --protocol --steps 6
+
+use carafe.motion.{
+    TransitionPhase, TransIdle, TransEntering, TransOpen, TransExiting,
+    TransitionState,
+    transInit, transSetOpen, transStep, transFinish, transDispose
+}
+
+data ProtoState {
+    s: TransitionState,
+    lastOp: Int,
+    prevPhase: TransitionPhase,
+    prevMounted: Bool,
+    prevWantOpen: Bool,
+    prevActive: Bool,
+    prevProgress: Int,
+    prevGen: Int,
+    lastOpen: Bool,
+    lastAnimated: Bool,
+    lastDisablePtr: Bool,
+    lastDtMs: Int,
+    lastDurMs: Int,
+    lastFinishGen: Int,
+} : Eq
+
+def wrap(
+    prev: TransitionState,
+    next: TransitionState,
+    op: Int,
+    openArg: Bool,
+    animArg: Bool,
+    disablePtrArg: Bool,
+    dtArg: Int,
+    durArg: Int,
+    genArg: Int
+): ProtoState = ProtoState {
+    s: next,
+    lastOp: op,
+    prevPhase: prev.phase,
+    prevMounted: prev.mounted,
+    prevWantOpen: prev.wantOpen,
+    prevActive: prev.active,
+    prevProgress: prev.progress,
+    prevGen: prev.runGen,
+    lastOpen: openArg,
+    lastAnimated: animArg,
+    lastDisablePtr: disablePtrArg,
+    lastDtMs: dtArg,
+    lastDurMs: durArg,
+    lastFinishGen: genArg,
+}
+
+def protocolInit(): ProtoState = {
+    let init = transInit(false);
+    wrap(init, init, 0, false, true, true, 0, 200, 0)
+}
+
+def protocolStep_setOpen(p: ProtoState, open: Bool, animated: Bool, disablePtr: Bool): ProtoState =
+    wrap(p.s, transSetOpen(p.s, open, animated, disablePtr), 1, open, animated, disablePtr, 0, 0, 0)
+
+def protocolStep_step(p: ProtoState, dtMs: Int, durationMs: Int): ProtoState
+    requires dtMs >= -100 && dtMs <= 2000000 && durationMs >= 0 && durationMs <= 10000
+=
+    wrap(p.s, transStep(p.s, dtMs, durationMs), 2, false, false, false, dtMs, durationMs, 0)
+
+def protocolStep_finish(p: ProtoState, genOffset: Int): ProtoState
+    requires genOffset >= -1 && genOffset <= 1
+= {
+    let g = p.s.runGen + genOffset;
+    wrap(p.s, transFinish(p.s, g), 3, false, false, false, 0, 0, g)
+}
+
+def protocolStep_dispose(p: ProtoState): ProtoState =
+    wrap(p.s, transDispose(p.s), 4, false, false, false, 0, 0, 0)
+
+def protocolInvariant(p: ProtoState): Bool = {
+    let st = p.s;
+    let rangeOk = st.progress >= 0 && st.progress <= 1000
+        && st.startProgress >= 0 && st.startProgress <= 1000
+        && st.runGen >= 0 && st.runGen <= 1000000000;
+    let phaseOk = match st.phase {
+        TransIdle -> !st.mounted && !st.wantOpen && !st.active && st.inert && st.progress == 0,
+        TransOpen -> st.mounted && st.wantOpen && !st.active && !st.inert && st.progress == 1000,
+        TransEntering -> st.mounted && st.wantOpen && st.active && !st.inert,
+        TransExiting -> st.mounted && !st.wantOpen && st.active,
+    };
+    let opOk = if (p.lastOp == 1) {
+        if (p.lastOpen == p.prevWantOpen) {
+            st.phase == p.prevPhase && st.progress == p.prevProgress && st.runGen == p.prevGen
+        } else if (p.lastOpen && p.lastAnimated) {
+            // Re-opening from TransExiting MUST preserve current progress (no flash back to 0/1000)
+            st.phase == TransEntering && st.active && st.mounted && !st.inert
+            && (if (p.prevMounted) st.startProgress == p.prevProgress && st.progress == p.prevProgress
+                else st.startProgress == 0 && st.progress == 0)
+        } else if (!p.lastOpen && p.prevMounted && p.lastAnimated) {
+            // Reversing from TransEntering/TransOpen into TransExiting MUST preserve current progress
+            st.phase == TransExiting && st.active && st.mounted
+            && (!p.lastDisablePtr || st.inert)
+            && st.startProgress == p.prevProgress && st.progress == p.prevProgress
+        } else {
+            !st.active
+        }
+    } else if (p.lastOp == 2) {
+        if (!p.prevActive) {
+            st.phase == p.prevPhase && st.progress == p.prevProgress && !st.active
+        } else if (p.lastDurMs <= 0 || p.lastDtMs >= p.lastDurMs) {
+            // Extreme dt or zero duration MUST converge immediately and clear active flag
+            !st.active
+            && (if (p.prevPhase == TransEntering) st.phase == TransOpen && st.progress == 1000 && st.mounted
+                else if (p.prevPhase == TransExiting) st.phase == TransIdle && st.progress == 0 && !st.mounted && st.inert
+                else true)
+        } else {
+            // Monotonic progress step
+            if (p.prevPhase == TransEntering) st.progress >= p.prevProgress
+            else if (p.prevPhase == TransExiting) st.progress <= p.prevProgress
+            else true
+        }
+    } else if (p.lastOp == 3) {
+        if (p.lastFinishGen != p.prevGen || !p.prevActive) {
+            // Stale callback MUST NOT corrupt newer state
+            st.phase == p.prevPhase && st.progress == p.prevProgress && st.active == p.prevActive
+        } else {
+            !st.active
+            && (if (p.prevPhase == TransEntering) st.phase == TransOpen && st.progress == 1000 && st.mounted
+                else if (p.prevPhase == TransExiting) st.phase == TransIdle && st.progress == 0 && !st.mounted && st.inert
+                else true)
+        }
+    } else if (p.lastOp == 4) {
+        st.phase == TransIdle && !st.mounted && !st.active && st.inert && st.progress == 0
+    } else true;
+    rangeOk && phaseOk && opOk
+}

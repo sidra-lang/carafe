@@ -35,6 +35,7 @@
 //                       i32s: [pathStrIdx, flags]   // flags: 0 = stroke, 1 = fill, 2 = fill + stroke
 
 use std.option.{Option, Some, None}
+use std.math.isFinite
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapLen}
 use carafe.geom.{
@@ -981,11 +982,66 @@ pub def painterSetLayerClip(p: Painter, clip: Rect): Void = {
     arraySet(@p.clipBuf, 0, clip)
 }
 
+/// Push an already screen-space clip rectangle onto the clip stack (caller handles intersection).
+pub def pushClipScreenRect(p: Painter, next: Rect): Void = pushClipRect(p, next)
+
 /// Push a local-space clip rectangle (transformed to screen space and intersected with current clip).
 pub def pushClip(p: Painter, r: Rect): Void = {
     let sr = transformRect(p, r);
     let next = rectIntersect(currentClip(p), sr);
     pushClipRect(p, next)
+}
+
+/// Vertical culling band expanded by a non-negative overscan margin (`top <= clipY`, `bot >= clipY + clipH`).
+pub data CullBand {
+    top: Float,
+    bot: Float,
+} : Eq
+
+/// Pure horizontal-only clip intersection preserving `cur.y` and `cur.h` when overlap is non-empty.
+/// Guarantees non-negative finite width/height and never truncates the outer vertical viewport clip.
+pub verified def clipHorizontalRect(cur: Rect, sr: Rect): Rect
+    ensures next -> isFinite(next.x) && isFinite(next.y) && isFinite(next.w) && isFinite(next.h)
+        && next.w >= 0.0 && next.h >= 0.0
+        && (isFinite(cur.y) ==> next.y == cur.y)
+        && (isFinite(cur.h) && cur.h >= 0.0 ==> (next.h == cur.h || next.h == 0.0))
+        && (isFinite(cur.x) && next.w > 0.0 ==> (next.x >= cur.x && next.h == cur.h))
+= {
+    let cx = if (isFinite(cur.x)) cur.x else 0.0;
+    let cy = if (isFinite(cur.y)) cur.y else 0.0;
+    let cw = if (isFinite(cur.w) && cur.w > 0.0) cur.w else 0.0;
+    let ch = if (isFinite(cur.h) && cur.h > 0.0) cur.h else 0.0;
+    let sx = if (isFinite(sr.x)) sr.x else 0.0;
+    let sw = if (isFinite(sr.w) && sr.w > 0.0) sr.w else 0.0;
+    let x0 = if (sx > cx) sx else cx;
+    let cRight = cx + cw;
+    let sRight = sx + sw;
+    if (!isFinite(cRight) || !isFinite(sRight)) {
+        Rect { x: x0, y: cy, w: 0.0, h: 0.0 }
+    } else {
+        let x1 = if (sRight < cRight) sRight else cRight;
+        let w = x1 - x0;
+        if (!isFinite(w) || w <= 0.0 || ch <= 0.0) Rect { x: x0, y: cy, w: 0.0, h: 0.0 }
+        else Rect { x: x0, y: cy, w: w, h: ch }
+    }
+}
+
+/// Compute a finite vertical overscan cull band `[clipY - margin, clipY + clipH + margin]`.
+pub verified def overscanCullBand(clipY: Float, clipH: Float, marginY: Float): CullBand
+    ensures b -> isFinite(b.top) && isFinite(b.bot)
+        && ((isFinite(clipY) && isFinite(clipH) && clipH >= 0.0 && isFinite(marginY) && marginY >= 0.0)
+            ==> (b.top <= clipY && b.bot >= clipY && b.top <= b.bot))
+= {
+    let sy = if (isFinite(clipY)) clipY else 0.0;
+    let sh = if (isFinite(clipH) && clipH > 0.0) clipH else 0.0;
+    let sm = if (isFinite(marginY) && marginY > 0.0) marginY else 0.0;
+    let rawTop = sy - sm;
+    let top = if (isFinite(rawTop)) rawTop else sy;
+    let rawBaseBot = sy + sh;
+    let baseBot = if (isFinite(rawBaseBot)) rawBaseBot else sy;
+    let rawBot = baseBot + sm;
+    let bot = if (isFinite(rawBot)) rawBot else baseBot;
+    CullBand { top: top, bot: bot }
 }
 
 /// Push a horizontal-only clip intersected with the current clip (preserving vertical scroll clip).
@@ -994,12 +1050,7 @@ pub def pushClip(p: Painter, r: Rect): Void = {
 /// scroll clip and render continuously during zero-upload GPU `presentScroll`.
 pub def pushHorizontalClip(p: Painter, r: Rect): Void = {
     let sr = transformRect(p, r);
-    let cur = currentClip(p);
-    let x0 = if (sr.x > cur.x) sr.x else cur.x;
-    let x1 = if (sr.x + sr.w < cur.x + cur.w) sr.x + sr.w else cur.x + cur.w;
-    let next = if (x1 <= x0 || cur.h <= 0.0) rect(x0, cur.y, 0.0, 0.0)
-               else rect(x0, cur.y, x1 - x0, cur.h);
-    pushClipRect(p, next)
+    pushClipRect(p, clipHorizontalRect(currentClip(p), sr))
 }
 
 /// Pop the top clip rectangle (never pops the root viewport).

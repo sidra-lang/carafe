@@ -12,7 +12,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
-use std.math.{pi, exp, sqrt, sin, cos}
+use std.math.{pi, exp, sqrt, sin, cos, isFinite}
 use carafe.geom.{
     Vec2, Rect, Edges, vec2, rect, edgesTRBL,
     minFloat, maxFloat, clampFloat, absFloat, roundInt
@@ -129,6 +129,136 @@ pub def motionSpring(visualSec: Float, bounce: Float): Motion = {
 // ============================================================================
 // Pure Easing & 4-Channel Vector Math (SMT-Verified)
 // ============================================================================
+
+/// Result of a single pure tween progress step.
+pub data TweenStep {
+    nextElapsed: Float,
+    progress: Float,
+    inDelay: Bool,
+    active: Bool,
+} : Eq
+
+/// Sanitize a float to a finite value in `[0.0, 1.0]` (`NaN`/`-Inf` -> `0.0`, `+Inf` -> `1.0`).
+pub verified def animClampUnit(x: Float): Float
+    ensures r -> isFinite(r) && r >= 0.0 && r <= 1.0
+=
+    if (!isFinite(x)) {
+        if (x > 0.0) 1.0 else 0.0
+    } else if (x <= 0.0) 0.0
+    else if (x >= 1.0) 1.0
+    else x
+
+/// Sanitize a float to a finite value `>= 0.0` (`NaN`/`-Inf`/`+Inf`/`< 0` -> `0.0`).
+pub verified def animClampNonNeg(x: Float): Float
+    ensures r -> isFinite(r) && r >= 0.0
+=
+    if (!isFinite(x) || x <= 0.0) 0.0 else x
+
+/// Sanitize a float to a finite value `>= minVal` (when `minVal` is finite).
+pub verified def animClampMin(x: Float, minVal: Float): Float
+    requires isFinite(minVal)
+    ensures r -> isFinite(r) && r >= minVal
+=
+    if (!isFinite(x) || x <= minVal) minVal else x
+
+/// Clamp a frame delta `rawDt` (ms) strictly into `[0.0, maxDt]`, rejecting `NaN`/`Inf`/negative values.
+pub verified def animClampDtMs(rawDt: Float, maxDt: Float): Float
+    requires isFinite(maxDt) && maxDt >= 0.0
+    ensures r -> isFinite(r) && r >= 0.0 && r <= maxDt
+=
+    if (!isFinite(rawDt) || rawDt <= 0.0) 0.0
+    else if (rawDt >= maxDt) maxDt
+    else rawDt
+
+/// Advance a tween timer by `dtMs` with full protection against `NaN`, `Inf`, negative `dt`,
+/// zero/negative duration, and arbitrarily large `dt` spikes.
+/// Guarantees finite `nextElapsed >= 0.0`, `progress ∈ [0.0, 1.0]`, and exact terminal snap
+/// (`!active ==> progress == 1.0`, `inDelay ==> active && progress == 0.0`).
+pub verified def tweenProgressStep(
+    elapsedMs: Float,
+    dtMs: Float,
+    delayMs: Float,
+    durationMs: Float
+): TweenStep
+    ensures r -> isFinite(r.nextElapsed) && r.nextElapsed >= 0.0
+        && isFinite(r.progress) && r.progress >= 0.0 && r.progress <= 1.0
+        && (!r.active ==> r.progress == 1.0)
+        && (r.inDelay ==> (r.active && r.progress == 0.0))
+        && ((isFinite(durationMs) && durationMs <= 0.0 && isFinite(delayMs) && delayMs <= 0.0) ==> (!r.active && r.progress == 1.0))
+= {
+    let safeElapsed = animClampNonNeg(elapsedMs);
+    let safeDt = animClampNonNeg(dtMs);
+    let safeDelay = animClampNonNeg(delayMs);
+    let safeDur = animClampNonNeg(durationMs);
+    let rawTotal = safeDelay + safeDur;
+    let doneElapsed = if (isFinite(rawTotal)) rawTotal else safeDur;
+    let rawNext = safeElapsed + safeDt;
+    if (!isFinite(rawNext)) {
+        // Huge finite `elapsedMs + dtMs` overflowed IEEE-754 range: snap cleanly to terminal state.
+        TweenStep { nextElapsed: doneElapsed, progress: 1.0, inDelay: false, active: false }
+    } else if (rawNext < safeDelay) {
+        TweenStep { nextElapsed: rawNext, progress: 0.0, inDelay: true, active: true }
+    } else if (safeDur <= 0.0) {
+        TweenStep { nextElapsed: safeDelay, progress: 1.0, inDelay: false, active: false }
+    } else {
+        let activeMs = rawNext - safeDelay;
+        if (activeMs >= safeDur) {
+            TweenStep { nextElapsed: doneElapsed, progress: 1.0, inDelay: false, active: false }
+        } else {
+            let ratio = activeMs / safeDur;
+            let u = animClampUnit(ratio);
+            if (u >= 1.0) {
+                TweenStep { nextElapsed: doneElapsed, progress: 1.0, inDelay: false, active: false }
+            } else {
+                TweenStep { nextElapsed: rawNext, progress: u, inDelay: false, active: true }
+            }
+        }
+    }
+}
+
+/// Whether a 4-channel vector contains only finite IEEE-754 components.
+pub verified def anim4IsFinite(v: Anim4): Bool
+    ensures ok -> (ok <==> (isFinite(v.c0) && isFinite(v.c1) && isFinite(v.c2) && isFinite(v.c3)))
+= isFinite(v.c0) && isFinite(v.c1) && isFinite(v.c2) && isFinite(v.c3)
+
+/// Pure spring settle decision with non-finite fail-safe (stops 120Hz ticking on convergence or NaN/Inf).
+pub verified def springShouldSettle(
+    diff: Float,
+    velAbs: Float,
+    precision: Float,
+    span: Float,
+    isAllFinite: Bool
+): Bool
+    ensures settle -> ((!isAllFinite ==> settle)
+        && ((isFinite(diff) && diff <= 0.0 && isFinite(velAbs) && velAbs <= 0.0) ==> settle))
+=
+    if (!isAllFinite || !isFinite(diff) || !isFinite(velAbs)) true
+    else {
+        let safePrec = animClampNonNeg(precision);
+        let safeSpan = animClampNonNeg(span);
+        let spanScale = safeSpan * 0.05;
+        let maxSpan = if (spanScale > 1.0) spanScale else 1.0;
+        let rawTol = safePrec * maxSpan;
+        let posTol = if (!isFinite(rawTol) || rawTol < 0.0005) 0.0005 else rawTol;
+        let rawVelTol = posTol * 20.0;
+        let velTol = if (!isFinite(rawVelTol)) 0.01 else rawVelTol;
+        diff <= posTol && velAbs <= velTol
+    }
+
+/// Normalized loop phase in `[0.0, 1.0]` for `LoopRepeat` / `LoopPingPong`, guaranteed finite.
+pub verified def animLoopEvalT(wrapped: Float, period: Float, pingPong: Bool): Float
+    ensures r -> isFinite(r) && r >= 0.0 && r <= 1.0
+= {
+    let safeP = animClampMin(period, 16.0);
+    let safeW = animClampNonNeg(wrapped);
+    if (!pingPong) {
+        animClampUnit(safeW / safeP)
+    } else if (safeW <= safeP) {
+        animClampUnit(safeW / safeP)
+    } else {
+        animClampUnit(1.0 - (safeW - safeP) / safeP)
+    }
+}
 
 /// Zero 4-channel vector.
 pub verified def anim4Zero(): Anim4 = Anim4 { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
@@ -776,7 +906,7 @@ pub def animTickEx(nowMs: Float, deferPendingAnchors: Bool, skipBaseTouching: Bo
                         } else {
                             let raw = nowMs - prev;
                             d.lastTickMs <- nowMs;
-                            clampFloat(0.0, 100.0, raw)
+                            animClampDtMs(raw, 100.0)
                         };
                         if (!(@d.baseClassified)) {
                             let wasBaseDirty = baseCheck();
@@ -1023,68 +1153,74 @@ pub def (Animatable a) => animValue(initial: a): Anim a = {
             finishRun();
             false
         } else {
-            let nextElapsed = @elapsedMs + dtMs;
-            elapsedMs <- nextElapsed;
+            let safeDt = animClampNonNeg(dtMs);
             match @curMotion {
                 Instant -> {
+                    elapsedMs <- animClampNonNeg(@elapsedMs) + safeDt;
                     finishRun();
                     false
                 },
                 Tween { durationMs, ease, delayMs } -> {
-                    if (nextElapsed < delayMs) {
+                    let step = tweenProgressStep(@elapsedMs, safeDt, delayMs, durationMs);
+                    elapsedMs <- step.nextElapsed;
+                    if (step.inDelay) {
                         true
-                    } else if (durationMs <= 0.0) {
+                    } else if (!(step.active)) {
                         finishRun();
                         false
-                    } else if (dtMs <= 0.0) {
+                    } else if (safeDt <= 0.0) {
                         true
                     } else {
-                        let activeMs = nextElapsed - delayMs;
-                        let u = clampFloat(0.0, 1.0, activeMs / durationMs);
-                        if (u >= 1.0) {
-                            finishRun();
-                            false
-                        } else {
-                            let e = evalEase(ease, u);
-                            let s4 = @start;
-                            let t4 = @target4;
-                            let cur4 = anim4Lerp(s4, t4, e);
-                            // Analytical/1ms backward-difference velocity (units/sec) so interrupting
-                            // a Tween into a Spring preserves continuous momentum (matching Invar/Compose).
-                            let prevMs = maxFloat(0.0, activeMs - 1.0);
-                            let stepSec = (activeMs - prevMs) * 0.001;
-                            let deDt = if (stepSec > 0.00001) {
-                                (e - evalEase(ease, clampFloat(0.0, 1.0, prevMs / durationMs))) / stepSec
-                            } else 0.0;
-                            pos <- cur4;
-                            vel <- Anim4 {
-                                c0: (t4.c0 - s4.c0) * deDt,
-                                c1: (t4.c1 - s4.c1) * deDt,
-                                c2: (t4.c2 - s4.c2) * deDt,
-                                c3: (t4.c3 - s4.c3) * deDt,
-                            };
-                            set(sig, fromAnim(cur4));
-                            true
-                        }
+                        let safeDelay = animClampNonNeg(delayMs);
+                        let safeDur = animClampNonNeg(durationMs);
+                        let activeMs = animClampNonNeg(step.nextElapsed - safeDelay);
+                        let u = step.progress;
+                        let e = evalEase(ease, u);
+                        let s4 = @start;
+                        let t4 = @target4;
+                        let cur4 = anim4Lerp(s4, t4, e);
+                        // Analytical/1ms backward-difference velocity (units/sec) so interrupting
+                        // a Tween into a Spring preserves continuous momentum (matching Invar/Compose).
+                        let prevMs = maxFloat(0.0, activeMs - 1.0);
+                        let stepSec = (activeMs - prevMs) * 0.001;
+                        let deDt = if (stepSec > 0.00001) {
+                            (e - evalEase(ease, animClampUnit(prevMs / safeDur))) / stepSec
+                        } else 0.0;
+                        pos <- cur4;
+                        vel <- Anim4 {
+                            c0: (t4.c0 - s4.c0) * deDt,
+                            c1: (t4.c1 - s4.c1) * deDt,
+                            c2: (t4.c2 - s4.c2) * deDt,
+                            c3: (t4.c3 - s4.c3) * deDt,
+                        };
+                        set(sig, fromAnim(cur4));
+                        true
                     }
                 },
                 Spring { stiffness, damping, mass, precision, delayMs } -> {
-                    if (nextElapsed < delayMs) {
+                    let safeDelay = animClampNonNeg(delayMs);
+                    let nextElapsed = animClampNonNeg(@elapsedMs) + safeDt;
+                    elapsedMs <- if (isFinite(nextElapsed)) nextElapsed else safeDelay;
+                    if (!isFinite(nextElapsed)) {
+                        finishRun();
+                        false
+                    } else if (nextElapsed < safeDelay) {
                         true
                     } else {
-                        let activeSec = (nextElapsed - delayMs) * 0.001;
+                        let activeSec = (nextElapsed - safeDelay) * 0.001;
                         if (activeSec > 0.0) {
                             let (nextPos, nextVel) = evalSpring4(
                                 @start, @startVel, @target4, stiffness, damping, mass, activeSec
                             );
-                            pos <- nextPos;
-                            vel <- nextVel;
-                            let posTol = maxFloat(0.0005, precision * maxFloat(1.0, @span * 0.05));
-                            let velTol = posTol * 20.0;
-                            if (anim4MaxDiff(nextPos, @target4) <= posTol && anim4MaxAbs(nextVel) <= velTol) {
+                            let allFin = anim4IsFinite(nextPos) && anim4IsFinite(nextVel);
+                            let diff = if (allFin) anim4MaxDiff(nextPos, @target4) else 0.0;
+                            let velAbs = if (allFin) anim4MaxAbs(nextVel) else 0.0;
+                            if (springShouldSettle(diff, velAbs, precision, @span, allFin)) {
                                 finishRun();
                                 false
                             } else {
+                                pos <- nextPos;
+                                vel <- nextVel;
                                 set(sig, fromAnim(nextPos));
                                 true
                             }
@@ -1312,14 +1448,15 @@ pub def (Live s Bool) => animLoopFps(
             match @drvRef { Some(d) -> d.active <- false, None -> () };
             false
         } else {
-            let next = @elapsed + dtMs;
+            let safeDt = animClampNonNeg(dtMs);
+            let next = animClampNonNeg(@elapsed) + safeDt;
             let cycle = match mode {
                 LoopRepeat -> period,
                 LoopPingPong -> period * 2.0,
             };
-            let wrapped = if (next >= cycle) next - intToFloat(floatToInt(next / cycle)) * cycle else next;
+            let wrapped = if (!isFinite(next)) 0.0 else if (next >= cycle) next - intToFloat(floatToInt(next / cycle)) * cycle else next;
             elapsed <- wrapped;
-            let nextAcc = @accum + dtMs;
+            let nextAcc = animClampNonNeg(@accum) + safeDt;
             if (stepMs <= 0.0 || !(@emittedOnce) || nextAcc >= stepMs - 3.0) {
                 emittedOnce <- true;
                 animState().lastTickEmitted <- true;
@@ -1327,12 +1464,8 @@ pub def (Live s Bool) => animLoopFps(
                     let rem = nextAcc - stepMs;
                     if (rem < stepMs) rem else 0.0
                 } else 0.0;
-                let rawT = match mode {
-                    LoopRepeat -> clampFloat(0.0, 1.0, wrapped / period),
-                    LoopPingPong ->
-                        if (wrapped <= period) clampFloat(0.0, 1.0, wrapped / period)
-                        else clampFloat(0.0, 1.0, 1.0 - (wrapped - period) / period),
-                };
+                let isPingPong = match mode { LoopRepeat -> false, LoopPingPong -> true };
+                let rawT = animLoopEvalT(wrapped, period, isPingPong);
                 set(sig, evalEase(ease, rawT))
             } else {
                 accum <- nextAcc
