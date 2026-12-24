@@ -12,16 +12,16 @@ use std.show.{Show, show}
 use std.str.intToStr
 use std.list.{listLen, listNth}
 use carafe.geom.{
-    CursorPointer, CursorText, CursorNotAllowed,
+    CursorPointer, CursorText, CursorNotAllowed, CursorColResize,
     EnterKeyHint, EnterKeyDefault, EnterKeyEnter, EnterKeySearch,
-    edgesZero, edgesAll, edgesTRBL, maxFloat, clampFloat
+    edgesZero, edgesAll, edgesTRBL, maxFloat, minFloat, clampFloat
 }
 use carafe.color.{Color, transparent}
 use carafe.reactive.Env
 use carafe.signal.{
-    Signal, Live, signal, get, set, setEq, peek, bindLive, withOwner, (:=)
+    Signal, Live, signal, get, set, setEq, update, peek, bindLive, withOwner, (:=), (~=)
 }
-use carafe.anim.{easeOut, getAnim}
+use carafe.anim.{easeOut, springSnappy, animate, getAnim}
 use carafe.text.{editNew, editSetPreedit}
 use carafe.tree.{
     TreeNode, nodeCustomIconStroke, nodeEditState, nodeEnsureOwner, nodeIconFlags, nodeIconPath, nodeIconStrokeWidth, nodeIconViewBox, nodeIsLayer, nodeMinH, nodeMinW, nodeMultiline, nodeOpacity,
@@ -37,13 +37,13 @@ use carafe.tree.{
 use carafe.view.{
     View, FocusController, focusController, bindFocus, focusInput, focusInputEnd,
     withNode,
-    fillW, grow, width, height, minWidth, minHeight, maxWidth, maxHeight, pad, padXY, padTRBL, gap,
+    fill, fillW, fillH, grow, width, height, minWidth, minHeight, maxWidth, maxHeight, pad, padXY, padTRBL, gap,
     alignMid, alignStretch, justifyMid, clip,
-    opacity, bg, hoverBg, activeBg, border, borderTRBL, focusBorder, focusWithin, radius,
-    size, lineHeight, weight, mono, tabularNums, wrap, maxLines, ink,
-    onClick, onHover, onKey, cursor, ariaLabel, testId
+    opacity, offsetX, bg, hoverBg, activeBg, border, borderTRBL, focusBorder, focusWithin, radius,
+    size, lineHeight, weight, bold, mono, tabularNums, wrap, maxLines, selectable, ink,
+    onClick, onDrag, onHover, onKey, cursor, ariaLabel, testId
 }
-use carafe.dsl.{Build, empty, emptyBox, col, row, text, when, switchView}
+use carafe.dsl.{Build, empty, emptyBox, spacer, col, row, stack, text, when, switchView}
 use carafe.motion.{transitionSpec, crossfadeReveal}
 use carafe.icon.{IconSpec, iconSize, iconSearch, iconClose}
 
@@ -59,18 +59,118 @@ def dslIcon(spec: IconSpec): View / Build = {
         markNodePaintDirty(v.tree, v.id)
     })
 }
+
+def dslIconDyn(specFn: () -> IconSpec): View / Build = {
+    let v = emptyBox() |> width(16.0) |> height(16.0);
+    withNode(v, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () ->
+        bindLive(specFn, (spec: IconSpec) -> {
+            setNodeHasIcon(n, true);
+            let nextSw = if (nodeCustomIconStroke(n)) nodeIconStrokeWidth(n) else spec.strokeWidth;
+            setNodeIconPath(n, spec.path);
+            setNodeIconViewBox(n, spec.viewBox);
+            setNodeIconStrokeWidth(n, nextSw);
+            setNodeIconFlags(n, spec.flags);
+            markNodePaintDirty(v.tree, v.id)
+        })
+    ))
+}
 use carafe.theme.{
     T, Theme, TabStyle, TabUnderline, TabPill, TabBoxed,
     RowStyle, RowHairline, RowNone, RowInset,
     FieldStyle, FieldPlain, FieldSubtle, FieldOutlined, FieldUnderline,
     useTheme, peekTheme, tok, provideThemeOverride
 }
-use carafe.kit.{
-    BtnVariant, BtnPrimary, BtnSubtle, BtnGhost, BtnDanger,
-    ControlSize, SizeSm, SizeMd, SizeLg,
-    TabItem, tabItem, tabItemDyn, tabItemCount,
-    AsyncState, AsyncLoading, AsyncError, AsyncEmpty, AsyncReady
+use std.str.floatToStr
+
+// ============================================================================
+// Core Shared UI Control Types & Pure Helpers (Zero `carafe.kit` Dependency)
+// ============================================================================
+
+/// Semantic button emphasis variant.
+pub data BtnVariant {
+    BtnPrimary,
+    BtnSubtle,
+    BtnGhost,
+    BtnDanger,
+} : Eq
+
+/// Semantic control size scale (`SizeSm` / `SizeMd` / `SizeLg`), adapting automatically to `Compact` vs `Touch`.
+pub data ControlSize {
+    SizeSm,
+    SizeMd,
+    SizeLg,
+} : Eq
+
+/// Single tab definition shared by `headlessTabs` and `segmentedTabs`.
+pub data TabItem a {
+    tabValue: a,
+    tabLabel: () -> String,
+    tabCount: () -> Option Int,
+    tabTestId: String,
 }
+
+/// Static-label tab item.
+pub def tabItem(value: a, label: String): TabItem a = TabItem {
+    tabValue: value,
+    tabLabel: () -> label,
+    tabCount: () -> None,
+    tabTestId: "",
+}
+
+/// Reactive-label tab item.
+pub def tabItemDyn(value: a, label: () -> String): TabItem a = TabItem {
+    tabValue: value,
+    tabLabel: label,
+    tabCount: () -> None,
+    tabTestId: "",
+}
+
+/// Tab item with a reactive optional count badge.
+pub def tabItemCount(value: a, label: String, count: () -> Option Int): TabItem a = TabItem {
+    tabValue: value,
+    tabLabel: () -> label,
+    tabCount: count,
+    tabTestId: "",
+}
+
+/// Full tab item constructor with reactive label, reactive count badge, and `testId`.
+pub def tabItemWith(value: a, label: () -> String, count: () -> Option Int, tid: String): TabItem a = TabItem {
+    tabValue: value,
+    tabLabel: label,
+    tabCount: count,
+    tabTestId: tid,
+}
+
+/// Per-item reactive state passed to custom `headlessTabsOn` renderers.
+pub data TabRenderState {
+    tabSelected: () -> Bool,
+    tabIndex: Int,
+    tabTotal: Int,
+    selectTab: () -> Void,
+    onTabKey: (String, Bool, Bool) -> Bool,
+}
+
+/// Declarative 4-state async data model (`AsyncLoading`, `AsyncError`, `AsyncEmpty`, `AsyncReady`).
+pub data AsyncState a {
+    AsyncLoading,
+    AsyncError(String),
+    AsyncEmpty,
+    AsyncReady(a),
+} : Eq
+
+instance Live (AsyncState a) (AsyncState a) {
+    def liveIsDyn(_: AsyncState a): Bool = false
+    def liveRead(s: AsyncState a): AsyncState a = s
+}
+
+/// Convenience helper deriving `AsyncState (List a)` from `(loading, errorMsg, items)`.
+pub def asyncListState(loading: Bool, err: String, items: List a): AsyncState (List a) =
+    if (strLen(err) > 0) AsyncError(err)
+    else if (loading) AsyncLoading
+    else match items {
+        Nil -> AsyncEmpty,
+        _ -> AsyncReady(items),
+    }
 
 // ============================================================================
 // `IntoView` & Shared Pipeable Modifier Concepts
@@ -402,7 +502,7 @@ instance IntoView ButtonSpec {
 
 /// Pipeable builder spec for modern `iconButton`.
 pub data IconBtnSpec {
-    iconSpec: IconSpec,
+    iconFn: () -> IconSpec,
     onPressFn: () -> Void,
     variant: BtnVariant,
     ctrlSize: ControlSize,
@@ -413,7 +513,18 @@ pub data IconBtnSpec {
 
 /// Construct a modern Token-driven `iconButton` (`iconButton(iconClose(), onClose) |> ghost |> ariaLabelOf("Close") |> intoView`).
 pub def iconButton(spec: IconSpec, onPress: () -> Void): IconBtnSpec = IconBtnSpec {
-    iconSpec: spec,
+    iconFn: () -> spec,
+    onPressFn: onPress,
+    variant: BtnGhost,
+    ctrlSize: SizeMd,
+    disabledFn: () -> false,
+    activeFn: () -> false,
+    ariaLbl: "",
+}
+
+/// Construct a modern Token-driven `iconButton` with a reactive `() -> IconSpec`.
+pub def iconButtonDyn(specFn: () -> IconSpec, onPress: () -> Void): IconBtnSpec = IconBtnSpec {
+    iconFn: specFn,
     onPressFn: onPress,
     variant: BtnGhost,
     ctrlSize: SizeMd,
@@ -449,7 +560,7 @@ instance IntoView IconBtnSpec {
         let bwTok = tok(th -> match sp.variant { BtnGhost -> 0.0, _ -> th.style.buttonBorderWidth });
         let borderTok = tok(th -> btnBorderOf(th, sp.variant));
         let ps = pressable(sp.onPressFn, pst ->
-            row([dslIcon(sp.iconSpec) |> iconSize(btnIconPxOf(sp.ctrlSize) + 1.0) |> ink(fgTok)])
+            row([dslIconDyn(sp.iconFn) |> iconSize(btnIconPxOf(sp.ctrlSize) + 1.0) |> ink(fgTok)])
                 |> width(dimTok)
                 |> height(dimTok)
                 |> alignMid
@@ -759,10 +870,26 @@ pub def listRow(title: String): ListRowSpec = ListRowSpec {
     onPressFn: None,
 }
 
+/// Construct a modern Token-driven `listRow` with a reactive `() -> String` title.
+pub def listRowDyn(titleFn: () -> String): ListRowSpec = ListRowSpec {
+    titleFn: titleFn,
+    subtitleFn: () -> "",
+    metaFn: () -> "",
+    badgeFn: () -> "",
+    leadFn: None,
+    trailFn: None,
+    showDivider: true,
+    selectedFn: () -> false,
+    disabledFn: () -> false,
+    onPressFn: None,
+}
+
 pub def subtitle(s: String): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, subtitleFn: () -> s }
 pub def subtitleDyn(f: () -> String): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, subtitleFn: f }
 pub def metaText(s: String): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, metaFn: () -> s }
+pub def metaTextDyn(f: () -> String): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, metaFn: f }
 pub def rowBadge(s: String): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, badgeFn: () -> s }
+pub def rowBadgeDyn(f: () -> String): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, badgeFn: f }
 pub def leading(f: () -> View / {Build, Env}): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, leadFn: Some(f) }
 pub def trailing(f: () -> View / {Build, Env}): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, trailFn: Some(f) }
 pub def rowDivider(flag: Bool): ListRowSpec -> ListRowSpec = sp -> ListRowSpec { ..sp, showDivider: flag }
@@ -967,9 +1094,13 @@ instance (Eq a) => IntoView (SegmentedTabsSpec a) {
 
 /// Minimal Token-driven section container with header row and hairline separator.
 pub def section(title: String, body: () -> View / {Build, Env}): View / {Build, Env} =
+    sectionDyn(() -> title, body)
+
+/// Reactive-title section container with header row and hairline separator.
+pub def sectionDyn(titleFn: () -> String, body: () -> View / {Build, Env}): View / {Build, Env} =
     col([
         row([
-            text(title) |> maxLines(1) |> size(T.fontSm) |> weight(600) |> ink(T.inkMuted),
+            text(titleFn) |> maxLines(1) |> size(T.fontSm) |> weight(600) |> ink(T.inkMuted),
         ])
             |> fillW |> padTRBL(4.0, 2.0, 8.0, 2.0) |> alignMid
             |> borderTRBL(0.0, 0.0, 1.0, 0.0, T.lineSubtle),
@@ -991,7 +1122,15 @@ pub def emptyState(title: String): EmptyStateSpec = EmptyStateSpec {
     actionOpt: None,
 }
 
+pub def emptyStateDyn(titleFn: () -> String): EmptyStateSpec = EmptyStateSpec {
+    titleFn: titleFn,
+    subtitleFn: () -> "",
+    iconOpt: None,
+    actionOpt: None,
+}
+
 pub def emptySubtitle(s: String): EmptyStateSpec -> EmptyStateSpec = sp -> EmptyStateSpec { ..sp, subtitleFn: () -> s }
+pub def emptySubtitleDyn(f: () -> String): EmptyStateSpec -> EmptyStateSpec = sp -> EmptyStateSpec { ..sp, subtitleFn: f }
 pub def emptyIcon(ic: IconSpec): EmptyStateSpec -> EmptyStateSpec = sp -> EmptyStateSpec { ..sp, iconOpt: Some(ic) }
 pub def emptyAction(act: () -> View / {Build, Env}): EmptyStateSpec -> EmptyStateSpec = sp -> EmptyStateSpec { ..sp, actionOpt: Some(act) }
 
@@ -1102,3 +1241,313 @@ pub def (Live s (AsyncState a), Eq a) => asyncView(
             intoView(emptyState("Nothing here yet")) |> testId("ui-async-empty"),
         AsyncReady(payload) -> renderReady(payload),
     }) |> fillW |> alignStretch
+
+// ============================================================================
+// Headless Tabs & 4-State Async Dispatch (L1 DSL)
+// ============================================================================
+
+def (Eq a) => findTabIndex(items: List (TabItem a), cur: a): Int = {
+    let idx = cell 0;
+    let found = cell (-1);
+    for item in items {
+        if (@found < 0 && item.tabValue == cur) { found <- @idx };
+        idx <- @idx + 1
+    };
+    @found
+}
+
+/// Headless controlled tablist primitive (zero hardcoded skin, L1 DSL).
+/// Handles active-state tracking and keyboard `ArrowLeft`/`ArrowRight`/`Home`/`End` navigation.
+pub def (Eq a) => headlessTabsOn(
+    items: List (TabItem a),
+    selected: () -> a,
+    onSelect: a -> Void,
+    renderItem: (TabItem a, TabRenderState) -> View / {Build, Env}
+): View / {Build, Env} = {
+    let total = listLen(items);
+    let handleNav = (key: String, _shift: Bool, _cmd: Bool) -> {
+        if (total <= 0) {
+            false
+        } else if (key == "ArrowRight" || key == "ArrowLeft" || key == "Home" || key == "End") {
+            let curIdx = findTabIndex(items, selected());
+            let nextIdx = if (key == "Home") {
+                0
+            } else if (key == "End") {
+                total - 1
+            } else if (key == "ArrowRight") {
+                if (curIdx < 0) 0 else (curIdx + 1) % total
+            } else {
+                if (curIdx < 0) total - 1 else (curIdx + total - 1) % total
+            };
+            match listNth(items, nextIdx) {
+                Some(target) -> {
+                    onSelect(target.tabValue);
+                    true
+                },
+                None -> false,
+            }
+        } else {
+            false
+        }
+    };
+    let children = carafe.dsl.buildList(() -> {
+        let i = cell 0;
+        for item in items {
+            let idx = @i;
+            let val = item.tabValue;
+            let st = TabRenderState {
+                tabSelected: () -> selected() == val,
+                tabIndex: idx,
+                tabTotal: total,
+                selectTab: () -> onSelect(val),
+                onTabKey: handleNav,
+            };
+            let tabV = renderItem(item, st) |> onKey(handleNav);
+            carafe.dsl.emit(if (strLen(item.tabTestId) > 0) tabV |> testId(item.tabTestId) else tabV);
+            i <- idx + 1
+        }
+    });
+    row(children) |> alignMid
+}
+
+/// Headless `Signal a`-bound tablist primitive (L1 DSL).
+pub def (Eq a) => headlessTabs(
+    items: List (TabItem a),
+    selected: Signal a,
+    renderItem: (TabItem a, TabRenderState) -> View / {Build, Env}
+): View / {Build, Env} = headlessTabsOn(items, () -> get(selected), (v: a) -> selected := v, renderItem)
+
+/// Headless 4-state async view dispatcher (zero hardcoded loading/error/empty UI, L1 DSL).
+pub def (Live s (AsyncState a), Eq a) => asyncSwitch(
+    state: s,
+    renderLoading: () -> View / {Build, Env},
+    renderError: String -> View / {Build, Env},
+    renderEmpty: () -> View / {Build, Env},
+    renderReady: a -> View / {Build, Env}
+): View / {Build, Env} =
+    switchView(state, (st: AsyncState a) -> match st {
+        AsyncLoading -> renderLoading(),
+        AsyncError(msg) -> renderError(msg),
+        AsyncEmpty -> renderEmpty(),
+        AsyncReady(payload) -> renderReady(payload),
+    }) |> fillW |> alignStretch
+
+/// Zero-churn headless 4-state async dispatcher (L1 DSL): switches mounted subtrees only on phase change.
+pub def (Live s (AsyncState a), Eq a) => asyncSwitchLive(
+    state: s,
+    renderLoading: () -> View / {Build, Env},
+    renderError: Signal String -> View / {Build, Env},
+    renderEmpty: () -> View / {Build, Env},
+    renderReady: Signal a -> View / {Build, Env}
+): View / {Build, Env} = {
+    let phase = signal(0);
+    let errSig = signal("");
+    let readySig: Cell (Option (Signal a)) = cell None;
+    let slot = switchView(phase, (p: Int) -> {
+        if (p == 0) renderLoading()
+        else if (p == 1) renderError(errSig)
+        else if (p == 2) renderEmpty()
+        else match @readySig {
+            Some(rs) -> renderReady(rs),
+            None -> empty(),
+        }
+    }) |> fillW |> alignStretch;
+    withNode(slot, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () -> bindLive(state, (st: AsyncState a) -> match st {
+        AsyncLoading -> { let _ = setEq(phase, 0); () },
+        AsyncError(msg) -> { let _ = setEq(errSig, msg); let _ = setEq(phase, 1); () },
+        AsyncEmpty -> { let _ = setEq(phase, 2); () },
+        AsyncReady(payload) -> {
+            match @readySig {
+                Some(rs) -> { let _ = setEq(rs, payload); () },
+                None -> readySig <- Some(signal(payload)),
+            };
+            let _ = setEq(phase, 3);
+            ()
+        },
+    })))
+}
+
+// ============================================================================
+// Core Typographic, Surface & Form Controls (L1 DSL, Zero Legacy Kit)
+// ============================================================================
+
+/// Section heading text.
+pub def (Live s a, Show a) => heading(src: s): View / {Build, Env} =
+    text(src) |> size(T.fontXl) |> bold |> ink(T.ink)
+
+/// Secondary muted label text.
+pub def (Live s a, Show a) => mutedText(src: s): View / {Build, Env} =
+    text(src) |> size(T.fontSm) |> ink(T.inkMuted)
+
+/// Read-only wrapped selectable text wired reactively to active `Theme` ink & selection colors.
+pub def (Live s a, Show a) => selectableText(src: s): View / {Build, Env} = {
+    let v = text(src) |> size(13.5) |> wrap |> carafe.view.selectable;
+    withNode(v, (n: TreeNode) -> withOwner(nodeEnsureOwner(n), () -> bindLive(() -> useTheme(), (th: Theme) -> {
+        setNodeTextColor(n, th.colors.ink);
+        setNodeSelectionColor(n, th.colors.selection);
+        markNodePaintDirty(v.tree, v.id)
+    })))
+}
+
+/// Subtle 1px horizontal divider.
+pub def divider(): View / {Build, Env} =
+    emptyBox() |> fillW |> height(1.0) |> bg(T.lineSubtle)
+
+/// Flat bordered card surface container.
+pub def card(body: View): View / {Build, Env} =
+    col([body])
+        |> fillW
+        |> pad(16.0)
+        |> gap(12.0)
+        |> alignStretch
+        |> bg(T.surface)
+        |> border(1.0, T.line)
+        |> radius(T.radiusMd)
+
+/// Flat crisp checkbox bound to `Signal Bool`.
+pub def checkbox(label: String, checked: Signal Bool): View / {Build, Env} = {
+    let boxBg = animate(() -> if (get(checked)) (useTheme()).colors.accent else (useTheme()).colors.surface, easeOut(120.0));
+    let boxBorder = animate(() -> if (get(checked)) (useTheme()).colors.accent else (useTheme()).colors.borderStrong, easeOut(120.0));
+    row([
+        row([
+            text(() -> if (get(checked)) "x" else "")
+                |> size(11.0)
+                |> bold
+                |> ink(T.accentInk),
+        ])
+            |> width(18.0)
+            |> height(18.0)
+            |> alignMid
+            |> justifyMid
+            |> bg(boxBg)
+            |> border(1.0, boxBorder)
+            |> radius(4.0),
+        text(label) |> size(13.5) |> ink(T.ink),
+    ])
+        |> gap(8.0)
+        |> alignMid
+        |> padXY(2.0, 4.0)
+        |> cursor(CursorPointer)
+        |> onClick(() -> checked ~= (b -> !b))
+}
+
+/// Flat crisp toggle switch bound to `Signal Bool` with paint-only spring thumb slide.
+pub def toggle(label: String, on: Signal Bool): View / {Build, Env} = {
+    let knobX = animate(() -> if (get(on)) 16.0 else 0.0, springSnappy());
+    let trackBg = animate(() -> if (get(on)) (useTheme()).colors.accent else (useTheme()).colors.surfaceAlt, easeOut(140.0));
+    let trackBorder = animate(() -> if (get(on)) (useTheme()).colors.accent else (useTheme()).colors.borderStrong, easeOut(140.0));
+    let knobBg = animate(() -> if (get(on)) (useTheme()).colors.accentInk else (useTheme()).colors.surface, easeOut(140.0));
+    let knobBorder = animate(() -> if (get(on)) (useTheme()).colors.accent else (useTheme()).colors.borderStrong, easeOut(140.0));
+    row([
+        text(label) |> size(13.5) |> ink(T.ink),
+        spacer(),
+        row([
+            emptyBox()
+                |> width(16.0)
+                |> height(16.0)
+                |> bg(knobBg)
+                |> border(1.0, knobBorder)
+                |> radius(3.0)
+                |> offsetX(knobX),
+        ])
+            |> width(38.0)
+            |> height(22.0)
+            |> pad(2.0)
+            |> alignMid
+            |> bg(trackBg)
+            |> border(1.0, trackBorder)
+            |> radius(4.0),
+    ])
+        |> fillW
+        |> gap(10.0)
+        |> alignMid
+        |> padXY(2.0, 4.0)
+        |> cursor(CursorPointer)
+        |> onClick(() -> on ~= (b -> !b))
+}
+
+/// Compact integer stepper (`-` / value / `+`) bound to `Signal Int`.
+pub def stepperInt(sig: Signal Int, minV: Int, maxV: Int, step: Int): View / {Build, Env} =
+    row([
+        intoView(button("-", () -> update(sig, x -> if (x - step < minV) minV else x - step)) |> sm),
+        row([
+            text(sig) |> size(13.5) |> mono |> ink(T.ink),
+        ]) |> minWidth(44.0) |> alignMid |> justifyMid |> padXY(8.0, 4.0),
+        intoView(button("+", () -> update(sig, x -> if (x + step > maxV) maxV else x + step)) |> sm),
+    ])
+        |> gap(4.0)
+        |> alignMid
+
+/// Compact float stepper (`-` / value / `+`) bound to `Signal Float`.
+pub def stepperFloat(sig: Signal Float, minV: Float, maxV: Float, step: Float): View / {Build, Env} =
+    row([
+        intoView(button("-", () -> update(sig, x -> maxFloat(minV, x - step))) |> sm),
+        row([
+            text(() -> floatToStr(get(sig))) |> size(13.5) |> mono |> ink(T.ink),
+        ]) |> minWidth(52.0) |> alignMid |> justifyMid |> padXY(8.0, 4.0),
+        intoView(button("+", () -> update(sig, x -> minFloat(maxV, x + step))) |> sm),
+    ])
+        |> gap(4.0)
+        |> alignMid
+
+/// Flat bordered segmented control bound to `Signal a`.
+pub def (Eq a) => segmented(options: List (String, a), selected: Signal a): View / {Build, Env} = {
+    let chips = carafe.dsl.buildList(() -> {
+        for (lbl, val) in options {
+            let pillBg = animate(() -> if (get(selected) == val) (useTheme()).colors.accent else transparent(), easeOut(130.0));
+            let pillInk = animate(() -> if (get(selected) == val) (useTheme()).colors.accentInk else (useTheme()).colors.inkMuted, easeOut(130.0));
+            carafe.dsl.emit(
+                row([
+                    text(lbl)
+                        |> size(13.0)
+                        |> weight(500)
+                        |> ink(pillInk),
+                ])
+                    |> padXY(12.0, 6.0)
+                    |> alignMid
+                    |> justifyMid
+                    |> bg(pillBg)
+                    |> hoverBg(tok(th -> if (get(selected) == val) th.colors.accentHover else th.colors.surfaceHover))
+                    |> radius(4.0)
+                    |> cursor(CursorPointer)
+                    |> onClick(() -> selected := val)
+            )
+        }
+    });
+    row(chips)
+        |> gap(2.0)
+        |> pad(3.0)
+        |> alignMid
+        |> bg(T.surfaceSubtle)
+        |> border(1.0, T.line)
+        |> radius(6.0)
+}
+
+/// Resizable horizontal split pane with a draggable 1px hairline divider.
+pub def splitPane(
+    leftWidth: Signal Float,
+    minW: Float,
+    maxW: Float,
+    left: () -> View / {Build, Env},
+    right: () -> View / {Build, Env}
+): View / {Build, Env} = {
+    let dragStartW = cell 0.0;
+    let dragging = cell false;
+    row([
+        col([left()]) |> width(() -> get(leftWidth)) |> fillH |> alignStretch |> clip,
+        emptyBox()
+            |> width(5.0)
+            |> fillH
+            |> bg(tok(th -> if (@dragging) th.colors.accent else transparent()))
+            |> borderTRBL(0.0, 0.0, 0.0, 1.0, T.line)
+            |> cursor(CursorColResize)
+            |> onDrag((_sx, _sy) -> {
+                dragging <- true;
+                dragStartW <- get(leftWidth)
+            }, (dx, _dy, _px, _py) -> {
+                let _ = setEq(leftWidth, clampFloat(@dragStartW + dx, minW, maxW));
+                ()
+            }),
+        col([right()]) |> grow(1.0) |> fillH |> alignStretch |> clip,
+    ]) |> fill |> alignStretch
+}

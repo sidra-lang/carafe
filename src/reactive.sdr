@@ -346,6 +346,7 @@ pub opaque data Reactor {
     envFrame: Cell EnvFrame,
     scopeDepth: Cell Int,
     scopeContexts: Vec (() -> (() -> (() -> Void))),
+    disposeCleanups: Vec (() -> Void),
 }
 instance !Send Reactor
 
@@ -385,7 +386,59 @@ pub def reactorNew(): Reactor = {
         envFrame: cell emptyEnvFrame(),
         scopeDepth: cell 0,
         scopeContexts: vecNew(),
+        disposeCleanups: vecNew(),
     }
+}
+
+/// Typed per-`Reactor` mutable state slot key.
+/// Each `Reactor` lazily initializes its own isolated state via `init()` on first access,
+/// eliminating process-level mutable singletons while keeping the module DAG strictly acyclic.
+pub opaque data SlotKey a {
+    id: Int,
+    init: () -> a,
+    values: Map Int a,
+}
+
+/// Allocate a typed per-`Reactor` state slot key with lazy initializer `init`.
+pub def slotKeyNew(init: () -> a): SlotKey a = SlotKey {
+    id: freshGlobalEnvId(),
+    init: init,
+    values: mapNew(),
+}
+
+/// Read or lazily initialize the isolated slot value owned by `r` for `key`.
+pub def reactorSlot(r: Reactor, key: SlotKey a): a = {
+    let rid = r.reactorId;
+    match mapGet(key.values, rid) {
+        Some(v) -> v,
+        None -> {
+            let v = (key.init)();
+            let _ = mapInsert(key.values, rid, v);
+            vecPush(r.disposeCleanups, () -> {
+                let _ = mapRemove(key.values, rid);
+                ()
+            });
+            v
+        },
+    }
+}
+
+/// Register a teardown callback run when `reactorDispose(r)` executes.
+pub def reactorOnDispose(r: Reactor, cb: () -> Void): Void =
+    vecPush(r.disposeCleanups, cb)
+
+/// Dispose all slot values and teardown callbacks attached to `r`.
+pub def reactorDispose(r: Reactor): Void = {
+    let i = cell (vecLen(r.disposeCleanups) - 1);
+    while (@i >= 0) {
+        match vecGet(r.disposeCleanups, @i) {
+            Some(cb) -> cb(),
+            None -> (),
+        };
+        i <- @i - 1
+    };
+    vecClear(r.disposeCleanups);
+    vecClear(r.scopeContexts)
 }
 
 /// Return the process-unique monotonic identity of `r`.

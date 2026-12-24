@@ -20,41 +20,50 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecClear}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapClear, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, withField, fieldName, withCtor, ctorName}
-use carafe.signal.{Signal, signal, peek}
+use carafe.signal.{Signal, SlotKey, compatReactor, slotKeyNew, reactorSlot, signal, peek}
 
 data HmrEntry {
     key: String,
     save: () -> String,
 }
 
-// Render-thread HMR registries (single-threaded on UI thread / Wasm).
-def hmrPending: Map String String = mapNew()
-def hmrEntries: Vec HmrEntry = vecNew()
-def hmrPendingLoaded: Cell Bool = cell false
+data HmrState {
+    pending: Map String String,
+    entries: Vec HmrEntry,
+    pendingLoaded: Cell Bool,
+}
+
+def hmrStateKey: SlotKey HmrState = slotKeyNew(() -> HmrState {
+    pending: mapNew(),
+    entries: vecNew(),
+    pendingLoaded: cell false,
+})
+
+def hmrState(): HmrState = reactorSlot(compatReactor(), hmrStateKey)
 
 /// Clear all registered HMR entries and any pending restored snapshot.
 pub def hmrReset(): Void = {
-    mapClear(hmrPending);
-    vecClear(hmrEntries);
-    hmrPendingLoaded <- false
+    mapClear(hmrState().pending);
+    vecClear(hmrState().entries);
+    hmrState().pendingLoaded <- false
 }
 
 /// Clear only registered live savers while preserving a pending snapshot waiting for `runtimeCreate`.
 pub def hmrClearEntries(): Void = {
-    vecClear(hmrEntries)
+    vecClear(hmrState().entries)
 }
 
 /// Whether a snapshot has been loaded via `hmrLoadSnapshot` and is awaiting/serving hydration.
-pub def hmrHasPending(): Bool = @hmrPendingLoaded
+pub def hmrHasPending(): Bool = @hmrState().pendingLoaded
 
 /// Number of currently registered live HMR state entries.
-pub def hmrEntryCount(): Int = vecLen(hmrEntries)
+pub def hmrEntryCount(): Int = vecLen(hmrState().entries)
 
 /// Read a raw restored value by `key` from the pending HMR snapshot (if present).
-pub def hmrPendingGet(key: String): Option String = mapGet(hmrPending, key)
+pub def hmrPendingGet(key: String): Option String = mapGet(hmrState().pending, key)
 
 /// Read all pending restored `(key, value)` pairs.
-pub def hmrPendingEntries(): Vec (String, String) = mapEntries(hmrPending)
+pub def hmrPendingEntries(): Vec (String, String) = mapEntries(hmrState().pending)
 
 // ============================================================================
 // Pure-Sidra Zero-Dep JSON Flat String-Map Codec (`{"k":"v",...}`)
@@ -290,13 +299,13 @@ pub def hmrDecodeJsonMap(raw: String): Option (Map String String) = {
 /// Load a serialized HMR snapshot string into the pending hydration table.
 /// Returns `true` if the snapshot parsed cleanly; invalid or empty strings are ignored safely.
 pub def hmrLoadSnapshot(snapshot: String): Bool = {
-    mapClear(hmrPending);
+    mapClear(hmrState().pending);
     if (strLen(snapshot) == 0) {
-        hmrPendingLoaded <- false;
+        hmrState().pendingLoaded <- false;
         false
     } else match hmrDecodeJsonMap(snapshot) {
         None -> {
-            hmrPendingLoaded <- false;
+            hmrState().pendingLoaded <- false;
             false
         },
         Some(m) -> {
@@ -305,12 +314,12 @@ pub def hmrLoadSnapshot(snapshot: String): Bool = {
             let i = cell 0;
             while (@i < n) {
                 match vecGet(entries, @i) {
-                    Some((k, v)) -> mapInsert(hmrPending, k, v),
+                    Some((k, v)) -> mapInsert(hmrState().pending, k, v),
                     None -> (),
                 };
                 i <- @i + 1
             };
-            hmrPendingLoaded <- true;
+            hmrState().pendingLoaded <- true;
             true
         },
     }
@@ -319,10 +328,10 @@ pub def hmrLoadSnapshot(snapshot: String): Bool = {
 /// Collect all registered live HMR entries into a `Map String String` (latest key wins).
 pub def hmrCollectMap(): Map String String = {
     let out: Map String String = mapNew();
-    let n = vecLen(hmrEntries);
+    let n = vecLen(hmrState().entries);
     let i = cell 0;
     while (@i < n) {
-        match vecGet(hmrEntries, @i) {
+        match vecGet(hmrState().entries, @i) {
             Some(e) -> mapInsert(out, e.key, (e.save)()),
             None -> (),
         };
@@ -337,8 +346,8 @@ pub def hmrSaveSnapshot(): String =
 
 /// Register a custom state saver under `key` and return its previously saved value (if any).
 pub def hmrRegister(key: String, save: () -> String): Option String = {
-    vecPush(hmrEntries, HmrEntry { key: key, save: save });
-    mapGet(hmrPending, key)
+    vecPush(hmrState().entries, HmrEntry { key: key, save: save });
+    mapGet(hmrState().pending, key)
 }
 
 /// Create a HMR-persisted reactive `Signal a` with custom `encode`/`decode` codecs.
@@ -349,7 +358,7 @@ pub def hmrSignal(
     encode: a -> String,
     decode: String -> Option a
 ): Signal a = {
-    let hydrated = match mapGet(hmrPending, key) {
+    let hydrated = match mapGet(hmrState().pending, key) {
         Some(raw) -> match decode(raw) {
             Some(v) -> v,
             None -> init,
@@ -357,7 +366,7 @@ pub def hmrSignal(
         None -> init,
     };
     let sig = signal(hydrated);
-    vecPush(hmrEntries, HmrEntry {
+    vecPush(hmrState().entries, HmrEntry {
         key: key,
         save: () -> encode(peek(sig)),
     });
