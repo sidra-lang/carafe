@@ -971,9 +971,17 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     NSUInteger docLen = doc.length;
     NSUInteger lo = MIN(r.location, docLen);
     NSUInteger hi = MIN(r.location + r.length, docLen);
-    if (lo > 0 && lo < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:lo])) lo -= 1;
-    if (hi > 0 && hi < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:hi])) hi += 1;
-    if (hi < lo) hi = lo;
+    if (r.length == 0) {
+        if (lo > 0 && lo < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:lo])) {
+            BOOL movingRight = (_markedText.length == 0 && lo >= _docSel.location);
+            lo = movingRight ? (lo + 1) : (lo - 1);
+        }
+        hi = lo;
+    } else {
+        if (lo > 0 && lo < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:lo])) lo -= 1;
+        if (hi > 0 && hi < docLen && CFStringIsSurrogateLowCharacter([doc characterAtIndex:hi])) hi += 1;
+        if (hi < lo) hi = lo;
+    }
     r = NSMakeRange(lo, hi - lo);
 
     if (_markedText.length > 0) {
@@ -1151,6 +1159,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)beginFloatingCursorAtPoint:(CGPoint)point {
     [self dismissEditMenu];
+    if (![self isInUIKitMutation]) [self syncImeFromSidraNotify:NO];
     _floatingCursorActive = YES;
     _floatingStartPt = point;
     UITextPosition *curPos = self.selectedTextRange ? self.selectedTextRange.start : self.endOfDocument;

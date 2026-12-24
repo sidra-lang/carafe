@@ -53,6 +53,8 @@ static NSMutableString *pastedFileName;
 static int32_t pastedFileBytes;
 static BOOL simulateFocused = YES;
 static int32_t clipboardCallbackCount;
+static int32_t mockInputScrollY;
+static double mockCaretLineY = 108.0;
 
 int32_t carafe_ime_info(int32_t field, void *fv) {
     (void)fv;
@@ -63,6 +65,7 @@ int32_t carafe_ime_info(int32_t field, void *fv) {
         case 0: case 1: return 1;
         case 2: return (int32_t)selection.location;
         case 3: return (int32_t)NSMaxRange(selection);
+        case 13: return mockInputScrollY;
         case 14: return 16;
         case 15: return 100;
         case 16: return 320;
@@ -93,9 +96,20 @@ double carafe_ime_caret_rect(int32_t u16Pos, int32_t field, void *fv) {
     (void)fv;
     if (!simulateFocused) return -1.0;
     if (field == 0) return 16.0 + (double)u16Pos * 10.0;
-    if (field == 1) return 108.0;
+    if (field == 1) return mockCaretLineY;
     if (field == 2) return 22.0;
     return -1.0;
+}
+int32_t carafe_ime_pos_at_point(double x, double y, void *fv) {
+    (void)fv;
+    if (!simulateFocused) return -1;
+    // Simulate a single-line text area clamped to row 0 (ignores vertical drift).
+    (void)y;
+    double local = x - 16.0;
+    if (local <= 0.0) return 0;
+    int32_t idx = (int32_t)llround(local / 10.0);
+    if (idx > (int32_t)doc.length) idx = (int32_t)doc.length;
+    return idx;
 }
 int32_t carafe_file_paste_info(int32_t field, void *fv) {
     (void)fv;
@@ -575,10 +589,76 @@ int main(void) {
             fprintf(stderr, "FAIL: insertText:@\"\" with stale local selection deleted text (doc=%s)\n", doc.UTF8String);
             return 30;
         }
+        // 12. Spacebar floating cursor (system keyboard) & adjustTextPosition (custom keyboard / Juxu)
+        // Fresh sync on beginFloatingCursorAtPoint: even when Sidra caret changed externally
+        doc = [@"Hi你好😀!" mutableCopy]; // UTF-16 length 7 (😀 occupies 4..5)
+        selection = NSMakeRange(7, 0);
+        mockInputScrollY = 0;
+        gen++;
+        [view syncImeFromSidraNotify:NO];
+        selection = NSMakeRange(6, 0); // external change before floating cursor starts
+        gen++;
+        [view beginFloatingCursorAtPoint:CGPointMake(200.0, 600.0)];
+        if ([view offsetFromPosition:view.beginningOfDocument toPosition:view.selectedTextRange.start] != 6 ||
+            !view.selectedTextRange.isEmpty) {
+            fprintf(stderr, "FAIL: beginFloatingCursorAtPoint: did not sync latest Sidra selection\n");
+            return 31;
+        }
+        // Drag left 30pt with ±15pt vertical wobble: moves smoothly from 6 -> 3
+        [view updateFloatingCursorAtPoint:CGPointMake(170.0, 585.0)];
+        if (!NSEqualRanges(selection, NSMakeRange(3, 0)) ||
+            [view offsetFromPosition:view.beginningOfDocument toPosition:view.selectedTextRange.start] != 3 ||
+            !view.selectedTextRange.isEmpty) {
+            fprintf(stderr, "FAIL: floating cursor drag left with -15pt wobble expected 3, got (%lu,%lu)\n",
+                    (unsigned long)selection.location, (unsigned long)selection.length);
+            return 32;
+        }
+        // Drag right 10pt with +15pt wobble (3 -> 4, before emoji) and another 10pt (4 -> 5 snaps across surrogate to 6, stays collapsed)
+        [view updateFloatingCursorAtPoint:CGPointMake(180.0, 615.0)];
+        if (!NSEqualRanges(selection, NSMakeRange(4, 0))) {
+            fprintf(stderr, "FAIL: floating cursor drag right to emoji start expected (4,0), got (%lu,%lu)\n",
+                    (unsigned long)selection.location, (unsigned long)selection.length);
+            return 33;
+        }
+        [view updateFloatingCursorAtPoint:CGPointMake(190.0, 615.0)];
+        if (!NSEqualRanges(selection, NSMakeRange(6, 0))) {
+            fprintf(stderr, "FAIL: floating cursor across emoji surrogate expected (6,0), got (%lu,%lu)\n",
+                    (unsigned long)selection.location, (unsigned long)selection.length);
+            return 34;
+        }
+        // End floating cursor ignores subsequent updates
+        [view endFloatingCursor];
+        [view updateFloatingCursorAtPoint:CGPointMake(140.0, 600.0)];
+        if (!NSEqualRanges(selection, NSMakeRange(6, 0))) {
+            fprintf(stderr, "FAIL: updateFloatingCursorAtPoint: mutated selection after endFloatingCursor\n");
+            return 35;
+        }
+        // Custom keyboard (Juxu) path: positionFromPosition:offset: across emoji + setSelectedTextRange:
+        moveCaret(view, -1); // 6 -> 5 snaps left to 4
+        if (!NSEqualRanges(selection, NSMakeRange(4, 0))) {
+            fprintf(stderr, "FAIL: moveCaret(-1) across emoji expected 4, got %lu\n", (unsigned long)selection.location);
+            return 36;
+        }
+        moveCaret(view, 1); // 4 -> 5 snaps right to 6
+        if (!NSEqualRanges(selection, NSMakeRange(6, 0))) {
+            fprintf(stderr, "FAIL: moveCaret(+1) across emoji expected 6, got %lu\n", (unsigned long)selection.location);
+            return 37;
+        }
+        // Active markedText blocks floating cursor movement
+        [view setMarkedText:@"a" selectedRange:NSMakeRange(1, 0)];
+        [view beginFloatingCursorAtPoint:CGPointMake(200.0, 600.0)];
+        [view updateFloatingCursorAtPoint:CGPointMake(150.0, 600.0)];
+        [view endFloatingCursor];
+        if (view.markedTextRange == nil) {
+            fprintf(stderr, "FAIL: floating cursor cleared active markedText\n");
+            return 38;
+        }
+        [view setMarkedText:@"" selectedRange:NSMakeRange(0, 0)];
+
         view.inputDelegate = nil;
 
         pb.items = @[];
-        fprintf(stderr, "[PASS] iOS UITextInput + UIEditMenuInteraction actions, targetRect, markedText, nested mutation depth & empty insertText contract\n");
+        fprintf(stderr, "[PASS] iOS UITextInput + UIEditMenuInteraction actions, targetRect, markedText, nested mutation depth, empty insertText & floating cursor contract\n");
     }
     return 0;
 }
