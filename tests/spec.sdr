@@ -137,10 +137,11 @@ use carafe.scroll.{
     rubberBand, stepEdgeSpring, stepInertiaVelocity, stepInertiaDelta, stackFlickVelocity,
     computeScrollThumbY, isDoubleTap, nextDesktopClickCount
 }
-use carafe.geom.{absFloat, rect, cursorName, edgesZero, SizeFixed}
+use carafe.geom.{Rect, absFloat, rect, rectZero, cursorName, edgesZero, SizeFixed}
 use carafe.text.{TextEdit, measurerNew, measureText, fontFamilyId, fontWireId}
-use carafe.paint.painterSegCacheHits
-use carafe.flex.{treeHasSelection, hitTest}
+use carafe.paint.{painterNew, painterFinish, painterSegCacheHits}
+use carafe.flex.{treeHasSelection, hitTest, nodeScreenInnerRect, nodeIdOf, paintTreeUnified}
+use carafe.tree.{CompScrollSpec, OvSlideSpec}
 use carafe.dsl
 use carafe.list
 use carafe.list.{VirtualListController}
@@ -10161,6 +10162,7 @@ def main(): Void = {
     testIosLongPressSelect();
     testCollapsibleVirtualListAndAdaptiveSheetInteraction();
     testStraddlingClippedRowPreservesChildrenAndClip();
+    testCaretLayerFollowsCompScrollAndClips();
     testWave6ReactorSlotIsolation();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
@@ -20331,4 +20333,284 @@ def testStraddlingClippedRowPreservesChildrenAndClip(): Void = {
 
     runtimeDispose(stT.rt);
     printLn("[PASS] Straddling fixed-height clipped row preserves children & vertical viewport clip inside overscan")
+}
+
+def inspectLayerDefFull(fb: carafe.paint.FrameBuffers, wantId: Int): (Bool, Int, Rect, Rect, Float) = {
+    let found = cell false;
+    let outFlags = cell 0;
+    let outClip = cell rectZero();
+    let outScClip = cell rectZero();
+    let outShX = cell 0.0;
+    let oi = cell 0;
+    let fi = cell 0;
+    let ii = cell 0;
+    while (@oi < fb.opCount) {
+        let op = arrayGet(fb.ops, @oi);
+        if (op == opLayerDef() && @fi + 20 <= fb.f32Count && @ii + 6 <= fb.i32Count) {
+            let lid = i32ToInt(arrayGet(fb.i32s, @ii));
+            let flags = i32ToInt(arrayGet(fb.i32s, @ii + 5));
+            let cx = f32ToFloat(arrayGet(fb.f32s, @fi + 10));
+            let cy = f32ToFloat(arrayGet(fb.f32s, @fi + 11));
+            let cw = f32ToFloat(arrayGet(fb.f32s, @fi + 12));
+            let ch = f32ToFloat(arrayGet(fb.f32s, @fi + 13));
+            let sx = f32ToFloat(arrayGet(fb.f32s, @fi + 14));
+            let sy = f32ToFloat(arrayGet(fb.f32s, @fi + 15));
+            let sw = f32ToFloat(arrayGet(fb.f32s, @fi + 16));
+            let sh = f32ToFloat(arrayGet(fb.f32s, @fi + 17));
+            let shX = f32ToFloat(arrayGet(fb.f32s, @fi + 18));
+            if (lid == wantId) {
+                found <- true;
+                outFlags <- flags;
+                outClip <- rect(cx, cy, cw, ch);
+                outScClip <- rect(sx, sy, sw, sh);
+                outShX <- shX
+            };
+            fi <- @fi + 20;
+            ii <- @ii + 6
+        } else if (op == opQuad()) {
+            fi <- @fi + 22
+        } else if (op == opText()) {
+            fi <- @fi + 12;
+            ii <- @ii + 3
+        } else if (op == opLine()) {
+            fi <- @fi + 13
+        } else if (op == opImage()) {
+            fi <- @fi + 14;
+            ii <- @ii + 1
+        } else if (op == opIcon()) {
+            fi <- @fi + 13;
+            ii <- @ii + 2
+        };
+        oi <- @oi + 1
+    };
+    (@found, @outFlags, @outClip, @outScClip, @outShX)
+}
+
+def findCaretQuadInLayer2(fb: carafe.paint.FrameBuffers): Option Rect = {
+    let curLayer = cell -1;
+    let res: Cell (Option Rect) = cell None;
+    let oi = cell 0;
+    let fi = cell 0;
+    let ii = cell 0;
+    while (@oi < fb.opCount) {
+        let op = arrayGet(fb.ops, @oi);
+        if (op == opLayerDef() && @fi + 20 <= fb.f32Count && @ii + 6 <= fb.i32Count) {
+            curLayer <- i32ToInt(arrayGet(fb.i32s, @ii));
+            fi <- @fi + 20;
+            ii <- @ii + 6
+        } else if (op == opQuad() && @fi + 22 <= fb.f32Count) {
+            if (@curLayer == 2) {
+                let qx = f32ToFloat(arrayGet(fb.f32s, @fi + 0));
+                let qy = f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+                let qw = f32ToFloat(arrayGet(fb.f32s, @fi + 2));
+                let qh = f32ToFloat(arrayGet(fb.f32s, @fi + 3));
+                if (qw > 0.5 && qw <= 4.0 && qh >= 10.0) {
+                    res <- Some(rect(qx, qy, qw, qh))
+                }
+            };
+            fi <- @fi + 22
+        } else if (op == opText()) {
+            fi <- @fi + 12;
+            ii <- @ii + 3
+        } else if (op == opLine()) {
+            fi <- @fi + 13
+        } else if (op == opImage()) {
+            fi <- @fi + 14;
+            ii <- @ii + 1
+        } else if (op == opIcon()) {
+            fi <- @fi + 13;
+            ii <- @ii + 2
+        };
+        oi <- @oi + 1
+    };
+    @res
+}
+
+def testCaretLayerFollowsCompScrollAndClips(): Void = {
+    let fInScroll = carafe.paint.layerFlagInScroll();
+    let fInOverlay = carafe.paint.layerFlagInOverlay();
+    let fHasScroll = carafe.paint.layerFlagHasScroll();
+    let fOvSlide = carafe.paint.layerFlagOverlaySlide();
+
+    // 1. Focused textInput inside a Base scrollBox (plus sibling scrollBox + pinned outside input)
+    let draft = signal("sk-test");
+    let outsideDraft = signal("composer");
+    let sc = scrollController();
+    let sibSc = scrollController();
+    let tBase = testerNew(400.0, 500.0, () -> {
+        let _ = col(() -> {
+            let _ = row(() -> {
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> fillW |> height(140.0);
+                    let _ = plainTextInput(draft, () -> "sk-...")
+                        |> fillW |> height(40.0) |> padXY(10.0, 4.0) |> testId("base-scroll-input");
+                    let _ = emptyBox() |> fillW |> height(600.0);
+                    ()
+                }) |> grow(1.0) |> fillH |> minHeight(0.0) |> bindScroll(sc) |> testId("base-scroll");
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> fillW |> height(600.0);
+                    ()
+                }) |> width(80.0) |> fillH |> minHeight(0.0) |> bindScroll(sibSc) |> testId("sib-scroll");
+                ()
+            }) |> fillW |> grow(1.0) |> minHeight(0.0);
+            let _ = plainTextInput(outsideDraft, () -> "msg")
+                |> fillW |> height(40.0) |> padXY(10.0, 4.0) |> testId("outside-input");
+            ()
+        }) |> fill;
+        ()
+    });
+    testerSetCompScrollEnabled(tBase, true);
+    let _ = testerStep(tBase);
+
+    let scRect = testerBounds(tBase, "base-scroll");
+    let sibRect = testerBounds(tBase, "sib-scroll");
+    let scNode = match testerFindTag(tBase, "base-scroll") { Some(n) -> n, None -> panic("missing base-scroll") };
+    let sibNode = match testerFindTag(tBase, "sib-scroll") { Some(n) -> n, None -> panic("missing sib-scroll") };
+    let inpNode = match testerFindTag(tBase, "base-scroll-input") { Some(n) -> n, None -> panic("missing base-scroll-input") };
+    assert(testerClickTag(tBase, "base-scroll-input"));
+    let _ = testerStep(tBase);
+
+    let p = painterNew(400.0, 500.0, rgb(255, 255, 255));
+    let _ = paintTreeUnified(tBase.rt.tree, p, 400.0, 500.0, true, None, None);
+    let fbRest = painterFinish(p);
+    let (okL2, flL2, clipL2, _, _) = inspectLayerDefFull(fbRest, 2);
+    assert(okL2);
+    assert((flL2 & fInScroll) != 0);
+    assert((flL2 & fInOverlay) == 0);
+    assert((flL2 & fHasScroll) == 0);
+    assert(absFloat(clipL2.y - scRect.y) < 0.5 && absFloat(clipL2.h - scRect.h) < 0.5);
+    let inpInner0 = nodeScreenInnerRect(tBase.rt.tree, inpNode);
+    let c0 = match findCaretQuadInLayer2(fbRest) { Some(r) -> r, None -> panic("missing caret quad in Layer 2") };
+    let midC0 = c0.y + c0.h * 0.5;
+    let midI0 = inpInner0.y + inpInner0.h * 0.5;
+    assert(c0.y >= inpInner0.y - 0.5 && c0.y + c0.h <= inpInner0.y + inpInner0.h + 0.5);
+    assert(absFloat(midC0 - midI0) <= 1.0);
+
+    // Concurrent compScroll (positive scroll & negative rubber-band overscroll) on the owning scrollBox
+    let specDown = CompScrollSpec {
+        scrollNodeId: nodeIdOf(scNode),
+        scrollInOverlay: false,
+        scrollClip: scRect,
+        scrollDeltaY: -40.0,
+        scrollVboY: 0.0,
+        scrollThumbY: 12.0,
+    };
+    let _ = paintTreeUnified(tBase.rt.tree, p, 400.0, 500.0, false, Some(specDown), None);
+    let fbDown = painterFinish(p);
+    let (okD, flD, _, scD, shD) = inspectLayerDefFull(fbDown, 2);
+    assert(okD && (flD & fInScroll) != 0 && (flD & fHasScroll) != 0);
+    assert(absFloat(shD - (-40.0)) < 0.01);
+    assert(absFloat(scD.y - scRect.y) < 0.5 && absFloat(scD.h - scRect.h) < 0.5);
+
+    let specBand = CompScrollSpec { ..specDown, scrollDeltaY: 24.0, scrollThumbY: 0.0 };
+    let _ = paintTreeUnified(tBase.rt.tree, p, 400.0, 500.0, false, Some(specBand), None);
+    let fbBand = painterFinish(p);
+    let (okB, flB, _, _, shB) = inspectLayerDefFull(fbBand, 2);
+    assert(okB && (flB & fInScroll) != 0 && (flB & fHasScroll) != 0);
+    assert(absFloat(shB - 24.0) < 0.01);
+
+    // Sibling scrollBox scrolling MUST NOT shift Layer 2 belonging to `base-scroll`
+    let specSib = CompScrollSpec {
+        scrollNodeId: nodeIdOf(sibNode),
+        scrollInOverlay: false,
+        scrollClip: sibRect,
+        scrollDeltaY: -80.0,
+        scrollVboY: 0.0,
+        scrollThumbY: 20.0,
+    };
+    let _ = paintTreeUnified(tBase.rt.tree, p, 400.0, 500.0, false, Some(specSib), None);
+    let fbSib = painterFinish(p);
+    let (okS, flS, _, _, shS) = inspectLayerDefFull(fbSib, 2);
+    assert(okS && (flS & fInScroll) != 0 && (flS & fHasScroll) == 0);
+    assert(absFloat(shS) < 0.01);
+
+    // Settled scroll updates Layer 2 caret Y by exact -40pt and keeps it centered inside scrolled input
+    testerScrollAt(tBase, scRect.x + 40.0, scRect.y + 40.0, 0.0, 40.0);
+    testerAdvanceMs(tBase, 250);
+    let _ = testerStep(tBase);
+    let _ = paintTreeUnified(tBase.rt.tree, p, 400.0, 500.0, true, None, None);
+    let fbSettle = painterFinish(p);
+    let inpInner1 = nodeScreenInnerRect(tBase.rt.tree, inpNode);
+    let c1 = match findCaretQuadInLayer2(fbSettle) { Some(r) -> r, None -> panic("missing caret after scroll settle") };
+    assert(absFloat(c1.y - (c0.y - 40.0)) < 0.5);
+    assert(absFloat((c1.y + c1.h * 0.5) - (inpInner1.y + inpInner1.h * 0.5)) <= 1.0);
+
+    // Focused input outside scrollBox MUST NOT carry layerFlagInScroll / layerFlagHasScroll
+    assert(testerClickTag(tBase, "outside-input"));
+    let _ = testerStep(tBase);
+    let _ = paintTreeUnified(tBase.rt.tree, p, 400.0, 500.0, true, Some(specDown), None);
+    let fbOut = painterFinish(p);
+    let (okO, flO, _, _, shO) = inspectLayerDefFull(fbOut, 2);
+    assert(okO && (flO & fInScroll) == 0 && (flO & fHasScroll) == 0);
+    assert(absFloat(shO) < 0.01);
+    runtimeDispose(tBase.rt);
+
+    // 2. Focused textInput inside an Overlay scrollBox (iPhone full-screen account modal scenario)
+    let ovOpen = signal(true);
+    let ovDraft = signal("sk-...");
+    let ovSc = scrollController();
+    let tOv = testerNew(390.0, 844.0, () -> {
+        let _ = emptyBox() |> fill;
+        let _ = presentOverlay(ovOpen, () -> (), linear(0.0), linear(0.0), _ -> {
+            let _ = col(() -> {
+                let _ = emptyBox() |> fillW |> height(52.0);
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> fillW |> height(220.0);
+                    let _ = plainTextInput(ovDraft, () -> "sk-...")
+                        |> fillW |> height(42.0) |> padXY(10.0, 4.0) |> testId("ov-scroll-input");
+                    let _ = emptyBox() |> fillW |> height(900.0);
+                    ()
+                }) |> fillW |> grow(1.0) |> minHeight(0.0) |> bindScroll(ovSc) |> testId("ov-scroll");
+                let _ = emptyBox() |> fillW |> height(60.0);
+                ()
+            }) |> fill;
+            ()
+        });
+        ()
+    });
+    testerSetCompScrollEnabled(tOv, true);
+    let _ = testerStep(tOv);
+    let ovScNode = match testerFindTag(tOv, "ov-scroll") { Some(n) -> n, None -> panic("missing ov-scroll") };
+    let ovScRect = testerBounds(tOv, "ov-scroll");
+    let ovInpNode = match testerFindTag(tOv, "ov-scroll-input") { Some(n) -> n, None -> panic("missing ov-input") };
+    assert(testerClickTag(tOv, "ov-scroll-input"));
+    let _ = testerStep(tOv);
+
+    let p2 = painterNew(390.0, 844.0, rgb(255, 255, 255));
+    let _ = paintTreeUnified(tOv.rt.tree, p2, 390.0, 844.0, true, None, None);
+    let fbOv0 = painterFinish(p2);
+    let (okOv0, flOv0, clipOv0, _, _) = inspectLayerDefFull(fbOv0, 2);
+    assert(okOv0);
+    assert((flOv0 & fInScroll) != 0);
+    assert((flOv0 & fInOverlay) != 0);
+    assert((flOv0 & fHasScroll) == 0);
+    assert(absFloat(clipOv0.y - ovScRect.y) < 0.5 && absFloat(clipOv0.h - ovScRect.h) < 0.5);
+    let ovInner0 = nodeScreenInnerRect(tOv.rt.tree, ovInpNode);
+    let ovC0 = match findCaretQuadInLayer2(fbOv0) { Some(r) -> r, None -> panic("missing overlay caret") };
+    assert(ovC0.y >= ovInner0.y - 0.5 && ovC0.y + ovC0.h <= ovInner0.y + ovInner0.h + 0.5);
+
+    // Overlay compScroll (rubber-band pull down + scroll up) shifts Layer 2 in lockstep
+    let specOv = CompScrollSpec {
+        scrollNodeId: nodeIdOf(ovScNode),
+        scrollInOverlay: true,
+        scrollClip: ovScRect,
+        scrollDeltaY: 32.0,
+        scrollVboY: 0.0,
+        scrollThumbY: 0.0,
+    };
+    let _ = paintTreeUnified(tOv.rt.tree, p2, 390.0, 844.0, false, Some(specOv), None);
+    let fbOvBand = painterFinish(p2);
+    let (okOvB, flOvB, _, _, shOvB) = inspectLayerDefFull(fbOvBand, 2);
+    assert(okOvB && (flOvB & fInScroll) != 0 && (flOvB & fInOverlay) != 0 && (flOvB & fHasScroll) != 0);
+    assert(absFloat(shOvB - 32.0) < 0.01);
+
+    // Overlay swipe-back (ovSlide) slides Layer 2 with the overlay
+    let _ = paintTreeUnified(tOv.rt.tree, p2, 390.0, 844.0, false, None, Some(OvSlideSpec { dx: 120.0, scrimAlpha: 0.6 }));
+    let fbOvSl = painterFinish(p2);
+    let (okOvS, flOvS, _, _, shOvS) = inspectLayerDefFull(fbOvSl, 2);
+    assert(okOvS && (flOvS & fOvSlide) != 0 && (flOvS & fInOverlay) != 0);
+    assert(absFloat(shOvS - 120.0) < 0.01);
+
+    runtimeDispose(tOv.rt);
+    printLn("[PASS] Layer 2 caret/selection tracks compScroll (Base/Overlay/overscroll), isolates siblings & outside inputs, and follows ovSlide")
 }

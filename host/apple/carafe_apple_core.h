@@ -2524,27 +2524,27 @@ void carafe_host_configure_font_slot(
         CarafeMetalLayer *ent = _layers[@(fl.layerId)];
         if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->lastBuf) continue;
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
-        BOOL isOvSlide = (fl.layerId == 1 || fl.layerId >= 16) && (fl.flags & 8) != 0;
+        BOOL isOvSlide = (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 8) != 0;
         if (isOvSlide) { scX = 0.0f; scY = 0.0f; scW = -1.0f; scH = h; }
         BOOL hasSc = ((fl.flags & 2) != 0) || isOvSlide;
         if (compScroll) {
-            BOOL layerInOv = (fl.layerId == 1) || (fl.layerId >= 16 && (fl.flags & 64) != 0);
+            BOOL layerInOv = (fl.layerId == 1) || ((fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 64) != 0);
             if (layerInOv == inOv) {
                 isOvSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
-                if (isCompSlide && (fl.layerId == 1 || fl.layerId >= 16)) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
+                if (isCompSlide && (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2)) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
                 else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
                 else if (!isCompSlide && hasPromOwner && fl.layerId >= 16 && (fl.flags & 128) != 0
                     && fl.bx < scR + 0.5f && fl.bx + fl.bw > cx - 0.5f && fl.by < scB + 0.5f && fl.by + fl.bh > cy - 0.5f) {
                     hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
                 }
-                else if (!isCompSlide && fl.layerId >= 16 && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
+                else if (!isCompSlide && (fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
                     hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
                 }
             }
         }
         float snapShX = hasSc ? (roundf(shX * dpr) * invDpr) : 0.0f;
         float snapShY = (hasSc && scW >= 0.0f && shY > -9000.0f) ? (roundf(shY * dpr) * invDpr) : shY;
-        float lcw = (fl.layerId >= 16 && fl.cw > 0.0f) ? fl.cw : 0.0f;
+        float lcw = ((fl.layerId >= 16 || fl.layerId == 2) && fl.cw > 0.0f) ? fl.cw : 0.0f;
         float snapTx = (fl.sc == 1.0f) ? (roundf(fl.tx * dpr) * invDpr) : fl.tx;
         float snapTy = (fl.sc == 1.0f) ? (roundf(fl.ty * dpr) * invDpr) : fl.ty;
         UniformsCPU uni = {
