@@ -181,3 +181,102 @@ jobs:
           ./build/carafe-showcase --smoke
           make showcase-ios-sim
           test -x build/CarafeShowcase.app/CarafeShowcase
+
+  detect-windows:
+    name: Detect Windows CI Trigger
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      run_windows: ${{ steps.check.outputs.run_windows }}
+    steps:
+      - name: Decide whether Windows CI should run
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case ",$PR_LABELS," in
+            *",run-windows,"*)
+              echo "run_windows=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          FILES="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename')"
+          if printf '%s\n' "$FILES" | grep -qE '^(host/windows/|sidra\.toml$|Makefile$|examples/showcase/sidra\.toml$|\.github/workflows/ci\.yml$)'; then
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_windows=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows-native:
+    name: Test & Native D3D11 Smoke (windows-x86_64)
+    needs: detect-windows
+    if: needs.detect-windows.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up LLVM/Clang & GNU Make (Windows)
+        run: |
+          if [ -d "/c/Program Files/LLVM/bin" ]; then
+            echo "/c/Program Files/LLVM/bin" >> "$GITHUB_PATH"
+            export PATH="/c/Program Files/LLVM/bin:$PATH"
+          fi
+          if ! command -v make >/dev/null 2>&1; then
+            choco install -y make --no-progress
+            echo "/c/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+            export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+          fi
+          clang --version | head -n 1
+          make --version | head -n 1
+
+      - name: Resolve Sidra compiler commit
+        id: sidra-rev
+        run: |
+          SHA="$(git ls-remote https://github.com/sidra-lang/sidra.sdr.git refs/heads/main | awk '{print $1}')"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Sidra toolchain (Windows)
+        id: cache-sidra-win
+        uses: actions/cache@v4
+        with:
+          path: ~/.sidra
+          key: sidra-carafe-win-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sidra-rev.outputs.sha }}
+
+      - name: Build Sidra toolchain (on cache miss)
+        if: steps.cache-sidra-win.outputs.cache-hit != 'true'
+        run: |
+          SRC="$(mktemp -d)"
+          git init "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/sidra-lang/sidra.sdr.git "${{ steps.sidra-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          make -C "$SRC" -j4 runtime stage1 stage2
+          mkdir -p "$HOME/.sidra/bin" "$HOME/.sidra/lib"
+          cp "$SRC/build/sidra2.exe" "$HOME/.sidra/bin/sidra.exe"
+          cp "$SRC/build/libsidra_runtime.a" "$HOME/.sidra/lib/libsidra_runtime.a"
+          rm -rf "$SRC"
+
+      - name: Add Sidra to PATH
+        run: echo "$HOME/.sidra/bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck, test, build showcase D3D11 native, --smoke & --shot PNG
+        run: |
+          sidra check
+          sidra test
+          mkdir -p build
+          (cd examples/showcase && sidra build --target native --release -o ../../build/carafe-showcase.exe)
+          ./build/carafe-showcase.exe --smoke
+          ./build/carafe-showcase.exe --shot build/showcase_win.png --width 1040 --height 720
+          test -s build/showcase_win.png
+          python -c "d=open('build/showcase_win.png','rb').read(8); assert d==b'\x89PNG\r\n\x1a\n', f'bad png: {d!r}'; print('PNG verified, bytes:', len(open('build/showcase_win.png','rb').read()))"
