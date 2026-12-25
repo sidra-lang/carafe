@@ -16,6 +16,10 @@
     BOOL _forceNextFrame;
     BOOL _presentedScrollThisStep;
     NSString *_markedText;
+    NSRange _markedSelectedRange;
+    NSUInteger _markedOrigin;
+    int32_t _lastImeStateGen;
+    NSRect _lastImeScreenRect;
     BOOL _handlingKey;
     CGFloat _lastDpr;
     CGFloat _presentedW, _presentedH, _presentedDpr;
@@ -29,12 +33,69 @@
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
+- (void)clearMarkedState;
+- (void)invalidateImeCoords;
+- (void)syncImeCoordsIfNeeded;
 @end
 
 static CarafeMetalView *g_active_view = nil;
 static NSRect           g_ime_rect = { {0, 0}, {0, 0} };
+static int32_t          g_ime_input_id = -1;
 static BOOL             g_ime_active = NO;
 static atomic_bool      g_redraw_pending = ATOMIC_VAR_INIT(false);
+
+static BOOL carafe_macos_ime_bridge_available(void) {
+    return carafe_ime_info(0, NULL) != -999999;
+}
+
+static BOOL carafe_macos_ime_is_focused(void) {
+    return carafe_macos_ime_bridge_available() && carafe_ime_info(0, NULL) == 1;
+}
+
+static NSRect carafe_macos_clamp_rect_to_bounds(NSRect r, NSRect bounds) {
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return r;
+    CGFloat w = r.size.width > 0.0 ? MIN(r.size.width, bounds.size.width) : 1.0;
+    CGFloat h = r.size.height > 0.0 ? MIN(r.size.height, bounds.size.height) : 1.0;
+    CGFloat minX = NSMinX(bounds);
+    CGFloat maxX = MAX(minX, NSMaxX(bounds) - w);
+    CGFloat minY = NSMinY(bounds);
+    CGFloat maxY = MAX(minY, NSMaxY(bounds) - h);
+    CGFloat x = MIN(MAX(r.origin.x, minX), maxX);
+    CGFloat y = MIN(MAX(r.origin.y, minY), maxY);
+    return NSMakeRect(x, y, w, h);
+}
+
+static NSRect carafe_macos_ime_local_rect(
+    NSRange range,
+    NSUInteger fallbackU16,
+    NSRect fallbackBox,
+    NSRect viewBounds,
+    BOOL hasCaretBridge,
+    NSRange *outActualRange
+) {
+    NSUInteger startU16 = (range.location == NSNotFound) ? fallbackU16 : range.location;
+    NSUInteger lenU16 = (range.location == NSNotFound) ? 0 : range.length;
+    if (outActualRange) *outActualRange = NSMakeRange(startU16, lenU16);
+
+    if (hasCaretBridge) {
+        double sx = carafe_ime_caret_rect((int32_t)startU16, 0, NULL);
+        double sy = carafe_ime_caret_rect((int32_t)startU16, 1, NULL);
+        double sh = carafe_ime_caret_rect((int32_t)startU16, 2, NULL);
+        if (sh > 0.0) {
+            double sw = 1.0;
+            if (lenU16 > 0) {
+                double ex = carafe_ime_caret_rect((int32_t)(startU16 + lenU16), 0, NULL);
+                double ey = carafe_ime_caret_rect((int32_t)(startU16 + lenU16), 1, NULL);
+                double eh = carafe_ime_caret_rect((int32_t)(startU16 + lenU16), 2, NULL);
+                if (eh > 0.0 && fabs(ey - sy) < 1.0 && ex >= sx) {
+                    sw = MAX(1.0, ex - sx);
+                }
+            }
+            return carafe_macos_clamp_rect_to_bounds(NSMakeRect(sx, sy, sw, sh), viewBounds);
+        }
+    }
+    return carafe_macos_clamp_rect_to_bounds(fallbackBox, viewBounds);
+}
 
 static void carafe_platform_schedule_redraw(void) {
     if (!g_active_view) return;
@@ -75,13 +136,24 @@ void carafe_host_set_cursor(const char *cursor) {
 }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
-    (void)inputId; (void)text; (void)enterKeyHint;
+    (void)text; (void)enterKeyHint;
     g_ime_rect = NSMakeRect(x, y, w, h);
+    BOOL switched = (inputId != g_ime_input_id);
+    g_ime_input_id = inputId;
     g_ime_active = YES;
+    if (g_active_view) {
+        if (switched) [g_active_view clearMarkedState];
+        [g_active_view invalidateImeCoords];
+    }
 }
 
 void carafe_host_blur_ime(void) {
     g_ime_active = NO;
+    g_ime_input_id = -1;
+    if (g_active_view) {
+        [g_active_view clearMarkedState];
+        [g_active_view invalidateImeCoords];
+    }
 }
 
 void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
@@ -393,6 +465,10 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     self.layer = _metalLayer;
     _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _markedText = @"";
+    _markedSelectedRange = NSMakeRange(0, 0);
+    _markedOrigin = NSNotFound;
+    _lastImeStateGen = -1;
+    _lastImeScreenRect = NSZeroRect;
     _lastPacedHz = -1.0f;
     _forceNextFrame = YES;
     [self syncLayerMetrics];
@@ -433,6 +509,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 }
 
 - (void)dealloc {
+    if (g_active_view == self) g_active_view = nil;
     if (_displayLink) {
         [_displayLink invalidate];
         _displayLink = nil;
@@ -449,6 +526,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    if (self.window && !g_active_view) g_active_view = self;
     [self syncLayerMetrics];
     if (self.window && !_displayLink) {
         _displayLink = [self displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
@@ -535,6 +613,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     _presentedScrollThisStep = NO;
     if (_renderer) [_renderer setViewportW:(float)sz.width h:(float)sz.height dpr:(float)dpr];
     uint8_t changed = carafe_step_frame(sz.width, sz.height, NULL);
+    [self syncImeCoordsIfNeeded];
     if (_presentedScrollThisStep) {
         _presentedW = sz.width;
         _presentedH = sz.height;
@@ -601,6 +680,12 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
         (_forceNextFrame || [self viewportMismatchForSize:sz dpr:[self currentBackingScale]])) {
         [self redrawForResizeOrBackingChange];
     }
+    [self invalidateImeCoords];
+}
+
+- (void)windowDidMove:(NSNotification *)note {
+    (void)note;
+    [self invalidateImeCoords];
 }
 
 - (void)windowDidEndLiveResize:(NSNotification *)note {
@@ -671,7 +756,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     uint8_t cmd   = ((flags & NSEventModifierFlagCommand) || (flags & NSEventModifierFlagControl)) ? 1 : 0;
     BOOL opt      = (flags & NSEventModifierFlagOption) != 0;
 
-    if (g_ime_active && !cmd) {
+    if ((g_ime_active || carafe_macos_ime_is_focused()) && !cmd) {
         _handlingKey = YES;
         [self interpretKeyEvents:@[ev]];
         _handlingKey = NO;
@@ -709,30 +794,119 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     if (name) carafe_key_down(name, shift, cmd, NULL);
 }
 
+- (void)clearMarkedState {
+    _markedText = @"";
+    _markedSelectedRange = NSMakeRange(0, 0);
+    _markedOrigin = NSNotFound;
+}
+
+- (void)invalidateImeCoords {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self invalidateImeCoords];
+        });
+        return;
+    }
+    if (self.window && self.inputContext) [self.inputContext invalidateCharacterCoordinates];
+}
+
+- (NSUInteger)currentMarkedOrigin {
+    if (carafe_macos_ime_is_focused()) {
+        int32_t cur = carafe_ime_info(6, NULL);
+        if (cur >= 0) return (NSUInteger)cur;
+    }
+    return (_markedOrigin == NSNotFound) ? 0 : _markedOrigin;
+}
+
+- (NSUInteger)currentImeCaretU16 {
+    if (_markedText.length > 0) {
+        NSUInteger origin = [self currentMarkedOrigin];
+        NSUInteger rel = MIN(_markedSelectedRange.location, _markedText.length);
+        return origin + rel;
+    }
+    if (carafe_macos_ime_is_focused()) {
+        int32_t cur = carafe_ime_info(6, NULL);
+        if (cur >= 0) return (NSUInteger)cur;
+    }
+    return 0;
+}
+
+- (void)syncImeCoordsIfNeeded {
+    if (!g_ime_active && !carafe_macos_ime_is_focused()) {
+        _lastImeStateGen = -1;
+        _lastImeScreenRect = NSZeroRect;
+        return;
+    }
+    int32_t gen = carafe_macos_ime_bridge_available() ? carafe_ime_info(8, NULL) : -1;
+    NSRect cur = [self firstRectForCharacterRange:NSMakeRange([self currentImeCaretU16], 0) actualRange:NULL];
+    if (gen != _lastImeStateGen ||
+        fabs(cur.origin.x - _lastImeScreenRect.origin.x) > 0.5 ||
+        fabs(cur.origin.y - _lastImeScreenRect.origin.y) > 0.5 ||
+        fabs(cur.size.height - _lastImeScreenRect.size.height) > 0.5) {
+        _lastImeStateGen = gen;
+        _lastImeScreenRect = cur;
+        [self invalidateImeCoords];
+    }
+}
+
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
-    _markedText = @"";
+    [self clearMarkedState];
     if (s.length > 0) carafe_ime_commit(s.UTF8String ?: "", NULL);
+    [self invalidateImeCoords];
     carafe_platform_schedule_redraw();
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)selectedRange; (void)replacementRange;
+    (void)replacementRange;
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)string string] : (NSString *)string;
-    _markedText = s ?: @"";
+    NSString *next = s ?: @"";
+    if (next.length == 0) {
+        [self clearMarkedState];
+    } else {
+        if (_markedText.length == 0) {
+            _markedOrigin = carafe_macos_ime_is_focused() ? (NSUInteger)MAX(0, carafe_ime_info(6, NULL)) : 0;
+        }
+        _markedText = next;
+        NSUInteger loc = (selectedRange.location == NSNotFound) ? next.length : MIN(selectedRange.location, next.length);
+        NSUInteger len = (selectedRange.location == NSNotFound) ? 0 : MIN(selectedRange.length, next.length - loc);
+        _markedSelectedRange = NSMakeRange(loc, len);
+    }
     carafe_ime_preedit(_markedText.UTF8String ?: "", NULL);
+    [self invalidateImeCoords];
     carafe_platform_schedule_redraw();
 }
 
 - (void)unmarkText {
-    _markedText = @"";
+    [self clearMarkedState];
     carafe_ime_preedit("", NULL);
+    [self invalidateImeCoords];
     carafe_platform_schedule_redraw();
 }
 
-- (NSRange)selectedRange { return NSMakeRange(0, 0); }
-- (NSRange)markedRange { return _markedText.length > 0 ? NSMakeRange(0, _markedText.length) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)selectedRange {
+    if (_markedText.length > 0) {
+        NSUInteger origin = [self currentMarkedOrigin];
+        NSUInteger loc = MIN(_markedSelectedRange.location, _markedText.length);
+        NSUInteger len = MIN(_markedSelectedRange.length, _markedText.length - loc);
+        return NSMakeRange(origin + loc, len);
+    }
+    if (carafe_macos_ime_is_focused()) {
+        int32_t selStart = MAX(0, carafe_ime_info(2, NULL));
+        int32_t selEnd = MAX(selStart, carafe_ime_info(3, NULL));
+        return NSMakeRange((NSUInteger)selStart, (NSUInteger)(selEnd - selStart));
+    }
+    return NSMakeRange(0, 0);
+}
+
+- (NSRange)markedRange {
+    if (_markedText.length > 0) {
+        return NSMakeRange([self currentMarkedOrigin], _markedText.length);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
 - (BOOL)hasMarkedText { return _markedText.length > 0; }
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
     (void)range; (void)actualRange; return nil;
@@ -741,9 +915,20 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (NSUInteger)characterIndexForPoint:(NSPoint)point { (void)point; return 0; }
 
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
-    (void)range; (void)actualRange;
-    if (!self.window) return NSZeroRect;
-    NSRect winRect = [self convertRect:g_ime_rect toView:nil];
+    if (!self.window) {
+        if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
+        return NSZeroRect;
+    }
+    BOOL hasCaretBridge = carafe_macos_ime_is_focused();
+    NSRect localRect = carafe_macos_ime_local_rect(
+        range,
+        [self currentImeCaretU16],
+        g_ime_rect,
+        self.bounds,
+        hasCaretBridge,
+        actualRange
+    );
+    NSRect winRect = [self convertRect:localRect toView:nil];
     return [self.window convertRectToScreen:winRect];
 }
 
