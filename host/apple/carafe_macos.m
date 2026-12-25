@@ -7,19 +7,24 @@
 #import "carafe_apple_core.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-@interface CarafeMetalView : NSView <NSTextInputClient> {
+@interface CarafeMetalView : NSView <NSTextInputClient, NSWindowDelegate> {
     CAMetalLayer *_metalLayer;
     CarafeMetalRenderer *_renderer;
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
+    BOOL _forceNextFrame;
     BOOL _presentedScrollThisStep;
     NSString *_markedText;
     BOOL _handlingKey;
     CGFloat _lastDpr;
+    CGFloat _presentedW, _presentedH, _presentedDpr;
+    uint64_t _resizeTxGen;
     float _lastPacedHz;
     CFTimeInterval _lastResizeDrawTime;
 }
+- (void)syncLayerMetrics;
 - (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx;
+- (void)redrawForResizeOrBackingChange;
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
@@ -216,16 +221,25 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (!self) return nil;
+    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    self.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
     self.wantsLayer = YES;
     _metalLayer = [CAMetalLayer layer];
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     _metalLayer.device = dev;
     _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     _metalLayer.framebufferOnly = YES;
+    _metalLayer.opaque = YES;
+    // Prevent non-uniform stretching of any stale drawable during resize bursts (e.g. tiling WMs).
+    _metalLayer.contentsGravity = kCAGravityTopLeft;
+    _metalLayer.presentsWithTransaction = NO;
     self.layer = _metalLayer;
     _renderer = [[CarafeMetalRenderer alloc] initWithDevice:dev];
     _markedText = @"";
     _lastPacedHz = -1.0f;
+    _forceNextFrame = YES;
+    [self syncLayerMetrics];
 
     NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:NSZeroRect
                                                       options:(NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect)
@@ -233,6 +247,33 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
                                                      userInfo:nil];
     [self addTrackingArea:ta];
     return self;
+}
+
+- (CGFloat)currentBackingScale {
+    CGFloat dpr = 0.0;
+    if (self.window) {
+        dpr = self.window.backingScaleFactor;
+        if (dpr < 1.0 && self.window.screen) dpr = self.window.screen.backingScaleFactor;
+    }
+    if (dpr < 1.0 && NSScreen.mainScreen) dpr = NSScreen.mainScreen.backingScaleFactor;
+    if (dpr < 1.0) dpr = 2.0;
+    return dpr;
+}
+
+- (void)syncLayerMetrics {
+    CGFloat dpr = [self currentBackingScale];
+    if (fabs(_metalLayer.contentsScale - dpr) > 0.001) _metalLayer.contentsScale = dpr;
+    NSSize sz = self.bounds.size;
+    if (sz.width > 0 && sz.height > 0) {
+        CGSize wantPx = carafe_metal_pixel_size(sz, dpr);
+        if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantPx)) _metalLayer.drawableSize = wantPx;
+    }
+}
+
+- (BOOL)viewportMismatchForSize:(NSSize)sz dpr:(CGFloat)dpr {
+    return fabs(sz.width - _presentedW) > 0.01 ||
+           fabs(sz.height - _presentedH) > 0.01 ||
+           fabs(dpr - _presentedDpr) > 0.01;
 }
 
 - (void)dealloc {
@@ -252,12 +293,35 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    [self syncLayerMetrics];
     if (self.window && !_displayLink) {
         _displayLink = [self displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
         _lastPacedHz = 0.0f;
-        _displayLink.paused = !_needsFrame;
+        _displayLink.paused = !(_needsFrame || _forceNextFrame);
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    if (self.window && [self viewportMismatchForSize:self.bounds.size dpr:[self currentBackingScale]]) {
+        _forceNextFrame = YES;
+        [self wakeDisplayLink];
+    }
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self syncLayerMetrics];
+    if ([self viewportMismatchForSize:self.bounds.size dpr:[self currentBackingScale]]) {
+        _forceNextFrame = YES;
+        [self redrawForResizeOrBackingChange];
+    }
+}
+
+- (void)layout {
+    [super layout];
+    [self syncLayerMetrics];
+    NSSize sz = self.bounds.size;
+    if (sz.width > 0 && sz.height > 0 && [self viewportMismatchForSize:sz dpr:[self currentBackingScale]]) {
+        [self redrawForResizeOrBackingChange];
     }
 }
 
@@ -278,11 +342,13 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 }
 
 - (void)onDisplayLink:(CADisplayLink *)link {
-    CFTimeInterval frameDur = link.targetTimestamp - link.timestamp;
-    if (frameDur > 0.0 && (CACurrentMediaTime() - _lastResizeDrawTime) < frameDur) return;
+    if (!_forceNextFrame) {
+        CFTimeInterval frameDur = link.targetTimestamp - link.timestamp;
+        if (frameDur > 0.0 && (CACurrentMediaTime() - _lastResizeDrawTime) < frameDur) return;
+    }
     _needsFrame = NO;
     [self redrawIfDirty:NO syncTransaction:NO];
-    if (_needsFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
+    if (_needsFrame || _forceNextFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
     else link.paused = YES;
 }
 
@@ -291,36 +357,107 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
                            deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv {
-    CGFloat dpr = self.window ? self.window.backingScaleFactor : 2.0;
-    if (dpr < 1.0) dpr = 1.0;
-    return carafe_metal_present_scroll(_renderer, _metalLayer, self.bounds.size, dpr, &_lastDpr,
+    if (_metalLayer.presentsWithTransaction || _forceNextFrame) return 0;
+    NSSize sz = self.bounds.size;
+    CGFloat dpr = [self currentBackingScale];
+    if ([self viewportMismatchForSize:sz dpr:dpr]) return 0;
+    return carafe_metal_present_scroll(_renderer, _metalLayer, sz, dpr, &_lastDpr,
                                        &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv);
 }
 
 - (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx {
     NSSize sz = self.bounds.size;
     if (sz.width <= 0 || sz.height <= 0) return;
-    CGFloat dpr = self.window ? self.window.backingScaleFactor : 2.0;
-    if (dpr < 1.0) dpr = 1.0;
-    BOOL dprChanged = (fabs(dpr - _lastDpr) > 0.01);
+    CGFloat dpr = [self currentBackingScale];
+    CGSize wantPx = carafe_metal_pixel_size(sz, dpr);
+    if (fabs(_metalLayer.contentsScale - dpr) > 0.001) _metalLayer.contentsScale = dpr;
+    if (!CGSizeEqualToSize(_metalLayer.drawableSize, wantPx)) _metalLayer.drawableSize = wantPx;
+
+    BOOL vpMismatch = [self viewportMismatchForSize:sz dpr:dpr];
+    BOOL needDraw = force || vpMismatch || _forceNextFrame;
 
     _presentedScrollThisStep = NO;
     if (_renderer) [_renderer setViewportW:(float)sz.width h:(float)sz.height dpr:(float)dpr];
     uint8_t changed = carafe_step_frame(sz.width, sz.height, NULL);
-    if (_presentedScrollThisStep) return;
-    if (!changed && !force && !dprChanged) return;
+    if (_presentedScrollThisStep) {
+        _presentedW = sz.width;
+        _presentedH = sz.height;
+        _presentedDpr = dpr;
+        _forceNextFrame = NO;
+        return;
+    }
+    if (!changed && !needDraw) return;
 
     id<CAMetalDrawable> drawable = carafe_metal_next_drawable(_metalLayer, sz, dpr, &_lastDpr);
-    if (!drawable) { _needsFrame = YES; return; }
-    [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr syncTransaction:syncTx];
+    if (!drawable ||
+        drawable.texture.width != (NSUInteger)wantPx.width ||
+        drawable.texture.height != (NSUInteger)wantPx.height) {
+        // Never discard a resize/DPR redraw after carafe_step_frame has consumed the dirty bit.
+        _forceNextFrame = YES;
+        [self wakeDisplayLink];
+        return;
+    }
+    BOOL effectiveSyncTx = syncTx || _metalLayer.presentsWithTransaction;
+    [_renderer renderIntoTexture:drawable.texture drawable:drawable logicalW:(float)sz.width logicalH:(float)sz.height dpr:(float)dpr syncTransaction:effectiveSyncTx];
+    _presentedW = sz.width;
+    _presentedH = sz.height;
+    _presentedDpr = dpr;
+    _forceNextFrame = NO;
+}
+
+- (void)redrawForResizeOrBackingChange {
+    NSSize sz = self.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0) return;
+    _resizeTxGen++;
+    uint64_t gen = _resizeTxGen;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    // Keep presentsWithTransaction enabled until the enclosing AppKit transaction drains
+    // so back-to-back tiling WM resizes (size -> move -> size) stay paired with layer bounds.
+    _metalLayer.presentsWithTransaction = YES;
+    [self redrawIfDirty:YES syncTransaction:YES];
+    [CATransaction commit];
+    _lastResizeDrawTime = CACurrentMediaTime();
+    __weak CarafeMetalView *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CarafeMetalView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf->_resizeTxGen == gen) {
+            strongSelf->_metalLayer.presentsWithTransaction = NO;
+            if (strongSelf->_forceNextFrame ||
+                [strongSelf viewportMismatchForSize:strongSelf.bounds.size dpr:[strongSelf currentBackingScale]]) {
+                [strongSelf redrawIfDirty:YES syncTransaction:NO];
+            }
+        }
+    });
 }
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
-    _metalLayer.presentsWithTransaction = YES;
-    [self redrawIfDirty:YES syncTransaction:YES];
-    _metalLayer.presentsWithTransaction = NO;
-    _lastResizeDrawTime = CACurrentMediaTime();
+    [self redrawForResizeOrBackingChange];
+}
+
+- (void)windowDidResize:(NSNotification *)note {
+    (void)note;
+    [self syncLayerMetrics];
+    NSSize sz = self.bounds.size;
+    if (sz.width > 0 && sz.height > 0 &&
+        (_forceNextFrame || [self viewportMismatchForSize:sz dpr:[self currentBackingScale]])) {
+        [self redrawForResizeOrBackingChange];
+    }
+}
+
+- (void)windowDidEndLiveResize:(NSNotification *)note {
+    (void)note;
+    [self syncLayerMetrics];
+    if (_forceNextFrame || [self viewportMismatchForSize:self.bounds.size dpr:[self currentBackingScale]]) {
+        [self redrawForResizeOrBackingChange];
+    }
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)note {
+    (void)note;
+    [self viewDidChangeBackingProperties];
 }
 
 - (NSPoint)localPt:(NSEvent *)ev {
@@ -563,11 +700,13 @@ int main(int argc, char **argv) {
 
         CarafeMetalView *view = [[CarafeMetalView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)];
         g_active_view = view;
+        [win setDelegate:view];
         [win setContentView:view];
         [win makeFirstResponder:view];
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
 
+        [view syncLayerMetrics];
         [view redrawIfDirty:YES syncTransaction:NO];
         [NSApp run];
     }

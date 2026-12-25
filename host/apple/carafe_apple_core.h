@@ -1576,6 +1576,7 @@ typedef struct {
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 - (BOOL)canCompScroll:(BOOL)inOverlay;
 - (void)setViewportW:(float)w h:(float)h dpr:(float)dpr;
+- (BOOL)matchesViewportW:(float)w h:(float)h dpr:(float)dpr;
 - (void)ingestCapturedFrame;
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr syncTransaction:(BOOL)syncTx;
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
@@ -2680,6 +2681,10 @@ void carafe_host_configure_font_slot(
     _viewW = w; _viewH = h; _viewDpr = dpr;
 }
 
+- (BOOL)matchesViewportW:(float)w h:(float)h dpr:(float)dpr {
+    return fabsf(_lastW - w) < 0.01f && fabsf(_lastH - h) < 0.01f && fabsf(_lastDpr - dpr) < 0.01f;
+}
+
 // Synchronously ingest every `carafe_host_present` frame into retained Metal layers
 // (matching WebGL `carafe.js`) so a dropped drawable or multi-step frame loop can never
 // lose an inline layer payload before the next frame emits `LAYER_FLAG_CACHED`.
@@ -2728,9 +2733,13 @@ static void carafe_metal_ingest_captured_frame(void) {
     if (r) [r ingestCapturedFrame];
 }
 
+static inline CGSize carafe_metal_pixel_size(CGSize sz, CGFloat dpr) {
+    return CGSizeMake(fmax(1.0, round(sz.width * dpr)), fmax(1.0, round(sz.height * dpr)));
+}
+
 static inline id<CAMetalDrawable> carafe_metal_next_drawable(CAMetalLayer *ml, CGSize sz, CGFloat dpr, CGFloat *lastDpr) {
-    CGSize wantSize = CGSizeMake(sz.width * dpr, sz.height * dpr);
-    if (fabs(ml.contentsScale - dpr) > 0.01) ml.contentsScale = dpr;
+    CGSize wantSize = carafe_metal_pixel_size(sz, dpr);
+    if (fabs(ml.contentsScale - dpr) > 0.001) ml.contentsScale = dpr;
     if (!CGSizeEqualToSize(ml.drawableSize, wantSize)) ml.drawableSize = wantSize;
     *lastDpr = dpr;
     return [ml nextDrawable];
@@ -2741,8 +2750,17 @@ static inline int32_t carafe_metal_present_scroll(
     BOOL *presentedFlag, float cx, float cy, float cw, float ch, float dy, float ty, int32_t inOv
 ) {
     if (sz.width <= 0 || sz.height <= 0 || !renderer || ![renderer canCompScroll:(inOv != 0)]) return 0;
+#if !CARAFE_IOS
+    if (ml.presentsWithTransaction) return 0;
+#endif
+    if (![renderer matchesViewportW:(float)sz.width h:(float)sz.height dpr:(float)dpr]) return 0;
+    CGSize wantSize = carafe_metal_pixel_size(sz, dpr);
     id<CAMetalDrawable> drawable = carafe_metal_next_drawable(ml, sz, dpr, lastDpr);
     if (!drawable) return 0;
+    if (drawable.texture.width != (NSUInteger)wantSize.width ||
+        drawable.texture.height != (NSUInteger)wantSize.height) {
+        return 0;
+    }
     if ([renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
                                         clipX:cx clipY:cy clipW:cw clipH:ch
                                        deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
