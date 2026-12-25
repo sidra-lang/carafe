@@ -6,6 +6,7 @@
 
 #import "carafe_apple_core.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <sys/time.h>
 
 @interface CarafeMetalView : NSView <NSTextInputClient, NSWindowDelegate> {
     CAMetalLayer *_metalLayer;
@@ -92,9 +93,164 @@ void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
 }
 void carafe_host_clipboard_write(const char *text) { carafe_host_clipboard_write_rich(text, NULL); }
 
+static NSString *carafe_timestamped_paste_name(NSString *ext) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tm;
+    localtime_r(&tv.tv_sec, &tm);
+    int ms = (int)(tv.tv_usec / 1000);
+    return [NSString stringWithFormat:@"pasted-image-%04d%02d%02d-%02d%02d%02d-%03d.%@",
+            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+            tm.tm_hour, tm.tm_min, tm.tm_sec, ms, ext];
+}
+
+static NSData *carafe_convert_tiff_to_png(NSData *tiffData) {
+    if (!tiffData || tiffData.length == 0) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)tiffData, NULL);
+    if (!src) return nil;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!img) return nil;
+    NSMutableData *png = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)png, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+    BOOL ok = NO;
+    if (dest) {
+        CGImageDestinationAddImage(dest, img, NULL);
+        ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+    }
+    CGImageRelease(img);
+    return (ok && png.length > 0) ? png : nil;
+}
+
+static void carafe_deliver_paste_result(
+    int32_t nid, NSString *name, NSString *mime, int32_t sz,
+    int32_t hid, NSData *fallbackData, NSString *err
+) {
+    const char *nameC = name.UTF8String ?: "";
+    const char *mimeC = mime.UTF8String ?: "application/octet-stream";
+    const char *errC = err.UTF8String ?: "";
+    if (carafe_on_file_handle("paste", nid, hid, nameC, mimeC, sz, errC, NULL)) {
+        carafe_platform_schedule_redraw();
+        return;
+    }
+    if (hid > 0) carafe_host_file_close(hid);
+    if (err.length > 0) {
+        carafe_on_file_pasted(nid, nameC, mimeC, sz, "", errC, NULL);
+    } else if (fallbackData && fallbackData.length > 0) {
+        NSString *b64 = [fallbackData base64EncodedStringWithOptions:0];
+        carafe_on_file_pasted(nid, nameC, mimeC, sz, b64.UTF8String ?: "", "", NULL);
+    } else {
+        carafe_on_file_pasted(nid, nameC, mimeC, sz, "", hid > 0 ? "file handles unsupported" : "read failed", NULL);
+    }
+    carafe_platform_schedule_redraw();
+}
+
+BOOL carafe_try_deliver_pasteboard_files(NSPasteboard *pb) {
+    if (!pb || carafe_file_paste_info(0, NULL) <= 0) return NO;
+    int32_t nid = carafe_file_paste_info(1, NULL);
+    int32_t maxBytes = carafe_file_paste_info(2, NULL);
+    if (maxBytes <= 0) maxBytes = 72 * 1024 * 1024;
+
+    // 1. Prefer Finder / file URLs (preserves real files & names over filename text or icon TIFF).
+    NSArray *rawObjs = [pb readObjectsForClasses:@[[NSURL class]]
+                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableArray<NSURL *> *fileURLs = [NSMutableArray array];
+    for (id obj in rawObjs) {
+        if ([obj isKindOfClass:[NSURL class]]) {
+            NSURL *u = (NSURL *)obj;
+            if (u.isFileURL && u.path.length > 0) [fileURLs addObject:u];
+        }
+    }
+    if (fileURLs.count > 0) {
+        NSArray<NSURL *> *urlsCopy = [fileURLs copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSFileManager *fm = NSFileManager.defaultManager;
+            for (NSURL *url in urlsCopy) @autoreleasepool {
+                BOOL scoped = [url startAccessingSecurityScopedResource];
+                NSURL *resolved = [url URLByResolvingSymlinksInPath] ?: url;
+                NSDictionary *attrs = [fm attributesOfItemAtPath:resolved.path error:NULL];
+                NSString *name = url.lastPathComponent.length > 0
+                    ? url.lastPathComponent
+                    : (resolved.lastPathComponent.length > 0 ? resolved.lastPathComponent : @"pasted-file");
+                if ([attrs[NSFileType] isEqual:NSFileTypeDirectory]) {
+                    if (scoped) [url stopAccessingSecurityScopedResource];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        carafe_deliver_paste_result(nid, name, @"inode/directory", 0, 0, nil, @"directories are not supported");
+                    });
+                    continue;
+                }
+                int32_t size = 0;
+                NSString *tmp = carafe_copy_for_pick(resolved, maxBytes, &size);
+                if (scoped) [url stopAccessingSecurityScopedResource];
+                NSString *ext = url.pathExtension.length > 0 ? url.pathExtension : resolved.pathExtension;
+                NSString *mime = (ext.length > 0 ? [UTType typeWithFilenameExtension:ext].preferredMIMEType : nil)
+                    ?: @"application/octet-stream";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    int32_t hid = tmp ? carafe_register_file_handle_path(tmp) : 0;
+                    NSString *err = hid ? @"" : (size > maxBytes ? @"file exceeds size limit" : @"read failed");
+                    carafe_deliver_paste_result(nid, name, mime, size, hid, nil, err);
+                });
+            }
+        });
+        return YES;
+    }
+
+    // 2. Next check clipboard image payloads (screenshots, browser Copy Image, Preview, etc.).
+    NSData *imgData = nil;
+    NSString *ext = @"png";
+    NSString *mime = @"image/png";
+    if ((imgData = [pb dataForType:NSPasteboardTypePNG]) && imgData.length > 0) {
+        ext = @"png"; mime = @"image/png";
+    } else if ((imgData = [pb dataForType:UTTypeJPEG.identifier]) && imgData.length > 0) {
+        ext = @"jpg"; mime = @"image/jpeg";
+    } else if ((imgData = [pb dataForType:UTTypeGIF.identifier]) && imgData.length > 0) {
+        ext = @"gif"; mime = @"image/gif";
+    } else if ((imgData = [pb dataForType:UTTypeWebP.identifier]) && imgData.length > 0) {
+        ext = @"webp"; mime = @"image/webp";
+    } else {
+        NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+        if (tiffData && tiffData.length > 0) {
+            imgData = carafe_convert_tiff_to_png(tiffData);
+            ext = @"png"; mime = @"image/png";
+        }
+    }
+    if (!imgData || imgData.length == 0) return NO;
+
+    NSString *name = carafe_timestamped_paste_name(ext);
+    unsigned long long fsize = (unsigned long long)imgData.length;
+    int32_t sz = (fsize > (unsigned long long)INT32_MAX) ? INT32_MAX : (int32_t)fsize;
+    if (fsize > (unsigned long long)maxBytes) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            carafe_deliver_paste_result(nid, name, mime, sz, 0, nil, @"file exceeds size limit");
+        });
+        return YES;
+    }
+    NSData *dataCopy = imgData;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSString *tmpName = [NSString stringWithFormat:@"carafe_paste_%@.%@", NSUUID.UUID.UUIDString, ext];
+            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:tmpName];
+            BOOL wrote = [dataCopy writeToFile:tmpPath atomically:YES];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                int32_t hid = wrote ? carafe_register_file_handle_path(tmpPath) : 0;
+                NSString *err = hid ? @"" : @"write failed";
+                carafe_deliver_paste_result(nid, name, mime, sz, hid, dataCopy, err);
+            });
+        }
+    });
+    return YES;
+}
+
 void carafe_host_clipboard_read(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (carafe_try_deliver_pasteboard_files(pb)) {
+            carafe_on_clipboard("", NULL);
+            carafe_platform_schedule_redraw();
+            return;
+        }
         NSString *s = [pb stringForType:NSPasteboardTypeString] ?: @"";
         carafe_on_clipboard(s.UTF8String ?: "", NULL);
         carafe_platform_schedule_redraw();
@@ -513,6 +669,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     NSEventModifierFlags flags = ev.modifierFlags;
     uint8_t shift = (flags & NSEventModifierFlagShift) ? 1 : 0;
     uint8_t cmd   = ((flags & NSEventModifierFlagCommand) || (flags & NSEventModifierFlagControl)) ? 1 : 0;
+    BOOL opt      = (flags & NSEventModifierFlagOption) != 0;
 
     if (g_ime_active && !cmd) {
         _handlingKey = YES;
@@ -520,6 +677,13 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
         _handlingKey = NO;
         carafe_platform_schedule_redraw();
         return;
+    }
+    if (cmd && !opt && carafe_ime_info(0, NULL) == 0 && ev.charactersIgnoringModifiers.length > 0 &&
+        [[ev.charactersIgnoringModifiers lowercaseString] isEqualToString:@"v"]) {
+        if (carafe_try_deliver_pasteboard_files([NSPasteboard generalPasteboard])) {
+            carafe_platform_schedule_redraw();
+            return;
+        }
     }
     [self dispatchSpecialKey:ev shift:shift cmd:cmd];
     carafe_platform_schedule_redraw();

@@ -1,7 +1,7 @@
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: check verify verify-protocol test test-apple-svg test-apple-renderer test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
+.PHONY: check verify verify-protocol test test-apple-svg test-apple-renderer test-macos-paste test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
 
 check:
 	sidra check
@@ -33,6 +33,12 @@ test-apple-renderer:
 	mkdir -p build
 	clang -fobjc-arc -O2 -Wall -Wno-unused-function -mmacosx-version-min=14.0 -Wl,-dead_strip tests/apple_renderer_test.m -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -o build/apple_renderer_test
 	./build/apple_renderer_test
+
+test-macos-paste:
+	mkdir -p build
+	clang -fobjc-arc -O1 -Wall -Wno-unused-function -mmacosx-version-min=14.0 -Dmain=carafe_macos_main -c host/apple/carafe_macos.m -o build/macos_paste_view.o
+	clang -fobjc-arc -O1 -Wall -Wextra -mmacosx-version-min=14.0 -Wl,-dead_strip tests/macos_paste_test.m build/macos_paste_view.o -framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -o build/macos_paste_test
+	./build/macos_paste_test
 
 # Requires a booted iOS simulator. Set SIM_DEVICE to select one by UDID.
 SIM_DEVICE ?= booted
