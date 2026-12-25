@@ -10,9 +10,9 @@ use std.map.{mapInsert, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.math.{sqrt, exp}
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat}
-use carafe.color.Color
+use carafe.color.{Color, hex, rgba}
 use carafe.reactive.{Env, emptyEnvFrame, withEnvFrameInReactor}
-use carafe.signal.{Signal, SlotKey, compatReactor, slotKeyNew, reactorSlot, signal, sameOwner, setEq, setDirtyHook, peek, effect, withOwner, disposeOwner}
+use carafe.signal.{Signal, SlotKey, compatReactor, slotKeyNew, reactorSlot, signal, sameOwner, get, setEq, setDirtyHook, peek, effect, withOwner, disposeOwner}
 pub use carafe.viewport.{SafeAreaInsets, Viewport, SizeClass, SafeEdges}
 use carafe.viewport.{safeAreaZero, viewportNew}
 use carafe.anim.{
@@ -56,7 +56,6 @@ use carafe.headless.{
     handleImeCaretRect, handleImePosAtPoint, handleImeMoveVertical, handleBlur, handleBlurInput,
     handleEdgeSwipeBegin, handleEdgeSwipeMove, handleEdgeSwipeEnd
 }
-use carafe.theme.{themeSignal, theme, setDarkTheme}
 use carafe.locale.{setSystemLocale, uiLabels}
 use carafe.tree.{nodeAlive, nodeContentH, nodeContentW, nodeEditState, nodeFilePasteActive, nodeFilePasteMaxBytes, nodeFilePickAccept, nodeFilePickActive, nodeFilePickMaxBytes, nodeFilePickMultiple, nodeFont, nodeGen, nodeIdOf, nodeInOverlay, nodeInnerRect, nodeInputScrollY, nodeIsTextInput, nodeIsVirtualScroll, nodeLayerContentDirty, nodeLayerGlobalPaintGen, nodeLayoutRect, nodeMultiline, nodeOffsetX, nodeOffsetY, nodeOnFilePaste, nodeOnFilePick, nodeOnDragCancel, nodeOnScrollChange, notifyNodeScrollObservers, nodeOnTopPull, nodeOpacity, nodeOwner, nodeParent, nodePinnedBottom, nodeScale, nodeScrollX, nodeScrollXEnabled, nodeScrollY, nodeScrollable, nodeSelectable, nodeStickToBottom, nodeTag, nodeEffectiveVisible, setNodeEditState, setNodeIsScrolling, setNodePinnedBottom, setNodeRichPressedHit, setNodeScrollX, setNodeScrollY, setTreeBgColor, setTreeCaretBlinkOn, setTreeCaretFloatProg, setTreeCaretPrevStepMs, setTreeCaretToolbarVisible, setTreeCaretTrackpadActive, setTreeCompScrollActive, setTreeCompositorDirty, setTreeDragAxisLock, setTreeDragMode, setTreeDragNodeId, setTreeDragScrollXNodeId, setTreeDragScrollYNodeId, setTreeDragStartY, setTreeFocusedId, setTreeGlobalPaintGen, setTreeImeStateGen, setTreeLastClickCount, setTreeLastClickTargetId, setTreeLayoutDirty, setTreeLayoutFullDirty, setTreeLongPressPendingMove, setTreeDefaultViewportSig, setTreeNativeInputEditMenu, setTreeOverlayPaintDirty, setTreePaintDirty, setTreePendingFocusIme, setTreePinchSuppressTap, setTreePressedId, setTreeRootPaintDirty, setTreeScrollBarColor, setTreeSelLoupePrevStepMs, setTreeSelLoupeSnap, setTreeSelLoupeVisInit, setTreeSelLoupeVisY, setTreeSelMenuSnap, setTreeSelectionBarPressedIdx, setTreeTouchMoved, setTreeTouchScrolling, treeBgColor, treeSetOverlaySlideHooks, treeCaretBlinkOn, treeCaretFloatProg, treeCaretPrevStepMs, treeCaretToolbarVisible, treeCaretTrackpadActive, treeCompositorDirty, treeDragAxisLock, treeDragMode, treeDragNodeId, treeDragScrollXNodeId, treeDragScrollYNodeId, treeEditMenuGen, treeFocusedId, treeGlobalPaintGen, treeImeStateGen, treeLastClickCount, treeLayersDirty, treeLayoutDirty, treeLayoutGen, treeLongPressPendingMove, treeNativeInputEditMenu, treeNodes, treeOverlayPaintDirty, treeOverlayRootId, treePaintDirty, treePendingFocusIme, treePinchActive, treePinchSuppressTap, treePressedId, treeRootId, treeRootPaintDirty, treeSelLoupePrevStepMs, treeSelLoupeSnap, treeSelLoupeVisInit, treeSelLoupeVisY, treeSelMenuSnap, treeSelPaintDirty, treeTouchInputMode, treeTouchMoved, treeTouchScrolling, treeViewportH, treeViewportW}
 
@@ -125,11 +124,32 @@ pub data Runtime {
     cachedFilePickerNodeGen: Cell Int,
 }
 
+/// Optional appearance hooks injected by higher layers (e.g. `carafe_components.theme`).
+/// Keeps `carafe` core 100% free of `Theme` / L6 dependencies while preserving reactive
+/// canvas background, scrollbar tint, divider hairline, and HMR dark-mode snapshots.
+pub data CoreThemeHooks {
+    isDark: () -> Bool,
+    setDark: Bool -> Void,
+    canvas: () -> Color,
+    scrollThumb: () -> Color,
+    borderSubtle: () -> Color,
+}
+
+def defaultCoreThemeHooks(): CoreThemeHooks = CoreThemeHooks {
+    isDark: () -> false,
+    setDark: _ -> (),
+    canvas: () -> hex(0xFFFFFF),
+    scrollThumb: () -> rgba(17, 24, 39, 56),
+    borderSubtle: () -> rgba(17, 24, 39, 28),
+}
+
 data AppState {
     activeOverlaySlideRt: Cell (Option Runtime),
     safeArea: Signal SafeAreaInsets,
     keyboardHeight: Signal Float,
     systemDark: Signal Bool,
+    themeHooks: Cell CoreThemeHooks,
+    themeHooksGen: Signal Int,
     defaultNativeInputEditMenu: Cell Bool,
     lifecycleCallbacks: Cell (List (Bool -> Void)),
     statusBarTapCallbacks: Cell (List (() -> Void)),
@@ -140,12 +160,33 @@ def appStateKey: SlotKey AppState = slotKeyNew(() -> AppState {
     safeArea: signal(safeAreaZero()),
     keyboardHeight: signal(0.0),
     systemDark: signal(false),
+    themeHooks: cell defaultCoreThemeHooks(),
+    themeHooksGen: signal(0),
     defaultNativeInputEditMenu: cell false,
     lifecycleCallbacks: cell Nil,
     statusBarTapCallbacks: cell Nil,
 })
 
 def appState(): AppState = reactorSlot(compatReactor(), appStateKey)
+
+/// Register reactive appearance hooks from an external theme layer (e.g. `carafe_components.theme`).
+/// Safe to call before or after `runtimeCreate`; bumps `themeHooksGen` so active runtimes re-sync.
+pub def registerCoreThemeHooks(hooks: CoreThemeHooks): Void = {
+    let st = appState();
+    st.themeHooks <- hooks;
+    let _ = setEq(st.themeHooksGen, peek(st.themeHooksGen) + 1);
+    ()
+}
+
+/// Read the currently registered appearance hooks (subscribes callers to hook replacement).
+pub def coreThemeHooks(): CoreThemeHooks = {
+    let st = appState();
+    let _ = get(st.themeHooksGen);
+    @st.themeHooks
+}
+
+/// Read the currently registered appearance hooks without creating a signal subscription.
+pub def peekCoreThemeHooks(): CoreThemeHooks = @(appState().themeHooks)
 
 /// Configure whether newly created runtimes delegate focused `TextInput` edit menus
 /// (Cut/Copy/Paste/Select/Select All) to a native platform interaction such as iOS `UIEditMenuInteraction`.
@@ -311,8 +352,7 @@ def restoreTreeHmrState(tree: UiTree, w: Float, h: Float): Void = {
 
 def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> Void / Env): Runtime = {
     let meas = measurerNew(host.measureText);
-    let initTheme = peek(themeSignal());
-    let initBg = initTheme.canvas;
+    let initBg = ((peekCoreThemeHooks()).canvas)();
     let tree = treeNew(meas, w, h, initBg);
     // `Viewport.isDark` reflects platform system appearance only (`runtimeSetSystemDark`).
     let viewportSig = signal(viewportNew(w, h, safeAreaZero(), 0.0, peek(appState().systemDark)));
@@ -345,9 +385,9 @@ def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> V
     match treeGet(tree, treeRootId(tree)) {
         Some(root) -> withOwner(nodeOwner(root), () -> {
             effect(() -> {
-                let th = theme();
-                setTreeBgColor(tree, th.canvas);
-                setTreeScrollBarColor(tree, th.scrollThumb);
+                let hk = coreThemeHooks();
+                setTreeBgColor(tree, (hk.canvas)());
+                setTreeScrollBarColor(tree, (hk.scrollThumb)());
                 setTreePaintDirty(tree, true);
                 setTreeRootPaintDirty(tree, true);
                 setTreeOverlayPaintDirty(tree, true);
@@ -467,7 +507,7 @@ pub def runtimeInvalidateFonts(rt: Runtime): Void = {
 /// into a compact UTF-8 JSON string for stateful Hot Module Replacement.
 pub def runtimeSaveHmr(rt: Runtime): String = {
     let m = hmrCollectMap();
-    mapInsert(m, "__carafe.dark", if ((peek(themeSignal())).isDark) "1" else "0");
+    mapInsert(m, "__carafe.dark", if (((peekCoreThemeHooks()).isDark)()) "1" else "0");
     let t = rt.tree;
     let nCount = vecLen(treeNodes(t));
     let scrollIdx = cell 0;
@@ -509,7 +549,7 @@ pub def runtimeRestoreHmr(snapshot: String): Bool = {
     let ok = hmrLoadSnapshot(snapshot);
     if (ok) {
         match hmrPendingGet("__carafe.dark") {
-            Some(v) -> setDarkTheme(v == "1" || v == "true"),
+            Some(v) -> ((peekCoreThemeHooks()).setDark)(v == "1" || v == "true"),
             None -> (),
         }
     };
