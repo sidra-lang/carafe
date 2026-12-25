@@ -140,7 +140,7 @@ use carafe.scroll.{
 use carafe.geom.{Rect, absFloat, rect, rectZero, cursorName, edgesZero, SizeFixed}
 use carafe.text.{TextEdit, measurerNew, measureText, fontFamilyId, fontWireId}
 use carafe.paint.{painterNew, painterFinish, painterSegCacheHits}
-use carafe.flex.{treeHasSelection, hitTest, nodeScreenInnerRect, nodeIdOf, paintTreeUnified}
+use carafe.flex.{treeHasSelection, hitTest, nodeScreenInnerRect, nodeIdOf, paintTreeUnified, paintTreeUnifiedTracked, rebaseCompScrollSpec}
 use carafe.tree.{CompScrollSpec, OvSlideSpec}
 use carafe.dsl
 use carafe.list
@@ -10191,6 +10191,7 @@ def main(): Void = {
     testStraddlingClippedRowPreservesChildrenAndClip();
     testCaretLayerFollowsCompScrollAndClips();
     testAxialGrowAlignment();
+    testCompScrollRebasesOnOwnerRepaint();
     testWave6ReactorSlotIsolation();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
@@ -20704,4 +20705,151 @@ def testAxialGrowAlignment(): Void = {
 
     runtimeDispose(t.rt);
     printLn("[PASS] Axial grow semantics (grow/growW/growH/growBoth) preserve alignMid centering on row & col")
+}
+
+def testCompScrollRebasesOnOwnerRepaint(): Void = {
+    // 1. Non-promoted overlay scrollBox: repainting Layer 1 while `nodeScrollY == 0` and
+    //    `compScroll.scrollVboY == 300` MUST rebase `effScroll` to `0.0` so `scShiftX` is
+    //    `-46.0` (0 - 46), never `+254.0` (300 - 46).
+    let open1 = signal(true);
+    let tOv = testerNew(390.0, 844.0, () -> {
+        let _ = emptyBox() |> fill;
+        let _ = presentOverlay(open1, () -> (), linear(0.0), linear(0.0), _ -> {
+            let _ = scrollBox(() -> {
+                let _ = emptyBox() |> fillW |> height(800.0);
+                ()
+            }) |> fillW |> height(256.0) |> testId("ov-rebase-scroll");
+            ()
+        });
+        ()
+    });
+    testerSetCompScrollEnabled(tOv, true);
+    let _ = testerStep(tOv);
+    let sc1 = match testerFindTag(tOv, "ov-rebase-scroll") { Some(n) -> n, None -> panic("missing ov-rebase-scroll") };
+    let r1 = testerBounds(tOv, "ov-rebase-scroll");
+    let p1 = painterNew(390.0, 844.0, rgb(255, 255, 255));
+    let _ = paintTreeUnified(tOv.rt.tree, p1, 390.0, 844.0, true, None, None);
+    let staleSpec1 = CompScrollSpec {
+        scrollNodeId: nodeIdOf(sc1),
+        scrollInOverlay: true,
+        scrollClip: r1,
+        scrollDeltaY: 300.0 - 46.0,
+        scrollVboY: 300.0,
+        scrollThumbY: r1.y + 12.0,
+    };
+    let (_, rebased1) = paintTreeUnifiedTracked(tOv.rt.tree, p1, 390.0, 844.0, true, Some(staleSpec1), None);
+    assert(match rebased1 { Some((nid, vbo)) -> nid == nodeIdOf(sc1) && absFloat(vbo - 0.0) < 0.01, None -> false });
+    let fb1 = painterFinish(p1);
+    let (ok1, fl1, _, _, sh1) = inspectLayerDefFull(fb1, 1);
+    assert(ok1 && (fl1 & 2) != 0);
+    assert(absFloat(sh1 - (-46.0)) < 0.01);
+    runtimeDispose(tOv.rt);
+
+    // 2. Promoted overlay container wrapping a scrollBox (popover shape): repainting the
+    //    enclosing promoted layer with `nodeScrollY == 0` and stale `scrollVboY == 300`
+    //    MUST rebase the enclosing layer header `scShiftX` to `-40.0`, never `+260.0`.
+    let open2 = signal(true);
+    let tProm = testerNew(390.0, 844.0, () -> {
+        let _ = emptyBox() |> fill;
+        let _ = presentOverlay(open2, () -> (), linear(0.0), linear(0.0), _ -> {
+            let _ = col(() -> {
+                let _ = scrollBox(() -> {
+                    let _ = emptyBox() |> fillW |> height(800.0);
+                    ()
+                }) |> fillW |> height(256.0) |> testId("prom-rebase-scroll");
+                ()
+            }) |> width(340.0) |> height(300.0) |> testId("prom-rebase-panel");
+            ()
+        });
+        ()
+    });
+    testerSetCompScrollEnabled(tProm, true);
+    let _ = testerStep(tProm);
+    let panel2 = match testerFindTag(tProm, "prom-rebase-panel") { Some(n) -> n, None -> panic("missing prom-rebase-panel") };
+    carafe.tree.promoteNodeLayer(tProm.rt.tree, nodeIdOf(panel2));
+    let sc2 = match testerFindTag(tProm, "prom-rebase-scroll") { Some(n) -> n, None -> panic("missing prom-rebase-scroll") };
+    let r2 = testerBounds(tProm, "prom-rebase-scroll");
+    let p2 = painterNew(390.0, 844.0, rgb(255, 255, 255));
+    let _ = paintTreeUnified(tProm.rt.tree, p2, 390.0, 844.0, true, None, None);
+    let staleSpec2 = CompScrollSpec {
+        scrollNodeId: nodeIdOf(sc2),
+        scrollInOverlay: true,
+        scrollClip: r2,
+        scrollDeltaY: 300.0 - 40.0,
+        scrollVboY: 300.0,
+        scrollThumbY: r2.y + 12.0,
+    };
+    carafe.tree.setNodeLayerContentDirty(panel2, true);
+    let (_, rebased2) = paintTreeUnifiedTracked(tProm.rt.tree, p2, 390.0, 844.0, false, Some(staleSpec2), None);
+    assert(match rebased2 { Some((nid, vbo)) -> nid == nodeIdOf(sc2) && absFloat(vbo - 0.0) < 0.01, None -> false });
+    let fb2 = painterFinish(p2);
+    let (ok2, fl2, _, _, sh2) = inspectLayerDefFull(fb2, nodeIdOf(panel2) + 16);
+    assert(ok2 && (fl2 & 2) != 0);
+    assert(absFloat(sh2 - (-40.0)) < 0.01);
+    runtimeDispose(tProm.rt);
+
+    // 3. Rebase helper preserves screen position identity across arbitrary VBO offsets.
+    let s0 = CompScrollSpec {
+        scrollNodeId: 7,
+        scrollInOverlay: true,
+        scrollClip: rect(0.0, 0.0, 300.0, 256.0),
+        scrollDeltaY: 366.0 - 46.0,
+        scrollVboY: 366.0,
+        scrollThumbY: 10.0,
+    };
+    let s1 = rebaseCompScrollSpec(s0, 0.0);
+    assert(absFloat(s1.scrollVboY - 0.0) < 0.001);
+    assert(absFloat(s1.scrollDeltaY - (-46.0)) < 0.001);
+    assert(absFloat((500.0 - s0.scrollVboY + s0.scrollDeltaY) - (500.0 - s1.scrollVboY + s1.scrollDeltaY)) < 0.001);
+
+    // 4. End-to-end Runtime with compScroll: scroll bottom -> scroll top (carriedVbo active) ->
+    //    force base+overlay repaint while stepping frames -> scroll stays pinned at top (`0.0`).
+    let scCtrl = scrollController();
+    let open3 = signal(true);
+    let tE2e = testerNew(390.0, 844.0, () -> {
+        let _ = emptyBox() |> fill |> testId("bg-box");
+        let _ = presentOverlay(open3, () -> (), linear(0.0), linear(0.0), _ -> {
+            let _ = scrollBox(() -> {
+                let _ = emptyBox() |> fillW |> height(660.0);
+                ()
+            }) |> bindScroll(scCtrl) |> fillW |> height(256.0) |> testId("e2e-ov-scroll");
+            ()
+        });
+        ()
+    });
+    testerSetCompScrollEnabled(tE2e, true);
+    let _ = testerStep(tE2e);
+    let r3 = testerBounds(tE2e, "e2e-ov-scroll");
+    let maxY3 = 660.0 - r3.h;
+    assert(maxY3 > 300.0);
+    scrollToY(scCtrl, maxY3);
+    let _ = testerStep(tE2e);
+    assert(absFloat(scrollOffsetY(scCtrl) - maxY3) < 1.0);
+    // Scroll back up to top via touch drag (within overscan -> leaves carriedVbo at maxY3).
+    let cx = r3.x + r3.w * 0.5;
+    let cy = r3.y + r3.h * 0.5;
+    carafe.app.runtimeTouchStart(tE2e.rt, cx, cy);
+    let _ = testerStep(tE2e);
+    carafe.app.runtimeTouchMove(tE2e.rt, cx, cy + 450.0);
+    let _ = testerStep(tE2e);
+    carafe.app.runtimeTouchEnd(tE2e.rt, cx, cy + 450.0);
+    let mut_i = cell 0;
+    while (@mut_i < 80) {
+        let _ = testerAdvanceMs(tE2e, 16);
+        let _ = testerStep(tE2e);
+        mut_i <- @mut_i + 1
+    };
+    assert(scrollOffsetY(scCtrl) < 1.0);
+    // Inject unrelated Base + Overlay repaint; scrollY must remain at 0.0 and never snap to maxY3.
+    carafe.tree.markPaintDirty(tE2e.rt.tree);
+    carafe.tree.markOverlayPaintDirty(tE2e.rt.tree);
+    let j = cell 0;
+    while (@j < 20) {
+        let _ = testerAdvanceMs(tE2e, 16);
+        let _ = testerStep(tE2e);
+        assert(scrollOffsetY(scCtrl) < 1.0);
+        j <- @j + 1
+    };
+    runtimeDispose(tE2e.rt);
+    printLn("[PASS] compScroll rebases stale scrollVboY on owner repaint (overlay, promoted layer, and E2E)")
 }

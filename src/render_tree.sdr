@@ -1933,11 +1933,13 @@ def emitPromotedLayer(
     nodeId: Int,
     vp: Rect,
     forceFull: Bool,
-    compScroll: Option CompScrollSpec,
+    effScroll: Cell (Option CompScrollSpec),
+    rebasedScroll: Cell (Option (Int, Float)),
     ovSlide: Option OvSlideSpec
 ): Void = match treeGet(tree, nodeId) {
     None -> (),
     Some(n) -> if (nodeEffectiveVisible(tree, n)) {
+        let compScroll = @effScroll;
         let (wXf, wOp, wClip, scrollOwner, scrollClip, effVis, (asx, bakeY, xBand)) = computeLayerWorldState(tree, n, vp, compScroll);
         if (effVis) {
             let lid = nodeIdOf(n) + 16;
@@ -1950,14 +1952,6 @@ def emitPromotedLayer(
             let enclosesScrollTarget = match compScroll {
                 Some(cs) -> !inScrollTarget && nodeEnclosesScrollTarget(tree, nodeIdOf(n), cs.scrollNodeId),
                 None -> false,
-            };
-            let (hasScroll, scClip, scDx, scTy) = match ovSlide {
-                Some(os) if (inOv) -> (false, Rect { x: 0.0, y: 0.0, w: -1.0, h: vp.h }, os.dx, os.scrimAlpha),
-                _ -> match compScroll {
-                    Some(cs) if (inScrollTarget || enclosesScrollTarget) ->
-                        (true, cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
-                    _ -> (false, rectZero(), 0.0, 0.0),
-                },
             };
             let rawR = nodeLayoutRect(n);
             let r = if (asx == 0.0 && bakeY == 0.0) rawR else rect(rawR.x - asx, rawR.y - bakeY, rawR.w, rawR.h);
@@ -2005,6 +1999,20 @@ def emitPromotedLayer(
                 || (!(nodeLayerEmpty(n)) && !painterHasLayerCached(p, lid, nodeLayerContentGen(n)));
             if (contentDirty) {
                 setNodeLayerHasScrollY(n, layerContainsDirectScrollY(tree, nodeIdOf(n), true))
+            };
+            // If an enclosing promoted layer repaints, `paintNode` bakes its scroll child at
+            // `nodeScrollY(sn)` — rebase `effScroll` BEFORE emitting headers so `scDx` and all
+            // promoted children / Layer 2 stay locked to the freshly baked offset.
+            if ((contentDirty || refill) && enclosesScrollTarget) {
+                maybeRebaseCompScroll(tree, effScroll, rebasedScroll)
+            };
+            let (hasScroll, scClip, scDx, scTy) = match ovSlide {
+                Some(os) if (inOv) -> (false, Rect { x: 0.0, y: 0.0, w: -1.0, h: vp.h }, os.dx, os.scrimAlpha),
+                _ -> match @effScroll {
+                    Some(cs) if (inScrollTarget || enclosesScrollTarget) ->
+                        (true, cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
+                    _ -> (false, rectZero(), 0.0, 0.0),
+                },
             };
             let lFlags = (if (hasScroll) layerFlagHasScroll() else 0)
                 | (if (scrollOwner >= 0) layerFlagInScroll() else 0)
@@ -2103,7 +2111,7 @@ def emitPromotedLayer(
             let ci = cell 0;
             while (@ci < nc) {
                 match nodeLayerChildLayersAt(n, @ci) {
-                    Some(cid) -> emitPromotedLayer(tree, p, cid, vp, forceFull, compScroll, ovSlide),
+                    Some(cid) -> emitPromotedLayer(tree, p, cid, vp, forceFull, effScroll, rebasedScroll, ovSlide),
                     None -> (),
                 };
                 ci <- @ci + 1
@@ -2118,14 +2126,15 @@ def emitPromotedList(
     list: Vec Int,
     vp: Rect,
     forceFull: Bool,
-    compScroll: Option CompScrollSpec,
+    effScroll: Cell (Option CompScrollSpec),
+    rebasedScroll: Cell (Option (Int, Float)),
     ovSlide: Option OvSlideSpec
 ): Void = {
     let n = vecLen(list);
     let i = cell 0;
     while (@i < n) {
         match vecGet(list, @i) {
-            Some(cid) -> emitPromotedLayer(tree, p, cid, vp, forceFull, compScroll, ovSlide),
+            Some(cid) -> emitPromotedLayer(tree, p, cid, vp, forceFull, effScroll, rebasedScroll, ovSlide),
             None -> (),
         };
         i <- @i + 1
@@ -2164,6 +2173,36 @@ pub data CaretClippedGeom {
 
 /// Exact GPU `compScroll` delta matching `app.sdr:scrollSpec` (`vboScrollY - visualY`).
 pub def compScrollDelta(vboScrollY: Float, visualY: Float): Float = vboScrollY - visualY
+
+/// Rebase a `CompScrollSpec` to a newly baked `scrollVboY`, preserving the exact visual scroll position.
+pub def rebaseCompScrollSpec(cs: CompScrollSpec, newVboY: Float): CompScrollSpec =
+    if (absFloat(newVboY - cs.scrollVboY) <= 0.001) cs
+    else {
+        let visualY = cs.scrollVboY - cs.scrollDeltaY;
+        CompScrollSpec {
+            ..cs,
+            scrollVboY: newVboY,
+            scrollDeltaY: compScrollDelta(newVboY, visualY),
+        }
+    }
+
+def maybeRebaseCompScroll(
+    tree: UiTree,
+    effScroll: Cell (Option CompScrollSpec),
+    rebasedScroll: Cell (Option (Int, Float))
+): Void = match @effScroll {
+    Some(cs) -> match treeGet(tree, cs.scrollNodeId) {
+        Some(sn) -> {
+            let treeY = nodeScrollY(sn);
+            if (absFloat(treeY - cs.scrollVboY) > 0.001) {
+                effScroll <- Some(rebaseCompScrollSpec(cs, treeY));
+                rebasedScroll <- Some((cs.scrollNodeId, treeY))
+            }
+        },
+        None -> (),
+    },
+    None -> (),
+}
 
 /// Exact caret screen Y coordinate at scroll offset `scrollY`.
 pub def caretScreenYAtScroll(docY: Float, scrollY: Float): Float = docY - scrollY
@@ -2402,6 +2441,22 @@ pub def paintTreeUnified(
     compScroll: Option CompScrollSpec,
     ovSlide: Option OvSlideSpec
 ): Bool = {
+    let (repaintedBase, _) = paintTreeUnifiedTracked(tree, p, w, h, forceBase, compScroll, ovSlide);
+    repaintedBase
+}
+
+/// Same as `paintTreeUnified`, also returning `Some((scrollNodeId, newVboY))` whenever the layer
+/// owning `compScroll.scrollNodeId` was repainted at `nodeScrollY` and `compScroll` was rebased to match.
+/// Guarantees baked layer vertices, `scDx` uniform, and caller `vboScrollY` can never diverge.
+pub def paintTreeUnifiedTracked(
+    tree: UiTree,
+    p: Painter,
+    w: Float,
+    h: Float,
+    forceBase: Bool,
+    compScroll: Option CompScrollSpec,
+    ovSlide: Option OvSlideSpec
+): (Bool, Option (Int, Float)) = {
     setTreePaintFrameSeq(tree, treePaintFrameSeq(tree) + 1);
     let ndl = vecLen(treeDisposedLayers(tree));
     if (ndl > 0) {
@@ -2416,6 +2471,8 @@ pub def paintTreeUnified(
         vecClear(treeDisposedLayers(tree))
     };
     let vp = rect(0.0, 0.0, w, h);
+    let effScroll: Cell (Option CompScrollSpec) = cell compScroll;
+    let rebasedScroll: Cell (Option (Int, Float)) = cell None;
     let baseCached = !forceBase
         && !(treeRootPaintDirty(tree))
         && painterHasLayerCached(p, 0, treeBaseContentGen(tree));
@@ -2423,15 +2480,23 @@ pub def paintTreeUnified(
 
     // A promoted owner paints its own scroll content. Do not also
     // translate unrelated primitives in the base / overlay behind it.
-    let planeScroll = match compScroll {
+    let scrollPromoted = match compScroll {
         Some(cs) -> match findEnclosingPromotedLayer(tree, cs.scrollNodeId) {
-            Some(_) -> None,
-            None -> compScroll,
+            Some(_) -> true,
+            None -> false,
         },
-        None -> None,
+        None -> false,
     };
     // 1. Base Layer (`layerId = 0`)
-    let (baseScroll, baseScClip, baseScDx, baseScTy) = match planeScroll {
+    if (!baseCached && !scrollPromoted) {
+        match @effScroll {
+            Some(cs) if (!cs.scrollInOverlay) -> maybeRebaseCompScroll(tree, effScroll, rebasedScroll),
+            _ -> (),
+        }
+    };
+    let (baseScroll, baseScClip, baseScDx, baseScTy) = if (scrollPromoted) {
+        (false, rectZero(), 0.0, 0.0)
+    } else match @effScroll {
         Some(cs) if (!cs.scrollInOverlay) -> (true, cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
         _ -> (false, rectZero(), 0.0, 0.0),
     };
@@ -2459,20 +2524,28 @@ pub def paintTreeUnified(
     };
 
     // 2. Promoted Root Layers (exact z-order on top of Base)
-    emitPromotedList(tree, p, treeRootPromotedLayers(tree), vp, forceBase, compScroll, None);
+    emitPromotedList(tree, p, treeRootPromotedLayers(tree), vp, forceBase, effScroll, rebasedScroll, None);
 
     // 3. Overlay Layer (`layerId = 1`) + Promoted Overlay Layers
     if (hasVisibleOverlay(tree)) {
+        let ovCached = !forceBase
+            && !(treeOverlayPaintDirty(tree))
+            && painterHasLayerCached(p, 1, treeOverlayContentGen(tree));
+        if (!ovCached && !scrollPromoted) {
+            match @effScroll {
+                Some(cs) if (cs.scrollInOverlay) -> maybeRebaseCompScroll(tree, effScroll, rebasedScroll),
+                _ -> (),
+            }
+        };
         let (ovFlags, ovScClip, ovScDx, ovScTy) = match ovSlide {
             Some(os) -> (layerFlagOverlaySlide() | layerFlagAnimating(), Rect { x: 0.0, y: 0.0, w: -1.0, h: h }, os.dx, os.scrimAlpha),
-            None -> match planeScroll {
+            None -> if (scrollPromoted) {
+                (0, rectZero(), 0.0, 0.0)
+            } else match @effScroll {
                 Some(cs) if (cs.scrollInOverlay) -> (layerFlagHasScroll(), cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
                 _ -> (0, rectZero(), 0.0, 0.0),
             },
         };
-        let ovCached = !forceBase
-            && !(treeOverlayPaintDirty(tree))
-            && painterHasLayerCached(p, 1, treeOverlayContentGen(tree));
         if (ovCached) {
             painterEmitLayerCached(
                 p, 1, treeOverlayContentGen(tree), ovFlags, vp,
@@ -2498,7 +2571,7 @@ pub def paintTreeUnified(
             let _ = painterEndLayerInline(p, om, vp);
             ()
         };
-        emitPromotedList(tree, p, treeOverlayPromotedLayers(tree), vp, forceBase, compScroll, ovSlide)
+        emitPromotedList(tree, p, treeOverlayPromotedLayers(tree), vp, forceBase, effScroll, rebasedScroll, ovSlide)
     };
 
     // 4. Top Selection / Caret Layer (`layerId = 2`)
@@ -2511,7 +2584,7 @@ pub def paintTreeUnified(
         Some(os) -> (true, os.dx, os.scrimAlpha),
         None -> (false, 0.0, 0.0),
     };
-    let (hasCompScroll, csInOv, csIsAncestor, csClip, csDeltaY, csThumbY) = match compScroll {
+    let (hasCompScroll, csInOv, csIsAncestor, csClip, csDeltaY, csThumbY) = match @effScroll {
         Some(cs) -> (true, cs.scrollInOverlay, selScrollOwnerId >= 0 && isAncestorOf(tree, cs.scrollNodeId, selTargetId), cs.scrollClip, cs.scrollDeltaY, cs.scrollThumbY),
         None -> (false, false, false, rectZero(), 0.0, 0.0),
     };
@@ -2555,5 +2628,5 @@ pub def paintTreeUnified(
     setTreeSelPaintDirty(tree, false);
     setTreeLayersDirty(tree, false);
     setTreeCompositorDirty(tree, false);
-    repaintedBase
+    (repaintedBase, @rebasedScroll)
 }
