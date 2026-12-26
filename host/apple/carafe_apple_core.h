@@ -87,6 +87,7 @@ static int32_t carafe_platform_present_scroll(
     float deltaY, float thumbY, int32_t inOverlay
 );
 int32_t carafe_host_reduced_motion(void);
+int32_t carafe_host_dark_mode(void);
 int32_t carafe_host_native_input_edit_menu(void);
 const char *carafe_host_system_locale(void) {
     static char buf[64];

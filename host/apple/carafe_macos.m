@@ -128,6 +128,13 @@ int32_t carafe_host_reduced_motion(void) {
     return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0;
 }
 
+int32_t carafe_host_dark_mode(void) {
+    NSAppearance *app = NSApp ? NSApp.effectiveAppearance : nil;
+    if (!app) return 0;
+    NSAppearanceName best = [app bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [best isEqualToString:NSAppearanceNameDarkAqua] ? 1 : 0;
+}
+
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
 
 void carafe_host_window_action(int32_t action) {

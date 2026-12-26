@@ -105,7 +105,7 @@ const env = {
   carafe_host_http_send: () => {}, carafe_host_sse_open: () => {}, carafe_host_sse_close: () => {},
   carafe_host_timer_start: (id, ms, rep) => { timersStarted.push({ id, ms, rep }); }, carafe_host_timer_stop: () => {},
   carafe_host_clipboard_write: () => {}, carafe_host_clipboard_read: () => {}, carafe_host_open_url: () => {}, carafe_host_request_redraw: () => {},
-  carafe_host_reduced_motion: () => 0, carafe_host_native_input_edit_menu: () => 0, carafe_host_system_locale: () => "en-US", carafe_host_pick_files: () => {}, carafe_host_set_file_drop: () => {}, carafe_host_window_action: () => {}, carafe_host_set_window_appearance: () => {},
+  carafe_host_reduced_motion: () => 0, carafe_host_dark_mode: () => 0, carafe_host_native_input_edit_menu: () => 0, carafe_host_system_locale: () => "en-US", carafe_host_pick_files: () => {}, carafe_host_set_file_drop: () => {}, carafe_host_window_action: () => {}, carafe_host_set_window_appearance: () => {},
 };
 
 await glue.instantiate(null, { env });
@@ -249,18 +249,18 @@ assert(lastStrs.includes("tick 1s"));
     ];
     r.present(ops, 5, mkFrame(0, 10), 92, i32s, 8, strs, 2, 0xFFFFFFFF, 400, 600, 2);
     assert.equal(r.canCompScroll(), true);
-    assert.equal(r.batches.length, 2);
-    assert.equal(drawLog.length, 2);
+    assert.equal(r.batches.length, 3, "outer header clip must isolate from scroll-content batches for real viewport culling");
+    assert.equal(drawLog.length, 3);
 
     // Multi-batch presentCompScroll + consecutive non-skipped draws + physical-pixel snapping
     drawLog.length = 0; clearCalls = 0; boundOffsets.length = 0;
     assert.equal(r.presentCompScroll(0, 60, 400, 400, -40, 75, false), true);
     assert.equal(clearCalls, 1);
-    assert.equal(drawLog.length, 2);
+    assert.equal(drawLog.length, 3);
     assert.equal(boundOffsets[boundOffsets.length - 1], 3 * 22 * 4);
     assert.equal(r.presentCompScroll(0, 60, 400, 400, -17.3412, 75, false), true);
     assert.equal(clearCalls, 2, "consecutive presentCompScroll must always clear+draw");
-    assert.equal(drawLog[2].scrollShift[0], -17.5, "DPR=2 physical-pixel snapping");
+    assert.equal(drawLog[3].scrollShift[0], -17.5, "DPR=2 physical-pixel snapping");
 
     // Unified OP_LAYER_DEF O(1) base VBO cache + triple-buffered ring rotation + white-glyph GPU tinting
     const layerOps = [6, 1, 2, 6, 1];
@@ -362,6 +362,67 @@ assert(lastStrs.includes("tick 1s"));
     assert.equal(r.presentCompScroll(0, 60, 400, 500, 0, 60, false, { bands: new Float32Array([160, 4.0, 320, 18.0]), count: 2, tailDy: 26.0 }), true);
     assert.equal(r.baseUploads, bUpEl, "GPU elastic scroll must perform 0 Base VBO uploads");
     assert.equal(r.glElasticActive, false, "elastic uniform must reset cleanly after frame composite");
+
+    // Unified Zero-Upload Compositor Hard Gate (390x844 @ 3x DPR mobile TBDR):
+    // Scroll, elastic overscroll, slide/drawer tx, opacity fade, and scale animations MUST perform
+    // 0 Base uploads, 0 layer uploads, 0 gl.bufferData/bufferSubData calls, and 0 FBO bakes after Frame 0.
+    {
+      let glBufCalls = 0;
+      const prevBD = mockGl.bufferData, prevBSD = mockGl.bufferSubData;
+      mockGl.bufferData = (...a) => { glBufCalls++; return prevBD(...a); };
+      mockGl.bufferSubData = (...a) => { glBufCalls++; return prevBSD(...a); };
+      try {
+        const mkMobHdr = (bx, by, bw, bh, tx, ty, sc, op) => [bx, by, bw, bh, tx, ty, sc, op, 0, 0, 0, 0, 390, 844, 0, 0, 0, 0, 0, 0];
+        // Frame 0: Base (TopBar + 160 tall scroll quads spanning 3200px + scrollbar thumb) + Scrim (lid=50) + Drawer/Modal (lid=51)
+        const baseOps = [6];
+        const baseF32 = [...mkMobHdr(0, 0, 390, 844, 0, 0, 1, 1)];
+        // Fixed top bar (outside scroll clip)
+        baseOps.push(1); baseF32.push(0, 0, 390, 52, 0.1, 0.1, 0.1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 390, 52);
+        // 160 scroll content rows spanning y=52..3252 inside scroll clip (0, 52, 390, 792)
+        for (let row = 0; row < 160; row++) {
+          baseOps.push(1);
+          baseF32.push(16, 60 + row * 20, 358, 16, 0.2, 0.2, 0.25, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 52, 390, 792);
+        }
+        // Scrollbar thumb (mode=-1) inside same scroll clip
+        baseOps.push(1); baseF32.push(384, 56, 3, 60, 0.5, 0.5, 0.5, 0.6, 0, 0, 0, 0, 0, 0, 0, 0, 1.5, -1, 0, 52, 390, 792);
+        const baseOpN = baseOps.length - 1;
+        // Scrim (lid=50, 1 quad) + Animated panel (lid=51, 2 quads)
+        const initOps = [...baseOps, 6, 1, 6, 1, 1];
+        const initF32 = new Float32Array([
+          ...baseF32,
+          ...mkMobHdr(0, 0, 390, 844, 0, 0, 1, 0.0), 0, 0, 390, 844, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 390, 844,
+          ...mkMobHdr(0, 0, 292, 844, -292, 0, 1, 1.0), 0, 0, 292, 844, 0.1, 0.1, 0.12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 390, 844,
+          16, 16, 260, 40, 0.2, 0.2, 0.24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 390, 844,
+        ]);
+        const initI32 = [0, 900, baseOpN, baseOpN * 22, 0, 4, 50, 901, 1, 22, 0, 80, 51, 902, 2, 44, 0, 80];
+        r.present(initOps, initOps.length, initF32, initF32.length, initI32, initI32.length, [], 0, 0x0F1011FF, 390, 844, 3);
+        // Reset counters after Frame 0 initial geometry upload
+        glBufCalls = 0;
+        const gateBaseUp = r.baseUploads, gateLayerUp = r.layerUploads, gateFboBakes = r.fboBakes, gateCulled0 = r.culledBatches;
+        // 1) Slide + Scrim Fade + Scale + Opacity Pulse frames (all cached headers)
+        for (let k = 1; k <= 8; k++) {
+          const p = k / 8;
+          const animF32 = new Float32Array([
+            ...mkMobHdr(0, 0, 390, 844, 0, 0, 1, 1),
+            ...mkMobHdr(0, 0, 390, 844, 0, 0, 1, p),
+            ...mkMobHdr(0, 0, 292, 844, -292 * (1 - p), 0, 0.96 + 0.04 * p, 1.0),
+          ]);
+          r.present([6, 6, 6], 3, animF32, animF32.length, [0, 900, 0, 0, 0, 5, 50, 901, 0, 0, 0, 81, 51, 902, 0, 0, 0, 81], 18, [], 0, 0x0F1011FF, 390, 844, 3);
+        }
+        // 2) Vertical scroll + Elastic overscroll frames
+        for (let k = 1; k <= 4; k++) {
+          assert.equal(r.presentCompScroll(0, 52, 390, 792, -k * 120, 56 + k * 10, false), true);
+        }
+        assert.equal(r.presentCompScroll(0, 52, 390, 792, 0, 56, false, { bands: new Float32Array([140, 3.0, 280, 14.0]), count: 2, tailDy: 22.0 }), true);
+        assert.equal(r.baseUploads, gateBaseUp, "Unified zero-upload gate: 0 Base VBO uploads during animations/scroll");
+        assert.equal(r.layerUploads, gateLayerUp, "Unified zero-upload gate: 0 promoted layer uploads during animations/scroll");
+        assert.equal(glBufCalls, 0, "Unified zero-upload gate: 0 gl.bufferData/bufferSubData calls across slide/fade/scale/scroll/elastic");
+        assert.equal(r.fboBakes, gateFboBakes, "Unified zero-upload gate: 0 FBO bakes on 3x mobile TBDR animations");
+        assert(r.culledBatches > gateCulled0, "Spatial Y-band batching must cull offscreen pure-quad scroll bands even with TopBar + Thumb");
+      } finally {
+        mockGl.bufferData = prevBD; mockGl.bufferSubData = prevBSD;
+      }
+    }
     // Promoted overlay layer (lid=24, flags|=64) slides rigidly with overlay via presentCompScroll + diagonal OP_LINE uses mode=4 SDF
     r.present([6, 1, 6, 1, 6, 3], 6, new Float32Array([
       ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600),

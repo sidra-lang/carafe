@@ -148,6 +148,10 @@ int32_t carafe_host_reduced_motion(void) {
     return UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
 }
 
+int32_t carafe_host_dark_mode(void) {
+    return UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 1 : 0;
+}
+
 int32_t carafe_host_native_input_edit_menu(void) {
     if (@available(iOS 16.0, *)) return 1;
     return 0;
