@@ -153,6 +153,14 @@ int32_t carafe_host_native_input_edit_menu(void) {
     return 0;
 }
 
+void carafe_host_window_action(int32_t action) {
+    (void)action;
+}
+
+void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
+    (void)dark; (void)bgRgba;
+}
+
 void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {

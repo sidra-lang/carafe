@@ -36,9 +36,13 @@
 - (void)clearMarkedState;
 - (void)invalidateImeCoords;
 - (void)syncImeCoordsIfNeeded;
+- (void)syncWindowChrome;
+- (void)syncWindowChromeFullscreen:(BOOL)fs;
+- (void)applyWindowAppearanceDark:(int32_t)dark bgRgba:(int32_t)bgRgba;
 @end
 
 static CarafeMetalView *g_active_view = nil;
+static NSWindow        *g_active_window = nil;
 static NSRect           g_ime_rect = { {0, 0}, {0, 0} };
 static int32_t          g_ime_input_id = -1;
 static BOOL             g_ime_active = NO;
@@ -125,6 +129,26 @@ int32_t carafe_host_reduced_motion(void) {
 }
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
+
+void carafe_host_window_action(int32_t action) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *win = g_active_window ?: g_active_view.window;
+        if (!win) return;
+        if (action == 0) [win miniaturize:nil];
+        else if (action == 1) [win performZoom:nil];
+        else if (action == 2) [win performClose:nil];
+    });
+}
+
+void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
+    if ([NSThread isMainThread]) {
+        if (g_active_view) [g_active_view applyWindowAppearanceDark:dark bgRgba:bgRgba];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_active_view) [g_active_view applyWindowAppearanceDark:dark bgRgba:bgRgba];
+    });
+}
 
 void carafe_host_set_cursor(const char *cursor) {
     if (!g_active_view || !cursor) return;
@@ -672,6 +696,78 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     [self redrawForResizeOrBackingChange];
 }
 
+- (void)syncWindowChromeFullscreen:(BOOL)fs {
+    NSWindow *win = self.window ?: g_active_window;
+    if (!win) return;
+    BOOL zoomed = win.isZoomed;
+    CGFloat insetTop = 0.0;
+    CGFloat insetLeft = 0.0;
+    if (!fs) {
+        NSRect lr = win.contentLayoutRect;
+        insetTop = MAX(0.0, NSHeight(self.bounds) - NSMaxY(lr));
+        if (insetTop < 1.0 && win.contentView) {
+            insetTop = MAX(0.0, NSHeight(win.contentView.bounds) - NSMaxY(lr));
+        }
+        NSButton *zoomBtn = [win standardWindowButton:NSWindowZoomButton];
+        if (zoomBtn && zoomBtn.superview) {
+            NSRect zr = [zoomBtn convertRect:zoomBtn.bounds toView:self];
+            insetLeft = MAX(0.0, ceil(NSMaxX(zr)) + 12.0);
+        }
+    }
+    carafe_set_window_chrome(1, fs ? 1 : 0, zoomed ? 1 : 0, (double)insetTop, (double)insetLeft, 0.0, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)syncWindowChrome {
+    NSWindow *win = self.window ?: g_active_window;
+    if (!win) return;
+    BOOL fs = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    [self syncWindowChromeFullscreen:fs];
+}
+
+- (void)applyWindowAppearanceDark:(int32_t)dark bgRgba:(int32_t)bgRgba {
+    NSWindow *win = self.window ?: g_active_window;
+    NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    NSAppearance *app = [NSAppearance appearanceNamed:name];
+    if (win && win.appearance != app) {
+        win.appearance = app;
+    }
+    uint32_t c = (uint32_t)bgRgba;
+    CGFloat r = ((c >> 24) & 0xFF) / 255.0;
+    CGFloat g = ((c >> 16) & 0xFF) / 255.0;
+    CGFloat b = ((c >> 8) & 0xFF) / 255.0;
+    CGFloat a = (c & 0xFF) / 255.0;
+    if (a < 0.01) a = 1.0;
+    if (win) {
+        win.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+    }
+    if (_metalLayer) {
+        CGColorRef cg = CGColorCreateSRGB(r, g, b, a);
+        _metalLayer.backgroundColor = cg;
+        CGColorRelease(cg);
+    }
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification *)note {
+    (void)note;
+    [self syncWindowChromeFullscreen:YES];
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)note {
+    (void)note;
+    [self syncWindowChromeFullscreen:YES];
+}
+
+- (void)windowWillExitFullScreen:(NSNotification *)note {
+    (void)note;
+    [self syncWindowChromeFullscreen:NO];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)note {
+    (void)note;
+    [self syncWindowChromeFullscreen:NO];
+}
+
 - (void)windowDidResize:(NSNotification *)note {
     (void)note;
     [self syncLayerMetrics];
@@ -680,6 +776,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
         (_forceNextFrame || [self viewportMismatchForSize:sz dpr:[self currentBackingScale]])) {
         [self redrawForResizeOrBackingChange];
     }
+    [self syncWindowChrome];
     [self invalidateImeCoords];
 }
 
@@ -714,6 +811,16 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)mouseDown:(NSEvent *)ev {
     [self.window makeFirstResponder:self];
     NSPoint p = [self localPt:ev];
+    if (self.window && carafe_window_hit_test(p.x, p.y, NULL) == 1) {
+        if (ev.clickCount == 2) {
+            NSString *act = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+            if ([act isEqualToString:@"Minimize"]) [self.window performMiniaturize:nil];
+            else if (![act isEqualToString:@"None"]) [self.window performZoom:nil];
+            return;
+        }
+        [self.window performWindowDragWithEvent:ev];
+        return;
+    }
     carafe_pointer_down(p.x, p.y, NULL);
     carafe_platform_schedule_redraw();
 }
@@ -1034,10 +1141,20 @@ int main(int argc, char **argv) {
         NSWindow *win = [[NSWindow alloc]
             initWithContentRect:rect
                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                 NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                                 NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                                 NSWindowStyleMaskFullSizeContentView)
                         backing:NSBackingStoreBuffered
                           defer:NO];
         [win setTitle:[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Carafe — Pure Sidra GPU UI"];
+        [win setTitlebarAppearsTransparent:YES];
+        [win setTitleVisibility:NSWindowTitleHidden];
+        [win setTitlebarSeparatorStyle:NSTitlebarSeparatorStyleNone];
+        [win setMovableByWindowBackground:NO];
+        NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"CarafeImmersiveTitlebar"];
+        tb.showsBaselineSeparator = NO;
+        tb.displayMode = NSToolbarDisplayModeIconOnly;
+        win.toolbar = tb;
+        win.toolbarStyle = NSWindowToolbarStyleUnified;
         for (NSString *name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification]) {
             [NSNotificationCenter.defaultCenter addObserverForName:name object:NSApp queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
@@ -1049,12 +1166,15 @@ int main(int argc, char **argv) {
 
         CarafeMetalView *view = [[CarafeMetalView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)];
         g_active_view = view;
+        g_active_window = win;
         [win setDelegate:view];
         [win setContentView:view];
         [win makeFirstResponder:view];
+        [view syncWindowChrome];
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
 
+        [view syncWindowChrome];
         [view syncLayerMetrics];
         [view redrawIfDirty:YES syncTransaction:NO];
         [NSApp run];
