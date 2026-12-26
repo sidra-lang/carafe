@@ -3130,7 +3130,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   if (wantPerfHud) {
     const hud = document.createElement("div");
     hud.id = "carafe-perf-hud";
-    hud.style.cssText = "position:fixed;top:max(4px,env(safe-area-inset-top,0px));right:6px;z-index:2147483647;padding:2px 6px;border-radius:4px;background:rgba(15,16,17,0.82);color:#E5E7EB;font:600 10px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;";
+    hud.style.cssText = "position:fixed;bottom:max(6px,env(safe-area-inset-bottom,0px));left:6px;z-index:2147483647;padding:2px 6px;border-radius:4px;background:rgba(15,16,17,0.82);color:#E5E7EB;font:600 9px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;";
     const buildSha = (opts && opts.buildSha)
       || (document.querySelector && document.querySelector('meta[name="carafe-build"]')?.getAttribute("content"))
       || "dev";
