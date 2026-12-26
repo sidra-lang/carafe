@@ -105,7 +105,10 @@ use carafe.{
 }
 use carafe.scroll.{
     rubberBand, stepEdgeSpring, stepInertiaVelocity, stepInertiaDelta, stackFlickVelocity,
-    computeScrollThumbY, isDoubleTap, nextDesktopClickCount
+    computeScrollThumbY, isDoubleTap, nextDesktopClickCount,
+    elasticEdgeMaxPx, elasticBudgetMaxPx, elasticOverscrollValue, elasticOverscrollActive,
+    elasticEdgeAnchorPx, elasticTotalBudgetPx, elasticFirstGapPx, elasticNextGapPx,
+    elasticNextShiftPx, elasticSignedOffsetPx
 }
 use carafe.geom.{Rect, absFloat, rect, rectZero, cursorName, edgesZero, SizeFixed}
 use carafe.text.{TextEdit, measurerNew, measureText, fontFamilyId, fontWireId}
@@ -8787,22 +8790,36 @@ def testScrollOwnership(): Void = {
     reset();
     down();
     step();
-    // Catch the spring, update another layer, then resize while held.
+    // Catch the elastic overscroll spring, update another layer, then resize while held.
+    // Under Elastic Spacing Overscroll, the slab never shifts into a blank void (`scrollDeltaY == 0`);
+    // instead `treeElasticOverY` preserves the exact held overscroll residual across layer updates and resize.
     runtimeTouchMove(t.rt, 100.0, 244.0);
     testerAdvanceMs(t, 180);
     runtimeTouchEnd(t.rt, 100.0, 244.0);
     step();
-    let (bounce, _) = testerLastCompScroll(t);
-    assert(bounce > 1.0);
+    let bounceOver = carafe.tree.treeElasticOverY(t.rt.tree);
+    assert(bounceOver < -1.0);
+    let (_, _, _, slab0) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
+    assert(absFloat(slab0) < 0.01);
     down();
     status := 2.0;
     step();
-    let (_, _, _, held) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
-    assert(absFloat(held - bounce) < 0.01);
+    let heldOver = match @t.rt.scroll.comp {
+        Some(c) -> @c.curScrollY,
+        None -> 0.0,
+    };
+    assert(absFloat(heldOver - bounceOver) < 0.01);
+    let (_, _, _, heldSlab) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
+    assert(absFloat(heldSlab) < 0.01);
     let presented = testerPresentScrollCount(t);
     let _ = runtimeStepFrame(t.rt, 360.0, 350.0);
-    let (_, _, _, newHeld) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
-    assert(absFloat(newHeld - bounce) < 0.01);
+    let newHeldOver = match @t.rt.scroll.comp {
+        Some(c) -> @c.curScrollY,
+        None -> 0.0,
+    };
+    assert(absFloat(newHeldOver - bounceOver) < 0.01);
+    let (_, _, _, newHeldSlab) = inspectLayerDefById(lastFrameOrEmpty(t), lid);
+    assert(absFloat(newHeldSlab) < 0.01);
     assert(testerPresentScrollCount(t) == presented);
     runtimeTouchCancel(t.rt);
     clicks <- 0;
@@ -8872,17 +8889,20 @@ def testFlickOwnership(): Void = {
         runtimeTouchEnd(pair.rt, x, 128.0);
         match @pair.rt.scroll.comp { Some(c) -> @c.velY, None -> panic("missing coast") }
     };
-    // Catch an overscroll on another viewport without moving the new finger.
+    // Catch an elastic overscroll on another viewport without moving the new finger.
+    // Under Elastic Spacing Overscroll, slab `scrollDeltaY` stays 0.0 and `treeElasticOverY` holds the pull.
     runtimeTouchStart(pair.rt, 100.0, 140.0);
     testerAdvanceMs(pair, 16);
     runtimeTouchMove(pair.rt, 100.0, 204.0);
     testerAdvanceMs(pair, 160);
     runtimeTouchEnd(pair.rt, 100.0, 204.0);
     testerAdvanceMs(pair, 16);
-    let (over, _) = testerLastCompScroll(pair);
-    assert(over > 1.0);
+    assert(carafe.tree.treeElasticOverY(pair.rt.tree) < -1.0);
+    let (_, _, _, slabBefore) = inspectLayerDefById(lastFrameOrEmpty(pair), 0);
+    assert(absFloat(slabBefore) < 0.01);
     runtimeTouchStart(pair.rt, 260.0, 140.0);
     assert(testerStep(pair));
+    assert(carafe.tree.treeElasticNodeId(pair.rt.tree) == -1);
     let (_, _, _, after) = inspectLayerDefById(lastFrameOrEmpty(pair), 0);
     assert(absFloat(after) < 0.01);
     runtimeTouchCancel(pair.rt);
@@ -8996,6 +9016,7 @@ def main(): Void = {
     testCaretLayerFollowsCompScrollAndClips();
     testAxialGrowAlignment();
     testCompScrollRebasesOnOwnerRepaint();
+    testElasticSpacingOverscroll();
     testWave6ReactorSlotIsolation();
     testCoreThemeHooksAndOverlayStyle();
     testTabularNumsAndImageDimsIsolation();
@@ -18346,4 +18367,261 @@ def testCompScrollRebasesOnOwnerRepaint(): Void = {
     };
     runtimeDispose(tE2e.rt);
     printLn("[PASS] compScroll rebases stale scrollVboY on owner repaint (overlay, promoted layer, and E2E)")
+}
+
+def testElasticSpacingOverscroll(): Void = {
+    // 1. Pure elastic spacing math invariants
+    assert(elasticOverscrollValue(0.0, 400.0) == 0.0);
+    assert(elasticOverscrollValue(120.0, 400.0) == 0.0);
+    assert(elasticOverscrollValue(400.0, 400.0) == 0.0);
+    assert(elasticOverscrollValue(-42.0, 400.0) == -42.0);
+    assert(elasticOverscrollValue(435.0, 400.0) == 35.0);
+    assert(!elasticOverscrollActive(0.0, false));
+    assert(!elasticOverscrollActive(-60.0, true));
+    assert(!elasticOverscrollActive(60.0, true));
+    assert(elasticOverscrollActive(-60.0, false));
+
+    assert(elasticSignedOffsetPx(0.0, 0) == 0.0);
+    assert(elasticSignedOffsetPx(0.0, 5) == 0.0);
+    let e40 = elasticEdgeAnchorPx(40.0);
+    let e160 = elasticEdgeAnchorPx(160.0);
+    let e5000 = elasticEdgeAnchorPx(5000.0);
+    assert(e40 > 0.0 && e40 < e160 && e160 < e5000 && e5000 < elasticEdgeMaxPx());
+    let b40 = elasticTotalBudgetPx(40.0);
+    let b160 = elasticTotalBudgetPx(160.0);
+    let b5000 = elasticTotalBudgetPx(5000.0);
+    assert(b40 > 0.0 && b40 < b160 && b160 < b5000 && b5000 < elasticBudgetMaxPx());
+
+    let s0 = elasticSignedOffsetPx(-80.0, 0);
+    let s1 = elasticSignedOffsetPx(-80.0, 1);
+    let s2 = elasticSignedOffsetPx(-80.0, 2);
+    let s3 = elasticSignedOffsetPx(-80.0, 3);
+    assert(s0 > 0.0 && s0 < elasticEdgeMaxPx());
+    let g0 = s1 - s0;
+    let g1 = s2 - s1;
+    let g2 = s3 - s2;
+    assert(g0 > g1 && g1 > g2 && g2 > 0.0);
+    assert(absFloat(elasticSignedOffsetPx(80.0, 0) + s0) < 0.0001);
+    assert(absFloat(elasticSignedOffsetPx(80.0, 2) + s2) < 0.0001);
+    assert(elasticSignedOffsetPx(-5000.0, 64) < elasticEdgeMaxPx() + elasticBudgetMaxPx());
+
+    // Helper: extract (found, y, h) of a uniquely colored card quad from current FrameBuffers
+    let findCardQuad = (tCur: carafe.Tester, targetRgb: Int) -> {
+        let fb = lastFrameOrEmpty(tCur);
+        let ops = fb.ops;
+        let f32s = fb.f32s;
+        let i32s = fb.i32s;
+        let oi = cell 0;
+        let fi = cell 0;
+        let ii = cell 0;
+        let found = cell false;
+        let resY = cell 0.0;
+        let resH = cell 0.0;
+        let tr = intToFloat((targetRgb >> 16) & 0xFF) / 255.0;
+        let tg = intToFloat((targetRgb >> 8) & 0xFF) / 255.0;
+        let tb = intToFloat(targetRgb & 0xFF) / 255.0;
+        while (@oi < fb.opCount) {
+            let op = arrayGet(ops, @oi);
+            if (op == opQuad()) {
+                let qy = f32ToFloat(arrayGet(f32s, @fi + 1));
+                let qh = f32ToFloat(arrayGet(f32s, @fi + 3));
+                let qr = f32ToFloat(arrayGet(f32s, @fi + 4));
+                let qg = f32ToFloat(arrayGet(f32s, @fi + 5));
+                let qb = f32ToFloat(arrayGet(f32s, @fi + 6));
+                if (!(@found) && absFloat(qr - tr) < 0.02 && absFloat(qg - tg) < 0.02 && absFloat(qb - tb) < 0.02) {
+                    found <- true;
+                    resY <- qy;
+                    resH <- qh
+                };
+                fi <- @fi + 22
+            } else if (op == opText()) {
+                fi <- @fi + 12;
+                ii <- @ii + 3
+            } else if (op == opLine()) {
+                fi <- @fi + 13
+            } else if (op == opImage()) {
+                fi <- @fi + 14;
+                ii <- @ii + 1
+            } else if (op == opLayerMeta()) {
+                ii <- @ii + 4
+            } else if (op == opLayerDef()) {
+                fi <- @fi + 20;
+                ii <- @ii + 6
+            } else if (op == opIcon()) {
+                fi <- @fi + 13;
+                ii <- @ii + 2
+            };
+            oi <- @oi + 1
+        };
+        (@found, @resY, @resH)
+    };
+
+    // 2. Build a vertical scrollBox wrapping a transparent `col` with 12 distinct 60px cards (gap = 8px)
+    let sc = scrollController();
+    let topPulls = cell 0;
+    let cardColor = (idx: Int) -> ((idx * 17 + 20) << 16) | ((idx * 13 + 80) << 8) | (idx * 19 + 40);
+    let t = testerNew(360.0, 420.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                let k = cell 0;
+                while (@k < 12) {
+                    let cHex = cardColor(@k);
+                    let _ = col(() -> {
+                        let _ = text("Card");
+                        ()
+                    }) |> fillW |> height(60.0) |> bg(rgb((cHex >> 16) & 0xFF, (cHex >> 8) & 0xFF, cHex & 0xFF))
+                        |> testId("el-card-" + intToStr(@k));
+                    k <- @k + 1
+                };
+                ()
+            }) |> fillW |> gap(8.0);
+            ()
+        }) |> fill |> bindScroll(sc) |> onScrollTopPull(() -> topPulls <- @topPulls + 1) |> testId("el-sb");
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    let _ = testerStep(t);
+    let layoutGenRest = carafe.tree.treeLayoutGen(t.rt.tree);
+
+    let (f0r, y0r, h0r) = findCardQuad(t, cardColor(0));
+    let (f1r, y1r, h1r) = findCardQuad(t, cardColor(1));
+    let (f2r, y2r, h2r) = findCardQuad(t, cardColor(2));
+    let (f3r, y3r, h3r) = findCardQuad(t, cardColor(3));
+    assert(f0r && f1r && f2r && f3r);
+    assert(absFloat(h0r - 60.0) < 0.1 && absFloat(h1r - 60.0) < 0.1);
+    let baseGap01 = y1r - (y0r + h0r);
+    let baseGap12 = y2r - (y1r + h1r);
+    let baseGap23 = y3r - (y2r + h2r);
+    assert(absFloat(baseGap01 - 8.0) < 0.5);
+
+    // 3. Top pull (overscroll < 0): zero layout rebuild, zero scaleY distortion, zero slab void, decaying gap stretch
+    runtimeTouchStart(t.rt, 180.0, 120.0);
+    let _ = testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, 180.0, 290.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+
+    assert(carafe.tree.treeLayoutGen(t.rt.tree) == layoutGenRest);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) >= 0);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) < -28.0);
+    assert(@topPulls == 1);
+
+    let (f0p, y0p, h0p) = findCardQuad(t, cardColor(0));
+    let (f1p, y1p, h1p) = findCardQuad(t, cardColor(1));
+    let (f2p, y2p, h2p) = findCardQuad(t, cardColor(2));
+    let (f3p, y3p, h3p) = findCardQuad(t, cardColor(3));
+    assert(f0p && f1p && f2p && f3p);
+    // Rigid 1:1 height (no scaleY deformation)
+    assert(absFloat(h0p - 60.0) < 0.05 && absFloat(h1p - 60.0) < 0.05 && absFloat(h2p - 60.0) < 0.05);
+    // Card 0 clings tightly near top edge (0 < dy0 < 6px, NO blank slab!)
+    let dy0 = y0p - y0r;
+    assert(dy0 > 0.2 && dy0 < elasticEdgeMaxPx());
+    // Inter-item gaps expand monotonically with geometric decay from top edge
+    let pullGap01 = y1p - (y0p + h0p);
+    let pullGap12 = y2p - (y1p + h1p);
+    let pullGap23 = y3p - (y2p + h2p);
+    let dGap0 = pullGap01 - baseGap01;
+    let dGap1 = pullGap12 - baseGap12;
+    let dGap2 = pullGap23 - baseGap23;
+    assert(dGap0 > dGap1 && dGap1 > dGap2 && dGap2 > 0.5);
+
+    // Base header scrollDeltaY MUST be 0.0 during elastic overscroll (no double-shift)
+    let fbPull = lastFrameOrEmpty(t);
+    assert(arrayGet(fbPull.ops, 0) == opLayerDef());
+    assert(absFloat(f32ToFloat(arrayGet(fbPull.f32s, 18))) < 0.01);
+
+    // Once finger prediction settles, holding finger still MUST NOT bump baseRepaintCount
+    let _settleI = cell 0;
+    while (@_settleI < 12) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        _settleI <- @_settleI + 1
+    };
+    let repaintsHeld = testerBaseRepaintCount(t);
+    let _ = testerAdvanceMs(t, 32);
+    let _ = testerStep(t);
+    assert(testerBaseRepaintCount(t) == repaintsHeld);
+
+    // Release -> spring returns smoothly back to exact rest (ZERO layout rebuild)
+    runtimeTouchEnd(t.rt, 180.0, 290.0);
+    let _sp = cell 0;
+    while (@_sp < 120 && match @t.rt.scroll.comp { Some(_) -> true, None -> false }) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        _sp <- @_sp + 1
+    };
+    let _ = testerStep(t);
+    assert(carafe.tree.treeLayoutGen(t.rt.tree) == layoutGenRest);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    let (f0s, y0s, _h0s) = findCardQuad(t, cardColor(0));
+    let (f1s, y1s, _h1s) = findCardQuad(t, cardColor(1));
+    assert(f0s && f1s && absFloat(y0s - y0r) < 0.1 && absFloat(y1s - y1r) < 0.1);
+
+    // 4. Bottom pull (overscroll > 0): last card clings near bottom edge, gaps expand upward
+    scrollToBottom(sc);
+    let _ = testerStep(t);
+    let layoutGenBot = carafe.tree.treeLayoutGen(t.rt.tree);
+    let (fb11r, y11r, h11r) = findCardQuad(t, cardColor(11));
+    let (fb10r, y10r, h10r) = findCardQuad(t, cardColor(10));
+    let (fb9r, y9r, h9r) = findCardQuad(t, cardColor(9));
+    assert(fb11r && fb10r && fb9r);
+    let botBaseGap10 = y11r - (y10r + h10r);
+    let botBaseGap9 = y10r - (y9r + h9r);
+
+    runtimeTouchStart(t.rt, 180.0, 300.0);
+    let _ = testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, 180.0, 120.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+
+    assert(carafe.tree.treeLayoutGen(t.rt.tree) == layoutGenBot);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) > 28.0);
+    let (fb11p, y11p, h11p) = findCardQuad(t, cardColor(11));
+    let (fb10p, y10p, h10p) = findCardQuad(t, cardColor(10));
+    let (fb9p, y9p, h9p) = findCardQuad(t, cardColor(9));
+    assert(fb11p && fb10p && fb9p);
+    assert(absFloat(h11p - h11r) < 0.05 && absFloat(h10p - h10r) < 0.05);
+    let dyLast = y11p - y11r;
+    assert(dyLast < -0.2 && dyLast > (0.0 - elasticEdgeMaxPx()));
+    let botPullGap10 = y11p - (y10p + h10p);
+    let botPullGap9 = y10p - (y9p + h9p);
+    assert((botPullGap10 - botBaseGap10) > (botPullGap9 - botBaseGap9) && (botPullGap9 - botBaseGap9) > 0.5);
+    assert(y9p + h9p <= y10p && y10p + h10p <= y11p);
+
+    runtimeTouchEnd(t.rt, 180.0, 120.0);
+    let _sp2 = cell 0;
+    while (@_sp2 < 120 && match @t.rt.scroll.comp { Some(_) -> true, None -> false }) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        _sp2 <- @_sp2 + 1
+    };
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+
+    // 5. reducedMotion disables elastic spacing stretch completely
+    scrollToTop(sc);
+    let _ = testerStep(t);
+    testerSetReducedMotion(t, true);
+    runtimeTouchStart(t.rt, 180.0, 120.0);
+    let _ = testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, 180.0, 290.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    let (f0rm, y0rm, _h0rm) = findCardQuad(t, cardColor(0));
+    let (f1rm, y1rm, _h1rm) = findCardQuad(t, cardColor(1));
+    assert(f0rm && f1rm && absFloat(y0rm - y0r) < 0.1 && absFloat(y1rm - y1r) < 0.1);
+    runtimeTouchEnd(t.rt, 180.0, 290.0);
+    let _sp3 = cell 0;
+    while (@_sp3 < 60 && match @t.rt.scroll.comp { Some(_) -> true, None -> false }) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        _sp3 <- @_sp3 + 1
+    };
+    let _ = testerStep(t);
+    testerSetReducedMotion(t, false);
+
+    assert(vecLen(testerScrollFaults(t)) == 0);
+    runtimeDispose(t.rt);
+    printLn("[PASS] elastic spacing overscroll (zero-void, decaying gaps, 1:1 crisp blocks, zero relayout, reducedMotion)")
 }
