@@ -1377,14 +1377,15 @@ export class CarafeWebGLRenderer {
       const iy = b[len + 1], ih = b[len + 3], mode = b[len + 17];
       const cx = b[len + 18], cy = b[len + 19], cr = cx + b[len + 20], cb = cy + b[len + 21];
       const isThumb = (mode < -0.5 && mode > -1.5);
-      // Isolate scrollbar thumbs, distinct clip rects (fixed chrome vs scroll viewport), and
-      // vertical spatial strips (~384px) so drawLayerBatches culls offscreen scroll content in O(1).
-      const sameClip = curBatch && Math.abs(cx - curBatch.minClipX) <= 0.5 && Math.abs(cy - curBatch.minClipY) <= 0.5
-        && Math.abs(cr - curBatch.maxClipR) <= 0.5 && Math.abs(cb - curBatch.maxClipB) <= 0.5;
-      const bandOverflow = curBatch && curBatch.count >= 48
-        && (Math.max(curBatch.maxY, iy + ih) - Math.min(curBatch.minY, iy)) > 384;
+      // Isolate scrollbar thumbs, chrome->scroll-viewport clip transitions (without fragmenting nested
+      // inner clips inside a scroll viewport), and ~512px vertical spatial strips for O(1) scroll culling.
+      const clipWidens = curBatch && (cx < curBatch.minClipX - 0.5 || cy < curBatch.minClipY - 0.5
+        || cr > curBatch.maxClipR + 0.5 || cb > curBatch.maxClipB + 0.5);
+      const chromeToScroll = curBatch && curBatch.minClipY <= 0.5 && cy > curBatch.minClipY + 1.0 && curBatch.count <= 32;
+      const bandOverflow = curBatch && curBatch.count >= 96
+        && (Math.max(curBatch.maxY, iy + ih) - Math.min(curBatch.minY, iy)) > 512;
       if (!curBatch || (imgTex && curBatch.imgTex && curBatch.imgTex !== imgTex)
-          || isThumb !== curBatch.hasThumb || !sameClip || bandOverflow) {
+          || isThumb !== curBatch.hasThumb || clipWidens || chromeToScroll || bandOverflow) {
         curBatch = {
           start: instIdx, count: 1, imgTex: imgTex || null, imgTexId: imgTexId || 0,
           minY: iy, maxY: iy + ih, minClipX: cx, minClipY: cy, maxClipR: cr, maxClipB: cb, hasThumb: isThumb,
