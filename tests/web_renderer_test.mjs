@@ -523,6 +523,25 @@ function testPixels() {
     if (!eqRgb(readPx(32, 26), [0, 255, 0]) || !eqRgb(readPx(32, 44), [255, 255, 255])) {
       throw Error(`Elastic scrolled promoted layer misaligned: y26=${readPx(32, 26)} (want green) y44=${readPx(32, 44)} (want white)`);
     }
+
+    // 8) >16 GPU elastic bands (24 bands across multiple vec4 uniform groups) must sample accurately
+    //    without capping at 16, keeping zero uploads.
+    const band24 = new Float32Array(48);
+    for (let i = 0; i < 24; i++) {
+      band24[i * 2] = 10 + i * 2;        // cutY: 10, 12, ..., 56
+      band24[i * 2 + 1] = (i === 20) ? -12 : 0; // band 20 (cut=50, i.e. y=48..50) shifts up by -12 -> y=36..38!
+    }
+    const b24Ops = [6, 1];
+    const b24F32 = new Float32Array([
+      0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+      8,48,2,2, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+    ]);
+    renderer.present(b24Ops, b24Ops.length, b24F32, b24F32.length, [0, 782, 1, 22, 0, 4], 6, [], 0, 0xffffffff, 64, 64, 1);
+    const ok24 = renderer.presentCompScroll(0, 0, 64, 64, 0, 20, false, { bands: band24, count: 24, tailDy: -1 });
+    if (!ok24) throw Error("24-band elastic presentCompScroll returned false");
+    if (!eqRgb(readPx(9, 37), [255, 0, 0]) || !eqRgb(readPx(9, 49), [255, 255, 255])) {
+      throw Error(`24-band GPU elastic shift failed: y37=${readPx(9, 37)} (want red) y49=${readPx(9, 49)} (want white)`);
+    }
   }
 }
 

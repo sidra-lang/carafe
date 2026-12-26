@@ -30,6 +30,7 @@ use carafe.reactive.{
     reactorCaptureScope, envKeyNew, withReactor, provideEnvInReactor,
     emptyEnvFrame, captureEnvFrame, withEnvFrame, withEnvFrameInReactor, hasEnv, useEnv, readEnvInFrame
 }
+use carafe.render_tree.prepareElasticGpuBands
 use carafe.sse
 use carafe.{
     Signal, Context, signal, signalSubCount, ownerNew, ownerChild, ownerChildCount, withOwner, disposeOwner, memo, memoEq, get, peek, setEq, getMemo, peekMemo, effect, batch,
@@ -9042,6 +9043,7 @@ def main(): Void = {
     testCompScrollRebasesOnOwnerRepaint();
     testElasticSpacingOverscroll();
     testElasticGalleryNestedAndWheel();
+    testElasticLineAndParagraphOverscroll();
     testUnifiedWindowChrome();
     testNestedVirtualListOverscanAndPin();
     testTouchDragYieldsToVerticalScrollBox();
@@ -19236,4 +19238,288 @@ def testTouchDragYieldsToVerticalScrollBox(): Void = {
     runtimeDispose(t.rt);
     runtimeDispose(t2.rt);
     printLn("[PASS] native iOS UIScrollView touch arbitration: vertical swipe over onDrag yields to CompScroll, horizontal locks scrub")
+}
+
+def testElasticLineAndParagraphOverscroll(): Void = {
+    let findTextLineY = (t: Tester, needle: String) -> {
+        let fb = lastFrameOrEmpty(t);
+        let opCount = arrayLen(fb.ops);
+        let oi = cell 0;
+        let fi = cell 0;
+        let ii = cell 0;
+        let found = cell false;
+        let resY = cell 0.0;
+        while (@oi < opCount && !(@found)) {
+            let op = arrayGet(fb.ops, @oi);
+            if (op == opQuad()) {
+                fi <- @fi + 22
+            } else if (op == opText()) {
+                let sid = i32ToInt(arrayGet(fb.i32s, @ii));
+                if (sid >= 0 && sid < arrayLen(fb.strs) && strContains(arrayGet(fb.strs, sid), needle)) {
+                    found <- true;
+                    resY <- f32ToFloat(arrayGet(fb.f32s, @fi + 1))
+                };
+                fi <- @fi + 12;
+                ii <- @ii + 3
+            } else if (op == opLine()) {
+                fi <- @fi + 13
+            } else if (op == opImage()) {
+                fi <- @fi + 14;
+                ii <- @ii + 1
+            } else if (op == opLayerMeta()) {
+                ii <- @ii + 4
+            } else if (op == opLayerDef()) {
+                fi <- @fi + 20;
+                ii <- @ii + 6
+            } else if (op == opIcon()) {
+                fi <- @fi + 13;
+                ii <- @ii + 2
+            } else if (op == opScrollClip()) {
+                fi <- @fi + 4
+            };
+            oi <- @oi + 1
+        };
+        (@found, @resY)
+    };
+    let findQuadYByRgb = (t: Tester, targetRgb: Int) -> {
+        let fb = lastFrameOrEmpty(t);
+        let opCount = arrayLen(fb.ops);
+        let oi = cell 0;
+        let fi = cell 0;
+        let ii = cell 0;
+        let found = cell false;
+        let resY = cell 0.0;
+        let resH = cell 0.0;
+        while (@oi < opCount && !(@found)) {
+            let op = arrayGet(fb.ops, @oi);
+            if (op == opQuad()) {
+                let r = floatToInt(f32ToFloat(arrayGet(fb.f32s, @fi + 4)) * 255.0 + 0.5);
+                let g = floatToInt(f32ToFloat(arrayGet(fb.f32s, @fi + 5)) * 255.0 + 0.5);
+                let b = floatToInt(f32ToFloat(arrayGet(fb.f32s, @fi + 6)) * 255.0 + 0.5);
+                let a = f32ToFloat(arrayGet(fb.f32s, @fi + 7));
+                if (a > 0.5 && ((r << 16) | (g << 8) | b) == targetRgb) {
+                    found <- true;
+                    resY <- f32ToFloat(arrayGet(fb.f32s, @fi + 1));
+                    resH <- f32ToFloat(arrayGet(fb.f32s, @fi + 3))
+                };
+                fi <- @fi + 22
+            } else if (op == opText()) {
+                fi <- @fi + 12;
+                ii <- @ii + 3
+            } else if (op == opLine()) {
+                fi <- @fi + 13
+            } else if (op == opImage()) {
+                fi <- @fi + 14;
+                ii <- @ii + 1
+            } else if (op == opLayerMeta()) {
+                ii <- @ii + 4
+            } else if (op == opLayerDef()) {
+                fi <- @fi + 20;
+                ii <- @ii + 6
+            } else if (op == opIcon()) {
+                fi <- @fi + 13;
+                ii <- @ii + 2
+            } else if (op == opScrollClip()) {
+                fi <- @fi + 4
+            };
+            oi <- @oi + 1
+        };
+        (@found, @resY, @resH)
+    };
+
+    // Build a Loom-shaped feed: rigid card above + proactive message with bottom hairline,
+    // resting `clip` SizeFit accordion wrapper, frameless multi-line text, inline `SpanCode` pill,
+    // multi-line bullet `DirRow([bullet, contentCol])`, and bottom footer row.
+    let sc = scrollController();
+    let cardBg = rgb(0x28, 0x38, 0x48);
+    let cardBgHex = 0x283848;
+    let codeBg = rgb(0x18, 0x28, 0x38);
+    let codeBgHex = 0x182838;
+    let bulletBg = rgb(0x90, 0x20, 0x40);
+    let bulletHex = 0x902040;
+    let hlBg = rgb(0xD0, 0xD4, 0xD8);
+    let hlHex = 0xD0D4D8;
+    let t = testerNew(340.0, 420.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                // Spacer/content above so bottom pull scrolls from maxY > 0
+                let _ = emptyBox() |> fillW |> height(360.0) |> bg(rgb(0x40, 0x40, 0x50));
+                // Rigid card with bg + border + two text lines: MUST NOT tear internally!
+                let _ = col(() -> {
+                    let _ = text("RIGID_LINE_A") |> fillW |> size(14.0);
+                    let _ = text("RIGID_LINE_B") |> fillW |> size(14.0);
+                    ()
+                }) |> fillW |> padXY(10.0, 8.0) |> gap(4.0) |> bg(cardBg) |> border(1.0, rgb(0x60, 0x70, 0x80)) |> radius(6.0);
+                // Loom proactive-row: transparent DirCol with bottom 1px hairline border + resting clip SizeFit body
+                let _ = col(() -> {
+                    let _ = row(() -> {
+                        let _ = text("MSG_HDR") |> size(12.0);
+                        ()
+                    }) |> fillW |> height(24.0) |> alignMid;
+                    let _ = col(() -> {
+                        let _ = col(() -> {
+                            // Frameless multi-line richText paragraph with inline SpanCode pill on line 0
+                            let rtV = richText([
+                                spanPlain("P0_ALPHA "),
+                                spanCode("PILL0"),
+                                spanPlain(" BBBBBBBBBBBBBBBBBBBBBBBBBBBB CCCCCCCCCCCCCCCCCCCCCCCC DDDDDDDDDDDDDDDDDDDDDDDD"),
+                            ]) |> fillW |> size(14.0) |> lineHeight(1.5);
+                            let _ = withNode(rtV, (rn: carafe.tree.TreeNode) -> carafe.tree.setNodeRichCodeBg(rn, codeBg));
+                            // Multi-line bullet list item: DirRow([bullet, contentCol])
+                            let _ = row(() -> {
+                                let _ = row(() -> {
+                                    let _ = emptyBox() |> width(5.0) |> height(5.0) |> radius(2.5) |> bg(bulletBg);
+                                    ()
+                                }) |> width(18.0) |> padTRBL(8.0, 0.0, 0.0, 4.0) |> alignStart;
+                                let _ = col(() -> {
+                                    let _ = text("BUL_L0_UNIQUE XXXXXXXXXXXXXXXXXXXXXXXX\nBUL_L1_UNIQUE YYYYYYYYYYYYYYYYYYYYYYYY\nBUL_L2_UNIQUE ZZZZZZZZZZZZZZZZZZZZZZZZ")
+                                        |> fillW |> size(14.0) |> lineHeight(1.5) |> wrap;
+                                    ()
+                                }) |> grow(1.0) |> minWidth(0.0) |> alignStretch;
+                                ()
+                            }) |> fillW |> alignStart;
+                            // Footer bar (single-line DirRow)
+                            let _ = row(() -> {
+                                let _ = text("MSG_FOOT") |> size(12.0);
+                                ()
+                            }) |> fillW |> height(28.0) |> alignMid;
+                            ()
+                        }) |> fillW |> gap(8.0) |> alignStretch;
+                        ()
+                    }) |> fillW |> alignStretch |> clip;
+                    ()
+                }) |> fillW |> alignStretch |> borderTRBL(0.0, 0.0, 1.0, 0.0, hlBg);
+                ()
+            }) |> fillW |> padXY(12.0, 12.0) |> gap(12.0);
+            ()
+        }) |> fill |> bindScroll(sc) |> clip;
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    let _ = testerStep(t);
+    scrollToBottom(sc);
+    let _ = testerStep(t);
+    let lgen0 = carafe.tree.treeLayoutGen(t.rt.tree);
+
+    let (frA0, yrA0) = findTextLineY(t, "RIGID_LINE_A");
+    let (frB0, yrB0) = findTextLineY(t, "RIGID_LINE_B");
+    let (fc0, yc0, _hc0) = findQuadYByRgb(t, cardBgHex);
+    let (fp0, yp0) = findTextLineY(t, "P0_ALPHA");
+    let (fpCode0, ypCode0) = findTextLineY(t, "PILL0");
+    let (fcodeQ0, ycodeQ0, _hcodeQ0) = findQuadYByRgb(t, codeBgHex);
+    let (fb0, yb0) = findTextLineY(t, "BUL_L0_UNIQUE");
+    let (fb1, yb1) = findTextLineY(t, "BUL_L1_UNIQUE");
+    let (fb2, yb2) = findTextLineY(t, "BUL_L2_UNIQUE");
+    let (fdot0, ydot0, _hdot0) = findQuadYByRgb(t, bulletHex);
+    let (ff0, yf0) = findTextLineY(t, "MSG_FOOT");
+    let (fhl0, yhl0, hhl0) = findQuadYByRgb(t, hlHex);
+    assert(frA0 && frB0 && fc0 && fp0 && fpCode0 && fcodeQ0 && fb0 && fb1 && fb2 && fdot0 && ff0 && fhl0);
+    // Single-edge bottom hairline MUST emit as thin 1px quad at bottom edge!
+    assert(absFloat(hhl0 - 1.0) < 0.05);
+
+    // Bottom pull (pull up at bottom of chat feed)
+    runtimeTouchStart(t.rt, 170.0, 360.0);
+    let _ = testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, 170.0, 120.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(carafe.tree.treeLayoutGen(t.rt.tree) == lgen0);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) > 25.0);
+
+    let (frA1, yrA1) = findTextLineY(t, "RIGID_LINE_A");
+    let (frB1, yrB1) = findTextLineY(t, "RIGID_LINE_B");
+    let (fc1, yc1, _hc1) = findQuadYByRgb(t, cardBgHex);
+    let (fp1, yp1) = findTextLineY(t, "P0_ALPHA");
+    let (fpCode1, ypCode1) = findTextLineY(t, "PILL0");
+    let (fcodeQ1, ycodeQ1, _hcodeQ1) = findQuadYByRgb(t, codeBgHex);
+    let (fb01, yb01) = findTextLineY(t, "BUL_L0_UNIQUE");
+    let (fb11, yb11) = findTextLineY(t, "BUL_L1_UNIQUE");
+    let (fb21, yb21) = findTextLineY(t, "BUL_L2_UNIQUE");
+    let (fdot1, ydot1, _hdot1) = findQuadYByRgb(t, bulletHex);
+    let (ff1, yf1) = findTextLineY(t, "MSG_FOOT");
+    let (fhl1, yhl1, hhl1) = findQuadYByRgb(t, hlHex);
+    assert(frA1 && frB1 && fc1 && fp1 && fpCode1 && fcodeQ1 && fb01 && fb11 && fb21 && fdot1 && ff1 && fhl1);
+
+    // 1. Rigid card protection: box, RIGID_LINE_A, and RIGID_LINE_B move identically (0.00px drift!)
+    let dyCard = yc1 - yc0;
+    let dyRigidA = yrA1 - yrA0;
+    let dyRigidB = yrB1 - yrB0;
+    assert(absFloat(dyCard - dyRigidA) < 0.05 && absFloat(dyRigidA - dyRigidB) < 0.05);
+
+    // 2. Inline SpanCode pill quad & pill text & surrounding line text stay 100% locked together!
+    let dyP0 = yp1 - yp0;
+    let dyPCode = ypCode1 - ypCode0;
+    let dyCodeQ = ycodeQ1 - ycodeQ0;
+    assert(absFloat(dyP0 - dyPCode) < 0.05 && absFloat(dyP0 - dyCodeQ) < 0.05);
+
+    // 3. Bullet dot stays locked to line 0 of its list item (0.00px drift!)
+    let dyB0 = yb01 - yb0;
+    let dyB1 = yb11 - yb1;
+    let dyB2 = yb21 - yb2;
+    let dyDot = ydot1 - ydot0;
+    assert(absFloat(dyDot - dyB0) < 0.05);
+
+    // 4. Text lines inside the bullet list item ACTUALLY breathe apart softly (bottom pull shifts higher lines farther UP)!
+    let dLine01 = (yb11 - yb01) - (yb1 - yb0);
+    let dLine12 = (yb21 - yb11) - (yb2 - yb1);
+    assert(dLine01 > 0.5 && dLine12 > 0.5);
+    assert(dyB0 < dyB1 && dyB1 < dyB2);
+
+    // 5. Paragraph-to-list gap stretches MORE than intra-paragraph line gap (gentle airy hierarchy!)
+    let dyFoot = yf1 - yf0;
+    let dParaFoot = (yf1 - yb21) - (yf0 - yb2);
+    assert(dParaFoot > dLine12);
+    assert(dyB2 < dyFoot);
+
+    // 6. Bottom 1px hairline stays at bottom edge (never jumps up into the middle of the message!)
+    assert(absFloat(hhl1 - 1.0) < 0.05);
+    let dyHl = yhl1 - yhl0;
+    assert(dyHl < -0.2 && dyHl > (0.0 - elasticEdgeMaxPx()));
+    assert(dyFoot < dyHl);
+
+    // 7. Also verify GPU band packer emits > 16 bands cleanly (up to 64) for a tall multi-line message
+    let tMany = testerNew(320.0, 720.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                let _ = text("L01\nL02\nL03\nL04\nL05\nL06\nL07\nL08\nL09\nL10\nL11\nL12\nL13\nL14\nL15\nL16\nL17\nL18\nL19\nL20\nL21\nL22\nL23\nL24")
+                    |> fillW |> size(14.0) |> lineHeight(1.6) |> wrap;
+                ()
+            }) |> fillW;
+            ()
+        }) |> fill |> clip;
+        ()
+    });
+    let _ = testerStep(tMany);
+    let bandBuf: MutArray Float32 = arrayNew(128, 0.0f32);
+    let rootN = match carafe.tree.treeGet(tMany.rt.tree, 0) { Some(n0) -> n0, None -> { assert(false); panic("no root") } };
+    // Find actual scrollable node id
+    let sNode = cell rootN;
+    let si = cell 0;
+    while (@si < 20) {
+        match carafe.tree.treeGet(tMany.rt.tree, @si) {
+            Some(sn) if (carafe.tree.nodeScrollable(sn)) -> sNode <- sn,
+            _ -> (),
+        };
+        si <- @si + 1
+    };
+    let (bc2, _td2) = prepareElasticGpuBands(tMany.rt.tree, @sNode, 0.0, 720.0, 0.0, 120.0, bandBuf);
+    assert(bc2 > 16 && bc2 <= 64);
+
+    // Release and spring back cleanly
+    runtimeTouchEnd(t.rt, 170.0, 120.0);
+    let _sp = cell 0;
+    while (@_sp < 120 && match @t.rt.scroll.comp { Some(_) -> true, None -> false }) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        _sp <- @_sp + 1
+    };
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    let (fb0s, yb0s) = findTextLineY(t, "BUL_L0_UNIQUE");
+    let (fb2s, yb2s) = findTextLineY(t, "BUL_L2_UNIQUE");
+    assert(fb0s && fb2s && absFloat(yb0s - yb0) < 0.15 && absFloat(yb2s - yb2) < 0.15);
+
+    runtimeDispose(t.rt);
+    runtimeDispose(tMany.rt);
+    printLn("[PASS] elastic overscroll drills into hairline/clip wrappers, rich/plain text lines, keeps pills/bullets/cards rigid, >16 GPU bands")
 }

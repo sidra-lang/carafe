@@ -28,7 +28,9 @@ use carafe.text.{
 use carafe.elevation.{drawFloatingSurface, selectionPillFill, drawSelectionFloatingSurface}
 use carafe.anim.reducedMotion
 use carafe.scroll.{
-    elasticOverscrollActive, elasticEdgeMaxPx, elasticEdgeAnchorPx, elasticFirstGapPx, elasticNextGapPx, elasticNextShiftPx, elasticGpuBandSlice
+    elasticOverscrollActive, elasticEdgeMaxPx, elasticEdgeAnchorPx, elasticTotalBudgetPx,
+    elasticMaxGpuBands, elasticDecayLengthPx, elasticSpatialDecay, elasticBandGapWeight, elasticDistributeBudget,
+    elasticGpuBandSlice
 }
 use carafe.paint.{
     Painter, PaintSegment, PaintTransform, paintTransformIdentity,
@@ -151,14 +153,15 @@ def paintSelectionRects(
 
 /// Compute exact `(lineIdx, localX)` of `bytePos` across styled `RichRun`s (accounting for `SpanCode` pill padding, `leadPx`, & `SpanBold` width).
 
-def paintRichSelectionRects(
+def paintRichSelectionRectsEx(
     tree: UiTree,
     p: Painter,
     n: TreeNode,
     inner: Rect,
     lo: Int,
     hi: Int,
-    selCol: Color
+    selCol: Color,
+    elasticOpt: Option (ElasticPlan, Float)
 ): Void = {
     let base = nodeFont(n);
     let lh = nodeLineHeight(n);
@@ -207,7 +210,11 @@ def paintRichSelectionRects(
         match vecGet(rowBands, @bi) {
             Some((rIdx, x0, x1)) -> {
                 let rowY = inner.y + intToFloat(rIdx) * lh;
-                paintSelectionBand(p, inner.x + x0, inner.x + x1, rowY, lh, vInset, @bi == 0, @bi == nb - 1, selCol)
+                let dy = elasticLineDy(elasticOpt, rowY + lh * 0.5);
+                let pushed = absFloat(dy) > 0.001;
+                if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
+                paintSelectionBand(p, inner.x + x0, inner.x + x1, rowY, lh, vInset, @bi == 0, @bi == nb - 1, selCol);
+                if (pushed) { popTransform(p) }
             },
             None -> (),
         };
@@ -215,7 +222,16 @@ def paintRichSelectionRects(
     }
 }
 
-def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void = {
+def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void =
+    paintRichSpansEx(tree, p, n, inner, None)
+
+def paintRichSpansEx(
+    tree: UiTree,
+    p: Painter,
+    n: TreeNode,
+    inner: Rect,
+    elasticOpt: Option (ElasticPlan, Float)
+): Void = {
     let _ = ensureRichLayout(tree, n, inner.w);
     let base = nodeFont(n);
     let lh = nodeLineHeight(n);
@@ -243,7 +259,11 @@ def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void = {
                         if (inBand && !(nodeRichCodeBare(n)) && colorA(nodeRichCodeBg(n)) > 0) {
                             let pillH = codePillH(base, lh, nodeRichCodeScale(n));
                             let pillY = ry + (lh - pillH) * 0.5;
-                            drawQuad(p, rect(rx, pillY, run.w, pillH), nodeRichCodeBg(n), transparent(), edgesZero(), 4.0)
+                            let dy = elasticLineDy(elasticOpt, ry + lh * 0.5);
+                            let pushed = absFloat(dy) > 0.001;
+                            if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
+                            drawQuad(p, rect(rx, pillY, run.w, pillH), nodeRichCodeBg(n), transparent(), edgesZero(), 4.0);
+                            if (pushed) { popTransform(p) }
                         }
                     },
                     SpanLink(url) -> {
@@ -267,7 +287,11 @@ def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void = {
                             let borderC = if (isPressed) mixColor(spec.hoverBorder, spec.fg, 0.10)
                                           else if (isHovered) spec.hoverBorder
                                           else spec.border;
-                            drawQuad(p, rect(pillX, pillY, pillW, pillH), fillC, borderC, edgesAll(1.0), 7.0)
+                            let dy = elasticLineDy(elasticOpt, ry + lh * 0.5);
+                            let pushed = absFloat(dy) > 0.001;
+                            if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
+                            drawQuad(p, rect(pillX, pillY, pillW, pillH), fillC, borderC, edgesAll(1.0), 7.0);
+                            if (pushed) { popTransform(p) }
                         }
                     },
                     _ -> (),
@@ -282,7 +306,7 @@ def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void = {
         let e = editClamp(nodeEditState(n));
         if (editHasSelection(e)) {
             let (lo, hi) = editSelRange(e);
-            paintRichSelectionRects(tree, p, n, inner, lo, hi, effectiveSelectionColor(tree, n))
+            paintRichSelectionRectsEx(tree, p, n, inner, lo, hi, effectiveSelectionColor(tree, n), elasticOpt)
         }
     };
     // Pass 3: text runs, link underlines, and inline chip leading dot/icon, labels, & trailing chevrons
@@ -321,6 +345,9 @@ def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void = {
                     _ -> -1,
                 };
                 if (inBand) {
+                    let dy = elasticLineDy(elasticOpt, ry + lh * 0.5);
+                    let pushed = absFloat(dy) > 0.001;
+                    if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
                     let f = fontForRun(base, run.style, run.cjkEmph, emphMode, codeScale);
                     match run.style {
                         SpanLink(_) -> {
@@ -375,7 +402,8 @@ def paintRichSpans(tree: UiTree, p: Painter, n: TreeNode, inner: Rect): Void = {
                                 _ -> drawTextRunEx(p, drawX, textY, drawMaxW, f, nodeTextColor(n), run.text, asp),
                             }
                         },
-                    }
+                    };
+                    if (pushed) { popTransform(p) }
                 }
             },
             None -> (),
@@ -417,55 +445,271 @@ def isEmptyElasticSpacer(n: TreeNode): Bool =
     && match nodeShadows(n) { Nil -> true, _ -> false }
     && match nodeCustomPaint(n) { Some(_) -> false, None -> true }
 
-def isElasticTransparentWrapper(n: TreeNode): Bool =
-    nodeDir(n) == DirCol
-    && !(nodeScrollable(n))
-    && !(nodeScrollXEnabled(n))
-    && !(nodeIsTextInput(n))
-    && !(nodeHasText(n))
-    && !(nodeHasRichText(n))
-    && !(nodeIsLayer(n))
-    && !(nodeClip(n))
-    && nodeOpacity(n) >= 0.9999
-    && nodeOffsetX(n) == 0.0
-    && nodeOffsetY(n) == 0.0
-    && nodeScale(n) == 1.0
-    && strLen(nodeImageUrl(n)) == 0
-    && !((carafe.tree.nodeIcon(n)).hasIcon)
-    && colorA(nodeBg(n)) == 0
-    && colorA(nodeBorderColor(n)) == 0
-    && match nodeShadows(n) { Nil -> true, _ -> false }
-    && match nodeCustomPaint(n) { Some(_) -> false, None -> true }
+data ElasticItem {
+    y0: Float,
+    y1: Float,
+    nodeId: Int,
+    textGroup: Int,
+    isHairline: Bool,
+}
 
-def elasticCollectBlocks(
+data ElasticBand {
+    y0: Float,
+    y1: Float,
+    textGroup: Int,
+    isHairline: Bool,
+}
+
+data ElasticPlan {
+    cuts: MutArray Float,
+    dys: MutArray Float,
+    cutCount: Int,
+    tailDy: Float,
+    active: Bool,
+}
+
+def sampleElasticPlanDy(plan: ElasticPlan, cy: Float): Float = {
+    if (!plan.active) 0.0
+    else {
+        let i = cell 0;
+        let found = cell false;
+        let res = cell plan.tailDy;
+        while (@i < plan.cutCount && !(@found)) {
+            if (cy < arrayGet(plan.cuts, @i)) {
+                res <- arrayGet(plan.dys, @i);
+                found <- true
+            };
+            i <- @i + 1
+        };
+        @res
+    }
+}
+
+def elasticLineDy(elasticOpt: Option (ElasticPlan, Float), localCy: Float): Float =
+    match elasticOpt {
+        Some((plan, curTy)) -> sampleElasticPlanDy(plan, localCy + curTy),
+        None -> 0.0,
+    }
+
+def isSingleHorizontalHairline(b: Edges): Bool =
+    b.left <= 0.001 && b.right <= 0.001
+        && b.top <= 2.0 && b.bottom <= 2.0
+        && ((b.top > 0.0 && b.bottom <= 0.001) || (b.bottom > 0.0 && b.top <= 0.001))
+
+def isElasticHairlineBorderOnly(n: TreeNode): Bool =
+    colorA(nodeBorderColor(n)) == 0
+        || (colorA(nodeFocusBorderColor(n)) == 0
+            && nodeRadius(n) <= 0.001
+            && isSingleHorizontalHairline(nodeBorders(n)))
+
+def isElasticBoxNeutral(tree: UiTree, n: TreeNode): Bool = {
+    let id = nodeIdOf(n);
+    !(nodeScrollable(n))
+        && !(nodeScrollXEnabled(n))
+        && !(nodeIsTextInput(n))
+        && !(nodeIsLayer(n))
+        && nodeOpacity(n) >= 0.9999
+        && nodeOffsetX(n) == 0.0
+        && nodeOffsetY(n) == 0.0
+        && nodeScale(n) == 1.0
+        && strLen(nodeImageUrl(n)) == 0
+        && !((carafe.tree.nodeIcon(n)).hasIcon)
+        && colorA(nodeBg(n)) == 0
+        && !(treeHoveredId(tree) == id && colorA(nodeHoverBg(n)) > 0)
+        && !(treePressedId(tree) == id && colorA(nodeActiveBg(n)) > 0)
+        && match nodeShadows(n) { Nil -> true, _ -> false }
+        && match nodeCustomPaint(n) { Some(_) -> false, None -> true }
+}
+
+def isElasticTransparentWrapper(tree: UiTree, n: TreeNode): Bool =
+    (nodeDir(n) == DirCol || nodeDir(n) == DirRow)
+        && !(nodeHasText(n))
+        && !(nodeHasRichText(n))
+        && (!(nodeClip(n)) || !(isVerticalClipConstraint(n)))
+        && isElasticHairlineBorderOnly(n)
+        && isElasticBoxNeutral(tree, n)
+
+def isElasticSplittableText(tree: UiTree, n: TreeNode): Bool =
+    (nodeHasText(n) || nodeHasRichText(n))
+        && !(nodeClip(n))
+        && colorA(nodeBorderColor(n)) == 0
+        && isElasticBoxNeutral(tree, n)
+
+def textNodeHasMultipleLines(tree: UiTree, n: TreeNode): Bool =
+    if (nodeHasRichText(n)) {
+        let inner = nodeInnerRect(n);
+        let _ = ensureRichLayout(tree, n, inner.w);
+        let runs = nodeRichRunsMut(n);
+        let nr = vecLen(runs);
+        if (nr <= 1) false
+        else {
+            let firstDy = match vecGet(runs, 0) { Some(r0) -> r0.dy, None -> 0.0 };
+            let i = cell 1;
+            let multi = cell false;
+            while (@i < nr && !(@multi)) {
+                match vecGet(runs, @i) {
+                    Some(rn) if (absFloat(rn.dy - firstDy) > 0.5) -> multi <- true,
+                    _ -> (),
+                };
+                i <- @i + 1
+            };
+            @multi
+        }
+    } else if (nodeHasText(n)) {
+        vecLen(nodeVisualLinesMut(n)) > 1
+    } else {
+        false
+    }
+
+def dirRowHasMultiBandContent(tree: UiTree, n: TreeNode, depth: Int): Bool =
+    if (depth >= 6) false
+    else match nodeChildrenOpt(n) {
+        None -> false,
+        Some(chs) -> {
+            let len = vecLen(chs);
+            let i = cell 0;
+            let found = cell false;
+            while (@i < len && !(@found)) {
+                match vecGet(chs, @i) {
+                    Some(cid) -> match treeGet(tree, cid) {
+                        Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn)) -> {
+                            if (isElasticTransparentWrapper(tree, cn)) {
+                                if (nodeDir(cn) == DirCol) { found <- true }
+                                else if (dirRowHasMultiBandContent(tree, cn, depth + 1)) { found <- true }
+                            } else if (isElasticSplittableText(tree, cn) && textNodeHasMultipleLines(tree, cn)) {
+                                found <- true
+                            }
+                        },
+                        _ -> (),
+                    },
+                    None -> (),
+                };
+                i <- @i + 1
+            };
+            @found
+        },
+    }
+
+def shouldElasticFlattenWrapper(tree: UiTree, n: TreeNode, depth: Int): Bool =
+    depth < 16
+        && isElasticTransparentWrapper(tree, n)
+        && (nodeDir(n) == DirCol || dirRowHasMultiBandContent(tree, n, 0))
+
+def elasticInRange(y0: Float, y1: Float, visTop: Float, visBot: Float, edgePad: Float, isTop: Bool): Bool = {
+    let h = y1 - y0;
+    if (isTop) {
+        h > 0.01 && y1 > visTop - edgePad && y0 < visBot
+    } else {
+        h > 0.01 && y0 < visBot + edgePad && y1 > visTop
+    }
+}
+
+def pushHairlineIfAny(n: TreeNode, ty: Float, visTop: Float, visBot: Float, edgePad: Float, isTop: Bool, out: Vec ElasticItem): Void = {
+    let bCol = nodeBorderColor(n);
+    if (colorA(bCol) > 0 && isSingleHorizontalHairline(nodeBorders(n))) {
+        let r = nodeLayoutRect(n);
+        let nb = nodeBorders(n);
+        let (hy, hh) = if (nb.top > 0.0) (r.y, nb.top) else (r.y + r.h - nb.bottom, nb.bottom);
+        let sy0 = hy + ty;
+        let sy1 = sy0 + hh;
+        if (elasticInRange(sy0, sy1, visTop, visBot, edgePad, isTop)) {
+            vecPush(out, ElasticItem { y0: sy0, y1: sy1, nodeId: -1, textGroup: -1, isHairline: true })
+        }
+    }
+}
+
+def collectElasticTextLines(
+    tree: UiTree,
+    n: TreeNode,
+    ty: Float,
+    visTop: Float,
+    visBot: Float,
+    edgePad: Float,
+    isTop: Bool,
+    out: Vec ElasticItem
+): Bool = {
+    let cid = nodeIdOf(n);
+    let inner = nodeInnerRect(n);
+    let lh = nodeLineHeight(n);
+    if (lh <= 0.01) false
+    else if (nodeHasRichText(n)) {
+        let _ = ensureRichLayout(tree, n, inner.w);
+        let runs = nodeRichRunsMut(n);
+        let nr = vecLen(runs);
+        if (nr <= 0) false
+        else {
+            let lineDys: Vec Float = vecNew();
+            let lastDy = cell (-999999.0);
+            let ri = cell 0;
+            while (@ri < nr) {
+                match vecGet(runs, @ri) {
+                    Some(run) -> {
+                        if (vecLen(lineDys) == 0 || absFloat(run.dy - @lastDy) > 0.5) {
+                            lastDy <- run.dy;
+                            vecPush(lineDys, run.dy)
+                        }
+                    },
+                    None -> (),
+                };
+                ri <- @ri + 1
+            };
+            let nl = vecLen(lineDys);
+            if (nl <= 1) false
+            else {
+                let li = cell 0;
+                while (@li < nl) {
+                    match vecGet(lineDys, @li) {
+                        Some(ldy) -> {
+                            let sy0 = inner.y + ldy + ty;
+                            let sy1 = sy0 + lh;
+                            if (elasticInRange(sy0, sy1, visTop, visBot, edgePad, isTop)) {
+                                vecPush(out, ElasticItem { y0: sy0, y1: sy1, nodeId: cid, textGroup: cid, isHairline: false })
+                            }
+                        },
+                        None -> (),
+                    };
+                    li <- @li + 1
+                };
+                true
+            }
+        }
+    } else if (nodeHasText(n)) {
+        let lines = nodeVisualLinesMut(n);
+        let nl = vecLen(lines);
+        if (nl <= 1) false
+        else {
+            let totalH = intToFloat(nl) * lh;
+            let startY = inner.y + maxFloat(0.0, (inner.h - totalH) * 0.5);
+            let li = cell 0;
+            while (@li < nl) {
+                let sy0 = startY + intToFloat(@li) * lh + ty;
+                let sy1 = sy0 + lh;
+                if (elasticInRange(sy0, sy1, visTop, visBot, edgePad, isTop)) {
+                    vecPush(out, ElasticItem { y0: sy0, y1: sy1, nodeId: cid, textGroup: cid, isHairline: false })
+                };
+                li <- @li + 1
+            };
+            true
+        }
+    } else {
+        false
+    }
+}
+
+def elasticCollectItems(
     tree: UiTree,
     parent: TreeNode,
-    vpH: Float,
     visTop: Float,
     visBot: Float,
     ty: Float,
     edgePad: Float,
     isTop: Bool,
     depth: Int,
-    out: Vec Int
+    out: Vec ElasticItem
 ): Void = match nodeChildrenOpt(parent) {
     None -> (),
     Some(chs) -> {
         let len = vecLen(chs);
-        let realCount = cell 0;
-        let i0 = cell 0;
-        while (@i0 < len && @realCount <= 1) {
-            match vecGet(chs, @i0) {
-                Some(cid) -> match treeGet(tree, cid) {
-                    Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn) && (nodeLayoutRect(cn)).h > 0.01) ->
-                        realCount <- @realCount + 1,
-                    _ -> (),
-                },
-                None -> (),
-            };
-            i0 <- @i0 + 1
-        };
-        let minFlattenH = maxFloat(120.0, vpH * 0.16);
         let i = cell 0;
         while (@i < len) {
             match vecGet(chs, @i) {
@@ -474,19 +718,15 @@ def elasticCollectBlocks(
                         let nr = nodeLayoutRect(cn);
                         let sy0 = nr.y + ty;
                         let sy1 = sy0 + nr.h;
-                        let inRange = if (isTop) {
-                            nr.h > 0.01 && sy1 > visTop - edgePad && sy0 < visBot
-                        } else {
-                            nr.h > 0.01 && sy0 < visBot + edgePad && sy1 > visTop
-                        };
-                        if (inRange) {
-                            let shouldFlatten = depth < 12
-                                && isElasticTransparentWrapper(cn)
-                                && (@realCount == 1 || nr.h >= minFlattenH);
-                            if (shouldFlatten) {
-                                elasticCollectBlocks(tree, cn, vpH, visTop, visBot, ty, edgePad, isTop, depth + 1, out)
+                        if (elasticInRange(sy0, sy1, visTop, visBot, edgePad, isTop)) {
+                            if (shouldElasticFlattenWrapper(tree, cn, depth)) {
+                                pushHairlineIfAny(cn, ty, visTop, visBot, edgePad, isTop, out);
+                                elasticCollectItems(tree, cn, visTop, visBot, ty, edgePad, isTop, depth + 1, out)
+                            } else if (isElasticSplittableText(tree, cn) && collectElasticTextLines(tree, cn, ty, visTop, visBot, edgePad, isTop, out)) {
+                                ()
                             } else {
-                                vecPush(out, cid)
+                                let isThin = (nr.h <= 2.5) && !(nodeHasText(cn)) && !(nodeHasRichText(cn));
+                                vecPush(out, ElasticItem { y0: sy0, y1: sy1, nodeId: cid, textGroup: -1, isHairline: isThin })
                             }
                         }
                     },
@@ -497,6 +737,32 @@ def elasticCollectBlocks(
             i <- @i + 1
         }
     },
+}
+
+def sortElasticItems(items: Vec ElasticItem): Void = {
+    let n = vecLen(items);
+    let i = cell 1;
+    while (@i < n) {
+        match vecGet(items, @i) {
+            Some(cur) -> {
+                let j = cell (@i - 1);
+                let done = cell false;
+                while (@j >= 0 && !(@done)) {
+                    match vecGet(items, @j) {
+                        Some(prev) if (prev.y0 > cur.y0 + 0.001 || (absFloat(prev.y0 - cur.y0) <= 0.001 && prev.y1 > cur.y1 + 0.001)) -> {
+                            let _ = vecSet(items, @j + 1, prev);
+                            j <- @j - 1
+                        },
+                        _ -> done <- true,
+                    }
+                };
+                let _ = vecSet(items, @j + 1, cur);
+                ()
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    }
 }
 
 def elasticOffsetForNode(tree: UiTree, nodeId: Int): Float = {
@@ -522,7 +788,146 @@ def elasticOffsetForNode(tree: UiTree, nodeId: Int): Float = {
     }
 }
 
-/// Compute zero-upload GPU elastic band partitions (`<= 16` `(cutY, dy)` pairs packed into
+/// Build the unified, zero-tearing elastic spacing plan shared identically by
+/// both GPU zero-upload `presentElasticScroll` and pure-Sidra `paintElasticChildren`.
+def buildElasticPlan(
+    tree: UiTree,
+    root: TreeNode,
+    clipH: Float,
+    visTop: Float,
+    visBot: Float,
+    ty: Float,
+    over: Float,
+    sliceForGpu: Bool
+): ElasticPlan = {
+    treeElasticClearOffsets(tree);
+    let pull = absFloat(over);
+    let isTop = over < 0.0;
+    let edgePad = elasticEdgeMaxPx();
+    let items: Vec ElasticItem = vecNew();
+    elasticCollectItems(tree, root, visTop, visBot, ty, edgePad, isTop, 0, items);
+    let nItems = vecLen(items);
+    if (nItems <= 0) {
+        ElasticPlan { cuts: arrayNew(0, 0.0), dys: arrayNew(0, 0.0), cutCount: 0, tailDy: 0.0, active: false }
+    } else {
+        sortElasticItems(items);
+        let bands: Vec ElasticBand = vecNew();
+        let ii = cell 0;
+        while (@ii < nItems) {
+            match vecGet(items, @ii) {
+                Some(it) -> {
+                    let nb0 = vecLen(bands);
+                    if (nb0 == 0) {
+                        vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline })
+                    } else {
+                        match vecGet(bands, nb0 - 1) {
+                            Some(last) if (it.y0 < last.y1 - 1.5) -> {
+                                let mergedTg = if (last.textGroup >= 0 && last.textGroup == it.textGroup) last.textGroup else -1;
+                                let mergedHl = last.isHairline && it.isHairline;
+                                let _ = vecSet(bands, nb0 - 1, ElasticBand {
+                                    y0: minFloat(last.y0, it.y0),
+                                    y1: maxFloat(last.y1, it.y1),
+                                    textGroup: mergedTg,
+                                    isHairline: mergedHl,
+                                });
+                                ()
+                            },
+                            _ -> vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline }),
+                        }
+                    }
+                },
+                None -> (),
+            };
+            ii <- @ii + 1
+        };
+        let nb = vecLen(bands);
+        let bandDys: MutArray Float = arrayNew(nb, 0.0);
+        if (nb == 1) {
+            let anchor = elasticEdgeAnchorPx(pull);
+            arraySet(bandDys, 0, if (isTop) anchor else (0.0 - anchor))
+        } else {
+            let nGaps = nb - 1;
+            let weights: MutArray Float = arrayNew(nGaps, 0.0);
+            let decayLen = elasticDecayLengthPx(clipH);
+            let sumW = cell 0.0;
+            let gi = cell 0;
+            while (@gi < nGaps) {
+                match (vecGet(bands, @gi), vecGet(bands, @gi + 1)) {
+                    (Some(b0), Some(b1)) -> {
+                        let sameText = b0.textGroup >= 0 && b0.textGroup == b1.textGroup;
+                        let touchesHl = b0.isHairline || b1.isHairline;
+                        let cls = elasticBandGapWeight(sameText, touchesHl);
+                        let dist = if (isTop) maxFloat(0.0, b0.y1 - visTop) else maxFloat(0.0, visBot - b1.y0);
+                        let w = cls * elasticSpatialDecay(dist, decayLen);
+                        arraySet(weights, @gi, w);
+                        sumW <- @sumW + w
+                    },
+                    _ -> (),
+                };
+                gi <- @gi + 1
+            };
+            let budget = elasticTotalBudgetPx(pull);
+            let totalW = @sumW;
+            if (isTop) {
+                let shift = cell elasticEdgeAnchorPx(pull);
+                arraySet(bandDys, 0, @shift);
+                let k = cell 0;
+                while (@k < nGaps) {
+                    let g = elasticDistributeBudget(budget, arrayGet(weights, @k), totalW);
+                    shift <- @shift + g;
+                    arraySet(bandDys, @k + 1, @shift);
+                    k <- @k + 1
+                }
+            } else {
+                let shift = cell elasticEdgeAnchorPx(pull);
+                arraySet(bandDys, nb - 1, 0.0 - @shift);
+                let k = cell (nGaps - 1);
+                while (@k >= 0) {
+                    let g = elasticDistributeBudget(budget, arrayGet(weights, @k), totalW);
+                    shift <- @shift + g;
+                    arraySet(bandDys, @k, 0.0 - @shift);
+                    k <- @k - 1
+                }
+            }
+        };
+        let (startIdx, cutCount) = if (sliceForGpu) elasticGpuBandSlice(nb, isTop, elasticMaxGpuBands()) else (0, if (nb > 0) nb - 1 else 0);
+        let cuts: MutArray Float = arrayNew(cutCount, 0.0);
+        let dys: MutArray Float = arrayNew(cutCount, 0.0);
+        let ci = cell 0;
+        while (@ci < cutCount) {
+            let idxA = startIdx + @ci;
+            let idxB = idxA + 1;
+            let cutY = match (vecGet(bands, idxA), vecGet(bands, idxB)) {
+                (Some(bA), Some(bB)) -> 0.5 * (bA.y1 + bB.y0),
+                (Some(bA), None) -> bA.y1,
+                _ -> visTop,
+            };
+            arraySet(cuts, @ci, cutY);
+            arraySet(dys, @ci, arrayGet(bandDys, idxA));
+            ci <- @ci + 1
+        };
+        let tailDy = arrayGet(bandDys, startIdx + cutCount);
+        let plan = ElasticPlan { cuts: cuts, dys: dys, cutCount: cutCount, tailDy: tailDy, active: true };
+        // Record per-node elastic offsets for hit-testing and selection overlay parity.
+        let ri = cell 0;
+        while (@ri < nItems) {
+            match vecGet(items, @ri) {
+                Some(it) if (it.nodeId >= 0) -> {
+                    let existing = treeElasticLookupOffset(tree, it.nodeId);
+                    if (existing == 0.0) {
+                        let dy = sampleElasticPlanDy(plan, 0.5 * (it.y0 + it.y1));
+                        treeElasticRecordOffset(tree, it.nodeId, dy)
+                    }
+                },
+                _ -> (),
+            };
+            ri <- @ri + 1
+        };
+        plan
+    }
+}
+
+/// Compute zero-upload GPU elastic band partitions (`<= 64` `(cutY, dy)` pairs packed into
 /// `outBands` + `tailDy`) for `root` at resting scroll offset `clampedY` and overscroll `over`.
 /// Records exact per-block offsets on `tree` so hit-testing matches `paintElasticChildren`.
 pub def prepareElasticGpuBands(
@@ -534,168 +939,170 @@ pub def prepareElasticGpuBands(
     over: Float,
     outBands: MutArray Float32
 ): (Int, Float) = {
-    treeElasticClearOffsets(tree);
     let visTop = clipY;
     let visBot = clipY + clipH;
     let ty = (nodeScreenLayoutRect(tree, root)).y - (nodeLayoutRect(root)).y - clampedY;
-    let pull = absFloat(over);
-    let isTop = over < 0.0;
-    let edgePad = elasticEdgeMaxPx();
-    let blocks: Vec Int = vecNew();
-    elasticCollectBlocks(tree, root, clipH, visTop, visBot, ty, edgePad, isTop, 0, blocks);
-    let nb = vecLen(blocks);
-    if (nb <= 0) {
+    let plan = buildElasticPlan(tree, root, clipH, visTop, visBot, ty, over, true);
+    if (!plan.active) {
         (0, 0.0)
     } else {
-        let dys: MutArray Float = arrayNew(nb, 0.0);
-        if (isTop) {
-            let shift = cell elasticEdgeAnchorPx(pull);
-            let gap = cell elasticFirstGapPx(pull);
-            let i = cell 0;
-            while (@i < nb) {
-                match vecGet(blocks, @i) {
-                    Some(cid) -> {
-                        let dy = @shift;
-                        arraySet(dys, @i, dy);
-                        treeElasticRecordOffset(tree, cid, dy);
-                        shift <- elasticNextShiftPx(@shift, @gap);
-                        gap <- elasticNextGapPx(@gap)
-                    },
-                    None -> (),
-                };
-                i <- @i + 1
-            }
-        } else {
-            let shift = cell elasticEdgeAnchorPx(pull);
-            let gap = cell elasticFirstGapPx(pull);
-            let i = cell (nb - 1);
-            while (@i >= 0) {
-                match vecGet(blocks, @i) {
-                    Some(cid) -> {
-                        let dy = 0.0 - @shift;
-                        arraySet(dys, @i, dy);
-                        treeElasticRecordOffset(tree, cid, dy);
-                        shift <- elasticNextShiftPx(@shift, @gap);
-                        gap <- elasticNextGapPx(@gap)
-                    },
-                    None -> (),
-                };
-                i <- @i - 1
-            }
-        };
-        let (startIdx, cutCount) = elasticGpuBandSlice(nb, isTop, 16);
         let ci = cell 0;
-        while (@ci < cutCount) {
-            let idxA = startIdx + @ci;
-            let idxB = idxA + 1;
-            let y1A = match vecGet(blocks, idxA) {
-                Some(cidA) -> match treeGet(tree, cidA) {
-                    Some(nA) -> { let rA = nodeLayoutRect(nA); rA.y + rA.h + ty },
-                    None -> visTop,
-                },
-                None -> visTop,
-            };
-            let y0B = match vecGet(blocks, idxB) {
-                Some(cidB) -> match treeGet(tree, cidB) {
-                    Some(nB) -> (nodeLayoutRect(nB)).y + ty,
-                    None -> y1A,
-                },
-                None -> y1A,
-            };
-            let cutY = 0.5 * (y1A + y0B);
-            arraySet(outBands, @ci * 2, floatToF32(cutY));
-            arraySet(outBands, @ci * 2 + 1, floatToF32(arrayGet(dys, idxA)));
+        while (@ci < plan.cutCount) {
+            arraySet(outBands, @ci * 2, floatToF32(arrayGet(plan.cuts, @ci)));
+            arraySet(outBands, @ci * 2 + 1, floatToF32(arrayGet(plan.dys, @ci)));
             ci <- @ci + 1
         };
-        let tailIdx = startIdx + cutCount;
-        let tailDy = arrayGet(dys, tailIdx);
-        (cutCount, tailDy)
+        (plan.cutCount, plan.tailDy)
     }
 }
 
-/// Paint visible blocks (recursively flattening transparent `DirCol` layout wrappers such as
-/// `scrollBox -> contentCol -> switchView -> sectionCol -> [cards...]`) with rigid per-block
-/// vertical elastic spacing offsets during top/bottom overscroll.
-/// Zero layout mutations, zero `scaleY` distortion, and cached blocks reuse `painterBlitSegmentDy`.
-def paintElasticChildren(tree: UiTree, p: Painter, root: TreeNode, over: Float): (Bool, Int, Int) = {
-    treeElasticClearOffsets(tree);
+def paintElasticPlainTextLines(
+    tree: UiTree,
+    p: Painter,
+    n: TreeNode,
+    plan: ElasticPlan,
+    curTy: Float
+): Void = {
+    let f = nodeFont(n);
+    let lh = nodeLineHeight(n);
+    let asp = nodeAutospace(n);
+    let inner = nodeInnerRect(n);
+    let lines = nodeVisualLinesMut(n);
+    let nl = vecLen(lines);
+    let totalH = intToFloat(if (nl > 0) nl else 1) * lh;
+    let startY = inner.y + (if (nl <= 1) (inner.h - totalH) * 0.5 else maxFloat(0.0, (inner.h - totalH) * 0.5));
     let curC = currentClip(p);
-    let xf0 = currentTransform(p);
-    let visTop = curC.y;
-    let visBot = curC.y + curC.h;
-    let pull = absFloat(over);
-    let isTop = over < 0.0;
-    let edgePad = elasticEdgeMaxPx();
-    let blocks: Vec Int = vecNew();
-    elasticCollectBlocks(tree, root, curC.h, visTop, visBot, xf0.ty, edgePad, isTop, 0, blocks);
-    let nb = vecLen(blocks);
-    let pairs: Vec (Int, Float) = vecNew();
-    if (isTop) {
-        let shift = cell elasticEdgeAnchorPx(pull);
-        let gap = cell elasticFirstGapPx(pull);
+    let cMargin = currentCullMarginY(p);
+    let xf = currentTransform(p);
+    let invScale = if (xf.scale > 0.001) 1.0 / xf.scale else 1.0;
+    let visTop = (curC.y - cMargin - xf.ty) * invScale - lh;
+    let visBot = (curC.y + curC.h + cMargin - xf.ty) * invScale + lh;
+    let firstLi = if (lh > 0.0) clampInt(0, nl, floatToInt((visTop - startY) / lh)) else 0;
+    let lastLi = if (lh > 0.0) clampInt(firstLi, nl, floatToInt((visBot - startY) / lh) + 1) else nl;
+    let fid = treeFocusedId(tree);
+    let id = nodeIdOf(n);
+    let isSel = nodeSelectable(n) && (fid == id || treeSelMultiActive(tree));
+    let selRangeOpt = if (isSel) {
+        let e = editClamp(nodeEditState(n));
+        if (editHasSelection(e)) Some(editSelRange(e)) else None
+    } else None;
+    let selCol = effectiveSelectionColor(tree, n);
+    let vInset = selectionLineInset(f.size, lh);
+    let li = cell firstLi;
+    while (@li < lastLi) {
+        match vecGet(lines, @li) {
+            Some(vl) -> {
+                let lineY = startY + intToFloat(@li) * lh;
+                let dy = sampleElasticPlanDy(plan, lineY + lh * 0.5 + curTy);
+                let pushed = absFloat(dy) > 0.001;
+                if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
+                match selRangeOpt {
+                    Some((lo, hi)) if (hi > vl.startByte && lo < vl.endByte) -> {
+                        let s0 = if (lo > vl.startByte) lo - vl.startByte else 0;
+                        let s1 = if (hi < vl.endByte) hi - vl.startByte else strLen(vl.text);
+                        let sx = inner.x + (if (s0 <= 0) 0.0 else visualLineOffsetXWith(treeMeasurer(tree), f, vl, s0, asp));
+                        let ex = inner.x + visualLineOffsetXWith(treeMeasurer(tree), f, vl, s1, asp);
+                        paintSelectionBand(p, sx, ex, lineY, lh, vInset, lo >= vl.startByte, hi <= vl.endByte, selCol)
+                    },
+                    _ -> (),
+                };
+                drawTextRunEx(p, inner.x - vl.leadPx, lineTextY(lineY, lh, f), inner.w + vl.leadPx, f, nodeTextColor(n), vl.text, asp);
+                if (pushed) { popTransform(p) }
+            },
+            None -> (),
+        };
+        li <- @li + 1
+    }
+}
+
+def paintElasticNode(
+    tree: UiTree,
+    p: Painter,
+    plan: ElasticPlan,
+    parent: TreeNode,
+    curTy: Float,
+    visTop: Float,
+    visBot: Float,
+    edgePad: Float,
+    isTop: Bool,
+    depth: Int
+): (Bool, Int, Int) = match nodeChildrenOpt(parent) {
+    None -> (true, 0, 0),
+    Some(chs) -> {
+        let childrenSafe = cell true;
+        let coveredOps = cell 0;
+        let coveredSegs = cell 0;
+        let len = vecLen(chs);
         let i = cell 0;
-        while (@i < nb) {
-            match vecGet(blocks, @i) {
-                Some(cid) -> {
-                    let dy = @shift;
-                    vecPush(pairs, (cid, dy));
-                    treeElasticRecordOffset(tree, cid, dy);
-                    shift <- elasticNextShiftPx(@shift, @gap);
-                    gap <- elasticNextGapPx(@gap)
+        while (@i < len) {
+            match vecGet(chs, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn)) -> {
+                        let nr = nodeLayoutRect(cn);
+                        let sy0 = nr.y + curTy;
+                        let sy1 = sy0 + nr.h;
+                        if (elasticInRange(sy0, sy1, visTop, visBot, edgePad, isTop)) {
+                            if (shouldElasticFlattenWrapper(tree, cn, depth)) {
+                                let bCol = nodeBorderColor(cn);
+                                if (colorA(bCol) > 0 && isSingleHorizontalHairline(nodeBorders(cn))) {
+                                    let nb = nodeBorders(cn);
+                                    let (hy, hh) = if (nb.top > 0.0) (nr.y, nb.top) else (nr.y + nr.h - nb.bottom, nb.bottom);
+                                    let hdy = sampleElasticPlanDy(plan, hy + hh * 0.5 + curTy);
+                                    drawFillRect(p, rect(nr.x, hy + hdy, nr.w, hh), bCol)
+                                };
+                                let clipped = nodeClip(cn);
+                                if (clipped) { pushHorizontalClip(p, nodeInnerRect(cn)) };
+                                let (csafe, cops, csegs) = paintElasticNode(tree, p, plan, cn, curTy, visTop, visBot, edgePad, isTop, depth + 1);
+                                if (clipped) { popClip(p) };
+                                if (!csafe) { childrenSafe <- false };
+                                coveredOps <- @coveredOps + cops;
+                                coveredSegs <- @coveredSegs + csegs
+                            } else if (isElasticSplittableText(tree, cn) && textNodeHasMultipleLines(tree, cn)) {
+                                if (nodeHasRichText(cn)) {
+                                    paintRichSpansEx(tree, p, cn, nodeInnerRect(cn), Some((plan, curTy)))
+                                } else {
+                                    paintElasticPlainTextLines(tree, p, cn, plan, curTy)
+                                };
+                                childrenSafe <- false
+                            } else {
+                                let dy = sampleElasticPlanDy(plan, 0.5 * (sy0 + sy1));
+                                let pushed = absFloat(dy) > 0.001;
+                                if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
+                                let (csafe, cops, csegs) = paintNodeEx(tree, p, cid);
+                                if (pushed) { popTransform(p) };
+                                if (!csafe) { childrenSafe <- false };
+                                coveredOps <- @coveredOps + cops;
+                                coveredSegs <- @coveredSegs + csegs
+                            }
+                        }
+                    },
+                    _ -> (),
                 },
                 None -> (),
             };
             i <- @i + 1
-        }
+        };
+        (@childrenSafe, @coveredOps, @coveredSegs)
+    },
+}
+
+/// Paint visible blocks and individual frameless text lines with identical weighted spatial
+/// elastic spacing offsets as GPU `presentElasticScroll` (zero layout mutations, zero `scaleY`
+/// distortion, rigid protection for every bordered/filled card, table, code block, image, and pill).
+def paintElasticChildren(tree: UiTree, p: Painter, root: TreeNode, over: Float): (Bool, Int, Int) = {
+    let curC = currentClip(p);
+    let xf0 = currentTransform(p);
+    let visTop = curC.y;
+    let visBot = curC.y + curC.h;
+    let isTop = over < 0.0;
+    let edgePad = elasticEdgeMaxPx();
+    let plan = buildElasticPlan(tree, root, curC.h, visTop, visBot, xf0.ty, over, false);
+    if (!plan.active) {
+        paintChildren(tree, p, root)
     } else {
-        let revPairs: Vec (Int, Float) = vecNew();
-        let shift = cell elasticEdgeAnchorPx(pull);
-        let gap = cell elasticFirstGapPx(pull);
-        let i = cell (nb - 1);
-        while (@i >= 0) {
-            match vecGet(blocks, @i) {
-                Some(cid) -> {
-                    let dy = 0.0 - @shift;
-                    vecPush(revPairs, (cid, dy));
-                    treeElasticRecordOffset(tree, cid, dy);
-                    shift <- elasticNextShiftPx(@shift, @gap);
-                    gap <- elasticNextGapPx(@gap)
-                },
-                None -> (),
-            };
-            i <- @i - 1
-        };
-        // Re-emit in forward index order so overlapping z-order stays identical to rest
-        let k = cell (vecLen(revPairs) - 1);
-        while (@k >= 0) {
-            match vecGet(revPairs, @k) {
-                Some(pair) -> vecPush(pairs, pair),
-                None -> (),
-            };
-            k <- @k - 1
-        }
-    };
-    let childrenSafe = cell true;
-    let coveredOps = cell 0;
-    let coveredSegs = cell 0;
-    let np = vecLen(pairs);
-    let pi = cell 0;
-    while (@pi < np) {
-        match vecGet(pairs, @pi) {
-            Some((cid, dy)) -> {
-                let pushed = absFloat(dy) > 0.001;
-                if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
-                let (csafe, cops, csegs) = paintNodeEx(tree, p, cid);
-                if (pushed) { popTransform(p) };
-                if (!csafe) { childrenSafe <- false };
-                coveredOps <- @coveredOps + cops;
-                coveredSegs <- @coveredSegs + csegs
-            },
-            None -> (),
-        };
-        pi <- @pi + 1
-    };
-    (@childrenSafe, @coveredOps, @coveredSegs)
+        let _ = paintElasticNode(tree, p, plan, root, xf0.ty, visTop, visBot, edgePad, isTop, 0);
+        (false, 0, 0)
+    }
 }
 
 def paintChildren(tree: UiTree, p: Painter, n: TreeNode): (Bool, Int, Int) = match nodeChildrenOpt(n) {
@@ -1020,6 +1427,13 @@ def paintNodeEx(tree: UiTree, p: Painter, id: Int): (Bool, Int, Int) = match tre
         if (colorA(fill) > 0 || colorA(bCol) > 0) {
             if (nodeIsOverlayScrim(n)) {
                 drawQuadFlagged(p, r, fill, bCol, nodeBorders(n), nodeRadius(n), quadFlagScrim())
+            } else if (colorA(fill) == 0 && nodeRadius(n) <= 0.001 && isSingleHorizontalHairline(nodeBorders(n))) {
+                let nb = nodeBorders(n);
+                if (nb.top > 0.0) {
+                    drawFillRect(p, rect(r.x, r.y, r.w, nb.top), bCol)
+                } else {
+                    drawFillRect(p, rect(r.x, r.y + r.h - nb.bottom, r.w, nb.bottom), bCol)
+                }
             } else {
                 drawQuad(p, r, fill, bCol, nodeBorders(n), nodeRadius(n))
             }
