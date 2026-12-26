@@ -16,7 +16,7 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecSet, vecClear}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapEntries, mapLen}
 use carafe.geom.{
     AxisSize, SizeFixed, Direction, DirCol, AlignStretch,
-    minFloat, maxFloat, clampFloat, absFloat
+    minFloat, maxFloat, clampFloat, absFloat, minInt, maxInt
 }
 use carafe.reactive.{Env, withEnvFrameInReactor}
 use carafe.signal.{
@@ -118,6 +118,42 @@ pub verified def computeWindowRange(total: Int, first: Int, count: Int): WindowR
     let safeCount = if (count < 0) 0 else count;
     let hi = if (safeCount >= total - lo) total else lo + safeCount;
     WindowRange { first: lo, lastExcl: hi }
+}
+
+/// Compute the visible fixed-height row window `[first, lastExcl)`.
+/// Statically verified by Z3:
+/// - always bounded inside `[0, total]`
+/// - for any non-empty list with positive viewport height, returns at least 1 row (`lastExcl > first`),
+///   even if `scrollY` temporarily exceeded total content height.
+pub verified def computeFixedWindowInt(
+    total: Int,
+    scrollY: Int,
+    vpH: Int,
+    stride: Int,
+    overscanRows: Int
+): WindowRange
+    requires total >= 0 && total <= 1000000
+        && scrollY >= 0 && scrollY <= 100000000
+        && vpH >= 0 && vpH <= 1000000
+        && stride >= 1 && stride <= 100000
+        && overscanRows >= 0 && overscanRows <= 1000
+    ensures r -> r.first >= 0 && r.first <= r.lastExcl && r.lastExcl <= total
+        && ((total > 0 && vpH > 0) ==> r.lastExcl > r.first)
+= {
+    if (total <= 0) {
+        WindowRange { first: 0, lastExcl: 0 }
+    } else if (vpH <= 0) {
+        WindowRange { first: 0, lastExcl: 0 }
+    } else {
+        let baseFirst = (scrollY / stride) - overscanRows;
+        let maxFirst = total - 1;
+        let first = if (baseFirst < 0) 0 else if (baseFirst > maxFirst) maxFirst else baseFirst;
+        let span = (vpH / stride) + overscanRows * 2 + 2;
+        let count = if (span < 1) 1 else span;
+        let rem = total - first;
+        let lastExcl = if (count >= rem) total else first + count;
+        WindowRange { first: first, lastExcl: lastExcl }
+    }
 }
 
 /// Clamp an item index into `[0, total - 1]` when `total > 0`, or `0` when `total == 0`.
@@ -468,14 +504,24 @@ verified def findLastVisibleExcl(prefix: Vec Float, total: Int, first: Int, targ
 }
 
 def computeFixedRange(total: Int, sy: Float, vpH: Float, rowH: Float, gap: Float, overscanRows: Int): WindowRange = {
-    if (total <= 0) computeWindowRange(0, 0, 0)
+    if (total <= 0 || vpH <= 0.0) computeWindowRange(0, 0, 0)
     else {
+        let safeTotal = if (total > 1000000) 1000000 else total;
         let stride = maxFloat(1.0, rowH + gap);
-        let safeY = maxFloat(0.0, sy);
-        let safeVpH = maxFloat(1.0, vpH);
-        let rawFirst = floatToInt(safeY / stride) - overscanRows;
-        let visCount = floatToInt(safeVpH / stride) + overscanRows * 2 + 2;
-        computeWindowRange(total, rawFirst, visCount)
+        let safeStrideInt = maxInt(1, minInt(100000, floatToInt(stride)));
+        let safeVpH = maxInt(1, minInt(1000000, floatToInt(vpH + 0.999)));
+        let safeY = maxInt(0, minInt(100000000, floatToInt(maxFloat(0.0, sy))));
+        let safeOv = maxInt(0, minInt(1000, overscanRows));
+        // Keep integer stride math conservative relative to fractional rowH+gap.
+        if (absFloat(stride - intToFloat(safeStrideInt)) < 0.01) {
+            computeFixedWindowInt(safeTotal, safeY, safeVpH, safeStrideInt, safeOv)
+        } else {
+            let maxFirst = safeTotal - 1;
+            let rawFirst = floatToInt(maxFloat(0.0, sy) / stride) - safeOv;
+            let first = if (rawFirst < 0) 0 else if (rawFirst > maxFirst) maxFirst else rawFirst;
+            let visCount = maxInt(1, floatToInt(maxFloat(1.0, vpH) / stride) + safeOv * 2 + 2);
+            computeWindowRange(safeTotal, first, visCount)
+        }
     }
 }
 

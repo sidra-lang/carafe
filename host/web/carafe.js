@@ -71,8 +71,13 @@ void main() {
     // A scroll child can retain horizontal geometry wider than the viewport.
     bool inScroll = u_scrollChild > 0.5 || ((c.x >= u_scrollClip.x - 0.5) && (c.y >= u_scrollClip.y - 0.5)
                  && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5));
+    // Only the active scroll container's own scrollbar thumb tracks u_scrollShift.y;
+    // nested child scrollbars scroll with their enclosing container and stay inside their clip.
+    bool isOwnThumb = (mode < -0.5 && mode > -1.5) && (u_scrollChild < 0.5)
+                   && abs(c.x - u_scrollClip.x) <= 0.5 && abs(c.y - u_scrollClip.y) <= 0.5
+                   && abs(c.z - u_scrollClip.z) <= 0.5 && abs(c.w - u_scrollClip.w) <= 0.5;
     if (inScroll) {
-      if (mode < -0.5 && mode > -1.5) { b.y = u_scrollShift.y; }
+      if (isOwnThumb) { b.y = u_scrollShift.y; }
       else { scrollContent = true; }
     }
   }
@@ -2123,10 +2128,11 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   let api = null, rafScheduled = false, rafId = 0, paceTimer = 0, paceStepMs = 0;
   let displayFrameMs = 16.67, lastRafTs = 0, inStepFrame = false;
   let isHidden = typeof document !== "undefined" && !!document.hidden;
-  let metricsDirty = false, pendingDrag = null, pointerDown = false, touchActive = false, touchSeq = 0, inTouchEndGesture = false;
+  let metricsDirty = false, pendingDrag = null, pointerDown = false, touchActive = false, touchSeq = 0, inTouchEndGesture = false, imeFocusInTouch = false;
   let kbdDismissUntil = 0, pendingKbdDismiss = false, pendingKbdBlurWasm = false;
   let rectLeft = 0, rectTop = 0;
   let curW = canvas.clientWidth || window.innerWidth, curH = canvas.clientHeight || window.innerHeight;
+  let baseViewportW = Math.round(window.innerWidth || curW || 0), baseViewportH = Math.round(window.innerHeight || curH || 0);
   let curDpr = window.devicePixelRatio || 1;
   let lastTouchEventTs = -1e9, lastSyncedBgColor = -1, fullPresentSinceStep = false;
   const isCoarseTouch = (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches)
@@ -2136,8 +2142,17 @@ export async function mountCarafe(canvas, glueUrl, opts) {
   const isEditableEl = (el) => !!(el && (el.tagName === "TEXTAREA" || el.isContentEditable
     || (el.tagName === "INPUT" && !/^(button|submit|reset|checkbox|radio|file|range|color|image)$/i.test(el.type || ""))));
   const clearKbdDismiss = () => { kbdDismissUntil = 0; pendingKbdDismiss = false; pendingKbdBlurWasm = false; };
-  const isSoftKbdClosed = () => { const vv = window.visualViewport, fullH = Math.round(window.innerHeight || 0); return !!(vv && fullH > 0 && vv.height >= fullH - 80); };
-  const isSoftKbdOpen = () => { const vv = window.visualViewport, fullH = Math.round(window.innerHeight || 0); return !!(vv && fullH > 0 && vv.height < fullH - 80); };
+  const effectiveFullH = () => {
+    const w = Math.round(window.innerWidth || curW || 0);
+    const ih = Math.round(window.innerHeight || 0);
+    const vh = window.visualViewport ? Math.round(window.visualViewport.height || 0) : 0;
+    const cand = Math.max(ih, vh);
+    if (Math.abs(w - baseViewportW) > 100) { baseViewportW = w; baseViewportH = cand; }
+    else if (cand > baseViewportH) baseViewportH = cand;
+    return baseViewportH || ih;
+  };
+  const isSoftKbdClosed = () => { const vv = window.visualViewport, fullH = effectiveFullH(); return !!(vv && fullH > 0 && vv.height >= fullH - 80); };
+  const isSoftKbdOpen = () => { const vv = window.visualViewport, fullH = effectiveFullH(); return !!(vv && fullH > 0 && vv.height < fullH - 80); };
   const readSafeAreaInsets = () => {
     if (typeof window.getComputedStyle !== "function" || !document.documentElement) return { top: 0, right: 0, bottom: 0, left: 0 };
     try {
@@ -2668,6 +2683,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     },
     carafe_host_focus_ime: (_id, _text, x, y, w, h, enterKeyHint) => {
       if (gen !== instanceGen) return;
+      if (inTouchEndGesture) imeFocusInTouch = true;
       clearKbdDismiss();
       const wasFocused = document.activeElement === imeInput;
       if (metricsDirty || !wasFocused) { metricsDirty = false; refreshMetrics(); }
@@ -2960,11 +2976,15 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       return;
     }
     const t = ev.changedTouches[0];
+    imeFocusInTouch = false;
     if (t) { recordPickPoint(t.clientX, t.clientY); const [x, y] = localXY(t.clientX, t.clientY); inTouchEndGesture = true; try { api.carafe_touch_end(x, y); } finally { inTouchEndGesture = false; } }
     touchActive = !!(ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true);
     if (!t) return;
-    if ((typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling()) || (typeof api.carafe_is_animating === "function" && api.carafe_is_animating())) scheduleRedraw();
+    const isScrolling = typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling();
+    const isAnimating = typeof api.carafe_is_animating === "function" && api.carafe_is_animating();
+    if (!imeFocusInTouch && (isScrolling || isAnimating)) scheduleRedraw();
     else redraw();
+    imeFocusInTouch = false;
   };
   const onSurfaceTouchCancel = (ev) => {
     if (touchPinchActive) {
