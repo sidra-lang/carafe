@@ -108,7 +108,7 @@ use carafe.scroll.{
     computeScrollThumbY, isDoubleTap, nextDesktopClickCount,
     elasticEdgeMaxPx, elasticBudgetMaxPx, elasticOverscrollValue, elasticOverscrollActive,
     elasticEdgeAnchorPx, elasticTotalBudgetPx, elasticFirstGapPx, elasticNextGapPx,
-    elasticNextShiftPx, elasticSignedOffsetPx
+    elasticNextShiftPx, elasticSignedOffsetPx, keyboardAvoidScrollTargetInt
 }
 use carafe.geom.{Rect, absFloat, rect, rectZero, cursorName, edgesZero, SizeFixed}
 use carafe.text.{TextEdit, measurerNew, measureText, fontFamilyId, fontWireId}
@@ -173,7 +173,8 @@ use carafe.signal.onCleanup
 use carafe.overlay.{coreFloatingSurface, CoreOverlayStyle, defaultCoreOverlayStyle, registerCoreOverlayStyle, coreOverlayStyle, ToastOptions, toastOptions}
 use carafe.reactive.{SlotKey, slotKeyNew, reactorSlot, reactorDispose, reactorOnDispose}
 use carafe.text.{editNew, TextSpan}
-use carafe.geom.{EnterKeyHint, EnterKeyDefault, EnterKeyEnter, EnterKeySearch, CursorColResize, edgesAll, edgesXY, edgesTRBL, maxFloat, minFloat, clampFloat}
+use carafe.layout.{layoutVisibleLineRangeInt}
+use carafe.geom.{EnterKeyHint, EnterKeyDefault, EnterKeyEnter, EnterKeySearch, CursorColResize, edgesAll, edgesXY, edgesTRBL, maxFloat, minFloat, clampFloat, clipChildInsideParentInt, clampScrollThumbGeom}
 use carafe.async.{copyText, setTimeout}
 use carafe.color.transparent
 use carafe.signal.{Live, bindLive, withOwner, set, update, (~=), compatReactor}
@@ -9020,6 +9021,7 @@ def main(): Void = {
     testWave6ReactorSlotIsolation();
     testCoreThemeHooksAndOverlayStyle();
     testTabularNumsAndImageDimsIsolation();
+    testNestedScrollMultilineAndKbdAvoidance();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -18624,4 +18626,91 @@ def testElasticSpacingOverscroll(): Void = {
     assert(vecLen(testerScrollFaults(t)) == 0);
     runtimeDispose(t.rt);
     printLn("[PASS] elastic spacing overscroll (zero-void, decaying gaps, 1:1 crisp blocks, zero relayout, reducedMotion)")
+}
+
+def testNestedScrollMultilineAndKbdAvoidance(): Void = {
+    // 1. Verified nested clip containment & scrollbar thumb bounds
+    let inter = clipChildInsideParentInt(0, 52, 390, 792, 20, 300, 350, 190);
+    assert(inter.x >= 0 && inter.x + inter.w <= 390 && inter.y >= 52 && inter.y + inter.h <= 844);
+    let emptyInter = clipChildInsideParentInt(0, 52, 390, 100, 0, 300, 390, 100);
+    assert(emptyInter.w == 0 || emptyInter.h == 0);
+    let (ty, th) = clampScrollThumbGeom(300.0, 190.0, 1000.0, 5000.0, 810.0);
+    assert(ty >= 300.0 && ty + th <= 490.0 && th >= 24.0);
+    let (tySmall, thSmall) = clampScrollThumbGeom(10.0, 12.0, 200.0, 50.0, 188.0);
+    assert(tySmall >= 10.0 && tySmall + thSmall <= 22.0 && thSmall <= 12.0);
+
+    // 2. Verified fixed-height virtual window is non-empty even if scrollY temporarily overshoots
+    let wr = carafe.list.computeFixedWindowInt(20, 99999, 320, 38, 3);
+    assert(wr.first >= 0 && wr.lastExcl > wr.first && wr.lastExcl <= 20);
+
+    // 3. Verified multiline visible line range & keyboard avoidance math
+    let lr = layoutVisibleLineRangeInt(40, -10, 500);
+    assert(lr.first == 0 && lr.lastExcl == 40);
+    let ky = keyboardAvoidScrollTargetInt(0, 700, 740, 400, 20, 1200);
+    assert(ky >= 360 && ky + 400 >= 760);
+
+    // 4. Multiline textInput nested inside an outer scrollBox scrolled far down must still emit text draw ops!
+    let outerCtrl = scrollController();
+    let srcSig = signal("line01\nline02\nline03\nline04\nline05\nline06\nline07\nline08\nline09\nline10\nline11\nline12\nline13\nline14\nline15");
+    let t = testerNew(390.0, 844.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = emptyBox() |> fillW |> height(1400.0);
+            let _ = scrollBox(() -> {
+                let _ = textArea(srcSig, "md") |> fillW |> height(600.0) |> testId("nested-md-ta");
+                ()
+            }) |> fillW |> height(190.0) |> testId("nested-md-box");
+            let _ = emptyBox() |> fillW |> height(400.0);
+            ()
+        }) |> bindScroll(outerCtrl) |> fill |> testId("outer-page-scroll");
+        ()
+    });
+    let _ = testerStep(t);
+    scrollToY(outerCtrl, 1350.0);
+    let _ = testerStep(t);
+    assert(testerHasDrawnText(t, "line01"));
+    assert(testerHasDrawnText(t, "line03"));
+
+    // 5. Engine-level keyboard avoidance: focusing a bottom textInput and shrinking viewport scrolls it visible.
+    let fc = carafe.view.focusController();
+    let pageCtrl = scrollController();
+    let botSig = signal("hello");
+    let tk = testerNew(390.0, 844.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = emptyBox() |> fillW |> height(720.0);
+            let _ = textInput(botSig, "otp") |> fillW |> height(44.0) |> bindFocus(fc) |> testId("bottom-inp");
+            let _ = emptyBox() |> fillW |> height(600.0);
+            ()
+        }) |> bindScroll(pageCtrl) |> fill |> testId("kbd-page-scroll");
+        ()
+    });
+    let _ = testerStep(tk);
+    carafe.view.focusInput(fc);
+    let _ = testerStep(tk);
+    carafe.app.runtimeSetKeyboardHeight(tk.rt, 360.0);
+    let _ = testerStep(tk);
+    let b = testerBounds(tk, "bottom-inp");
+    assert(b.y + b.h <= 844.0 - 360.0 - 18.0);
+    // Also verify Web visualViewport shrink path (keyboardH == 0, viewport shrinks 844 -> 484).
+    let fc2 = carafe.view.focusController();
+    let pageCtrl2 = scrollController();
+    let botSig2 = signal("world");
+    let tk2 = testerNew(390.0, 844.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = emptyBox() |> fillW |> height(720.0);
+            let _ = textInput(botSig2, "otp") |> fillW |> height(44.0) |> bindFocus(fc2) |> testId("bottom-inp-2");
+            let _ = emptyBox() |> fillW |> height(100.0);
+            ()
+        }) |> bindScroll(pageCtrl2) |> fill |> testId("kbd-page-scroll-2");
+        ()
+    });
+    let _ = testerStep(tk2);
+    carafe.view.focusInput(fc2);
+    let _ = testerStep(tk2);
+    let _ = testerResizeStep(tk2, 390.0, 484.0);
+    let b2 = testerBounds(tk2, "bottom-inp-2");
+    assert(b2.y + b2.h <= 484.0 - 18.0);
+    runtimeDispose(t.rt);
+    runtimeDispose(tk.rt);
+    runtimeDispose(tk2.rt);
+    printLn("[PASS] nested scrollBox multiline culling, thumb bounds, virtual window, and keyboard avoidance")
 }

@@ -9,7 +9,7 @@ use std.vec.{vecLen, vecGet, vecClear, vecPush}
 use std.map.{mapInsert, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.math.{sqrt, exp}
-use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat}
+use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat, roundInt}
 use carafe.color.{Color, hex, rgba}
 use carafe.reactive.{Env, emptyEnvFrame, withEnvFrameInReactor}
 use carafe.signal.{Signal, SlotKey, compatReactor, slotKeyNew, reactorSlot, signal, sameOwner, get, setEq, setDirtyHook, peek, effect, withOwner, disposeOwner}
@@ -43,6 +43,7 @@ use carafe.scroll.{
     rubberBand, applyRubberBandY, rawDragY, stepInertiaVelocity, stepInertiaDelta, stepEdgeSpring,
     elasticOverscrollValue, elasticOverscrollActive,
     computeScrollThumbY, scrollOverscanY, stackFlickVelocity, isDoubleTap, nextDesktopClickCount, matchesCarriedVbo,
+    keyboardAvoidScrollTargetInt,
     touchPanSlopPx, exceedsTouchPanSlop, touchPanDeadzoneShift,
     scrollRecordTouchSample, scrollEstimateReleaseVelocity, computeDragEffectiveY,
     edgeSwipeResetSamples, edgeSwipePushSample, edgeSwipeEstimateVx, edgeSwipeLastSampleTs
@@ -234,11 +235,77 @@ pub def headlessHost(): HostBridge = HostBridge {
     systemLocale: () -> "",
 }
 
+def ensureFocusedInputVisible(rt: Runtime): Bool = {
+    let t = rt.tree;
+    let fid = treeFocusedId(t);
+    let scrolled = cell false;
+    if (fid >= 0 && !(treeLayoutDirty(t))) {
+        match treeGet(t, fid) {
+            Some(fn) if (nodeEffectiveVisible(t, fn) && nodeIsTextInput(fn)) -> {
+                let scId = findScrollAncestorY(t, fid);
+                match treeGet(t, scId) {
+                    Some(sn) if (nodeEffectiveVisible(t, sn) && nodeScrollable(sn) && !(nodeScrollXEnabled(sn)) && !(nodeIsVirtualScroll(sn))) -> {
+                        let scInner = nodeScreenInnerRect(t, sn);
+                        let kbH = (peek(rt.viewportSig)).keyboardH;
+                        let visibleBot = minFloat(scInner.y + scInner.h, maxFloat(scInner.y, treeViewportH(t) - kbH));
+                        let visibleH = maxFloat(0.0, visibleBot - scInner.y);
+                        if (visibleH > 1.0) {
+                            let fScreen = nodeScreenLayoutRect(t, fn);
+                            let curY = nodeScrollY(sn);
+                            let maxY = maxFloat(0.0, nodeContentH(sn) - (nodeInnerRect(sn)).h);
+                            let margin = 20.0;
+                            let lh = nodeLineHeight(fn);
+                            let (focusTop, focusBot) = if (nodeMultiline(fn) && fScreen.h + margin * 2.0 > visibleH) {
+                                let es = editClamp(nodeEditState(fn));
+                                let (_, cy, ch) = textByteScreenPos(t, fn, es.cursor + strLen(es.preedit));
+                                let effH = if (ch > 0.0) ch else lh;
+                                ((cy - scInner.y) + curY, (cy + effH - scInner.y) + curY)
+                            } else {
+                                ((fScreen.y - scInner.y) + curY, (fScreen.y + fScreen.h - scInner.y) + curY)
+                            };
+                            if (maxY > 0.0 && focusBot >= focusTop) {
+                                let nextY = intToFloat(keyboardAvoidScrollTargetInt(
+                                    roundInt(clampFloat(-1000000.0, 1000000.0, curY)),
+                                    roundInt(clampFloat(-1000000.0, 1000000.0, focusTop)),
+                                    roundInt(clampFloat(-1000000.0, 1000000.0, focusBot)),
+                                    roundInt(clampFloat(0.0, 1000000.0, visibleH)),
+                                    roundInt(margin),
+                                    roundInt(clampFloat(0.0, 1000000.0, maxY))
+                                ));
+                                if (absFloat(nextY - curY) > 0.5) {
+                                    let clamped = clampFloat(0.0, maxY, nextY);
+                                    setNodeScrollY(sn, clamped);
+                                    notifyNodeScrollObservers(sn, nodeScrollX(sn), clamped);
+                                    markNodePaintDirty(t, nodeIdOf(sn));
+                                    markSelectionPaintDirty(t);
+                                    scrolled <- true
+                                }
+                            }
+                        }
+                    },
+                    _ -> (),
+                }
+            },
+            _ -> (),
+        }
+    };
+    @scrolled
+}
+
 def applyHostEffect(rt: Runtime, eff: HostEffect): Void = match eff {
     EffNone -> (),
     EffSetCursor(c) -> (rt.host.setCursor)(cursorName(c)),
     EffFocusIme { inputId, text, x, y, w, h, enterKeyHint } -> {
-        (rt.host.focusIme)(inputId, text, x, y, w, h, enterKeyHintName(enterKeyHint));
+        let didScroll = ensureFocusedInputVisible(rt);
+        if (didScroll) {
+            match imeEffectForFocus(rt.tree) {
+                EffFocusIme { inputId: nid, text: ntxt, x: nx, y: ny, w: nw, h: nh, enterKeyHint: nhint } ->
+                    (rt.host.focusIme)(nid, ntxt, nx, ny, nw, nh, enterKeyHintName(nhint)),
+                _ -> (rt.host.focusIme)(inputId, text, x, y, w, h, enterKeyHintName(enterKeyHint)),
+            }
+        } else {
+            (rt.host.focusIme)(inputId, text, x, y, w, h, enterKeyHintName(enterKeyHint))
+        };
         restartCaretBlinkTimer(rt)
     },
     EffBlurIme -> {
@@ -1779,7 +1846,9 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
     let se = rt.scroll;
     discardSupersededScroll(rt);
     // Resize follows the same refill and rebase path as content reflow.
-    let resized = treeViewportW(t) != w || treeViewportH(t) != h;
+    let prevVpH = treeViewportH(t);
+    let resized = treeViewportW(t) != w || prevVpH != h;
+    let vpShrank = h < prevVpH - 1.0;
     if (resized) {
         syncRuntimeViewportSize(rt, w, h)
     };
@@ -2085,7 +2154,12 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                 layoutTree(t, w, h)
             };
             let wokeAnims = animWakeVisible();
-            if (treePendingFocusIme(t)) {
+            let didFocusIme = treePendingFocusIme(t);
+            if (didFocusIme || vpShrank) {
+                let _ = ensureFocusedInputVisible(rt);
+                ()
+            };
+            if (didFocusIme) {
                 setTreePendingFocusIme(t, false);
                 applyHostEffect(rt, imeEffectForFocus(t))
             };
@@ -3495,11 +3569,16 @@ pub def runtimeSetSafeArea(rt: Runtime, top: Float, right: Float, bottom: Float,
 pub def runtimeSetKeyboardHeight(rt: Runtime, h: Float): Void = {
     let clamped = if (h < 0.0) 0.0 else h;
     let cur = peek(rt.viewportSig);
+    let grew = clamped > cur.keyboardH + 0.5;
     if (setEq(rt.viewportSig, viewportNew(cur.width, cur.height, cur.safeArea, clamped, cur.isDark))) {
         rt.dirty <- true
     };
     if (setEq(appState().keyboardHeight, clamped)) {
         rt.dirty <- true
+    };
+    if (grew) {
+        let _ = ensureFocusedInputVisible(rt);
+        ()
     }
 }
 
