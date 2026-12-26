@@ -35,8 +35,8 @@ uniform vec4 u_scrollClip;
 uniform vec2 u_scrollShift;
 uniform float u_scrollChild;
 uniform int u_elasticCount;
-uniform vec4 u_elasticCuts[4];
-uniform vec4 u_elasticDys[4];
+uniform vec4 u_elasticCuts[16];
+uniform vec4 u_elasticDys[16];
 uniform float u_elasticTailDy;
 uniform vec4 u_layerXf;
 uniform vec4 u_layerClip;
@@ -113,16 +113,18 @@ void main() {
     if (u_elasticCount >= 0) {
       float cy = b.y + 0.5 * b.w + u_scrollShift.x;
       float eDy = u_elasticTailDy;
-      for (int i = 0; i < 16; i++) {
-        if (i >= u_elasticCount) break;
-        vec4 cv = (i < 4) ? u_elasticCuts[0] : (i < 8) ? u_elasticCuts[1] : (i < 12) ? u_elasticCuts[2] : u_elasticCuts[3];
-        int lane = i - ((i >> 2) << 2);
-        float cut = (lane == 0) ? cv.x : (lane == 1) ? cv.y : (lane == 2) ? cv.z : cv.w;
-        if (cy < cut) {
-          vec4 dv = (i < 4) ? u_elasticDys[0] : (i < 8) ? u_elasticDys[1] : (i < 12) ? u_elasticDys[2] : u_elasticDys[3];
-          eDy = (lane == 0) ? dv.x : (lane == 1) ? dv.y : (lane == 2) ? dv.z : dv.w;
-          break;
-        }
+      for (int grp = 0; grp < 16; grp++) {
+        int baseIdx = grp << 2;
+        if (baseIdx >= u_elasticCount) break;
+        vec4 cv = u_elasticCuts[grp];
+        int lastInGrp = u_elasticCount - baseIdx - 1;
+        if (lastInGrp >= 3 && cy >= cv.w) continue;
+        vec4 dv = u_elasticDys[grp];
+        if (cy < cv.x) { eDy = dv.x; break; }
+        if (lastInGrp >= 1 && cy < cv.y) { eDy = dv.y; break; }
+        if (lastInGrp >= 2 && cy < cv.z) { eDy = dv.z; break; }
+        if (lastInGrp >= 3 && cy < cv.w) { eDy = dv.w; break; }
+        break;
       }
       totalShift += eDy;
     }
@@ -626,7 +628,7 @@ export class CarafeWebGLRenderer {
     this.uScrollChild = uLoc("u_scrollChild");
     this.uElasticCount = uLoc("u_elasticCount"); this.uElasticCuts = uLoc("u_elasticCuts");
     this.uElasticDys = uLoc("u_elasticDys"); this.uElasticTailDy = uLoc("u_elasticTailDy");
-    this.elasticCutsBuf = new Float32Array(16); this.elasticDysBuf = new Float32Array(16);
+    this.elasticCutsBuf = new Float32Array(64); this.elasticDysBuf = new Float32Array(64);
     this.glElasticActive = false;
     this.uLayerXf = uLoc("u_layerXf"); this.uLayerClip = uLoc("u_layerClip");
     this.uBlitRect = uLoc("u_blitRect"); this.uBlitColor = uLoc("u_blitColor");
@@ -1779,7 +1781,7 @@ export class CarafeWebGLRenderer {
       this.glElasticActive = false;
       return;
     }
-    const n = Math.max(0, Math.min(16, elastic.count | 0));
+    const n = Math.max(0, Math.min(64, elastic.count | 0));
     const cb = this.elasticCutsBuf, db = this.elasticDysBuf;
     for (let i = 0; i < n; i++) { cb[i] = elastic.bands[i * 2]; db[i] = elastic.bands[i * 2 + 1]; }
     gl.uniform1i(this.uElasticCount, n);
