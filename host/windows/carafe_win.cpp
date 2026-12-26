@@ -627,6 +627,7 @@ typedef struct {
     int32_t start, count, imgIdx;
     float minY, maxY;
     float minClipX, minClipY, maxClipR, maxClipB;
+    float ocX, ocY, ocW, ocH;
     int hasThumb;
 } UberBatchCPU;
 
@@ -681,6 +682,7 @@ typedef struct {
     float *rawF32s; int32_t rawF32Count;
     int32_t *rawI32s, rawI32Count;
     char **rawStrs; int32_t rawStrCount;
+    float curOc[4];
 } WinLayerEntry;
 
 struct CarafeD3D11Renderer {
@@ -738,7 +740,8 @@ static inline float carafe_atlas_page_mode(int page) {
 static void win_push_uber(
     UberInstCPU **instBuf, int32_t *instCount, int32_t *instCap,
     UberBatchCPU **batches, int32_t *batchCount, int32_t *batchCap,
-    int32_t *curBatchImgIdx, const UberInstCPU *inst, int32_t imgIdx
+    int32_t *curBatchImgIdx, const UberInstCPU *inst, int32_t imgIdx,
+    const float oc[4]
 ) {
     if (*instCount >= *instCap) {
         *instCap = (*instCap > 0) ? (*instCap * 2) : 512;
@@ -746,8 +749,11 @@ static void win_push_uber(
     }
     float iy = inst->bounds[1], ih = inst->bounds[3], mode = inst->extra[1];
     float cx = inst->clip[0], cy = inst->clip[1], cr = cx + inst->clip[2], cb = cy + inst->clip[3];
+    float ocX = oc ? oc[0] : 0.0f, ocY = oc ? oc[1] : 0.0f, ocW = oc ? oc[2] : 0.0f, ocH = oc ? oc[3] : 0.0f;
     int isThumb = (mode < -0.5f && mode > -1.5f);
-    if (*batchCount == 0 || (imgIdx >= 0 && *curBatchImgIdx >= 0 && imgIdx != *curBatchImgIdx)) {
+    UberBatchCPU *prev = (*batchCount > 0) ? &(*batches)[*batchCount - 1] : NULL;
+    int ocChanged = prev && (prev->ocX != ocX || prev->ocY != ocY || prev->ocW != ocW || prev->ocH != ocH);
+    if (!prev || ocChanged || (imgIdx >= 0 && *curBatchImgIdx >= 0 && imgIdx != *curBatchImgIdx)) {
         if (*batchCount >= *batchCap) {
             *batchCap = (*batchCap > 0) ? (*batchCap * 2) : 32;
             *batches = (UberBatchCPU *)realloc(*batches, (size_t)(*batchCap) * sizeof(UberBatchCPU));
@@ -756,11 +762,12 @@ static void win_push_uber(
         nb->start = *instCount; nb->count = 1; nb->imgIdx = imgIdx;
         nb->minY = iy; nb->maxY = iy + ih;
         nb->minClipX = cx; nb->minClipY = cy; nb->maxClipR = cr; nb->maxClipB = cb;
+        nb->ocX = ocX; nb->ocY = ocY; nb->ocW = ocW; nb->ocH = ocH;
         nb->hasThumb = isThumb;
         (*batchCount)++;
         *curBatchImgIdx = imgIdx;
     } else {
-        UberBatchCPU *cb_ = &(*batches)[*batchCount - 1];
+        UberBatchCPU *cb_ = prev;
         if (imgIdx >= 0 && *curBatchImgIdx < 0) { cb_->imgIdx = imgIdx; *curBatchImgIdx = imgIdx; }
         if (iy < cb_->minY) cb_->minY = iy;
         if (iy + ih > cb_->maxY) cb_->maxY = iy + ih;
@@ -1174,7 +1181,7 @@ public:
                 gi.extra[1] = carafe_atlas_page_mode(sl->page);
                 gi.clip[0] = c->cx; gi.clip[1] = c->cy; gi.clip[2] = c->cw; gi.clip[3] = c->ch;
                 win_push_uber(&c->r->instScratch, c->instCount, &c->r->instScratchCap,
-                              &c->ent->batches, c->batchCount, &c->ent->batchCap, c->curBatchImgIdx, &gi, -1);
+                              &c->ent->batches, c->batchCount, &c->ent->batchCap, c->curBatchImgIdx, &gi, -1, c->ent->curOc);
             }
             penX += adv;
         }
@@ -1363,6 +1370,7 @@ static int32_t win_pack_ops(
 ) {
     int32_t fi = *ioFi, ii = *ioIi, instCount = 0, batchCount = 0, curBatchImgIdx = -1;
     ent->imgSrvCount = 0;
+    ent->curOc[0] = ent->curOc[1] = ent->curOc[2] = ent->curOc[3] = 0.0f;
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
     CarafeDWriteTextRenderer textRenderer;
 
@@ -1379,7 +1387,7 @@ static int32_t win_pack_ops(
             q.extra[1] = qf == -3.0f ? -3.0f : (qf < -1.5f) ? -2.0f : ((qf < -0.5f) ? -1.0f : 0.0f);
             memcpy(q.clip, &f32s[fi + 18], 16);
             win_push_uber(&r->instScratch, &instCount, &r->instScratchCap,
-                          &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
+                          &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1, ent->curOc);
             fi += 22;
         } else if (op == 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
             float tx = f32s[fi], ty = f32s[fi + 1], tScale = (f32s[fi + 2] > 0.001f) ? f32s[fi + 2] : 1.0f, sz = f32s[fi + 3];
@@ -1434,7 +1442,7 @@ static int32_t win_pack_ops(
                 q.bounds[2] = fmaxf(dxL, th); q.bounds[3] = fmaxf(dyL, th);
             }
             win_push_uber(&r->instScratch, &instCount, &r->instScratchCap,
-                          &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
+                          &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1, ent->curOc);
             fi += 13;
         } else if (op == 4 && fi + 14 <= f32Count && ii + 1 <= i32Count) {
             float rad = f32s[fi + 8], alpha = f32s[fi + 9];
@@ -1461,7 +1469,7 @@ static int32_t win_pack_ops(
                     imgInst.borderColor[3] = alpha; imgInst.extra[0] = rad; imgInst.extra[1] = 3.0f;
                     memcpy(imgInst.clip, &f32s[fi + 10], 16);
                     win_push_uber(&r->instScratch, &instCount, &r->instScratchCap,
-                                  &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &imgInst, imgIdx);
+                                  &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &imgInst, imgIdx, ent->curOc);
                 }
             }
             fi += 14; ii += 1;
@@ -1484,9 +1492,12 @@ static int32_t win_pack_ops(
                     gi.extra[1] = carafe_atlas_page_mode(ie->page);
                     gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
                     win_push_uber(&r->instScratch, &instCount, &r->instScratchCap,
-                                  &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1);
+                                  &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1, ent->curOc);
                 }
             }
+        } else if (op == 8 && fi + 4 <= f32Count) {
+            ent->curOc[0] = f32s[fi]; ent->curOc[1] = f32s[fi + 1]; ent->curOc[2] = f32s[fi + 2]; ent->curOc[3] = f32s[fi + 3];
+            fi += 4;
         }
     }
     *ioFi = fi; *ioIi = ii; ent->batchCount = batchCount; ent->count = instCount;
@@ -1729,12 +1740,45 @@ static void win_render_to_rtv(
 
         int cullSc = hasSc && scW > 0.0f;
         float lscR = scX + scW, lscB = scY + scH;
+        int uniOverridden = 0;
         for (int32_t bi = 0; bi < ent->batchCount; bi++) {
             UberBatchCPU b = ent->batches[bi];
             if (b.count <= 0) continue;
-            if (cullSc && !b.hasThumb && b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
-                && b.maxClipR <= lscR + 0.5f && b.maxClipB <= lscB + 0.5f
+            int hasOc = (b.ocW > 0.0f && b.ocH > 0.0f);
+            int matchesSc = cullSc && hasOc && fabsf(b.ocX - scX) <= 0.5f && fabsf(b.ocY - scY) <= 0.5f
+                && fabsf(b.ocW - scW) <= 0.5f && fabsf(b.ocH - scH) <= 0.5f;
+            if (cullSc && !b.hasThumb && (matchesSc || (b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
+                && b.maxClipR <= lscR + 0.5f && b.maxClipB <= lscB + 0.5f))
                 && (b.maxY + snapShX < scY - 2.0f || b.minY + snapShX > lscB + 2.0f)) continue;
+            int ocOut = hasOc && (b.minClipY < b.ocY - 0.5f || b.maxClipB > b.ocY + b.ocH + 0.5f);
+            if (ocOut) {
+                UniformsCPU u2 = uni;
+                if (matchesSc) {
+                    u2.scrollChild = 1.0f;
+                } else {
+                    float ox0 = b.ocX * u2.layerXf[2] + u2.layerXf[0], oy0 = b.ocY * u2.layerXf[2] + u2.layerXf[1];
+                    float ox1 = ox0 + b.ocW * u2.layerXf[2], oy1 = oy0 + b.ocH * u2.layerXf[2];
+                    if (u2.layerClip[2] > 0.0f && u2.layerClip[3] > 0.0f) {
+                        if (u2.layerClip[0] > ox0) ox0 = u2.layerClip[0];
+                        if (u2.layerClip[1] > oy0) oy0 = u2.layerClip[1];
+                        if (u2.layerClip[0] + u2.layerClip[2] < ox1) ox1 = u2.layerClip[0] + u2.layerClip[2];
+                        if (u2.layerClip[1] + u2.layerClip[3] < oy1) oy1 = u2.layerClip[1] + u2.layerClip[3];
+                    }
+                    if (ox1 <= ox0 || oy1 <= oy0) continue;
+                    u2.layerClip[0] = ox0; u2.layerClip[1] = oy0; u2.layerClip[2] = ox1 - ox0; u2.layerClip[3] = oy1 - oy0;
+                }
+                if (SUCCEEDED(r->ctx->Map(r->cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    memcpy(ms.pData, &u2, sizeof(u2));
+                    r->ctx->Unmap(r->cbuf, 0);
+                }
+                uniOverridden = 1;
+            } else if (uniOverridden) {
+                if (SUCCEEDED(r->ctx->Map(r->cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    memcpy(ms.pData, &uni, sizeof(uni));
+                    r->ctx->Unmap(r->cbuf, 0);
+                }
+                uniOverridden = 0;
+            }
             ID3D11ShaderResourceView *wantImg = (b.imgIdx >= 0 && b.imgIdx < ent->imgSrvCount) ? ent->imgSrvs[b.imgIdx] : r->dummySrv;
             if (wantImg != boundImg) {
                 r->ctx->PSSetShaderResources(2, 1, &wantImg);

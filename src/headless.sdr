@@ -13,7 +13,7 @@ use carafe.geom.{
     PinchPhase, PinchStart, PinchMove, PinchEnd, PinchCancel, PinchEvent,
     rectZero, rectContains, rectIntersect, rectIsEmpty, minInt, maxInt, clampInt, minFloat, maxFloat, clampFloat, absFloat
 }
-use carafe.scroll.{exceedsTouchPanSlop, touchPanDeadzoneShift}
+use carafe.scroll.{exceedsTouchPanSlop, touchPanDeadzoneShift, arbitrateTouchDragVsScrollY}
 use carafe.color.colorA
 use carafe.text.{
     TextEdit, hitTestTextX, hitTestTextXWithLead, hitTestVisualLinesWith, hitTestVisualLinesEx, hitTestVisualLinesClampedEx, visualLineForByte, caretVisualPos, caretVisualPosWith,
@@ -1862,8 +1862,14 @@ pub def handleTouchStart(tree: UiTree, x: Float, y: Float): HostEffect = {
             }
         };
         if (@dragId >= 0) {
+            let scY = if (rawHit >= 0) findScrollAncestorY(tree, rawHit) else -1;
             setTreeDragMode(tree, 1);
             setTreeDragNodeId(tree, @dragId);
+            setTreeDragScrollYNodeId(tree, scY);
+            match treeGet(tree, scY) {
+                Some(ny) -> setTreeDragInitScrollY(tree, nodeScrollY(ny)),
+                None -> setTreeDragInitScrollY(tree, 0.0),
+            };
             EffNone
         } else {
             let scX = if (rawHit >= 0) findScrollAncestorX(tree, rawHit) else -1;
@@ -1957,22 +1963,62 @@ pub def handleTouchMove(tree: UiTree, x: Float, y: Float): Void = {
         let dy = y - treeDragStartY(tree);
         if (!(treeTouchMoved(tree)) && exceedsTouchPanSlop(dx, dy)) {
             let (sx, sy) = touchPanDeadzoneShift(dx, dy);
-            setTreeTouchMoved(tree, true);
-            setTreeDragStartX(tree, treeDragStartX(tree) + sx);
-            setTreeDragStartY(tree, treeDragStartY(tree) + sy);
-            match treeGet(tree, treeDragNodeId(tree)) {
-                Some(n) if (nodeEffectiveInteractive(tree, n)) -> match nodeOnDragStart(n) {
-                    Some(cb) -> cb(treeDragStartX(tree), treeDragStartY(tree)),
+            let scY = treeDragScrollYNodeId(tree);
+            if (arbitrateTouchDragVsScrollY(scY >= 0, dx, dy) == 2) {
+                // Native iOS UIScrollView arbitration: vertical-dominant pan over an `onDrag` child
+                // (e.g. Chart / Slider / SplitPane) yields to the enclosing vertical `scrollBox`
+                // and notifies `onDragCancel` so no scrub or click gets stuck.
+                match treeGet(tree, treeDragNodeId(tree)) {
+                    Some(dn) -> match nodeOnDragCancel(dn) { Some(cb) -> cb(), None -> () },
                     None -> (),
-                },
-                _ -> {
-                    setTreeDragMode(tree, 0);
-                    setTreeDragNodeId(tree, -1);
-                    setTreePressedId(tree, -1)
-                },
+                };
+                setTreePressedId(tree, -1);
+                setTreeTouchMoved(tree, true);
+                setTreeTouchScrolling(tree, true);
+                setTreeDragMode(tree, 4);
+                setTreeDragNodeId(tree, scY);
+                setTreeDragAxisLock(tree, 2);
+                setTreeDragStartY(tree, treeDragStartY(tree) + sy);
+                let hadMenu = treeCaretToolbarVisible(tree);
+                setTreeCaretToolbarVisible(tree, false);
+                if (treeHasSelection(tree) || hadMenu || treeDesktopSelMenuVisible(tree)) {
+                    markSelectionPaintDirty(tree)
+                };
+                let sdy = y - treeDragStartY(tree);
+                match treeGet(tree, scY) {
+                    Some(n) -> {
+                        setNodeIsScrolling(n, true);
+                        let rawY = treeDragInitScrollY(tree) - sdy;
+                        let _ = setScrollOffset(tree, n, nodeScrollX(n), rawY);
+                        if (rawY <= -28.0 && !(treeDragTopPullFired(tree))) {
+                            setTreeDragTopPullFired(tree, true);
+                            match nodeOnTopPull(n) { Some(cb) -> cb(), None -> () }
+                        };
+                        ()
+                    },
+                    None -> (),
+                }
+            } else {
+                // Horizontal-dominant pan (or standalone overlay drag with no vertical scrollBox):
+                // lock the gesture to `dragId` and begin dragging cleanly.
+                setTreeDragScrollYNodeId(tree, -1);
+                setTreeTouchMoved(tree, true);
+                setTreeDragStartX(tree, treeDragStartX(tree) + sx);
+                setTreeDragStartY(tree, treeDragStartY(tree) + sy);
+                match treeGet(tree, treeDragNodeId(tree)) {
+                    Some(n) if (nodeEffectiveInteractive(tree, n)) -> match nodeOnDragStart(n) {
+                        Some(cb) -> cb(treeDragStartX(tree), treeDragStartY(tree)),
+                        None -> (),
+                    },
+                    _ -> {
+                        setTreeDragMode(tree, 0);
+                        setTreeDragNodeId(tree, -1);
+                        setTreePressedId(tree, -1)
+                    },
+                }
             }
         };
-        if (treeTouchMoved(tree)) {
+        if (treeTouchMoved(tree) && treeDragMode(tree) == 1) {
             match treeGet(tree, treeDragNodeId(tree)) {
                 Some(n) if (nodeEffectiveInteractive(tree, n)) -> match nodeOnDrag(n) {
                     Some(cb) -> cb(treeDragStartX(tree), treeDragStartY(tree), x, y),

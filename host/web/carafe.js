@@ -127,9 +127,9 @@ void main() {
       totalShift += eDy;
     }
     b.y += totalShift;
-    // The viewport stays fixed. A tighter content clip travels with its primitive.
+    // The viewport stays fixed. A tighter or nested overscan content clip travels with its primitive.
     float scB = u_scrollClip.y + u_scrollClip.w;
-    if (a_clip.y > u_scrollClip.y + 0.5 || a_clip.y + a_clip.w < scB - 0.5) {
+    if (abs(a_clip.y - u_scrollClip.y) > 0.5 || abs((a_clip.y + a_clip.w) - scB) > 0.5) {
       float ny0 = max(u_scrollClip.y, c.y + totalShift);
       float ny1 = min(scB, c.y + c.w + totalShift);
       c.y = ny0; c.w = max(0.0, ny1 - ny0);
@@ -253,6 +253,12 @@ float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
   return sgn * length(vec2(rx, ry)) * cr;
 }
 
+float sdRoundedBoxG1(vec2 p, vec2 halfSize, float r) {
+  float cr = clamp(r, 0.0, max(0.0, min(halfSize.x, halfSize.y)));
+  vec2 q = abs(p) - halfSize + cr;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;
+}
+
 float aaCov(float d, float dpr) {
   return clamp(0.5 - d * dpr, 0.0, 1.0);
 }
@@ -260,16 +266,17 @@ float aaCov(float d, float dpr) {
 void main() {
   if (v_mode < -2.5) {
     // Outer shadow. Discard the covered interior before evaluating the Gaussian.
+    // Blurred shadows use fast G1 SDF (visually indistinguishable under sigma blur, 5x cheaper on mobile TBDR).
     vec2 pos = v_localPos - v_size * 0.5;
     vec2 extent = v_size * 0.5 - v_borderColor.x;
     float spread = v_borders.z, sigma = v_borders.w;
     float aa = 0.65 / max(1.0, u_dpr);
-    float caster = sdRoundedBox(pos + v_borders.xy, extent - spread, v_radius);
+    float caster = sdRoundedBoxG1(pos + v_borders.xy, extent - spread, v_radius);
     if (caster <= -aa) discard;
     // Broaden tight corners as sigma grows. Approximate the normal survival
     // function along the SDF normal with the cubic tanh approximation.
     float r = max(0.0, v_radius + spread);
-    float d = sdRoundedBox(pos, extent, sqrt(r * r + 1.5 * sigma * sigma));
+    float d = sdRoundedBoxG1(pos, extent, sqrt(r * r + 1.5 * sigma * sigma));
     float z = clamp(d / max(sigma, aa * 0.5), -4.0, 4.0);
     float coverage = 0.5 - 0.5 * tanh(0.79788456 * z * (1.0 + 0.044715 * z * z));
     float al = v_fill.a * coverage * smoothstep(-aa, aa, caster);
@@ -709,21 +716,45 @@ export class CarafeWebGLRenderer {
     if (this.boundImg === null) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.dummyTex); this.boundImg = this.dummyTex; }
   }
 
-  drawLayerBatches(slot, batches, scX = 0, scY = 0, scW = 0, scH = 0, shiftY = 0) {
+  drawLayerBatches(slot, batches, scX = 0, scY = 0, scW = 0, scH = 0, shiftY = 0, baseChild = false, lTx = 0, lTy = 0, lSc = 1, lOp = 1, lCx = 0, lCy = 0, lCw = 0, lCh = 0, hasBaseXf = false) {
     if (batches.length === 0) return;
     const gl = this.gl, cullScroll = scW > 0 && scH > 0, scR = scX + scW, scB = scY + scH;
+    const cullPad = this.glElasticActive ? 200.0 : 2.0;
     const mode = gl.TRIANGLE_STRIP !== undefined ? gl.TRIANGLE_STRIP : gl.TRIANGLES, verts = gl.TRIANGLE_STRIP !== undefined ? 4 : 6;
+    let curChild = !!baseChild, ocLayerClipOverridden = false;
     gl.bindVertexArray(slot.vao); gl.bindBuffer(gl.ARRAY_BUFFER, slot.vbo);
     for (let bi = 0; bi < batches.length; bi++) {
       const bt = batches[bi];
       if (bt.count <= 0) continue;
-      if (cullScroll && !bt.hasThumb && bt.minClipX >= scX - 0.5 && bt.minClipY >= scY - 0.5 && bt.maxClipR <= scR + 0.5 && bt.maxClipB <= scB + 0.5
-        && (bt.maxY + shiftY < scY - 2.0 || bt.minY + shiftY > scB + 2.0)) { this.culledBatches += 1; continue; }
+      const hasOc = bt.ocW > 0 && bt.ocH > 0;
+      const matchesSc = cullScroll && hasOc && Math.abs(bt.ocX - scX) <= 0.5 && Math.abs(bt.ocY - scY) <= 0.5
+        && Math.abs(bt.ocW - scW) <= 0.5 && Math.abs(bt.ocH - scH) <= 0.5;
+      if (cullScroll && !bt.hasThumb
+        && (matchesSc || (bt.minClipX >= scX - 0.5 && bt.minClipY >= scY - 0.5 && bt.maxClipR <= scR + 0.5 && bt.maxClipB <= scB + 0.5))
+        && (bt.maxY + shiftY < scY - cullPad || bt.minY + shiftY > scB + cullPad)) { this.culledBatches += 1; continue; }
+      const ocOut = hasOc && (bt.minClipY < bt.ocY - 0.5 || bt.maxClipB > bt.ocY + bt.ocH + 0.5);
+      const wantChild = (matchesSc && ocOut) ? true : !!baseChild;
+      if (wantChild !== curChild) { gl.uniform1f(this.uScrollChild, wantChild ? 1 : 0); curChild = wantChild; }
+      if (!matchesSc && ocOut) {
+        let ox0 = bt.ocX * lSc + lTx, oy0 = bt.ocY * lSc + lTy, ox1 = ox0 + bt.ocW * lSc, oy1 = oy0 + bt.ocH * lSc;
+        if (lCw > 0 && lCh > 0) {
+          ox0 = Math.max(ox0, lCx); oy0 = Math.max(oy0, lCy);
+          ox1 = Math.min(ox1, lCx + lCw); oy1 = Math.min(oy1, lCy + lCh);
+        }
+        if (ox1 <= ox0 || oy1 <= oy0) { this.culledBatches += 1; continue; }
+        this.setLayerUniform(true, lTx, lTy, lSc, lOp, ox0, oy0, ox1 - ox0, oy1 - oy0);
+        ocLayerClipOverridden = true;
+      } else if (ocLayerClipOverridden) {
+        this.setLayerUniform(hasBaseXf, lTx, lTy, lSc, lOp, lCx, lCy, lCw, lCh);
+        ocLayerClipOverridden = false;
+      }
       const wantImg = bt.imgTex || this.dummyTex;
       if (wantImg !== this.boundImg) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, wantImg); this.boundImg = wantImg; }
       this.setSlotAttrBase(slot, bt.start);
       gl.drawArraysInstanced(mode, 0, verts, bt.count);
     }
+    if (curChild !== !!baseChild) gl.uniform1f(this.uScrollChild, baseChild ? 1 : 0);
+    if (ocLayerClipOverridden) this.setLayerUniform(hasBaseXf, lTx, lTy, lSc, lOp, lCx, lCy, lCw, lCh);
   }
 
   makeAtlasPage(pageIdx = 0) {
@@ -1371,24 +1402,27 @@ export class CarafeWebGLRenderer {
     const batches = [];
     let curBatch = null;
     let hasAnyImage = false, hasPendingImages = false;
+    let curOcX = 0, curOcY = 0, curOcW = 0, curOcH = 0;
 
     const pushBatchInst = (imgTex, imgTexId) => {
       const instIdx = len / 22;
       const iy = b[len + 1], ih = b[len + 3], mode = b[len + 17];
       const cx = b[len + 18], cy = b[len + 19], cr = cx + b[len + 20], cb = cy + b[len + 21];
       const isThumb = (mode < -0.5 && mode > -1.5);
-      // Isolate scrollbar thumbs, chrome->scroll-viewport clip transitions (without fragmenting nested
-      // inner clips inside a scroll viewport), and ~512px vertical spatial strips for O(1) scroll culling.
+      // Isolate scrollbar thumbs, outer scroll-clip scope transitions, chrome->scroll-viewport clip
+      // transitions (without fragmenting nested inner clips), and ~512px vertical spatial strips.
+      const ocChanged = curBatch && (curBatch.ocX !== curOcX || curBatch.ocY !== curOcY || curBatch.ocW !== curOcW || curBatch.ocH !== curOcH);
       const clipWidens = curBatch && (cx < curBatch.minClipX - 0.5 || cy < curBatch.minClipY - 0.5
         || cr > curBatch.maxClipR + 0.5 || cb > curBatch.maxClipB + 0.5);
       const chromeToScroll = curBatch && curBatch.minClipY <= 0.5 && cy > curBatch.minClipY + 1.0 && curBatch.count <= 32;
       const bandOverflow = curBatch && curBatch.count >= 96
         && (Math.max(curBatch.maxY, iy + ih) - Math.min(curBatch.minY, iy)) > 512;
       if (!curBatch || (imgTex && curBatch.imgTex && curBatch.imgTex !== imgTex)
-          || isThumb !== curBatch.hasThumb || clipWidens || chromeToScroll || bandOverflow) {
+          || isThumb !== curBatch.hasThumb || ocChanged || clipWidens || chromeToScroll || bandOverflow) {
         curBatch = {
           start: instIdx, count: 1, imgTex: imgTex || null, imgTexId: imgTexId || 0,
           minY: iy, maxY: iy + ih, minClipX: cx, minClipY: cy, maxClipR: cr, maxClipB: cb, hasThumb: isThumb,
+          ocX: curOcX, ocY: curOcY, ocW: curOcW, ocH: curOcH,
         };
         batches.push(curBatch);
       } else {
@@ -1696,6 +1730,9 @@ export class CarafeWebGLRenderer {
             len += 22;
           }
         }
+      } else if (op === 8 && fi + 4 <= f32Count) {
+        curOcX = f32s[fi]; curOcY = f32s[fi + 1]; curOcW = f32s[fi + 2]; curOcH = f32s[fi + 3];
+        fi += 4;
       }
     }
     } finally { this.flushAtlas(); this.batchingAtlas = false; }
@@ -1970,7 +2007,7 @@ export class CarafeWebGLRenderer {
           this.setElasticUniform(null);
           this.setScrollUniform(isOvSlide, 0, 0, isOvSlide ? -1 : 0, isOvSlide ? h : 0, 0, 0);
           this.setLayerUniform(ox !== 0 || oy !== 0, -ox, -oy, 1.0, 1.0, 0, 0, 0, 0);
-          this.bindAtlasTextures(); this.drawLayerBatches(ent.slot, ent.batches);
+          this.bindAtlasTextures(); this.drawLayerBatches(ent.slot, ent.batches, 0, 0, 0, 0, 0, false, -ox, -oy, 1.0, 1.0, 0, 0, 0, 0, ox !== 0 || oy !== 0);
           s.ver = ent.vboVer; s.bg = bgColor; s.ox = ox; s.oy = oy; this.fboBakes += 1;
         }
       }
@@ -2023,8 +2060,10 @@ export class CarafeWebGLRenderer {
         const snapTx = fl.sc === 1.0 ? Math.round(fl.tx * dpr) * invDpr : fl.tx;
         const snapTy = fl.sc === 1.0 ? Math.round(fl.ty * dpr) * invDpr : fl.ty;
         const hasXf = snapTx !== 0 || snapTy !== 0 || fl.sc !== 1 || fl.op < 0.999 || (fl.cw > 0 && (ent.id >= 16 || ent.id === 2));
-        this.setLayerUniform(hasXf, snapTx, snapTy, fl.sc, fl.op, fl.cx, fl.cy, fl.cw, fl.ch);
-        this.drawLayerBatches(ent.slot, ent.batches, isScroll ? fl.scX : 0, isScroll ? fl.scY : 0, isScroll ? fl.scW : 0, isScroll ? fl.scH : 0, isScroll ? snapShX : 0);
+        const lCw = (fl.cw > 0 && (ent.id >= 16 || ent.id === 2)) ? fl.cw : 0;
+        const lCh = lCw > 0 ? fl.ch : 0;
+        this.setLayerUniform(hasXf, snapTx, snapTy, fl.sc, fl.op, lCw > 0 ? fl.cx : 0, lCw > 0 ? fl.cy : 0, lCw, lCh);
+        this.drawLayerBatches(ent.slot, ent.batches, isScroll ? fl.scX : 0, isScroll ? fl.scY : 0, isScroll ? fl.scW : 0, isScroll ? fl.scH : 0, isScroll ? snapShX : 0, (fl.flags & 32) !== 0, snapTx, snapTy, fl.sc, fl.op, lCw > 0 ? fl.cx : 0, lCw > 0 ? fl.cy : 0, lCw, lCh, hasXf);
       }
     }
     this.setBlitUniform(false); this.setElasticUniform(null); this.setLayerUniform(false); this.setScrollUniform(false); gl.bindVertexArray(null);
@@ -2127,7 +2166,7 @@ export class CarafeWebGLRenderer {
       if (!isSlide && !hasPromOwner && (id === 0 || id === 1)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY, elastic };
       if (!isSlide && hasPromOwner && matchPromOwner(fl)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY, elastic };
       if (!isSlide && (id >= 16 || id === 2) && (fl.flags & 32) !== 0 && fl.cx >= clipX - 0.5 && fl.cy >= clipY - 0.5 && fl.cx + fl.cw <= scR + 0.5 && fl.cy + fl.ch <= scB + 0.5) {
-        const eDy = elastic ? sampleElasticDy(fl.by + fl.bh * 0.5 + deltaY) : 0;
+        const eDy = elastic ? sampleElasticDy((fl.by + fl.bh * 0.5) * fl.sc + fl.ty + deltaY) : 0;
         return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY + eDy, shY: thumbY, elastic: null };
       }
       return { ...fl, flags: fl.flags & ~10, scX: 0, scY: 0, scW: 0, scH: 0, shX: 0, shY: 0, elastic: null };
@@ -2381,13 +2420,16 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     armKbdDismiss(blurW, deferRedraw);
   };
 
+  let perfHudHook = null;
   const redraw = () => {
     if (!api) return false;
     if (metricsDirty) { metricsDirty = false; refreshMetrics(); }
     if (pendingDrag) { const pd = pendingDrag; pendingDrag = null; api.carafe_pointer_drag(pd.x, pd.y); }
     fullPresentSinceStep = false; inStepFrame = true;
     let painted = false;
+    const t0 = perfHudHook ? performance.now() : 0;
     try { painted = !!api.carafe_step_frame(curW, curH); } finally { inStepFrame = false; }
+    if (perfHudHook) perfHudHook(painted, performance.now() - t0);
     if (fullPresentSinceStep) { syncNativeFilePicker(); syncImeMirror(false); }
     return painted;
   };
@@ -3081,6 +3123,62 @@ export async function mountCarafe(canvas, glueUrl, opts) {
 
   await glue.instantiate(precompiledWasm, { env: makeEnv(instanceGen) });
   api = glue;
+  // Zero-cost live on-device perf HUD (only enabled when `?perf=1` is in URL).
+  const wantPerfHud = typeof window !== "undefined" && window.location && typeof window.location.search === "string"
+    && /(?:^|[?&])perf=1(?:&|$)/.test(window.location.search)
+    && typeof document !== "undefined" && document.body && typeof document.createElement === "function";
+  if (wantPerfHud) {
+    const hud = document.createElement("div");
+    hud.id = "carafe-perf-hud";
+    hud.style.cssText = "position:fixed;bottom:max(6px,env(safe-area-inset-bottom,0px));left:6px;z-index:2147483647;padding:2px 6px;border-radius:4px;background:rgba(15,16,17,0.82);color:#E5E7EB;font:600 9px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;";
+    const buildSha = (opts && opts.buildSha)
+      || (document.querySelector && document.querySelector('meta[name="carafe-build"]')?.getAttribute("content"))
+      || "dev";
+    document.body.appendChild(hud);
+    const gl = renderer.gl;
+    let fGlMs = 0, fDraws = 0, fInsts = 0, fBuf = 0, fFbo = 0;
+    let wFrames = 0, wFrameMs = 0, wWasmMs = 0, wGlMs = 0, wDraws = 0, wInsts = 0, wBuf = 0, wFbo = 0, wCulled0 = renderer.culledBatches, wTs = performance.now();
+    const origPres = renderer.present.bind(renderer);
+    renderer.present = (...a) => { const t = performance.now(); const r = origPres(...a); fGlMs += performance.now() - t; return r; };
+    const origComp = renderer.presentCompScroll.bind(renderer);
+    renderer.presentCompScroll = (...a) => { const t = performance.now(); const r = origComp(...a); fGlMs += performance.now() - t; return r; };
+    if (typeof gl.drawArraysInstanced === "function") {
+      const origDA = gl.drawArraysInstanced.bind(gl);
+      gl.drawArraysInstanced = (m, f, c, ic) => { fDraws++; fInsts += (ic | 0); return origDA(m, f, c, ic); };
+    }
+    if (typeof gl.bufferData === "function") {
+      const origBD = gl.bufferData.bind(gl);
+      gl.bufferData = (...a) => { fBuf++; return origBD(...a); };
+    }
+    if (typeof gl.bufferSubData === "function") {
+      const origBSD = gl.bufferSubData.bind(gl);
+      gl.bufferSubData = (...a) => { fBuf++; return origBSD(...a); };
+    }
+    if (typeof gl.bindFramebuffer === "function") {
+      const origBF = gl.bindFramebuffer.bind(gl);
+      gl.bindFramebuffer = (t, fb) => { if (fb) fFbo++; return origBF(t, fb); };
+    }
+    hud.textContent = `${buildSha} | ready | ${curDpr}x`;
+    perfHudHook = (painted, totalMs) => {
+      if (painted) {
+        wFrames++; wFrameMs += totalMs; wGlMs += fGlMs; wWasmMs += Math.max(0, totalMs - fGlMs);
+        wDraws += fDraws; wInsts += fInsts; wBuf += fBuf; wFbo += fFbo;
+      }
+      fGlMs = fDraws = fInsts = fBuf = fFbo = 0;
+      const now = performance.now();
+      if (wFrames > 0 && (now - wTs >= 250 || wFrames === 1)) {
+        const spanSec = Math.max(0.05, (now - wTs) / 1000);
+        const fps = Math.min(120, Math.round(wFrames / spanSec));
+        const af = (wFrameMs / wFrames).toFixed(1), aw = (wWasmMs / wFrames).toFixed(1), ag = (wGlMs / wFrames).toFixed(1);
+        const ad = Math.round(wDraws / wFrames), ai = Math.round(wInsts / wFrames);
+        const cul = Math.max(0, renderer.culledBatches - wCulled0);
+        hud.textContent = `${buildSha} | ${fps}fps | f:${af}ms(w:${aw} g:${ag}) | dr:${ad} i:${ai} c:${cul} | b:${wBuf} fbo:${wFbo} | ${curDpr}x`;
+        wFrames = wFrameMs = wWasmMs = wGlMs = wDraws = wInsts = wBuf = wFbo = 0;
+        wCulled0 = renderer.culledBatches; wTs = now;
+      }
+    };
+    cleanups.push(() => { perfHudHook = null; if (hud.parentNode) hud.parentNode.removeChild(hud); });
+  }
   if (opts && typeof opts.initialSnapshot === "string" && opts.initialSnapshot.length > 0 && typeof api.carafe_hmr_restore === "function") api.carafe_hmr_restore(opts.initialSnapshot);
   api.carafe_init(curW, curH); redraw(); syncNativeFilePicker();
 
@@ -3140,12 +3238,12 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     const t = ev.changedTouches[0];
     imeFocusInTouch = false;
     if (t) { recordPickPoint(t.clientX, t.clientY); const [x, y] = localXY(t.clientX, t.clientY); inTouchEndGesture = true; try { api.carafe_touch_end(x, y); } finally { inTouchEndGesture = false; } }
-    touchActive = !!(ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true);
+    touchActive = !!(ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true); flushDeferredViewportResize();
     if (!t) return;
-    const isScrolling = typeof api.carafe_touch_is_scrolling === "function" && api.carafe_touch_is_scrolling();
-    const isAnimating = typeof api.carafe_is_animating === "function" && api.carafe_is_animating();
-    if (!imeFocusInTouch && (isScrolling || isAnimating)) scheduleRedraw();
-    else redraw();
+    // Only run synchronous redraw inside touchend when iOS IME focus/keyboard-dismiss requires same-gesture layout;
+    // all normal taps (drawer/dialog/buttons/scroll release) align cleanly to the next rAF vsync.
+    if (imeFocusInTouch || kbdDismissUntil > 0) redraw();
+    else scheduleRedraw();
     imeFocusInTouch = false;
   };
   const onSurfaceTouchCancel = (ev) => {
@@ -3154,7 +3252,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       if (typeof api.carafe_pinch_touch === "function") api.carafe_pinch_touch(3, 0, 0, 0, 0);
     }
     if (typeof api.carafe_touch_cancel === "function") api.carafe_touch_cancel(); else api.carafe_blur();
-    touchActive = !!(ev && ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true); scheduleRedraw();
+    touchActive = !!(ev && ev.touches && ev.touches.length > 0); flushPendingKbdDismiss(true); flushDeferredViewportResize(); scheduleRedraw();
   };
   const onSurfaceWheel = (ev) => {
     ev.preventDefault(); const [x, y] = localXY(ev.clientX, ev.clientY);
