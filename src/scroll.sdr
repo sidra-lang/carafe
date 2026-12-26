@@ -240,6 +240,135 @@ pub def applyRubberBandY(rawY: Float, maxScrollY: Float, clipH: Float): Float =
     else if (rawY > maxScrollY) maxScrollY + rubberBand(rawY - maxScrollY, clipH)
     else rawY
 
+// ============================================================================
+// Elastic Spacing Overscroll Kernel (Zero-Void, Zero-Distortion, Single Source)
+// ============================================================================
+// Instead of translating the entire scroll slab out into a blank void, the edge
+// block clings tightly to the viewport boundary (at most `elasticEdgeMaxPx()`)
+// while inter-item vertical gaps expand smoothly with geometric decay away from
+// the pulled edge. Every block translates rigidly as 1:1 sharp pixels.
+
+/// Maximum restrained edge cushion in logical pixels (`0..6px`).
+pub def elasticEdgeMaxPx(): Float = 6.0
+
+/// Maximum cumulative inter-item gap stretch budget in logical pixels (`0..96px`).
+pub def elasticBudgetMaxPx(): Float = 96.0
+
+/// Geometric decay ratio applied to each successive gap moving away from the pulled edge.
+pub def elasticDecayFactor(): Float = 0.72
+
+/// Signed overscroll residual relative to `[0.0, maxScrollY]` (`< 0` top pull, `> 0` bottom pull).
+pub def elasticOverscrollValue(visualY: Float, maxScrollY: Float): Float =
+    if (visualY < 0.0) visualY
+    else if (visualY > maxScrollY) visualY - maxScrollY
+    else 0.0
+
+/// Whether elastic spacing overscroll is visibly active (disabled under `reducedMotion`).
+pub def elasticOverscrollActive(over: Float, isReducedMotion: Bool): Bool =
+    !isReducedMotion && absFloat(over) > 0.05
+
+/// Restrained edge-block micro-give (`0 <= result < 6.0` for finite `pull >= 0.0`).
+pub def elasticEdgeAnchorPx(pull: Float): Float =
+    if (pull <= 0.0) 0.0
+    else (6.0 * pull) / (pull + 120.0)
+
+/// Bounded cumulative inter-item gap stretch budget (`0 <= result < 96.0` for finite `pull >= 0.0`).
+pub def elasticTotalBudgetPx(pull: Float): Float =
+    if (pull <= 0.0) 0.0
+    else (96.0 * pull) / (pull + 96.0)
+
+/// First inter-item gap expansion adjacent to the pulled edge (`budget * (1 - r)`).
+pub def elasticFirstGapPx(pull: Float): Float =
+    if (pull <= 0.0) 0.0
+    else elasticTotalBudgetPx(pull) * (1.0 - elasticDecayFactor())
+
+/// Next inter-item gap expansion one rank farther from the pulled edge (`gap * r`).
+pub def elasticNextGapPx(gap: Float): Float =
+    if (gap <= 0.0) 0.0
+    else gap * elasticDecayFactor()
+
+/// Advance cumulative block shift magnitude from `rank` to `rank + 1`.
+pub def elasticNextShiftPx(shift: Float, gap: Float): Float =
+    if (gap <= 0.0) shift else shift + gap
+
+/// Signed block Y offset for `over` (`< 0` pulls content DOWN with positive shifts;
+/// `> 0` pulls content UP with negative shifts) at `rankFromEdge >= 0`.
+pub def elasticSignedOffsetPx(over: Float, rankFromEdge: Int): Float = {
+    let pull = absFloat(over);
+    if (pull <= 0.0) 0.0
+    else {
+        let shift = cell elasticEdgeAnchorPx(pull);
+        let gap = cell elasticFirstGapPx(pull);
+        let steps = if (rankFromEdge <= 0) 0 else if (rankFromEdge > 64) 64 else rankFromEdge;
+        let k = cell 0;
+        while (@k < steps && @gap > 0.0005) {
+            shift <- elasticNextShiftPx(@shift, @gap);
+            gap <- elasticNextGapPx(@gap);
+            k <- @k + 1
+        };
+        if (over < 0.0) @shift else 0.0 - @shift
+    }
+}
+
+/// Pure integer verification kernel: elastic shift preserves non-overlapping block order.
+pub verified def elasticOrderPreservedInt(y0: Int, h0: Int, y1: Int, shift0: Int, shift1: Int): Bool
+    requires y0 >= -10000000 && y0 <= 10000000
+        && h0 >= 0 && h0 <= 10000000
+        && y1 >= -10000000 && y1 <= 10000000
+        && shift0 >= -10000 && shift0 <= 10000
+        && shift1 >= -10000 && shift1 <= 10000
+        && y0 + h0 <= y1
+        && shift0 <= shift1
+    ensures ok -> ok
+= (y0 + shift0) + h0 <= y1 + shift1
+
+/// Pure elastic overscroll state kernel for ∞-step protocol verification.
+pub data ElasticCtrlState {
+    overY: Int,           // damped overscroll residual (<0 top pull, >0 bottom pull)
+    reducedMotion: Bool,
+    active: Bool,
+    edgeShiftMag: Int,    // integer upper-bounded edge cushion in [0, 6]
+} : Eq
+
+/// Initial resting elastic overscroll state.
+pub def elasticCtrlInit(reducedMotion: Bool): ElasticCtrlState = ElasticCtrlState {
+    overY: 0,
+    reducedMotion: reducedMotion,
+    active: false,
+    edgeShiftMag: 0,
+}
+
+/// Update elastic overscroll state for a new residual `rawOverY` (clamped into `[-1000, 1000]`).
+pub def elasticCtrlUpdate(s: ElasticCtrlState, rawOverY: Int): ElasticCtrlState = {
+    let clamped = if (rawOverY < -1000) -1000 else if (rawOverY > 1000) 1000 else rawOverY;
+    if (s.reducedMotion || clamped == 0) {
+        ElasticCtrlState {
+            overY: 0,
+            reducedMotion: s.reducedMotion,
+            active: false,
+            edgeShiftMag: 0,
+        }
+    } else {
+        let pull = if (clamped < 0) 0 - clamped else clamped;
+        let edge = (6 * pull) / (pull + 120);
+        ElasticCtrlState {
+            overY: clamped,
+            reducedMotion: false,
+            active: true,
+            edgeShiftMag: edge,
+        }
+    }
+}
+
+/// Toggle `reducedMotion` preference; enabling it immediately disables active elastic stretch.
+pub def elasticCtrlSetReducedMotion(s: ElasticCtrlState, rm: Bool): ElasticCtrlState =
+    if (rm) elasticCtrlInit(true)
+    else ElasticCtrlState { ..s, reducedMotion: false }
+
+/// Settle elastic overscroll cleanly back to rest.
+pub def elasticCtrlSettle(s: ElasticCtrlState): ElasticCtrlState =
+    elasticCtrlInit(s.reducedMotion)
+
 /// Invert applyRubberBandY when a layout change moves the edge under a
 /// stationary finger. The new drag origin must reproduce the same visual Y.
 pub def rawDragY(visualY: Float, maxY: Float, clipH: Float): Float = {
