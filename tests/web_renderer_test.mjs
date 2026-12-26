@@ -430,6 +430,27 @@ function testPixels() {
       }
       prevInk = inkArea;
     }
+
+    // 5) Consecutive dirty promoted layer (id >= 16) skips offscreen FBO rebake thrashing
+    //    starting on consecutiveDirty >= 2, and resumes FBO caching cleanly once settled.
+    const fb0 = renderer.fboBakes;
+    for (let step = 0; step < 5; step++) {
+      const xShift = step < 4 ? step * 2 : 6;
+      const d = new Float32Array([
+        0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+        0,0,64,64, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+        8,8,24,24, 0,0,1,0.5, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+        8+xShift,8,12,12, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+        14+xShift,14,12,12, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+      ]);
+      const ver = step < 4 ? (100 + step) : 103;
+      renderer.present([6,1,6,1,1], 5, d, d.length, [0,1,1,22,0,4, 24,ver,2,44,0,16], 12, [], 0, 0xffffffff, 64, 64, 1);
+    }
+    const fbDelta = renderer.fboBakes - fb0;
+    // Frame 0 (base+layer=2), Frame 1 (layer dirty #1=1), Frames 2..3 (consecutiveDirty>=2 -> 0), Frame 4 (settled -> 1): total <= 4 (vs 6 without guard).
+    if (fbDelta > 4) {
+      throw Error(`WebGL2 promoted layer FBO thrash guard failed: fboBakes delta=${fbDelta}, expected <= 4`);
+    }
   }
 }
 

@@ -1683,7 +1683,7 @@ export class CarafeWebGLRenderer {
     const gl = this.gl;
     const ring = layerId === 0 ? this.baseRing : layerId === 1 ? this.ovRing
       : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
-    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, lastCompVboVer: -1, lastCompBg: -1, consecutiveDirty: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
+    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, lastCompVboVer: -1, lastCompBg: -1, lastCompOx: 0, lastCompOy: 0, lastCompW: 0, lastCompH: 0, consecutiveDirty: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
     this.layers.set(layerId, ent);
     return ent;
   }
@@ -1821,6 +1821,12 @@ export class CarafeWebGLRenderer {
         const fboW = (isBase || isOvSlide) ? pxW : Math.max(1, Math.ceil((fl.bx + fl.bw - ox + 1) * dpr));
         const fboH = (isBase || isOvSlide) ? pxH : Math.max(1, Math.ceil((fl.by + fl.bh - oy + 1) * dpr));
         if (fboW > Math.min(this.atlasSize, pxW + 64) || fboH > Math.min(this.atlasSize, pxH + 64)) continue;
+        if (!isBase && !isOvSlide) {
+          const entChanged = ent.lastCompVboVer !== -1 && (ent.lastCompVboVer !== ent.vboVer || ent.lastCompOx !== ox || ent.lastCompOy !== oy || ent.lastCompW !== fboW || ent.lastCompH !== fboH);
+          ent.consecutiveDirty = entChanged ? (ent.consecutiveDirty + 1) : 0;
+          ent.lastCompVboVer = ent.vboVer; ent.lastCompOx = ox; ent.lastCompOy = oy; ent.lastCompW = fboW; ent.lastCompH = fboH;
+          if (ent.consecutiveDirty >= 2) continue;
+        }
         const s = this.acquireFbo(ent.fbo, fboW, fboH);
         if (!s) continue;
         ent.fbo = s; useFbo[i] = s;
