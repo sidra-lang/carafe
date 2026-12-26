@@ -1226,7 +1226,14 @@ def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Flo
                 rawDragY(y + over, maxY, clip.h) - rawDragY(visualY, c.maxScrollY, c.clipH)
             } else shift;
             next.startScrollY <- @c.startScrollY + dragShift;
-            next.targetScrollY <- clampFloat(0.0, maxY, @c.targetScrollY + shift);
+            let elasticActive = treeElasticNodeId(rt.tree) == next.nodeId
+                && elasticOverscrollActive(treeElasticOverY(rt.tree), reducedMotion());
+            next.targetScrollY <- if (elasticActive && @c.phase == CompWheel) {
+                if (shift == 0.0 && maxY == c.maxScrollY) @c.targetScrollY
+                else applyRubberBandY(clampFloat(-220.0, maxY + 220.0, rawDragY(@c.targetScrollY, c.maxScrollY, c.clipH) + shift), maxY, clip.h)
+            } else {
+                clampFloat(0.0, maxY, @c.targetScrollY + shift)
+            };
             next.curScrollY <- y + over;
             next.wasmScrollY <- y;
             next.vboScrollY <- y;
@@ -1234,8 +1241,6 @@ def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Flo
             next.notifiedScrollY <- y;
             next.notifiedNearBot <- maxY - y <= 32.0;
             next.notifiedPinned <- nodePinnedBottom(n);
-            let elasticActive = treeElasticNodeId(rt.tree) == next.nodeId
-                && elasticOverscrollActive(treeElasticOverY(rt.tree), reducedMotion());
             if (over != 0.0 && !elasticActive && !(reducedMotion())) Some(scrollSpec(next, y + over)) else None
         },
         _ -> { revokeScroll(rt, c); None },
@@ -1340,6 +1345,15 @@ def stopScrollMomentum(rt: Runtime, forTouchStart: Bool): Void = {
     flushCompScroll(rt, !forTouchStart, forTouchStart)
 }
 
+def wheelTargetWithOverscroll(curTarget: Float, dy: Float, maxY: Float, clipH: Float): Float = {
+    if (reducedMotion()) clampFloat(0.0, maxY, curTarget + dy)
+    else {
+        let baseRaw = if (curTarget < 0.0 || curTarget > maxY) rawDragY(curTarget, maxY, clipH) else curTarget;
+        let nextRaw = clampFloat(-220.0, maxY + 220.0, baseRaw + dy);
+        applyRubberBandY(nextRaw, maxY, clipH)
+    }
+}
+
 def armCompForNode(
     rt: Runtime,
     n: TreeNode,
@@ -1367,10 +1381,15 @@ def armCompForNode(
         };
         let vboSy = match matched { Some(cv) -> cv.vboScrollY, None -> sy };
         let curSy = sy;
-        let targetSy = clampFloat(0.0, maxY, curSy + initDeltaY);
+        let targetSy = if (phase == CompWheel) wheelTargetWithOverscroll(curSy, initDeltaY, maxY, r.h)
+                       else clampFloat(0.0, maxY, curSy + initDeltaY);
         if (phase == CompWheel && absFloat(targetSy - curSy) < 0.01) {
             false
         } else {
+            let didWheelTopPull = phase == CompWheel && initDeltaY < -1.0 && curSy <= 0.5 && targetSy <= 0.5;
+            if (didWheelTopPull) {
+                fireTopPullFor(t, nodeIdOf(n), nodeGen(n))
+            };
             match matched {
                 Some(_) -> se.carriedVbo <- None,
                 None -> dropCarriedVbo(rt),
@@ -1407,7 +1426,7 @@ def armCompForNode(
                 notifiedScrollY: cell curSy,
                 notifiedNearBot: cell ((maxY - curSy) <= 32.0),
                 notifiedPinned: cell (shouldPinBottom(n, maxY - curSy)),
-                topPullFired: cell false,
+                topPullFired: cell didWheelTopPull,
             });
             true
         }
@@ -2050,12 +2069,19 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
         },
         Some(c) -> {
             // External async update (SSE/timer/resize/layout) arrived during compositor scroll:
-            // sync clamped scroll offset before repaint so GPU VBO stays coherent.
+            // sync clamped scroll offset and keep elastic overscroll state coherent before repaint.
             if (@c.phase == CompWheel) { c.curScrollY <- @c.targetScrollY };
             let clampedY = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+            let rmDirty = reducedMotion();
+            let overDirty = if (rmDirty) 0.0 else elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
+            if (elasticOverscrollActive(overDirty, rmDirty)) {
+                setTreeElastic(t, c.nodeId, overDirty)
+            } else if (treeElasticNodeId(t) == c.nodeId) {
+                setTreeElastic(t, -1, 0.0)
+            };
             syncCompToTree(rt, c, clampedY);
             compRefillActive <- true;
-            compPostVisualY <- @c.curScrollY;
+            compPostVisualY <- if (rmDirty) clampedY else @c.curScrollY;
             compPostClampedY <- clampedY;
             if (scrollEngineHasActiveLoop(se)) { compKeepLoop <- true }
         },
@@ -3020,6 +3046,10 @@ def armWheelSettleTimer(rt: Runtime, delayMs: Int): Void = {
                 if (elapsed >= 0.0 && elapsed < 100.0) {
                     let rem = floatToInt(110.0 - elapsed);
                     armWheelSettleTimer(rt, if (rem < 16) 16 else rem)
+                } else if (@c.curScrollY < -0.2 || @c.curScrollY > c.maxScrollY + 0.2) {
+                    c.phase <- CompInertia;
+                    c.velY <- 0.0;
+                    (rt.host.asyncHost.requestRedraw)()
                 } else {
                     flushCompScroll(rt, true, false)
                 }
@@ -3046,11 +3076,15 @@ pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float
     let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
     let handledByComp = if (verticalDominant) {
         let reused = match @se.comp {
-            Some(c) if (@c.phase == CompWheel
+            Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
                 && x >= c.clipX && x <= c.clipX + c.clipW
                 && y >= c.clipY && y <= c.clipY + c.clipH) -> {
-                let nextTarget = clampFloat(0.0, c.maxScrollY, @c.targetScrollY + dy);
-                if (dy < -1.0 && @c.curScrollY <= 0.5 && nextTarget <= 0.5) {
+                let prevTarget = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
+                let nextTarget = wheelTargetWithOverscroll(prevTarget, dy, c.maxScrollY, c.clipH);
+                c.phase <- CompWheel;
+                c.velY <- 0.0;
+                if (dy < -1.0 && @c.curScrollY <= 0.5 && nextTarget <= 0.5 && !(@c.topPullFired)) {
+                    c.topPullFired <- true;
                     fireTopPullFor(rt.tree, c.nodeId, c.nodeGen)
                 };
                 if (absFloat(nextTarget - @c.targetScrollY) >= 0.01 || absFloat(nextTarget - @c.curScrollY) >= 0.05) {

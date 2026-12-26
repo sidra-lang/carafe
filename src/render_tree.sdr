@@ -28,7 +28,7 @@ use carafe.text.{
 use carafe.elevation.{drawFloatingSurface, selectionPillFill, drawSelectionFloatingSurface}
 use carafe.anim.reducedMotion
 use carafe.scroll.{
-    elasticOverscrollActive, elasticEdgeAnchorPx, elasticFirstGapPx, elasticNextGapPx, elasticNextShiftPx
+    elasticOverscrollActive, elasticEdgeMaxPx, elasticEdgeAnchorPx, elasticFirstGapPx, elasticNextGapPx, elasticNextShiftPx
 }
 use carafe.paint.{
     Painter, PaintSegment, PaintTransform, paintTransformIdentity,
@@ -437,38 +437,67 @@ def isElasticTransparentWrapper(n: TreeNode): Bool =
     && match nodeShadows(n) { Nil -> true, _ -> false }
     && match nodeCustomPaint(n) { Some(_) -> false, None -> true }
 
-def elasticResolveContainer(tree: UiTree, n: TreeNode, depth: Int): TreeNode =
-    if (depth >= 3 || nodeDir(n) != DirCol) n
-    else match nodeChildrenOpt(n) {
-        None -> n,
-        Some(chs) -> {
-            let len = vecLen(chs);
-            let realCount = cell 0;
-            let soleChild: Cell (Option TreeNode) = cell None;
-            let i = cell 0;
-            while (@i < len && @realCount <= 1) {
-                match vecGet(chs, @i) {
-                    Some(cid) -> match treeGet(tree, cid) {
-                        Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn)) -> {
-                            realCount <- @realCount + 1;
-                            soleChild <- Some(cn)
-                        },
-                        _ -> (),
-                    },
-                    None -> (),
-                };
-                i <- @i + 1
+def elasticCollectBlocks(
+    tree: UiTree,
+    parent: TreeNode,
+    vpH: Float,
+    visTop: Float,
+    visBot: Float,
+    ty: Float,
+    edgePad: Float,
+    isTop: Bool,
+    depth: Int,
+    out: Vec Int
+): Void = match nodeChildrenOpt(parent) {
+    None -> (),
+    Some(chs) -> {
+        let len = vecLen(chs);
+        let realCount = cell 0;
+        let i0 = cell 0;
+        while (@i0 < len && @realCount <= 1) {
+            match vecGet(chs, @i0) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn) && (nodeLayoutRect(cn)).h > 0.01) ->
+                        realCount <- @realCount + 1,
+                    _ -> (),
+                },
+                None -> (),
             };
-            if (@realCount == 1) {
-                match @soleChild {
-                    Some(cn) if (isElasticTransparentWrapper(cn)) -> elasticResolveContainer(tree, cn, depth + 1),
-                    _ -> n,
-                }
-            } else {
-                n
-            }
-        },
-    }
+            i0 <- @i0 + 1
+        };
+        let minFlattenH = maxFloat(120.0, vpH * 0.16);
+        let i = cell 0;
+        while (@i < len) {
+            match vecGet(chs, @i) {
+                Some(cid) -> match treeGet(tree, cid) {
+                    Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn)) -> {
+                        let nr = nodeLayoutRect(cn);
+                        let sy0 = nr.y + ty;
+                        let sy1 = sy0 + nr.h;
+                        let inRange = if (isTop) {
+                            nr.h > 0.01 && sy1 > visTop - edgePad && sy0 < visBot
+                        } else {
+                            nr.h > 0.01 && sy0 < visBot + edgePad && sy1 > visTop
+                        };
+                        if (inRange) {
+                            let shouldFlatten = depth < 12
+                                && isElasticTransparentWrapper(cn)
+                                && (@realCount == 1 || nr.h >= minFlattenH);
+                            if (shouldFlatten) {
+                                elasticCollectBlocks(tree, cn, vpH, visTop, visBot, ty, edgePad, isTop, depth + 1, out)
+                            } else {
+                                vecPush(out, cid)
+                            }
+                        }
+                    },
+                    _ -> (),
+                },
+                None -> (),
+            };
+            i <- @i + 1
+        }
+    },
+}
 
 def elasticOffsetForNode(tree: UiTree, nodeId: Int): Float = {
     let eNode = treeElasticNodeId(tree);
@@ -493,118 +522,89 @@ def elasticOffsetForNode(tree: UiTree, nodeId: Int): Float = {
     }
 }
 
-/// Paint direct children (drilling through transparent `DirCol` wrappers) with rigid
-/// per-block vertical elastic spacing offsets during top/bottom overscroll.
+/// Paint visible blocks (recursively flattening transparent `DirCol` layout wrappers such as
+/// `scrollBox -> contentCol -> switchView -> sectionCol -> [cards...]`) with rigid per-block
+/// vertical elastic spacing offsets during top/bottom overscroll.
 /// Zero layout mutations, zero `scaleY` distortion, and cached blocks reuse `painterBlitSegmentDy`.
 def paintElasticChildren(tree: UiTree, p: Painter, root: TreeNode, over: Float): (Bool, Int, Int) = {
     treeElasticClearOffsets(tree);
-    let target = elasticResolveContainer(tree, root, 0);
-    match nodeChildrenOpt(target) {
-        None -> (true, 0, 0),
-        Some(chs) -> {
-            let len = vecLen(chs);
-            let curC = currentClip(p);
-            let xf0 = currentTransform(p);
-            let visTop = curC.y;
-            let visBot = curC.y + curC.h;
-            let pull = absFloat(over);
-            let isTop = over < 0.0;
-            let edgePad = 6.0;
-            let pairs: Vec (Int, Float) = vecNew();
-            if (isTop) {
-                let shift = cell elasticEdgeAnchorPx(pull);
-                let gap = cell elasticFirstGapPx(pull);
-                let i = cell 0;
-                let stop = cell false;
-                while (@i < len && !(@stop)) {
-                    match vecGet(chs, @i) {
-                        Some(cid) -> match treeGet(tree, cid) {
-                            Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn)) -> {
-                                let nr = nodeLayoutRect(cn);
-                                let sy0 = nr.y + xf0.ty;
-                                let sy1 = sy0 + nr.h;
-                                if (nr.h > 0.01 && sy1 > visTop - edgePad) {
-                                    if (sy0 >= visBot) {
-                                        stop <- true
-                                    } else {
-                                        let dy = @shift;
-                                        vecPush(pairs, (cid, dy));
-                                        treeElasticRecordOffset(tree, cid, dy);
-                                        shift <- elasticNextShiftPx(@shift, @gap);
-                                        gap <- elasticNextGapPx(@gap)
-                                    }
-                                }
-                            },
-                            _ -> (),
-                        },
-                        None -> (),
-                    };
-                    i <- @i + 1
-                }
-            } else {
-                let revPairs: Vec (Int, Float) = vecNew();
-                let shift = cell elasticEdgeAnchorPx(pull);
-                let gap = cell elasticFirstGapPx(pull);
-                let i = cell (len - 1);
-                let stop = cell false;
-                while (@i >= 0 && !(@stop)) {
-                    match vecGet(chs, @i) {
-                        Some(cid) -> match treeGet(tree, cid) {
-                            Some(cn) if (nodeEffectiveVisible(tree, cn) && !isEmptyElasticSpacer(cn)) -> {
-                                let nr = nodeLayoutRect(cn);
-                                let sy0 = nr.y + xf0.ty;
-                                let sy1 = sy0 + nr.h;
-                                if (nr.h > 0.01 && sy0 < visBot + edgePad) {
-                                    if (sy1 <= visTop) {
-                                        stop <- true
-                                    } else {
-                                        let dy = 0.0 - @shift;
-                                        vecPush(revPairs, (cid, dy));
-                                        treeElasticRecordOffset(tree, cid, dy);
-                                        shift <- elasticNextShiftPx(@shift, @gap);
-                                        gap <- elasticNextGapPx(@gap)
-                                    }
-                                }
-                            },
-                            _ -> (),
-                        },
-                        None -> (),
-                    };
-                    i <- @i - 1
-                };
-                // Re-emit in forward index order so overlapping z-order stays identical to rest
-                let k = cell (vecLen(revPairs) - 1);
-                while (@k >= 0) {
-                    match vecGet(revPairs, @k) {
-                        Some(pair) -> vecPush(pairs, pair),
-                        None -> (),
-                    };
-                    k <- @k - 1
-                }
+    let curC = currentClip(p);
+    let xf0 = currentTransform(p);
+    let visTop = curC.y;
+    let visBot = curC.y + curC.h;
+    let pull = absFloat(over);
+    let isTop = over < 0.0;
+    let edgePad = elasticEdgeMaxPx();
+    let blocks: Vec Int = vecNew();
+    elasticCollectBlocks(tree, root, curC.h, visTop, visBot, xf0.ty, edgePad, isTop, 0, blocks);
+    let nb = vecLen(blocks);
+    let pairs: Vec (Int, Float) = vecNew();
+    if (isTop) {
+        let shift = cell elasticEdgeAnchorPx(pull);
+        let gap = cell elasticFirstGapPx(pull);
+        let i = cell 0;
+        while (@i < nb) {
+            match vecGet(blocks, @i) {
+                Some(cid) -> {
+                    let dy = @shift;
+                    vecPush(pairs, (cid, dy));
+                    treeElasticRecordOffset(tree, cid, dy);
+                    shift <- elasticNextShiftPx(@shift, @gap);
+                    gap <- elasticNextGapPx(@gap)
+                },
+                None -> (),
             };
-            let childrenSafe = cell true;
-            let coveredOps = cell 0;
-            let coveredSegs = cell 0;
-            let np = vecLen(pairs);
-            let pi = cell 0;
-            while (@pi < np) {
-                match vecGet(pairs, @pi) {
-                    Some((cid, dy)) -> {
-                        let pushed = absFloat(dy) > 0.001;
-                        if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
-                        let (csafe, cops, csegs) = paintNodeEx(tree, p, cid);
-                        if (pushed) { popTransform(p) };
-                        if (!csafe) { childrenSafe <- false };
-                        coveredOps <- @coveredOps + cops;
-                        coveredSegs <- @coveredSegs + csegs
-                    },
-                    None -> (),
-                };
-                pi <- @pi + 1
+            i <- @i + 1
+        }
+    } else {
+        let revPairs: Vec (Int, Float) = vecNew();
+        let shift = cell elasticEdgeAnchorPx(pull);
+        let gap = cell elasticFirstGapPx(pull);
+        let i = cell (nb - 1);
+        while (@i >= 0) {
+            match vecGet(blocks, @i) {
+                Some(cid) -> {
+                    let dy = 0.0 - @shift;
+                    vecPush(revPairs, (cid, dy));
+                    treeElasticRecordOffset(tree, cid, dy);
+                    shift <- elasticNextShiftPx(@shift, @gap);
+                    gap <- elasticNextGapPx(@gap)
+                },
+                None -> (),
             };
-            (@childrenSafe, @coveredOps, @coveredSegs)
-        },
-    }
+            i <- @i - 1
+        };
+        // Re-emit in forward index order so overlapping z-order stays identical to rest
+        let k = cell (vecLen(revPairs) - 1);
+        while (@k >= 0) {
+            match vecGet(revPairs, @k) {
+                Some(pair) -> vecPush(pairs, pair),
+                None -> (),
+            };
+            k <- @k - 1
+        }
+    };
+    let childrenSafe = cell true;
+    let coveredOps = cell 0;
+    let coveredSegs = cell 0;
+    let np = vecLen(pairs);
+    let pi = cell 0;
+    while (@pi < np) {
+        match vecGet(pairs, @pi) {
+            Some((cid, dy)) -> {
+                let pushed = absFloat(dy) > 0.001;
+                if (pushed) { pushTransform(p, 0.0, dy, 1.0, 0.0, 0.0) };
+                let (csafe, cops, csegs) = paintNodeEx(tree, p, cid);
+                if (pushed) { popTransform(p) };
+                if (!csafe) { childrenSafe <- false };
+                coveredOps <- @coveredOps + cops;
+                coveredSegs <- @coveredSegs + csegs
+            },
+            None -> (),
+        };
+        pi <- @pi + 1
+    };
+    (@childrenSafe, @coveredOps, @coveredSegs)
 }
 
 def paintChildren(tree: UiTree, p: Painter, n: TreeNode): (Bool, Int, Int) = match nodeChildrenOpt(n) {
