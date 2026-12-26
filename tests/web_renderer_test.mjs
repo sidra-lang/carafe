@@ -451,6 +451,78 @@ function testPixels() {
     if (fbDelta > 4) {
       throw Error(`WebGL2 promoted layer FBO thrash guard failed: fboBakes delta=${fbDelta}, expected <= 4`);
     }
+
+    // 6) Nested scrollable container inside outer scroll overscan (`OP_SCROLL_CLIP`, op = 8):
+    //    - Topbar (red) at y = 0..16, outer scroll viewport = (0, 16, 64, 48).
+    //    - Nested scrollBox at y = 40..96 (straddling vpBot = 64 by 32px) with a green body (40..96)
+    //      and a blue overflow quad above the nested clip (20..40) that MUST remain clipped.
+    //    - Verify:
+    //      (a) static frame shows green at y=50, white at y=30 (clipped by nested box), red at y=8;
+    //      (b) zero-upload `presentCompScroll(deltaY=-36)` shifts nested box to y=4..60, showing green
+    //          at y=50 (former y=86, NOT truncated!) and y=25 while clipping cleanly at topbar y=16 (red at y=8);
+    //      (c) static frame with nested box straddling topbar (y=4..60) under OP_SCROLL_CLIP still clips at y=16.
+    const ncOps = [6, 1, 8, 1, 1, 8];
+    const ncF32 = new Float32Array([
+      // OP_LAYER_DEF (base, id=0, 20 floats)
+      0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+      // OP_QUAD #1: red topbar y=0..16, clip=(0,0,64,64)
+      0,0,64,16, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+      // OP_SCROLL_CLIP: outer scroll viewport (0,16,64,48)
+      0,16,64,48,
+      // OP_QUAD #2: blue out-of-nested-bounds quad y=20..40, nested clip=(8,40,48,56) -> must be clipped!
+      8,20,48,20, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 8,40,48,56,
+      // OP_QUAD #3: green nested scrollBox rows y=40..96, nested clip=(8,40,48,56) -> straddles vpBot=64!
+      8,40,48,56, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 8,40,48,56,
+      // OP_SCROLL_CLIP: close scope (0,0,0,0)
+      0,0,0,0,
+    ]);
+    renderer.present(ncOps, ncOps.length, ncF32, ncF32.length, [0, 777, 5, 22 * 3 + 8, 0, 4], 6, [], 0, 0xffffffff, 64, 64, 1);
+    const readPx = (x, y) => {
+      const px = new Uint8Array(4);
+      gl.readPixels(x, 63 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return [px[0], px[1], px[2]];
+    };
+    const eqRgb = (a, b) => Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2 && Math.abs(a[2] - b[2]) <= 2;
+    if (!eqRgb(readPx(20, 8), [255, 0, 0]) || !eqRgb(readPx(20, 30), [255, 255, 255]) || !eqRgb(readPx(20, 50), [0, 255, 0])) {
+      throw Error(`OP_SCROLL_CLIP static frame mismatch: top=${readPx(20, 8)} mid=${readPx(20, 30)} bot=${readPx(20, 50)}`);
+    }
+    const okSc = renderer.presentCompScroll(0, 16, 64, 48, -36, 20, false);
+    if (!okSc) throw Error("OP_SCROLL_CLIP presentCompScroll returned false");
+    if (!eqRgb(readPx(20, 8), [255, 0, 0]) || !eqRgb(readPx(20, 25), [0, 255, 0]) || !eqRgb(readPx(20, 50), [0, 255, 0])) {
+      throw Error(`OP_SCROLL_CLIP compScroll(-36) mismatch: top=${readPx(20, 8)} y25=${readPx(20, 25)} y50=${readPx(20, 50)}`);
+    }
+    // Static frame with nested clip straddling topbar (y=4..60) under OP_SCROLL_CLIP(0,16,64,48) must NOT bleed over topbar
+    const ncF32Top = new Float32Array([
+      0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+      0,0,64,16, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+      0,16,64,48,
+      8,4,48,56, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 8,4,48,56,
+      0,0,0,0,
+    ]);
+    renderer.present([6, 1, 8, 1, 8], 5, ncF32Top, ncF32Top.length, [0, 778, 4, 22 * 2 + 8, 0, 4], 6, [], 0, 0xffffffff, 64, 64, 1);
+    if (!eqRgb(readPx(20, 8), [255, 0, 0]) || !eqRgb(readPx(20, 30), [0, 255, 0])) {
+      throw Error(`OP_SCROLL_CLIP static topbar clamp mismatch: top=${readPx(20, 8)} y30=${readPx(20, 30)}`);
+    }
+
+    // 7) Cached scrolled promoted layer (id >= 16 with baked by=1040, ty=-1000 -> live screen y=40..52)
+    //    must sample elastic bands in LIVE screen space ((by + bh*0.5)*sc + ty + deltaY = 46 < cut 56 -> dy=-20),
+    //    staying pixel-locked to its parent card (NOT falling into tailDy=-2 and dropping 18px behind!).
+    const elOps = [6, 1, 6, 1];
+    const elF32 = new Float32Array([
+      // Base (id=0): blue card at y=36..56 inside scrollClip (0,16,64,48)
+      0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+      8,36,48,20, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,16,64,48,
+      // Promoted child layer (id=32, flags=32=inScroll): baked at y=1040..1052 with doc-space clip (0,1000,64,200), ty=-1000 -> live screen y=40..52 (green)
+      12,1040,40,12, 0,-1000,1,1, 0,0, 0,16,64,48, 0,0,0,0,0,0,
+      12,1040,40,12, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,1000,64,200,
+    ]);
+    renderer.present(elOps, elOps.length, elF32, elF32.length, [0, 780, 1, 22, 0, 4, 32, 781, 1, 22, 0, 32], 12, [], 0, 0xffffffff, 64, 64, 1);
+    const okEl = renderer.presentCompScroll(0, 16, 64, 48, 0, 20, false, { bands: new Float32Array([56, -20]), count: 1, tailDy: -2 });
+    if (!okEl) throw Error("Elastic promoted layer presentCompScroll returned false");
+    // Both blue card (36..56 -> 16..36) and green child (40..52 -> 20..32) must move by -20px together!
+    if (!eqRgb(readPx(32, 26), [0, 255, 0]) || !eqRgb(readPx(32, 44), [255, 255, 255])) {
+      throw Error(`Elastic scrolled promoted layer misaligned: y26=${readPx(32, 26)} (want green) y44=${readPx(32, 44)} (want white)`);
+    }
   }
 }
 

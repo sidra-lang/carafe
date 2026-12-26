@@ -52,6 +52,7 @@ pub def opImage(): Int32 = 4i32
 pub def opLayerMeta(): Int32 = 5i32
 pub def opLayerDef(): Int32 = 6i32
 pub def opIcon(): Int32 = 7i32
+pub def opScrollClip(): Int32 = 8i32
 
 /// `OP_ICON` paint mode flags (`0 = stroke`, `1 = fill`, `2 = fill + stroke`).
 pub def iconFlagStroke(): Int = 0
@@ -1057,6 +1058,61 @@ pub verified def overscanCullBand(clipY: Float, clipH: Float, marginY: Float): C
     CullBand { top: top, bot: bot }
 }
 
+/// Pure clip intersection for a nested scrollable/vertically-clipped container inside an outer
+/// overscanned vertical scroll container: intersects horizontally with `cur` and vertically with
+/// `overscanCullBand(cur.y, cur.h, marginY)` so straddling and off-screen nested scrollBoxes retain
+/// their full content clip for zero-upload GPU `presentScroll` instead of being truncated to `cur`.
+pub verified def overscanNestedClipRect(cur: Rect, marginY: Float, sr: Rect): Rect
+    ensures next -> isFinite(next.x) && isFinite(next.y) && isFinite(next.w) && isFinite(next.h)
+        && next.w >= 0.0 && next.h >= 0.0
+= {
+    let cx = if (isFinite(cur.x)) cur.x else 0.0;
+    let cy = if (isFinite(cur.y)) cur.y else 0.0;
+    let cw = if (isFinite(cur.w) && cur.w > 0.0) cur.w else 0.0;
+    let ch = if (isFinite(cur.h) && cur.h > 0.0) cur.h else 0.0;
+    let sx = if (isFinite(sr.x)) sr.x else 0.0;
+    let sy = if (isFinite(sr.y)) sr.y else 0.0;
+    let sw = if (isFinite(sr.w) && sr.w > 0.0) sr.w else 0.0;
+    let sh = if (isFinite(sr.h) && sr.h > 0.0) sr.h else 0.0;
+    let band = overscanCullBand(cy, ch, marginY);
+    let cRight = cx + cw;
+    let sRight = sx + sw;
+    let sBot = sy + sh;
+    if (!isFinite(cRight) || !isFinite(sRight) || !isFinite(sBot)) {
+        Rect { x: cx, y: cy, w: 0.0, h: 0.0 }
+    } else {
+        let x0 = if (sx > cx) sx else cx;
+        let x1 = if (sRight < cRight) sRight else cRight;
+        let y0 = if (sy > band.top) sy else band.top;
+        let y1 = if (sBot < band.bot) sBot else band.bot;
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if (!isFinite(w) || !isFinite(h) || w <= 0.0 || h <= 0.0) {
+            Rect { x: x0, y: y0, w: 0.0, h: 0.0 }
+        } else {
+            Rect { x: x0, y: y0, w: w, h: h }
+        }
+    }
+}
+
+/// Emit `OP_SCROLL_CLIP` (4 Float32s `[x, y, w, h]`, 0 Int32s) declaring the enclosing vertical
+/// scroll viewport for nested overscan clips, or `rectZero()` to close the scope.
+pub def emitScrollClip(p: Painter, clip: Rect): Void = {
+    ensureOps(p, 1);
+    let ob = @p.opsBuf;
+    let oo = @p.opCount;
+    arraySet(ob, oo, opScrollClip());
+    p.opCount <- oo + 1;
+    ensureF32(p, 4);
+    let fb = @p.f32Buf;
+    let fo = @p.f32Count;
+    arraySet(fb, fo + 0, floatToF32(clip.x));
+    arraySet(fb, fo + 1, floatToF32(clip.y));
+    arraySet(fb, fo + 2, floatToF32(clip.w));
+    arraySet(fb, fo + 3, floatToF32(clip.h));
+    p.f32Count <- fo + 4
+}
+
 /// Push a horizontal-only clip intersected with the current clip (preserving vertical scroll clip).
 /// Used for non-vertically-overflowing `.clip()`, `scrollBoxX`, and single-line input nodes inside an
 /// overscanned vertical scroll container so straddling/off-screen children keep the outer vertical
@@ -1780,6 +1836,8 @@ pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
             arraySet(dstI32, i0 + @ii, intToI32(arrayGet(remap, lid)));
             fi <- @fi + 13;
             ii <- @ii + 2
+        } else if (op == opScrollClip() && @fi + 4 <= fN) {
+            fi <- @fi + 4
         };
         oi <- @oi + 1
     };
@@ -1949,6 +2007,9 @@ def hashOpsRolling(
                 oh <- fnvMix(@oh, i32ToInt(arrayGet(i32s, @ii + 1)));
                 fi <- @fi + 13;
                 ii <- @ii + 2
+            } else if (op == opScrollClip() && @fi + 4 <= fEnd) {
+                oh <- hashF32Slice(@oh, f32s, @fi, 4);
+                fi <- @fi + 4
             } else if (op == opLayerDef() && @fi + 20 <= fEnd && @ii + 6 <= iEnd) {
                 oh <- hashF32Slice(@oh, f32s, @fi, 20);
                 let lFlags = i32ToInt(arrayGet(i32s, @ii + 5));

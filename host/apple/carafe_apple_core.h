@@ -1236,7 +1236,7 @@ static NSString * const kCarafeMetalShaders = @""
 "        b.y += u.scrollShift.x;\n"
 "        // The viewport stays fixed. A tighter content clip travels with its primitive.\n"
 "        float scB = u.scrollClip.y + u.scrollClip.w;\n"
-"        if (q.clip.y > u.scrollClip.y + 0.5 || q.clip.y + q.clip.w < scB - 0.5) {\n"
+"        if (fabs(q.clip.y - u.scrollClip.y) > 0.5 || fabs((q.clip.y + q.clip.w) - scB) > 0.5) {\n"
 "            float ny0 = max(u.scrollClip.y, c.y + u.scrollShift.x);\n"
 "            float ny1 = min(scB, c.y + c.w + u.scrollShift.x);\n"
 "            c.y = ny0; c.w = max(0.0, ny1 - ny0);\n"
@@ -1408,6 +1408,7 @@ typedef struct {
     int32_t imgIdx;
     float minY, maxY;
     float minClipX, minClipY, maxClipR, maxClipB;
+    float ocX, ocY, ocW, ocH;
     BOOL hasThumb;
 } UberBatchCPU;
 
@@ -1418,7 +1419,8 @@ static inline float carafe_atlas_page_mode(int page) {
 static inline void carafe_push_uber(
     UberInstCPU **instBuf, int32_t *instCount, int32_t *instCap,
     UberBatchCPU **batches, int32_t *batchCount, int32_t *batchCap,
-    int32_t *curBatchImgIdx, const UberInstCPU *inst, int32_t imgIdx
+    int32_t *curBatchImgIdx, const UberInstCPU *inst, int32_t imgIdx,
+    const float oc[4]
 ) {
     if (*instCount >= *instCap) {
         *instCap = (*instCap > 0) ? (*instCap * 2) : 512;
@@ -1426,8 +1428,11 @@ static inline void carafe_push_uber(
     }
     float iy = inst->bounds[1], ih = inst->bounds[3], mode = inst->extra[1];
     float cx = inst->clip[0], cy = inst->clip[1], cr = cx + inst->clip[2], cb = cy + inst->clip[3];
+    float ocX = oc ? oc[0] : 0.0f, ocY = oc ? oc[1] : 0.0f, ocW = oc ? oc[2] : 0.0f, ocH = oc ? oc[3] : 0.0f;
     BOOL isThumb = (mode < -0.5f && mode > -1.5f);
-    if (*batchCount == 0 || (imgIdx >= 0 && *curBatchImgIdx >= 0 && imgIdx != *curBatchImgIdx)) {
+    UberBatchCPU *prev = (*batchCount > 0) ? &(*batches)[*batchCount - 1] : NULL;
+    BOOL ocChanged = prev && (prev->ocX != ocX || prev->ocY != ocY || prev->ocW != ocW || prev->ocH != ocH);
+    if (!prev || ocChanged || (imgIdx >= 0 && *curBatchImgIdx >= 0 && imgIdx != *curBatchImgIdx)) {
         if (*batchCount >= *batchCap) {
             *batchCap = (*batchCap > 0) ? (*batchCap * 2) : 32;
             *batches = (UberBatchCPU *)realloc(*batches, (size_t)(*batchCap) * sizeof(UberBatchCPU));
@@ -1436,11 +1441,12 @@ static inline void carafe_push_uber(
         nb->start = *instCount; nb->count = 1; nb->imgIdx = imgIdx;
         nb->minY = iy; nb->maxY = iy + ih;
         nb->minClipX = cx; nb->minClipY = cy; nb->maxClipR = cr; nb->maxClipB = cb;
+        nb->ocX = ocX; nb->ocY = ocY; nb->ocW = ocW; nb->ocH = ocH;
         nb->hasThumb = isThumb;
         (*batchCount)++;
         *curBatchImgIdx = imgIdx;
     } else {
-        UberBatchCPU *cb_ = &(*batches)[*batchCount - 1];
+        UberBatchCPU *cb_ = prev;
         if (imgIdx >= 0 && *curBatchImgIdx < 0) {
             cb_->imgIdx = imgIdx;
             *curBatchImgIdx = imgIdx;
@@ -1529,6 +1535,7 @@ typedef struct {
     float *rawF32s;
     int32_t rawF32Count;
     NSArray<NSString *> *rawStrs;
+    float curOc[4];
 }
 @end
 @implementation CarafeMetalLayer
@@ -2290,7 +2297,7 @@ void carafe_host_configure_font_slot(
                 gi.borders[0] = sl->tinted ? 1.0f : 0.0f; gi.borders[1] = 1.0f;
                 gi.extra[1] = carafe_atlas_page_mode(sl->page);
                 gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
-                carafe_push_uber(&_instBuf, ioInstCount, &_instCap, &ent->batches, ioBatchCount, &ent->batchCap, ioCurBatchImgIdx, &gi, -1);
+                carafe_push_uber(&_instBuf, ioInstCount, &_instCap, &ent->batches, ioBatchCount, &ent->batchCap, ioCurBatchImgIdx, &gi, -1, ent->curOc);
             }
         }
         free(gHeap);
@@ -2305,6 +2312,7 @@ void carafe_host_configure_font_slot(
     int32_t fi = *ioFi, ii = *ioIi, instCount = 0, batchCount = 0, curBatchImgIdx = -1;
     int32_t strCount = (int32_t)strs.count;
     [ent->imgTexs removeAllObjects];
+    ent->curOc[0] = ent->curOc[1] = ent->curOc[2] = ent->curOc[3] = 0.0f;
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
 
     for (int32_t oi = startOi; oi < endOi; oi++) {
@@ -2316,7 +2324,7 @@ void carafe_host_configure_font_slot(
             float qf = f32s[fi + 17];
             q.extra[0] = f32s[fi + 16]; q.extra[1] = qf == -3.0f ? -3.0f : (qf < -1.5f) ? -2.0f : ((qf < -0.5f) ? -1.0f : 0.0f);
             memcpy(q.clip, &f32s[fi + 18], 16);
-            carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
+            carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1, ent->curOc);
             fi += 22;
         } else if (op == 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
             float tx = f32s[fi], ty = f32s[fi + 1], tScale = (f32s[fi + 2] > 0.001f) ? f32s[fi + 2] : 1.0f, sz = f32s[fi + 3];
@@ -2347,7 +2355,7 @@ void carafe_host_configure_font_slot(
                 q.bounds[1] = dyL < 0.01f ? (y1 - th * 0.5f) : fminf(y1, y2);
                 q.bounds[2] = fmaxf(dxL, th); q.bounds[3] = fmaxf(dyL, th);
             }
-            carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1);
+            carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1, ent->curOc);
             fi += 13;
         } else if (op == 4 && fi + 14 <= f32Count && ii + 1 <= i32Count) {
             float rad = f32s[fi + 8], alpha = f32s[fi + 9];
@@ -2363,7 +2371,7 @@ void carafe_host_configure_font_slot(
                     memcpy(imgInst.fill, &f32s[fi + 4], 16);
                     imgInst.borderColor[3] = alpha; imgInst.extra[0] = rad; imgInst.extra[1] = 3.0f;
                     memcpy(imgInst.clip, &f32s[fi + 10], 16);
-                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &imgInst, imgIdx);
+                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &imgInst, imgIdx, ent->curOc);
                 }
             }
             fi += 14; ii += 1;
@@ -2384,9 +2392,12 @@ void carafe_host_configure_font_slot(
                     gi.borderColor[0] = r; gi.borderColor[1] = g; gi.borderColor[2] = b; gi.borderColor[3] = a;
                     gi.borders[0] = 1.0f; gi.borders[1] = 0.0f; gi.extra[1] = carafe_atlas_page_mode(e.page);
                     gi.clip[0] = cx; gi.clip[1] = cy; gi.clip[2] = cw; gi.clip[3] = ch;
-                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1);
+                    carafe_push_uber(&_instBuf, &instCount, &_instCap, &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &gi, -1, ent->curOc);
                 }
             }
+        } else if (op == 8 && fi + 4 <= f32Count) {
+            ent->curOc[0] = f32s[fi]; ent->curOc[1] = f32s[fi + 1]; ent->curOc[2] = f32s[fi + 2]; ent->curOc[3] = f32s[fi + 3];
+            fi += 4;
         }
     }
     *ioFi = fi; *ioIi = ii; ent->batchCount = batchCount; ent->count = instCount;
@@ -2468,22 +2479,51 @@ void carafe_host_configure_font_slot(
 
 - (void)encodeLayer:(id<MTLRenderCommandEncoder>)enc layer:(CarafeMetalLayer *)ent
            boundImg:(id<MTLTexture> __strong *)boundImg
+               uni:(const UniformsCPU *)baseUni
                scX:(float)scX scY:(float)scY scW:(float)scW scH:(float)scH shiftY:(float)shiftY {
     if (!ent->lastBuf || ent->batchCount <= 0) return;
     BOOL cullScroll = (scW > 0.0f && scH > 0.0f);
     float scR = scX + scW, scB = scY + scH;
+    BOOL uniOverridden = NO;
     [enc setVertexBuffer:ent->lastBuf offset:0 atIndex:1];
     for (int32_t bi = 0; bi < ent->batchCount; bi++) {
         UberBatchCPU b = ent->batches[bi];
         if (b.count <= 0) continue;
-        if (cullScroll && !b.hasThumb && b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
-            && b.maxClipR <= scR + 0.5f && b.maxClipB <= scB + 0.5f
+        BOOL hasOc = (b.ocW > 0.0f && b.ocH > 0.0f);
+        BOOL matchesSc = cullScroll && hasOc && fabsf(b.ocX - scX) <= 0.5f && fabsf(b.ocY - scY) <= 0.5f
+            && fabsf(b.ocW - scW) <= 0.5f && fabsf(b.ocH - scH) <= 0.5f;
+        if (cullScroll && !b.hasThumb && (matchesSc || (b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
+            && b.maxClipR <= scR + 0.5f && b.maxClipB <= scB + 0.5f))
             && (b.maxY + shiftY < scY - 2.0f || b.minY + shiftY > scB + 2.0f)) continue;
+        BOOL ocOut = hasOc && (b.minClipY < b.ocY - 0.5f || b.maxClipB > b.ocY + b.ocH + 0.5f);
+        if (ocOut && baseUni) {
+            UniformsCPU u2 = *baseUni;
+            if (matchesSc) {
+                u2.scrollChild = 1.0f;
+            } else {
+                float ox0 = b.ocX * u2.layerXf[2] + u2.layerXf[0], oy0 = b.ocY * u2.layerXf[2] + u2.layerXf[1];
+                float ox1 = ox0 + b.ocW * u2.layerXf[2], oy1 = oy0 + b.ocH * u2.layerXf[2];
+                if (u2.layerClip[2] > 0.0f && u2.layerClip[3] > 0.0f) {
+                    if (u2.layerClip[0] > ox0) ox0 = u2.layerClip[0];
+                    if (u2.layerClip[1] > oy0) oy0 = u2.layerClip[1];
+                    if (u2.layerClip[0] + u2.layerClip[2] < ox1) ox1 = u2.layerClip[0] + u2.layerClip[2];
+                    if (u2.layerClip[1] + u2.layerClip[3] < oy1) oy1 = u2.layerClip[1] + u2.layerClip[3];
+                }
+                if (ox1 <= ox0 || oy1 <= oy0) continue;
+                u2.layerClip[0] = ox0; u2.layerClip[1] = oy0; u2.layerClip[2] = ox1 - ox0; u2.layerClip[3] = oy1 - oy0;
+            }
+            [enc setVertexBytes:&u2 length:sizeof(u2) atIndex:0];
+            uniOverridden = YES;
+        } else if (uniOverridden && baseUni) {
+            [enc setVertexBytes:baseUni length:sizeof(*baseUni) atIndex:0];
+            uniOverridden = NO;
+        }
         id<MTLTexture> wantImg = (b.imgIdx >= 0 && b.imgIdx < (int32_t)ent->imgTexs.count) ? ent->imgTexs[(NSUInteger)b.imgIdx] : _dummyTex;
         if (wantImg != *boundImg) { [enc setFragmentTexture:wantImg atIndex:2]; *boundImg = wantImg; }
         [enc setVertexBufferOffset:(NSUInteger)b.start * sizeof(UberInstCPU) atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:(NSUInteger)b.count];
     }
+    if (uniOverridden && baseUni) [enc setVertexBytes:baseUni length:sizeof(*baseUni) atIndex:0];
 }
 
 - (void)submitTarget:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable
@@ -2568,7 +2608,7 @@ void carafe_host_configure_font_slot(
         };
         [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
         BOOL cullSc = hasSc && scW > 0.0f;
-        [self encodeLayer:enc layer:ent boundImg:&boundImg scX:(cullSc ? scX : 0) scY:(cullSc ? scY : 0)
+        [self encodeLayer:enc layer:ent boundImg:&boundImg uni:&uni scX:(cullSc ? scX : 0) scY:(cullSc ? scY : 0)
                       scW:(cullSc ? scW : 0) scH:(cullSc ? scH : 0) shiftY:(cullSc ? snapShX : 0)];
     }
     [enc endEncoding];

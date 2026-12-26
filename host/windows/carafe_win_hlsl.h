@@ -165,7 +165,7 @@ static const char *const kCarafeHlslShaders =
 "    if (scrollContent) {\n"
 "        b.y += scrollShift.x;\n"
 "        float scB = scrollClip.y + scrollClip.w;\n"
-"        if (q.clip.y > scrollClip.y + 0.5f || q.clip.y + q.clip.w < scB - 0.5f) {\n"
+"        if (abs(q.clip.y - scrollClip.y) > 0.5f || abs((q.clip.y + q.clip.w) - scB) > 0.5f) {\n"
 "            float ny0 = max(scrollClip.y, c.y + scrollShift.x);\n"
 "            float ny1 = min(scB, c.y + c.w + scrollShift.x);\n"
 "            c.y = ny0; c.w = max(0.0f, ny1 - ny0);\n"
