@@ -10,11 +10,11 @@ use std.map.{mapInsert, mapEntries}
 use std.str.{intToStr, floatToStr, parseInt, parseFloat}
 use std.math.{sqrt, exp}
 use carafe.geom.{CursorKind, cursorName, enterKeyHintName, rect, minFloat, maxFloat, clampFloat, absFloat, roundInt}
-use carafe.color.{Color, hex, rgba}
+use carafe.color.{Color, colorRaw, hex, rgba}
 use carafe.reactive.{Env, emptyEnvFrame, withEnvFrameInReactor}
 use carafe.signal.{Signal, SlotKey, compatReactor, slotKeyNew, reactorSlot, signal, sameOwner, get, setEq, setDirtyHook, peek, effect, withOwner, disposeOwner}
-pub use carafe.viewport.{SafeAreaInsets, Viewport, SizeClass, SafeEdges}
-use carafe.viewport.{safeAreaZero, viewportNew}
+pub use carafe.viewport.{SafeAreaInsets, WindowChromeKind, ChromeNone, ChromeMacOS, ChromeWindows, WindowChromeState, Viewport, SizeClass, SafeEdges}
+use carafe.viewport.{safeAreaZero, windowChromeNone, windowChromeKindFromInt, windowChromeNew, resolveWindowHitTestInt, viewportNew}
 use carafe.anim.{
     CubicBezier, evalEase,
     evalSpring1, animInstallClock, animInstallBaseCheck, animInstallNodeVisibleCheck, animDisposeClock,
@@ -76,6 +76,8 @@ pub data HostBridge {
     nowMs: () -> Float,
     reducedMotion: () -> Bool,
     systemLocale: () -> String,
+    windowAction: Int -> Void,
+    setWindowAppearance: (Bool, Int) -> Void,
 }
 instance !Send HostBridge
 
@@ -153,6 +155,9 @@ data AppState {
     safeArea: Signal SafeAreaInsets,
     keyboardHeight: Signal Float,
     systemDark: Signal Bool,
+    windowChrome: Signal WindowChromeState,
+    windowActionFn: Cell (Int -> Void),
+    windowAppearanceFn: Cell ((Bool, Int) -> Void),
     themeHooks: Cell CoreThemeHooks,
     themeHooksGen: Signal Int,
     defaultNativeInputEditMenu: Cell Bool,
@@ -165,6 +170,9 @@ def appStateKey: SlotKey AppState = slotKeyNew(() -> AppState {
     safeArea: signal(safeAreaZero()),
     keyboardHeight: signal(0.0),
     systemDark: signal(false),
+    windowChrome: signal(windowChromeNone()),
+    windowActionFn: cell (_ -> ()),
+    windowAppearanceFn: cell ((_, _) -> ()),
     themeHooks: cell defaultCoreThemeHooks(),
     themeHooksGen: signal(0),
     defaultNativeInputEditMenu: cell false,
@@ -216,6 +224,23 @@ pub def keyboardHeightSignal(): Signal Float = appState().keyboardHeight
 /// Reactive signal of platform dark appearance (`true` when OS dark mode is active).
 pub def systemDarkModeSignal(): Signal Bool = appState().systemDark
 
+/// Reactive signal of desktop immersive window chrome state (`ChromeNone` on Web/iOS).
+pub def windowChromeSignal(): Signal WindowChromeState = appState().windowChrome
+
+/// Request the native desktop host to minimize the window (no-op on Web/iOS).
+pub def windowMinimize(): Void = (@appState().windowActionFn)(0)
+
+/// Request the native desktop host to toggle maximize / restore (no-op on Web/iOS).
+pub def windowToggleMaximize(): Void = (@appState().windowActionFn)(1)
+
+/// Request the native desktop host to close the window (no-op on Web/iOS).
+pub def windowClose(): Void = (@appState().windowActionFn)(2)
+
+/// Sync native desktop window appearance (`NSWindow.appearance` / `DWMWA_USE_IMMERSIVE_DARK_MODE`)
+/// and resize backdrop fill color (`0xRRGGBBAA`). No-op on Web/iOS.
+pub def setWindowAppearance(dark: Bool, bgColor: Color): Void =
+    (@appState().windowAppearanceFn)(dark, colorRaw(bgColor))
+
 /// Register a callback invoked on app foreground (`true`) / background (`false`) transitions.
 pub def onLifecycle(cb: Bool -> Void): Void =
     appState().lifecycleCallbacks <- Cons(cb, @appState().lifecycleCallbacks)
@@ -237,6 +262,8 @@ pub def headlessHost(): HostBridge = HostBridge {
     nowMs: () -> 0.0,
     reducedMotion: () -> false,
     systemLocale: () -> "",
+    windowAction: _ -> (),
+    setWindowAppearance: (_, _) -> (),
 }
 
 def ensureFocusedInputVisible(rt: Runtime): Bool = {
@@ -434,6 +461,8 @@ def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> V
     let inStepFrame = cell false;
     appState().lifecycleCallbacks <- Nil;
     appState().statusBarTapCallbacks <- Nil;
+    appState().windowActionFn <- host.windowAction;
+    appState().windowAppearanceFn <- host.setWindowAppearance;
     hmrClearEntries();
     installAsyncHost(host.asyncHost);
     animInstallClock(host.nowMs);
@@ -458,8 +487,11 @@ def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> V
         Some(root) -> withOwner(nodeOwner(root), () -> {
             effect(() -> {
                 let hk = coreThemeHooks();
-                setTreeBgColor(tree, (hk.canvas)());
+                let bg = (hk.canvas)();
+                let dark = (hk.isDark)();
+                setTreeBgColor(tree, bg);
                 setTreeScrollBarColor(tree, (hk.scrollThumb)());
+                (host.setWindowAppearance)(dark, colorRaw(bg));
                 setTreePaintDirty(tree, true);
                 setTreeRootPaintDirty(tree, true);
                 setTreeOverlayPaintDirty(tree, true);
@@ -3677,6 +3709,41 @@ pub def runtimeSetSystemDark(rt: Runtime, dark: Bool): Void = {
     };
     if (setEq(appState().systemDark, dark)) {
         rt.dirty <- true
+    }
+}
+
+/// Update desktop immersive window chrome state from the host.
+/// `kindTag`: `0` = none (Web/iOS), `1` = macOS traffic lights, `2` = Windows frameless controls.
+pub def runtimeSetWindowChrome(
+    rt: Runtime,
+    kindTag: Int,
+    fullscreen: Bool,
+    maximized: Bool,
+    insetTop: Float,
+    insetLeft: Float,
+    insetRight: Float
+): Void = {
+    let next = windowChromeNew(
+        windowChromeKindFromInt(kindTag),
+        fullscreen,
+        maximized,
+        insetTop,
+        insetLeft,
+        insetRight
+    );
+    if (setEq(appState().windowChrome, next)) {
+        rt.dirty <- true
+    }
+}
+
+/// Hit-test `(x, y)` in logical coordinates for native window drag captions.
+/// Returns `1` if the topmost visible node at `(x, y)` is marked `windowDrag()`, else `0`.
+pub def runtimeWindowHitTest(rt: Runtime, x: Float, y: Float): Int = {
+    let hitId = hitTest(rt.tree, x, y);
+    if (hitId < 0) 0
+    else match treeGet(rt.tree, hitId) {
+        Some(n) -> resolveWindowHitTestInt(true, carafe.tree.nodeWindowDrag(n)),
+        None -> 0,
     }
 }
 

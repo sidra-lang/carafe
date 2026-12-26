@@ -45,6 +45,12 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
 
 #define WM_APP_ASYNC  (WM_APP + 1)
 #define WM_APP_REDRAW (WM_APP + 2)
@@ -90,6 +96,8 @@ extern double      carafe_anim_step_ms(void *fv);
 extern void        carafe_set_safe_area(double t, double r, double b, double l, void *fv);
 extern void        carafe_set_keyboard_height(double h, void *fv);
 extern void        carafe_set_system_dark(uint8_t dark, void *fv);
+extern void        carafe_set_window_chrome(int32_t kind, int32_t fullscreen, int32_t maximized, double insetTop, double insetLeft, double insetRight, void *fv);
+extern int32_t     carafe_window_hit_test(double x, double y, void *fv);
 extern void        carafe_on_lifecycle(int32_t fg, void *fv);
 extern void        carafe_on_status_bar_tap(void *fv);
 extern uint8_t     carafe_on_image_request(const char *url, void *fv);
@@ -112,6 +120,8 @@ double      carafe_def_anim_step_ms(void *fv) { (void)fv; return 0.0; }
 void        carafe_def_set_safe_area(double t, double r, double b, double l, void *fv) { (void)t;(void)r;(void)b;(void)l;(void)fv; }
 void        carafe_def_set_keyboard_height(double h, void *fv) { (void)h;(void)fv; }
 void        carafe_def_set_system_dark(uint8_t d, void *fv) { (void)d;(void)fv; }
+void        carafe_def_set_window_chrome(int32_t k, int32_t fs, int32_t mx, double t, double l, double r, void *fv) { (void)k;(void)fs;(void)mx;(void)t;(void)l;(void)r;(void)fv; }
+int32_t     carafe_def_window_hit_test(double x, double y, void *fv) { (void)x;(void)y;(void)fv; return 0; }
 void        carafe_def_on_lifecycle(int32_t fg, void *fv) { (void)fg;(void)fv; }
 void        carafe_def_on_status_bar_tap(void *fv) { (void)fv; }
 uint8_t     carafe_def_on_image_request(const char *u, void *fv) { (void)u;(void)fv; return 0; }
@@ -136,6 +146,8 @@ int32_t     carafe_def_ime_move_vertical(int32_t p, int32_t l, void *fv) { (void
 #pragma comment(linker, "/alternatename:carafe_set_safe_area=carafe_def_set_safe_area")
 #pragma comment(linker, "/alternatename:carafe_set_keyboard_height=carafe_def_set_keyboard_height")
 #pragma comment(linker, "/alternatename:carafe_set_system_dark=carafe_def_set_system_dark")
+#pragma comment(linker, "/alternatename:carafe_set_window_chrome=carafe_def_set_window_chrome")
+#pragma comment(linker, "/alternatename:carafe_window_hit_test=carafe_def_window_hit_test")
 #pragma comment(linker, "/alternatename:carafe_on_lifecycle=carafe_def_on_lifecycle")
 #pragma comment(linker, "/alternatename:carafe_on_status_bar_tap=carafe_def_on_status_bar_tap")
 #pragma comment(linker, "/alternatename:carafe_on_image_request=carafe_def_on_image_request")
@@ -2629,6 +2641,32 @@ int32_t carafe_host_reduced_motion(void) {
     return anim ? 0 : 1;
 }
 
+static COLORREF g_win_bg_color = RGB(255, 255, 255);
+static int      g_win_dark_override = -1;
+
+static void win_sync_window_chrome(HWND hwnd) {
+    if (!hwnd) return;
+    int zoomed = IsZoomed(hwnd) ? 1 : 0;
+    carafe_set_window_chrome(2, 0, zoomed, 0.0, 0.0, 0.0, NULL);
+}
+
+void carafe_host_window_action(int32_t action) {
+    if (!g_hwnd) return;
+    if (action == 0) ShowWindow(g_hwnd, SW_MINIMIZE);
+    else if (action == 1) ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+    else if (action == 2) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+}
+
+void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
+    g_win_dark_override = dark ? 1 : 0;
+    uint32_t c = (uint32_t)bgRgba;
+    g_win_bg_color = RGB((c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF);
+    if (g_hwnd) {
+        BOOL d = dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof(d));
+    }
+}
+
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
 
 const char *carafe_host_system_locale(void) {
@@ -2800,6 +2838,62 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case WM_APP_REDRAW:
             win_redraw(0);
             return 0;
+        case WM_NCCALCSIZE: {
+            if (wParam == TRUE) {
+                if (IsZoomed(hwnd)) {
+                    NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lParam;
+                    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi = {};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(mon, &mi)) {
+                        ncp->rgrc[0] = mi.rcWork;
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_NCHITTEST: {
+            POINT screenPt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            POINT clientPt = screenPt;
+            ScreenToClient(hwnd, &clientPt);
+            RECT cr;
+            GetClientRect(hwnd, &cr);
+            if (!IsZoomed(hwnd)) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                int frameX = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                int frameY = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                if (frameX < 6) frameX = 6;
+                if (frameY < 6) frameY = 6;
+                BOOL onLeft   = clientPt.x < frameX;
+                BOOL onRight  = clientPt.x >= cr.right - frameX;
+                BOOL onTop    = clientPt.y < frameY;
+                BOOL onBottom = clientPt.y >= cr.bottom - frameY;
+                if (onTop && onLeft)     return HTTOPLEFT;
+                if (onTop && onRight)    return HTTOPRIGHT;
+                if (onBottom && onLeft)  return HTBOTTOMLEFT;
+                if (onBottom && onRight) return HTBOTTOMRIGHT;
+                if (onLeft)              return HTLEFT;
+                if (onRight)             return HTRIGHT;
+                if (onTop)               return HTTOP;
+                if (onBottom)            return HTBOTTOM;
+            }
+            double lx = (double)clientPt.x / (double)g_cur_dpr;
+            double ly = (double)clientPt.y / (double)g_cur_dpr;
+            if (carafe_window_hit_test(lx, ly, NULL) == 1) {
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        case WM_ERASEBKGND: {
+            HDC hdc = (HDC)wParam;
+            RECT cr;
+            GetClientRect(hwnd, &cr);
+            HBRUSH br = CreateSolidBrush(g_win_bg_color);
+            FillRect(hdc, &cr, br);
+            DeleteObject(br);
+            return 1;
+        }
         case WM_PAINT: {
             PAINTSTRUCT ps;
             BeginPaint(hwnd, &ps);
@@ -2813,6 +2907,7 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 g_cur_w = (float)pw / g_cur_dpr;
                 g_cur_h = (float)ph / g_cur_dpr;
                 if (g_renderer) win_renderer_resize(g_renderer, pw, ph);
+                win_sync_window_chrome(hwnd);
                 win_redraw(1);
             }
             return 0;
@@ -2822,6 +2917,7 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             g_cur_dpr = dpi > 0 ? ((float)dpi / 96.0f) : 1.0f;
             RECT *rc = (RECT *)lParam;
             SetWindowPos(hwnd, NULL, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            win_sync_window_chrome(hwnd);
             win_redraw(1);
             return 0;
         }
@@ -2974,7 +3070,7 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         case WM_SETTINGCHANGE: {
             int dark = win_is_system_dark_mode();
-            BOOL d = dark ? TRUE : FALSE;
+            BOOL d = (g_win_dark_override >= 0 ? g_win_dark_override : dark) ? TRUE : FALSE;
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof(d));
             carafe_set_system_dark((uint8_t)dark, NULL);
             win_schedule_redraw();
@@ -3101,8 +3197,8 @@ int main(int argc, char **argv) {
     UINT sysDpi = GetDpiForSystem();
     g_cur_dpr = sysDpi > 0 ? ((float)sysDpi / 96.0f) : 1.0f;
     g_cur_w = (float)winW; g_cur_h = (float)winH;
-    RECT rc = { 0, 0, (LONG)ceil(winW * g_cur_dpr), (LONG)ceil(winH * g_cur_dpr) };
-    AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, sysDpi > 0 ? sysDpi : 96);
+    int initWinW = (int)ceil(winW * g_cur_dpr);
+    int initWinH = (int)ceil(winH * g_cur_dpr);
 
     const wchar_t *winTitle = L"Loom";
     wchar_t exePath[MAX_PATH];
@@ -3113,15 +3209,22 @@ int main(int argc, char **argv) {
 
     g_hwnd = CreateWindowExW(
         0, wc.lpszClassName, winTitle, WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+        CW_USEDEFAULT, CW_USEDEFAULT, initWinW, initWinH,
         NULL, NULL, hInst, NULL
     );
     if (!g_hwnd) return 1;
 
+    // Extend a 1px DWM frame into the client area to keep Win11 rounded corners, shadow & Aero Snap.
+    MARGINS dwmMargins = { 0, 0, 1, 0 };
+    DwmExtendFrameIntoClientArea(g_hwnd, &dwmMargins);
+    DWORD cornerPref = DWMWCP_ROUND;
+    DwmSetWindowAttribute(g_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
     UINT wDpi = GetDpiForWindow(g_hwnd);
     if (wDpi > 0) g_cur_dpr = (float)wDpi / 96.0f;
-    BOOL dark = win_is_system_dark_mode() ? TRUE : FALSE;
+    BOOL dark = (g_win_dark_override >= 0 ? g_win_dark_override : win_is_system_dark_mode()) ? TRUE : FALSE;
     DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    win_sync_window_chrome(g_hwnd);
 
     RECT cr; GetClientRect(g_hwnd, &cr);
     uint32_t pw = (uint32_t)(cr.right - cr.left), ph = (uint32_t)(cr.bottom - cr.top);

@@ -2929,6 +2929,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       renderer.invalidateFontCaches(true);
       scheduleRedraw(inStepFrame);
     },
+    carafe_host_window_action: (_action) => {},
+    carafe_host_set_window_appearance: (_dark, _bgRgba) => {},
   });
 
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {

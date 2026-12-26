@@ -51,6 +51,8 @@ __attribute__((weak)) double carafe_anim_step_ms(void *fv) { (void)fv; return 0.
 __attribute__((weak)) void   carafe_set_safe_area(double t, double r, double b, double l, void *fv) { (void)t; (void)r; (void)b; (void)l; (void)fv; }
 __attribute__((weak)) void   carafe_set_keyboard_height(double h, void *fv) { (void)h; (void)fv; }
 __attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (void)dark; (void)fv; }
+__attribute__((weak)) void   carafe_set_window_chrome(int32_t kind, int32_t fullscreen, int32_t maximized, double insetTop, double insetLeft, double insetRight, void *fv) { (void)kind; (void)fullscreen; (void)maximized; (void)insetTop; (void)insetLeft; (void)insetRight; (void)fv; }
+__attribute__((weak)) int32_t carafe_window_hit_test(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
 __attribute__((weak)) void   carafe_on_status_bar_tap(void *fv) { (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) { (void)url; (void)fv; return 0; }
