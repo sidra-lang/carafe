@@ -2641,6 +2641,16 @@ int32_t carafe_host_reduced_motion(void) {
     return anim ? 0 : 1;
 }
 
+int32_t carafe_host_dark_mode(void) {
+    DWORD val = 1, sz = sizeof(val);
+    if (SHRegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", SRRF_RT_REG_DWORD, NULL, &val, &sz) == ERROR_SUCCESS) {
+        return val == 0 ? 1 : 0;
+    }
+    return 0;
+}
+
 static COLORREF g_win_bg_color = RGB(255, 255, 255);
 static int      g_win_dark_override = -1;
 
