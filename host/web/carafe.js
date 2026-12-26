@@ -34,6 +34,10 @@ uniform vec2 u_viewport;
 uniform vec4 u_scrollClip;
 uniform vec2 u_scrollShift;
 uniform float u_scrollChild;
+uniform int u_elasticCount;
+uniform vec4 u_elasticCuts[4];
+uniform vec4 u_elasticDys[4];
+uniform float u_elasticTailDy;
 uniform vec4 u_layerXf;
 uniform vec4 u_layerClip;
 
@@ -98,12 +102,29 @@ void main() {
     }
   }
   if (scrollContent) {
-    b.y += u_scrollShift.x;
+    float totalShift = u_scrollShift.x;
+    if (u_elasticCount >= 0) {
+      float cy = b.y + 0.5 * b.w + u_scrollShift.x;
+      float eDy = u_elasticTailDy;
+      for (int i = 0; i < 16; i++) {
+        if (i >= u_elasticCount) break;
+        vec4 cv = (i < 4) ? u_elasticCuts[0] : (i < 8) ? u_elasticCuts[1] : (i < 12) ? u_elasticCuts[2] : u_elasticCuts[3];
+        int lane = i - ((i >> 2) << 2);
+        float cut = (lane == 0) ? cv.x : (lane == 1) ? cv.y : (lane == 2) ? cv.z : cv.w;
+        if (cy < cut) {
+          vec4 dv = (i < 4) ? u_elasticDys[0] : (i < 8) ? u_elasticDys[1] : (i < 12) ? u_elasticDys[2] : u_elasticDys[3];
+          eDy = (lane == 0) ? dv.x : (lane == 1) ? dv.y : (lane == 2) ? dv.z : dv.w;
+          break;
+        }
+      }
+      totalShift += eDy;
+    }
+    b.y += totalShift;
     // The viewport stays fixed. A tighter content clip travels with its primitive.
     float scB = u_scrollClip.y + u_scrollClip.w;
     if (a_clip.y > u_scrollClip.y + 0.5 || a_clip.y + a_clip.w < scB - 0.5) {
-      float ny0 = max(u_scrollClip.y, c.y + u_scrollShift.x);
-      float ny1 = min(scB, c.y + c.w + u_scrollShift.x);
+      float ny0 = max(u_scrollClip.y, c.y + totalShift);
+      float ny1 = min(scB, c.y + c.w + totalShift);
       c.y = ny0; c.w = max(0.0, ny1 - ny0);
     } else { c.yw = a_clip.yw; }
   }
@@ -587,6 +608,10 @@ export class CarafeWebGLRenderer {
     const uLoc = (n) => gl.getUniformLocation(this.uberProg, n);
     this.uViewport = uLoc("u_viewport"); this.uScrollClip = uLoc("u_scrollClip"); this.uScrollShift = uLoc("u_scrollShift");
     this.uScrollChild = uLoc("u_scrollChild");
+    this.uElasticCount = uLoc("u_elasticCount"); this.uElasticCuts = uLoc("u_elasticCuts");
+    this.uElasticDys = uLoc("u_elasticDys"); this.uElasticTailDy = uLoc("u_elasticTailDy");
+    this.elasticCutsBuf = new Float32Array(16); this.elasticDysBuf = new Float32Array(16);
+    this.glElasticActive = false;
     this.uLayerXf = uLoc("u_layerXf"); this.uLayerClip = uLoc("u_layerClip");
     this.uDpr = uLoc("u_dpr"); this.uTextGamma = uLoc("u_textGamma"); this.uBgLum = uLoc("u_bgLum");
     this.uAtlas0 = uLoc("u_atlas0"); this.uAtlas1 = uLoc("u_atlas1"); this.uAtlas2 = uLoc("u_atlas2"); this.uAtlas3 = uLoc("u_atlas3"); this.uImage = uLoc("u_image");
@@ -612,6 +637,7 @@ export class CarafeWebGLRenderer {
     gl.uniform1i(this.uAtlas0, 0); gl.uniform1i(this.uAtlas1, 1); gl.uniform1i(this.uImage, 2); gl.uniform1i(this.uAtlas2, 3); gl.uniform1i(this.uAtlas3, 4);
     gl.uniform1f(this.uTextGamma, this.textGamma); gl.uniform1f(this.uBgLum, 1.0);
     gl.uniform4f(this.uLayerXf, 0.0, 0.0, 1.0, 1.0); gl.uniform4f(this.uLayerClip, 0.0, 0.0, 0.0, 0.0);
+    if (this.uElasticCount !== null) gl.uniform1i(this.uElasticCount, -1);
   }
 
   restoreContext() {
@@ -621,7 +647,7 @@ export class CarafeWebGLRenderer {
     for (const e of this.layers.values()) {
       e.ring = e.id === 0 ? this.baseRing : e.id === 1 ? this.ovRing : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
       e.ringIdx = 0; e.slot = e.ring[0]; e.fbo = null; e.atlasGen = -1; e.contentGen = -1;
-      e.lastCompVboVer = -1; e.lastCompBg = -1; e.consecutiveDirty = 0;
+      e.lastCompVboVer = -1; e.lastCompBg = -1; e.consecutiveDirty = 0; e.staticFrames = 0; e.wasDirtyPrev = false;
     }
     if (this.activeFrameLayers.length > 0 && this.lastW > 0 && this.lastH > 0) {
       for (let i = 0; i < this.activeFrameLayers.length; i++) if (this.activeFrameLayers[i].ent.raw) this.repackLayerRaw(this.activeFrameLayers[i].ent, this.lastDpr, this.lastH);
@@ -1676,6 +1702,27 @@ export class CarafeWebGLRenderer {
     gl.uniform4f(this.uScrollClip, x, y, w, h); gl.uniform2f(this.uScrollShift, dy, ty); gl.uniform1f(this.uScrollChild, child ? 1 : 0); this.glScrollActive = true;
   }
 
+  setElasticUniform(elastic) {
+    const gl = this.gl;
+    if (this.uElasticCount === null) return;
+    if (!elastic) {
+      if (!this.glElasticActive) return;
+      gl.uniform1i(this.uElasticCount, -1);
+      this.glElasticActive = false;
+      return;
+    }
+    const n = Math.max(0, Math.min(16, elastic.count | 0));
+    const cb = this.elasticCutsBuf, db = this.elasticDysBuf;
+    for (let i = 0; i < n; i++) { cb[i] = elastic.bands[i * 2]; db[i] = elastic.bands[i * 2 + 1]; }
+    gl.uniform1i(this.uElasticCount, n);
+    if (n > 0 && typeof gl.uniform4fv === "function") {
+      if (this.uElasticCuts !== null) gl.uniform4fv(this.uElasticCuts, cb);
+      if (this.uElasticDys !== null) gl.uniform4fv(this.uElasticDys, db);
+    }
+    if (this.uElasticTailDy !== null) gl.uniform1f(this.uElasticTailDy, elastic.tailDy);
+    this.glElasticActive = true;
+  }
+
   setLayerUniform(active, tx = 0, ty = 0, sc = 1, op = 1, cx = 0, cy = 0, cw = 0, ch = 0) {
     const gl = this.gl;
     if (!active) { if (!this.glLayerXfActive) return; gl.uniform4f(this.uLayerXf, 0, 0, 1, 1); gl.uniform4f(this.uLayerClip, 0, 0, 0, 0); this.glLayerXfActive = false; return; }
@@ -1688,7 +1735,7 @@ export class CarafeWebGLRenderer {
     const gl = this.gl;
     const ring = layerId === 0 ? this.baseRing : layerId === 1 ? this.ovRing
       : [this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW), this.makeLayerVbo(22 * 32, gl.DYNAMIC_DRAW)];
-    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, lastCompVboVer: -1, lastCompBg: -1, lastCompOx: 0, lastCompOy: 0, lastCompW: 0, lastCompH: 0, consecutiveDirty: 0, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
+    ent = { id: layerId, ring, ringIdx: 0, slot: ring[0], batches: [], count: 0, contentGen: -1, atlasGen: -1, vboVer: 0, lastCompVboVer: -1, lastCompBg: -1, lastCompOx: 0, lastCompOy: 0, lastCompW: 0, lastCompH: 0, consecutiveDirty: 0, staticFrames: 0, wasDirtyPrev: false, raw: null, fbo: null, lastFrame: 0, scrim: [0, 0, 0, 0], preShadows: null, postShadows: null, hasPendingImages: false };
     this.layers.set(layerId, ent);
     return ent;
   }
@@ -1806,7 +1853,7 @@ export class CarafeWebGLRenderer {
       baseEnt.consecutiveDirty = baseChanged ? (baseEnt.consecutiveDirty + 1) : 0;
       baseEnt.lastCompVboVer = baseEnt.vboVer;
       baseEnt.lastCompBg = bgColor;
-      // Avoid thrashing a full-viewport offscreen FBO on consecutive dirty Base frames (e.g. accordion/streaming alongside an animated layer).
+      // Avoid thrashing a full-viewport offscreen FBO on consecutive dirty Base frames.
       baseSkipFbo = baseEnt.consecutiveDirty >= 2;
     }
     if (this.canvas.width !== pxW) this.canvas.width = pxW;
@@ -1818,9 +1865,11 @@ export class CarafeWebGLRenderer {
         const fl = frameLayers[i], ent = fl.ent;
         if (fl.op <= 0.001 || ent.count <= 0) continue;
         const isBase = ent.id === 0, isOvSlide = ent.id === 1 && (fl.flags & 8) !== 0, isPromSlide = (ent.id >= 16 || ent.id === 2) && (fl.flags & 8) !== 0, isScroll = (fl.flags & 2) !== 0;
+        const needsGroupAlpha = !isBase && ent.id >= 16 && !isScroll && !isPromSlide && fl.op < 0.999 && ent.count >= 2;
+        const complexOpaqueProm = !isBase && ent.id >= 16 && !isScroll && !isPromSlide && fl.op >= 0.999 && (fl.flags & 16) !== 0 && (ent.count >= 64 || ent.batches.length >= 3);
         const wantFbo = (isBase && hasOtherAnim && !isScroll && !baseSkipFbo && pxW <= this.atlasSize && pxH <= this.atlasSize)
           || (isOvSlide && pxW <= this.atlasSize && pxH <= this.atlasSize)
-          || (!isBase && ent.id >= 16 && !isScroll && !isPromSlide && fl.bw > 0 && fl.bh > 0 && ((fl.flags & 16) !== 0 || fl.op < 0.999) && ent.count >= 2);
+          || ((needsGroupAlpha || complexOpaqueProm) && fl.bw > 0 && fl.bh > 0);
         if (!wantFbo) continue;
         const ox = (isBase || isOvSlide) ? 0 : (Math.floor(fl.bx) - 1), oy = (isBase || isOvSlide) ? 0 : (Math.floor(fl.by) - 1);
         const fboW = (isBase || isOvSlide) ? pxW : Math.max(1, Math.ceil((fl.bx + fl.bw - ox + 1) * dpr));
@@ -1828,9 +1877,14 @@ export class CarafeWebGLRenderer {
         if (fboW > Math.min(this.atlasSize, pxW + 64) || fboH > Math.min(this.atlasSize, pxH + 64)) continue;
         if (!isBase && !isOvSlide) {
           const entChanged = ent.lastCompVboVer !== -1 && (ent.lastCompVboVer !== ent.vboVer || ent.lastCompOx !== ox || ent.lastCompOy !== oy || ent.lastCompW !== fboW || ent.lastCompH !== fboH);
-          ent.consecutiveDirty = entChanged ? (ent.consecutiveDirty + 1) : 0;
+          const prevDirty = ent.wasDirtyPrev;
+          ent.staticFrames = (ent.lastCompVboVer === -1 || entChanged) ? 0 : Math.min(100, ent.staticFrames + 1);
+          ent.wasDirtyPrev = entChanged;
           ent.lastCompVboVer = ent.vboVer; ent.lastCompOx = ox; ent.lastCompOy = oy; ent.lastCompW = fboW; ent.lastCompH = fboH;
-          if (ent.consecutiveDirty >= 2) continue;
+          // Opaque dynamic layers (e.g. 60Hz Spinners on 120Hz displays) never bake an FBO;
+          // wait until truly static (>= 4 frames). Semi-transparent layers skip FBO during active repaints.
+          if (complexOpaqueProm && ent.staticFrames < 4) continue;
+          if (needsGroupAlpha && entChanged && prevDirty) continue;
         }
         const s = this.acquireFbo(ent.fbo, fboW, fboH);
         if (!s) continue;
@@ -1844,6 +1898,7 @@ export class CarafeWebGLRenderer {
           if (isBase) { const u = bgColor >>> 0; gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255); this.glClearBg = u; }
           else { gl.clearColor(0, 0, 0, 0); this.glClearBg = -1; }
           gl.clear(gl.COLOR_BUFFER_BIT);
+          this.setElasticUniform(null);
           this.setScrollUniform(isOvSlide, 0, 0, isOvSlide ? -1 : 0, isOvSlide ? h : 0, 0, 0);
           this.setLayerUniform(ox !== 0 || oy !== 0, -ox, -oy, 1.0, 1.0, 0, 0, 0, 0);
           this.bindAtlasTextures(); this.drawLayerBatches(ent.slot, ent.batches);
@@ -1893,6 +1948,7 @@ export class CarafeWebGLRenderer {
         const scW = isSlide ? -1 : fl.scW, scH = isSlide ? vpH : fl.scH;
         const snapShX = (isScroll || isSlide) ? Math.round(fl.shX * dpr) * invDpr : 0;
         const snapShY = (isScroll && scW >= 0 && fl.shY > -9000) ? Math.round(fl.shY * dpr) * invDpr : fl.shY;
+        this.setElasticUniform(isScroll && fl.elastic ? fl.elastic : null);
         this.setScrollUniform(isScroll || isSlide, scX, scY, scW, scH, snapShX, snapShY, (fl.flags & 32) !== 0);
         const snapTx = fl.sc === 1.0 ? Math.round(fl.tx * dpr) * invDpr : fl.tx;
         const snapTy = fl.sc === 1.0 ? Math.round(fl.ty * dpr) * invDpr : fl.ty;
@@ -1901,7 +1957,7 @@ export class CarafeWebGLRenderer {
         this.drawLayerBatches(ent.slot, ent.batches, isScroll ? fl.scX : 0, isScroll ? fl.scY : 0, isScroll ? fl.scW : 0, isScroll ? fl.scH : 0, isScroll ? snapShX : 0);
       }
     }
-    this.setLayerUniform(false); this.setScrollUniform(false); gl.bindVertexArray(null);
+    this.setElasticUniform(null); this.setLayerUniform(false); this.setScrollUniform(false); gl.bindVertexArray(null);
   }
 
   repackLayerRaw(ent, dpr, h) {
@@ -1977,9 +2033,15 @@ export class CarafeWebGLRenderer {
     });
   }
 
-  presentCompScroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay = false) {
+  presentCompScroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay = false, elastic = null) {
     if (!this.canCompScroll(inOverlay) || this.activeFrameLayers.length === 0) return false;
     const isSlide = inOverlay && clipW < -0.5, scR = clipX + clipW, scB = clipY + clipH;
+    const sampleElasticDy = (cy) => {
+      if (!elastic) return 0;
+      const n = elastic.count | 0, b = elastic.bands;
+      for (let i = 0; i < n; i++) if (cy < b[i * 2]) return b[i * 2 + 1];
+      return elastic.tailDy;
+    };
     const matchPromOwner = (fl) => {
       const id = fl.ent.id, layerInOv = (id === 1) || (id >= 16 && (fl.flags & 64) !== 0);
       return id >= 16 && layerInOv === inOverlay && (fl.flags & 128) !== 0
@@ -1990,14 +2052,15 @@ export class CarafeWebGLRenderer {
       const id = fl.ent.id;
       const layerInOv = (id === 1) || ((id >= 16 || id === 2) && (fl.flags & 64) !== 0);
       if (layerInOv !== inOverlay) return fl;
-      if (isSlide && id === 1) return { ...fl, flags: (fl.flags & ~2) | 8 | 16, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
-      if (isSlide && (id >= 16 || id === 2)) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY };
-      if (!isSlide && !hasPromOwner && (id === 0 || id === 1)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
-      if (!isSlide && hasPromOwner && matchPromOwner(fl)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
+      if (isSlide && id === 1) return { ...fl, flags: (fl.flags & ~2) | 8 | 16, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY, elastic: null };
+      if (isSlide && (id >= 16 || id === 2)) return { ...fl, flags: (fl.flags & ~2) | 8, scX: 0, scY: 0, scW: -1, scH: this.lastH, shX: deltaY, shY: thumbY, elastic: null };
+      if (!isSlide && !hasPromOwner && (id === 0 || id === 1)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY, elastic };
+      if (!isSlide && hasPromOwner && matchPromOwner(fl)) return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY, elastic };
       if (!isSlide && (id >= 16 || id === 2) && (fl.flags & 32) !== 0 && fl.cx >= clipX - 0.5 && fl.cy >= clipY - 0.5 && fl.cx + fl.cw <= scR + 0.5 && fl.cy + fl.ch <= scB + 0.5) {
-        return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY, shY: thumbY };
+        const eDy = elastic ? sampleElasticDy(fl.by + fl.bh * 0.5 + deltaY) : 0;
+        return { ...fl, flags: (fl.flags & ~8) | 2, scX: clipX, scY: clipY, scW: clipW, scH: clipH, shX: deltaY + eDy, shY: thumbY, elastic: null };
       }
-      return { ...fl, flags: fl.flags & ~10, scX: 0, scY: 0, scW: 0, scH: 0, shX: 0, shY: 0 };
+      return { ...fl, flags: fl.flags & ~10, scX: 0, scY: 0, scW: 0, scH: 0, shX: 0, shY: 0, elastic: null };
     });
     this.compositeUnifiedFrame(next, this.lastBgColor, this.lastW, this.lastH, this.lastDpr);
     return true;
@@ -2676,6 +2739,8 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     },
     carafe_host_present_scroll: (clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay) =>
       (gen === instanceGen && renderer.presentCompScroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay !== 0)) ? 1 : 0,
+    carafe_host_present_elastic_scroll: (clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay, bands, bandCount, tailDy) =>
+      (gen === instanceGen && renderer.presentCompScroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay !== 0, { bands, count: bandCount | 0, tailDy })) ? 1 : 0,
     carafe_host_set_cursor: (cursor) => {
       if (gen !== instanceGen) return;
       const nextC = cursor || "default";

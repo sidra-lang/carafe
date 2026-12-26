@@ -28,7 +28,7 @@ use carafe.text.{
 use carafe.elevation.{drawFloatingSurface, selectionPillFill, drawSelectionFloatingSurface}
 use carafe.anim.reducedMotion
 use carafe.scroll.{
-    elasticOverscrollActive, elasticEdgeMaxPx, elasticEdgeAnchorPx, elasticFirstGapPx, elasticNextGapPx, elasticNextShiftPx
+    elasticOverscrollActive, elasticEdgeMaxPx, elasticEdgeAnchorPx, elasticFirstGapPx, elasticNextGapPx, elasticNextShiftPx, elasticGpuBandSlice
 }
 use carafe.paint.{
     Painter, PaintSegment, PaintTransform, paintTransformIdentity,
@@ -519,6 +519,97 @@ def elasticOffsetForNode(tree: UiTree, nodeId: Int): Float = {
             }
         };
         @found
+    }
+}
+
+/// Compute zero-upload GPU elastic band partitions (`<= 16` `(cutY, dy)` pairs packed into
+/// `outBands` + `tailDy`) for `root` at resting scroll offset `clampedY` and overscroll `over`.
+/// Records exact per-block offsets on `tree` so hit-testing matches `paintElasticChildren`.
+pub def prepareElasticGpuBands(
+    tree: UiTree,
+    root: TreeNode,
+    clipY: Float,
+    clipH: Float,
+    clampedY: Float,
+    over: Float,
+    outBands: MutArray Float32
+): (Int, Float) = {
+    treeElasticClearOffsets(tree);
+    let visTop = clipY;
+    let visBot = clipY + clipH;
+    let ty = (nodeScreenLayoutRect(tree, root)).y - (nodeLayoutRect(root)).y - clampedY;
+    let pull = absFloat(over);
+    let isTop = over < 0.0;
+    let edgePad = elasticEdgeMaxPx();
+    let blocks: Vec Int = vecNew();
+    elasticCollectBlocks(tree, root, clipH, visTop, visBot, ty, edgePad, isTop, 0, blocks);
+    let nb = vecLen(blocks);
+    if (nb <= 0) {
+        (0, 0.0)
+    } else {
+        let dys: MutArray Float = arrayNew(nb, 0.0);
+        if (isTop) {
+            let shift = cell elasticEdgeAnchorPx(pull);
+            let gap = cell elasticFirstGapPx(pull);
+            let i = cell 0;
+            while (@i < nb) {
+                match vecGet(blocks, @i) {
+                    Some(cid) -> {
+                        let dy = @shift;
+                        arraySet(dys, @i, dy);
+                        treeElasticRecordOffset(tree, cid, dy);
+                        shift <- elasticNextShiftPx(@shift, @gap);
+                        gap <- elasticNextGapPx(@gap)
+                    },
+                    None -> (),
+                };
+                i <- @i + 1
+            }
+        } else {
+            let shift = cell elasticEdgeAnchorPx(pull);
+            let gap = cell elasticFirstGapPx(pull);
+            let i = cell (nb - 1);
+            while (@i >= 0) {
+                match vecGet(blocks, @i) {
+                    Some(cid) -> {
+                        let dy = 0.0 - @shift;
+                        arraySet(dys, @i, dy);
+                        treeElasticRecordOffset(tree, cid, dy);
+                        shift <- elasticNextShiftPx(@shift, @gap);
+                        gap <- elasticNextGapPx(@gap)
+                    },
+                    None -> (),
+                };
+                i <- @i - 1
+            }
+        };
+        let (startIdx, cutCount) = elasticGpuBandSlice(nb, isTop, 16);
+        let ci = cell 0;
+        while (@ci < cutCount) {
+            let idxA = startIdx + @ci;
+            let idxB = idxA + 1;
+            let y1A = match vecGet(blocks, idxA) {
+                Some(cidA) -> match treeGet(tree, cidA) {
+                    Some(nA) -> { let rA = nodeLayoutRect(nA); rA.y + rA.h + ty },
+                    None -> visTop,
+                },
+                None -> visTop,
+            };
+            let y0B = match vecGet(blocks, idxB) {
+                Some(cidB) -> match treeGet(tree, cidB) {
+                    Some(nB) -> (nodeLayoutRect(nB)).y + ty,
+                    None -> y1A,
+                },
+                None -> y1A,
+            };
+            let cutY = 0.5 * (y1A + y0B);
+            arraySet(outBands, @ci * 2, floatToF32(cutY));
+            arraySet(outBands, @ci * 2 + 1, floatToF32(arrayGet(dys, idxA)));
+            ci <- @ci + 1
+        };
+        let tailIdx = startIdx + cutCount;
+        let tailDy = arrayGet(dys, tailIdx);
+        (cutCount, tailDy)
     }
 }
 

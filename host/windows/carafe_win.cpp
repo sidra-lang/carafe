@@ -2402,6 +2402,15 @@ int32_t carafe_host_present_scroll(
     return 1;
 }
 
+int32_t carafe_host_present_elastic_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay,
+    const float *bands, int32_t bandCount, float tailDy
+) {
+    (void)clipX; (void)clipY; (void)clipW; (void)clipH; (void)deltaY; (void)thumbY; (void)inOverlay; (void)bands; (void)bandCount; (void)tailDy;
+    return 0;
+}
+
 void carafe_host_set_cursor(const char *cursor) {
     LPCWSTR id = IDC_ARROW;
     if (cursor) {

@@ -770,6 +770,11 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
     return carafe_platform_present_scroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay);
 }
 
+int32_t carafe_host_present_elastic_scroll(float clipX, float clipY, float clipW, float clipH, float deltaY, float thumbY, int32_t inOverlay, const float *bands, int32_t bandCount, float tailDy) {
+    (void)clipX; (void)clipY; (void)clipW; (void)clipH; (void)deltaY; (void)thumbY; (void)inOverlay; (void)bands; (void)bandCount; (void)tailDy;
+    return 0;
+}
+
 // ============================================================================
 // Async HTTP (`NSURLSession`), Streaming SSE & Timers (`NSTimer`)
 // ============================================================================

@@ -28,6 +28,7 @@ use carafe.hmr.{
 use carafe.text.{FontMono, MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash, painterRecordImageNaturalSize, painterImageNaturalSize}
 use carafe.flex.{shouldPinBottom, TreeNode, UiTree, CompScrollSpec, OvSlideSpec, compScrollDelta, treeNew, treeGet, treeGetGen, treeClearChildren, treeInvalidateTextMetrics, nodeLineHeight, textByteScreenPos, layoutTree, paintTreeUnified, paintTreeUnifiedTracked, hasVisibleOverlay, hasInteractiveOverlay, selectionOverlayTargets, markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty, nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorY, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection}
+use carafe.render_tree.prepareElasticGpuBands
 use carafe.view.{View, mountView, setScrollRequestHook}
 use carafe.dsl.{Build, mount as dslMount}
 use carafe.async.{
@@ -67,6 +68,7 @@ pub data HostBridge {
     measureText: MeasureFn,
     present: FrameBuffers -> Void,
     presentScroll: (Float, Float, Float, Float, Float, Float, Bool) -> Bool,
+    presentElasticScroll: (Float, Float, Float, Float, Float, Float, Bool, MutArray Float32, Int, Float) -> Bool,
     setCursor: String -> Void,
     focusIme: (Int, String, Float, Float, Float, Float, String) -> Void,
     blurIme: () -> Void,
@@ -124,6 +126,7 @@ pub data Runtime {
     cachedFilePickerGen: Cell Int,
     cachedFilePickerId: Cell Int,
     cachedFilePickerNodeGen: Cell Int,
+    elasticBands: MutArray Float32,
 }
 
 /// Optional appearance hooks injected by higher layers (e.g. `carafe_components.theme`).
@@ -226,6 +229,7 @@ pub def headlessHost(): HostBridge = HostBridge {
     measureText: fallbackMeasure,
     present: _ -> (),
     presentScroll: (_, _, _, _, _, _, _) -> false,
+    presentElasticScroll: (_, _, _, _, _, _, _, _, _, _) -> false,
     setCursor: _ -> (),
     focusIme: (_, _, _, _, _, _, _) -> (),
     blurIme: () -> (),
@@ -521,6 +525,7 @@ def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> V
         cachedFilePickerGen: cell (-1),
         cachedFilePickerId: cell (-1),
         cachedFilePickerNodeGen: cell 0,
+        elasticBands: arrayNew(32, 0.0f32),
     };
     setScrollRequestHook(Some((n: TreeNode) -> match treeGetGen(tree, nodeIdOf(n), nodeGen(n)) {
         Some(local) if (sameOwner(nodeOwner(local), nodeOwner(n))) -> supersedeScroll(rt, n),
@@ -1203,6 +1208,26 @@ def emitCompScroll(rt: Runtime, c: CompSession, visualY: Float): Bool = {
     ok
 }
 
+def emitCompElastic(rt: Runtime, c: CompSession, clampedY: Float, over: Float): Bool =
+    match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
+        Some(n) if (nodeEffectiveVisible(rt.tree, n) && nodeScrollable(n)) -> {
+            let spec = scrollSpec(c, clampedY);
+            let (bandCount, tailDy) = prepareElasticGpuBands(
+                rt.tree, n, c.clipY, c.clipH, clampedY, over, rt.elasticBands
+            );
+            let ok = (rt.host.presentElasticScroll)(
+                c.clipX, c.clipY, c.clipW, c.clipH,
+                spec.scrollDeltaY, spec.scrollThumbY, c.inOverlay,
+                rt.elasticBands, bandCount, tailDy
+            );
+            if (ok) {
+                rt.lastPresentHashValid <- false
+            };
+            ok
+        },
+        _ -> false,
+    }
+
 // A VBO refill paints the post-layout offset. Translate every absolute
 // coordinate into that same space, retaining input deltas and inertia velocity.
 def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Float): Option CompScrollSpec = {
@@ -1283,6 +1308,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
                 _ -> (),
             };
             let wasElastic = treeElasticNodeId(rt.tree) == c.nodeId;
+            let wasElasticBaked = wasElastic && !(@c.elasticGpuOnly);
             if (wasElastic) {
                 setTreeElastic(rt.tree, -1, 0.0)
             };
@@ -1292,7 +1318,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
             let needsPresent = absFloat(clamped - @c.renderedY) > 0.01;
             let withinOverscan = absFloat(clamped - @c.vboScrollY) <= c.overscanY * 0.75;
             let layerClean = !compOwnerDirty(rt.tree, c.nodeId, c.inOverlay);
-            let keepVbo = !wasElastic && withinOverscan && layerClean && !(treeLayoutDirty(rt.tree));
+            let keepVbo = !wasElasticBaked && withinOverscan && layerClean && !(treeLayoutDirty(rt.tree));
             if (keepVbo) {
                 syncCompToTreeQuiet(rt, c, clamped);
                 let _ = animWakeVisible();
@@ -1301,7 +1327,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
             } else {
                 syncCompToTree(rt, c, clamped);
                 dropCarriedVbo(rt);
-                if (wasElastic) {
+                if (wasElasticBaked) {
                     markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
                     rt.dirty <- true
                 }
@@ -1309,18 +1335,22 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
             // A new owner might not move at all. Retire the previous
             // visual residual even if both tree and buffer are at the edge.
             if ((needsPresent || wasElastic) && !doRepaint) {
-                setTreeCompositorDirty(rt.tree, true);
-                (rt.host.asyncHost.requestRedraw)()
+                if (keepVbo && emitCompScroll(rt, c, clamped)) {
+                    c.renderedY <- clamped
+                } else {
+                    setTreeCompositorDirty(rt.tree, true);
+                    (rt.host.asyncHost.requestRedraw)()
+                }
             };
             if (!preserveVbo) {
                 let hadDeferred = @se.deferredRedraw;
                 se.deferredRedraw <- false;
                 if (doRepaint) {
-                    if (wasElastic || treePaintDirty(rt.tree) || treeLayoutDirty(rt.tree) || @rt.dirty) {
-                        if (needsPresent) { setTreeCompositorDirty(rt.tree, true)};
+                    if (wasElasticBaked || treePaintDirty(rt.tree) || treeLayoutDirty(rt.tree) || @rt.dirty) {
+                        if (needsPresent) { setTreeCompositorDirty(rt.tree, true) };
                         rt.dirty <- true;
                         (rt.host.asyncHost.requestRedraw)()
-                    } else if (needsPresent && !emitCompScroll(rt, c, clamped)) {
+                    } else if ((needsPresent || wasElastic) && !emitCompScroll(rt, c, clamped)) {
                         dropCarriedVbo(rt);
                         markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay)
                     }
@@ -1427,6 +1457,7 @@ def armCompForNode(
                 notifiedNearBot: cell ((maxY - curSy) <= 32.0),
                 notifiedPinned: cell (shouldPinBottom(n, maxY - curSy)),
                 topPullFired: cell didWheelTopPull,
+                elasticGpuOnly: cell false,
             });
             true
         }
@@ -1741,18 +1772,40 @@ def applyCompScrollY(
     } else if (elasticNow) {
         let overChanged = !elasticWas || absFloat(over - treeElasticOverY(t)) >= 0.04;
         if (overChanged) {
-            setTreeElastic(t, c.nodeId, over);
-            syncCompToTree(rt, c, clampedY);
-            markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
-            CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+            let refillAt = maxFloat(160.0, c.overscanY * 0.80);
+            let withinOverscan = absFloat(clampedY - @c.vboScrollY) < refillAt;
+            let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
+                || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
+            if (withinOverscan && !hasLayerWork && emitCompElastic(rt, c, clampedY, over)) {
+                setTreeElastic(t, c.nodeId, over);
+                c.elasticGpuOnly <- true;
+                c.renderedY <- effVisualY;
+                CompStepPresented(true)
+            } else {
+                c.elasticGpuOnly <- false;
+                setTreeElastic(t, c.nodeId, over);
+                syncCompToTree(rt, c, clampedY);
+                markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
+                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+            }
         } else {
             CompStepPresented(false)
         }
     } else if (elasticWas) {
         setTreeElastic(t, -1, 0.0);
-        syncCompToTree(rt, c, clampedY);
-        markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
-        CompStepNeedRepaint { keepActive: keepActive, postVisualY: clampedY, postClampedY: clampedY }
+        let withinOverscan = absFloat(clampedY - @c.vboScrollY) < maxFloat(160.0, c.overscanY * 0.80);
+        let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
+            || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
+        if (@c.elasticGpuOnly && withinOverscan && !hasLayerWork && emitCompScroll(rt, c, clampedY)) {
+            c.elasticGpuOnly <- false;
+            c.renderedY <- clampedY;
+            CompStepPresented(true)
+        } else {
+            c.elasticGpuOnly <- false;
+            syncCompToTree(rt, c, clampedY);
+            markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
+            CompStepNeedRepaint { keepActive: keepActive, postVisualY: clampedY, postClampedY: clampedY }
+        }
     } else {
         let refillAt = maxFloat(160.0, c.overscanY * 0.80);
         if (absFloat(clampedY - @c.vboScrollY) >= refillAt) {

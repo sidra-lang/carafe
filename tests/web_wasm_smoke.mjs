@@ -101,7 +101,7 @@ const env = {
     assert(f32Count > 0, "expected non-empty float payload");
     lastStrs = Array.from(strs).slice(0, strCount);
   },
-  carafe_host_present_scroll: () => 0, carafe_host_set_cursor: () => {}, carafe_host_focus_ime: () => {}, carafe_host_blur_ime: () => {},
+  carafe_host_present_scroll: () => 0, carafe_host_present_elastic_scroll: () => 0, carafe_host_set_cursor: () => {}, carafe_host_focus_ime: () => {}, carafe_host_blur_ime: () => {},
   carafe_host_http_send: () => {}, carafe_host_sse_open: () => {}, carafe_host_sse_close: () => {},
   carafe_host_timer_start: (id, ms, rep) => { timersStarted.push({ id, ms, rep }); }, carafe_host_timer_stop: () => {},
   carafe_host_clipboard_write: () => {}, carafe_host_clipboard_read: () => {}, carafe_host_open_url: () => {}, carafe_host_request_redraw: () => {},
@@ -344,6 +344,24 @@ assert(lastStrs.includes("tick 1s"));
       ...mkHdr(120, 500, 160, 40, 0, 4, 1, 0.9, 0, 0),
     ]), 40, [0, 115, 0, 0, 0, 5, 20, 201, 0, 0, 0, 17], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
     assert.equal(r.fboBakes, bakesSettled, "settled Base stays cached with 0 extra FBO bakes");
+    // 60Hz-on-120Hz alternating-dirty opaque promoted layer (e.g. Spinner/Progress) must produce 0 FBO bakes
+    const bakesAlt0 = r.fboBakes;
+    for (let k = 0; k < 8; k++) {
+      const dirty = (k % 2) === 0;
+      r.present(dirty ? [6, 6, 1, 1] : [6, 6], dirty ? 4 : 2, new Float32Array(dirty ? [
+        ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
+        ...mkHdr(40, 80, 24, 24, 0, 0, 1, 1, 0, 0), ...quad(40, 80, 24, 24), ...quad(44, 84, 16, 16),
+      ] : [
+        ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0),
+        ...mkHdr(40, 80, 24, 24, 0, 0, 1, 1, 0, 0),
+      ]), dirty ? 84 : 40, dirty ? [0, 115, 0, 0, 0, 5, 22, 300 + k, 2, 44, 0, 16] : [0, 115, 0, 0, 0, 5, 22, 300 + k - 1, 0, 0, 0, 17], 12, [], 0, 0xFFFFFFFF, 400, 600, 2);
+    }
+    assert.equal(r.fboBakes, bakesAlt0, "opaque alternating-dirty promoted layer must produce 0 FBO bakes");
+    // Zero-upload GPU elastic band scroll via presentCompScroll(..., elastic) produces 0 Base uploads and resets cleanly
+    const bUpEl = r.baseUploads;
+    assert.equal(r.presentCompScroll(0, 60, 400, 500, 0, 60, false, { bands: new Float32Array([160, 4.0, 320, 18.0]), count: 2, tailDy: 26.0 }), true);
+    assert.equal(r.baseUploads, bUpEl, "GPU elastic scroll must perform 0 Base VBO uploads");
+    assert.equal(r.glElasticActive, false, "elastic uniform must reset cleanly after frame composite");
     // Promoted overlay layer (lid=24, flags|=64) slides rigidly with overlay via presentCompScroll + diagonal OP_LINE uses mode=4 SDF
     r.present([6, 1, 6, 1, 6, 3], 6, new Float32Array([
       ...mkHdr(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), ...quad(0, 0, 400, 600),
