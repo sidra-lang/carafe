@@ -1689,9 +1689,6 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 @end
 
 int main(int argc, char *argv[]) {
-    int stack_anchor = 0;
-    gc_init_with_stack(4 * 1024 * 1024, &stack_anchor);
-    gc_enable_generational();
     __sidra_carafe_boot();
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([CarafeIOSAppDelegate class]));

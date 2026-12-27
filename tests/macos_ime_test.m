@@ -15,9 +15,6 @@
 @end
 
 // Stubs for Sidra runtime + Carafe exports referenced by carafe_macos.m
-void gc_init_with_stack(int64_t heap_words, void *stack_anchor) { (void)heap_words; (void)stack_anchor; }
-void gc_enable_generational(void) {}
-void *gc_alloc_atomic(int64_t bytes) { return calloc(1, (size_t)(bytes > 0 ? bytes : 1)); }
 void __sidra_carafe_boot(void) {}
 void carafe_init(double w, double h, void *fv) { (void)w; (void)h; (void)fv; }
 uint8_t carafe_step_frame(double w, double h, void *fv) { (void)w; (void)h; (void)fv; return 0; }

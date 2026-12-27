@@ -1077,9 +1077,6 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 // ============================================================================
 
 int main(int argc, char **argv) {
-    int stack_anchor = 0;
-    gc_init_with_stack(4 * 1024 * 1024, &stack_anchor);
-    gc_enable_generational();
     __sidra_carafe_boot();
 
     const char *shotPath = NULL;

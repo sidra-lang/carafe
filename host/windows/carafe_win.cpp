@@ -61,8 +61,6 @@
 
 extern "C" {
 
-extern void  gc_init_with_stack(int64_t heap_words, void *stack_anchor);
-extern void  gc_enable_generational(void);
 extern void  __sidra_carafe_boot(void);
 
 extern void    carafe_init(double w, double h, void *fv);
@@ -3170,9 +3168,6 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 // ============================================================================
 
 int main(int argc, char **argv) {
-    int stack_anchor = 0;
-    gc_init_with_stack(4 * 1024 * 1024, &stack_anchor);
-    gc_enable_generational();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     __sidra_carafe_boot();

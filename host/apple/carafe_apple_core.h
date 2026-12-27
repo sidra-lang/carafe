@@ -30,9 +30,6 @@
 // Sidra Runtime & Exported Carafe App Entry Points
 // ============================================================================
 
-extern void  gc_init_with_stack(int64_t heap_words, void *stack_anchor);
-extern void  gc_enable_generational(void);
-extern void *gc_alloc_atomic(int64_t bytes);
 extern void  __sidra_carafe_boot(void);
 
 extern void    carafe_init(double w, double h, void *fv);

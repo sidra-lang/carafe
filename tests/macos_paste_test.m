@@ -252,6 +252,4 @@ void carafe_on_sse_event(int32_t id, const char *ev, const char *p, void *fv) { 
 void carafe_on_sse_error(int32_t id, const char *e, void *fv) { (void)id; (void)e; (void)fv; abort(); }
 void carafe_on_timer(int32_t id, void *fv) { (void)id; (void)fv; abort(); }
 void carafe_on_image_loaded(const char *u, double w, double h, void *fv) { (void)u; (void)w; (void)h; (void)fv; abort(); }
-void gc_init_with_stack(size_t s, void *p) { (void)s; (void)p; abort(); }
-void gc_enable_generational(void) { abort(); }
 void __sidra_carafe_boot(void) { abort(); }
