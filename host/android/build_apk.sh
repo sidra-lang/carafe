@@ -184,6 +184,9 @@ SO_PATH="$BUILD_DIR/apk/lib/arm64-v8a/lib${LIB_NAME}.so"
     "$RUNTIME_LIB" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} \
     -lEGL -lGLESv3 -landroid -ljnigraphics -llog -lm -ldl \
     -o "$SO_PATH"
+if [ -x "$NDK_BIN/llvm-strip" ]; then
+    "$NDK_BIN/llvm-strip" --strip-unneeded "$SO_PATH"
+fi
 
 # Step 3: Strict symbol verification on the shared library
 echo "[carafe-android] Verifying ELF symbols in $SO_PATH..."
@@ -228,7 +231,7 @@ echo "[carafe-android] Packaging APK -> $OUT_APK..."
 AAPT2_RES_ARGS=()
 if [ -n "$RES_DIR" ] && [ -d "$RES_DIR" ]; then
     "$BT_DIR/aapt2" compile --dir "$RES_DIR" -o "$BUILD_DIR/res.zip"
-    AAPT2_RES_ARGS=(-R "$BUILD_DIR/res.zip")
+    AAPT2_RES_ARGS=("$BUILD_DIR/res.zip")
 fi
 "$BT_DIR/aapt2" link \
     --manifest "$MANIFEST" \
