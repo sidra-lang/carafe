@@ -102,6 +102,7 @@
 - (UIViewController *)topPresentingVC;
 - (void)redrawIfDirty:(BOOL)force;
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
+- (int32_t)presentCompElasticScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
 - (void)syncSafeAreaAndTheme;
@@ -142,6 +143,17 @@ static int32_t carafe_platform_present_scroll(
     if (!g_ios_view) return 0;
     return [g_ios_view presentCompScrollClipX:clipX clipY:clipY clipW:clipW clipH:clipH
                                        deltaY:deltaY thumbY:thumbY inOverlay:inOverlay];
+}
+
+static int32_t carafe_platform_present_elastic_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay,
+    const float *bands, int32_t bandCount, float tailDy
+) {
+    if (!g_ios_view) return 0;
+    return [g_ios_view presentCompElasticScrollClipX:clipX clipY:clipY clipW:clipW clipH:clipH
+                                              deltaY:deltaY thumbY:thumbY inOverlay:inOverlay
+                                               bands:bands bandCount:bandCount tailDy:tailDy];
 }
 
 int32_t carafe_host_reduced_motion(void) {
@@ -703,6 +715,16 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     if (dpr < 1.0) dpr = 2.0;
     return carafe_metal_present_scroll(_renderer, (CAMetalLayer *)self.layer, self.bounds.size, dpr, &_lastDpr,
                                        &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv);
+}
+
+- (int32_t)presentCompElasticScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
+                                  deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv
+                                   bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy {
+    CGFloat dpr = self.window.screen.scale > 0 ? self.window.screen.scale : [UIScreen mainScreen].scale;
+    if (dpr < 1.0) dpr = 2.0;
+    return carafe_metal_present_elastic_scroll(_renderer, (CAMetalLayer *)self.layer, self.bounds.size, dpr, &_lastDpr,
+                                               &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv,
+                                               bands, bandCount, tailDy);
 }
 
 - (void)redrawIfDirty:(BOOL)force {

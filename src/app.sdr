@@ -27,7 +27,7 @@ use carafe.hmr.{
 }
 use carafe.text.{FontMono, MeasureFn, measurerNew, fallbackMeasure, TextEdit, editClamp, editHasSelection, editSelRange, utf8ByteToUtf16}
 use carafe.paint.{Painter, FrameBuffers, painterNew, painterFinish, painterVisualHash, painterRecordImageNaturalSize, painterImageNaturalSize}
-use carafe.flex.{shouldPinBottom, TreeNode, UiTree, CompScrollSpec, OvSlideSpec, compScrollDelta, treeNew, treeGet, treeGetGen, treeClearChildren, treeInvalidateTextMetrics, nodeLineHeight, textByteScreenPos, layoutTree, paintTreeUnified, paintTreeUnifiedTracked, hasVisibleOverlay, hasInteractiveOverlay, selectionOverlayTargets, markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty, nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorY, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection}
+use carafe.flex.{shouldPinBottom, TreeNode, UiTree, CompScrollSpec, OvSlideSpec, compScrollDelta, treeNew, treeGet, treeGetGen, treeClearChildren, treeInvalidateTextMetrics, nodeLineHeight, textByteScreenPos, layoutTree, paintTreeUnified, paintTreeUnifiedTracked, hasVisibleOverlay, hasInteractiveOverlay, selectionOverlayTargets, markPaintDirty, markOverlayPaintDirty, markSelectionPaintDirty, markNodePaintDirty, nodeInVisibleViewport, nodeScreenLayoutRect, nodeScreenInnerRect, hitTest, isNodeOccludedByOverlay, findScrollAncestor, findScrollAncestorY, findScrollAncestorX, findWheelAncestor, findEnclosingPromotedLayer, treeHasSelection}
 use carafe.render_tree.prepareElasticGpuBands
 use carafe.view.{View, mountView, setScrollRequestHook}
 use carafe.dsl.{Build, mount as dslMount}
@@ -1822,8 +1822,10 @@ def applyCompScrollY(
     if (@c.phase == CompIdle) CompStepNone
     else if (ownerDirtyAfterCb) {
         if (elasticNow) {
+            c.elasticGpuOnly <- false;
             setTreeElastic(t, c.nodeId, over)
         } else if (elasticWas) {
+            c.elasticGpuOnly <- false;
             setTreeElastic(t, -1, 0.0)
         };
         syncCompToTree(rt, c, clampedY);
@@ -1835,7 +1837,8 @@ def applyCompScrollY(
             let withinOverscan = absFloat(clampedY - @c.vboScrollY) < refillAt;
             let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
                 || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
-            if (withinOverscan && !hasLayerWork && emitCompElastic(rt, c, clampedY, over)) {
+            let canGpuElastic = (!elasticWas || @c.elasticGpuOnly) && withinOverscan && !hasLayerWork;
+            if (canGpuElastic && emitCompElastic(rt, c, clampedY, over)) {
                 setTreeElastic(t, c.nodeId, over);
                 c.elasticGpuOnly <- true;
                 c.renderedY <- effVisualY;
@@ -2187,8 +2190,10 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
             let rmDirty = reducedMotion();
             let overDirty = if (rmDirty) 0.0 else elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
             if (elasticOverscrollActive(overDirty, rmDirty)) {
+                c.elasticGpuOnly <- false;
                 setTreeElastic(t, c.nodeId, overDirty)
             } else if (treeElasticNodeId(t) == c.nodeId) {
+                c.elasticGpuOnly <- false;
                 setTreeElastic(t, -1, 0.0)
             };
             syncCompToTree(rt, c, clampedY);
@@ -3243,39 +3248,56 @@ def scheduleWheelSettle(rt: Runtime): Void = {
 }
 
 pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = {
-    discardSupersededScroll(rt);
-    let se = rt.scroll;
-    scrollEngineResetDesktopClick(se);
-    setTreeLastClickTargetId(rt.tree, -1);
-    setTreeLastClickCount(rt.tree, 0);
-    let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
-    let handledByComp = if (verticalDominant) {
-        let reused = match @se.comp {
+    if (absFloat(dx) <= 0.01 && absFloat(dy) <= 0.01) ()
+    else {
+        discardSupersededScroll(rt);
+        let se = rt.scroll;
+        scrollEngineResetDesktopClick(se);
+        setTreeLastClickTargetId(rt.tree, -1);
+        setTreeLastClickCount(rt.tree, 0);
+        let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
+        let horizontalDominant = absFloat(dx) > 0.01 && absFloat(dx) > absFloat(dy) * 1.5;
+        let canHorizontalBreakout = horizontalDominant && {
+            match @se.comp {
+                Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
+                    && x >= c.clipX && x <= c.clipX + c.clipW
+                    && y >= c.clipY && y <= c.clipY + c.clipH) ->
+                    syncCompToTreeQuiet(rt, c, clampFloat(0.0, c.maxScrollY, @c.curScrollY)),
+                _ -> (),
+            };
+            let hit = hitTest(rt.tree, x, y);
+            hit >= 0 && (findWheelAncestor(rt.tree, hit) >= 0 || findScrollAncestorX(rt.tree, hit) >= 0)
+        };
+        let reused = if (canHorizontalBreakout) false else match @se.comp {
             Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
                 && x >= c.clipX && x <= c.clipX + c.clipW
                 && y >= c.clipY && y <= c.clipY + c.clipH) -> {
-                let prevTarget = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
-                let nextTarget = wheelTargetWithOverscroll(prevTarget, dy, c.maxScrollY, c.clipH);
-                c.phase <- CompWheel;
-                c.velY <- 0.0;
-                if (dy < -1.0 && @c.curScrollY <= 0.5 && nextTarget <= 0.5 && !(@c.topPullFired)) {
-                    c.topPullFired <- true;
-                    fireTopPullFor(rt.tree, c.nodeId, c.nodeGen)
-                };
-                if (absFloat(nextTarget - @c.targetScrollY) >= 0.01 || absFloat(nextTarget - @c.curScrollY) >= 0.05) {
-                    c.anchorX <- x;
-                    c.anchorY <- y;
-                    c.targetScrollY <- nextTarget;
-                    scheduleWheelSettle(rt);
-                    (rt.host.asyncHost.requestRedraw)()
+                if (absFloat(dy) > 0.01) {
+                    let prevTarget = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
+                    let nextTarget = wheelTargetWithOverscroll(prevTarget, dy, c.maxScrollY, c.clipH);
+                    c.phase <- CompWheel;
+                    c.velY <- 0.0;
+                    if (dy < -1.0 && @c.curScrollY <= 0.5 && nextTarget <= 0.5 && !(@c.topPullFired)) {
+                        c.topPullFired <- true;
+                        fireTopPullFor(rt.tree, c.nodeId, c.nodeGen)
+                    };
+                    if (absFloat(nextTarget - @c.targetScrollY) >= 0.01 || absFloat(nextTarget - @c.curScrollY) >= 0.05) {
+                        c.anchorX <- x;
+                        c.anchorY <- y;
+                        c.targetScrollY <- nextTarget;
+                        scheduleWheelSettle(rt);
+                        (rt.host.asyncHost.requestRedraw)()
+                    }
+                } else if (@c.phase == CompWheel) {
+                    scheduleWheelSettle(rt)
                 };
                 true
             },
             _ -> false,
         };
-        if (reused) {
+        let handledByComp = if (reused) {
             true
-        } else {
+        } else if (verticalDominant) {
             flushCompScroll(rt, false, true);
             if (runtimeWheelTarget(rt, x, y)) {
                 match treeGetGen(rt.tree, @rt.cachedWheelScrollId, @rt.cachedWheelScrollGen) {
@@ -3293,17 +3315,17 @@ pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float
             } else {
                 false
             }
-        }
-    } else {
-        false
-    };
-    if (!handledByComp) {
-        stopScrollMomentum(rt, false);
-        let moved = handleScrollWheel(rt.tree, x, y, dx, dy);
-        if (moved && treeDragMode(rt.tree) == 2) {
-            handlePointerDrag(rt.tree, x, y)
+        } else {
+            false
         };
-        (rt.host.asyncHost.requestRedraw)()
+        if (!handledByComp) {
+            stopScrollMomentum(rt, false);
+            let moved = handleScrollWheel(rt.tree, x, y, dx, dy);
+            if (moved && treeDragMode(rt.tree) == 2) {
+                handlePointerDrag(rt.tree, x, y)
+            };
+            (rt.host.asyncHost.requestRedraw)()
+        }
     }
 }
 

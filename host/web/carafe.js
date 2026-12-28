@@ -2155,8 +2155,11 @@ export class CarafeWebGLRenderer {
     };
     const matchPromOwner = (fl) => {
       const id = fl.ent.id, layerInOv = (id === 1) || (id >= 16 && (fl.flags & 64) !== 0);
-      return id >= 16 && layerInOv === inOverlay && (fl.flags & 128) !== 0
-        && fl.bx < scR + 0.5 && fl.bx + fl.bw > clipX - 0.5 && fl.by < scB + 0.5 && fl.by + fl.bh > clipY - 0.5;
+      if (id < 16 || layerInOv !== inOverlay || (fl.flags & 128) === 0 || fl.op <= 0.001) return false;
+      if (fl.bw <= 0 || fl.bh <= 0) return false;
+      const lx0 = fl.bx * fl.sc + fl.tx, ly0 = fl.by * fl.sc + fl.ty;
+      const lx1 = (fl.bx + fl.bw) * fl.sc + fl.tx, ly1 = (fl.by + fl.bh) * fl.sc + fl.ty;
+      return lx0 <= clipX + 0.5 && lx1 >= scR - 0.5 && ly0 <= clipY + 0.5 && ly1 >= scB - 0.5;
     };
     const hasPromOwner = !isSlide && this.activeFrameLayers.some(matchPromOwner);
     const next = this.activeFrameLayers.map((fl) => {

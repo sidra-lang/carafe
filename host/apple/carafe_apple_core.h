@@ -83,6 +83,11 @@ static int32_t carafe_platform_present_scroll(
     float clipX, float clipY, float clipW, float clipH,
     float deltaY, float thumbY, int32_t inOverlay
 );
+static int32_t carafe_platform_present_elastic_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay,
+    const float *bands, int32_t bandCount, float tailDy
+);
 int32_t carafe_host_reduced_motion(void);
 int32_t carafe_host_dark_mode(void);
 int32_t carafe_host_native_input_edit_menu(void);
@@ -770,9 +775,11 @@ int32_t carafe_host_present_scroll(float clipX, float clipY, float clipW, float 
     return carafe_platform_present_scroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay);
 }
 
-int32_t carafe_host_present_elastic_scroll(float clipX, float clipY, float clipW, float clipH, float deltaY, float thumbY, int32_t inOverlay, const float *bands, int32_t bandCount, float tailDy) {
-    (void)clipX; (void)clipY; (void)clipW; (void)clipH; (void)deltaY; (void)thumbY; (void)inOverlay; (void)bands; (void)bandCount; (void)tailDy;
-    return 0;
+int32_t carafe_host_present_elastic_scroll(float clipX, float clipY, float clipW, float clipH, float deltaY, float thumbY, int32_t inOverlay, const void *bands_arr, int32_t bandCount, float tailDy) {
+    if (bandCount < 0) return 0;
+    if (bandCount > 64) bandCount = 64;
+    const float *src = (bands_arr && bandCount > 0) ? (const float *)((const char *)bands_arr + 8) : NULL;
+    return carafe_platform_present_elastic_scroll(clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay, src, bandCount, tailDy);
 }
 
 // ============================================================================
@@ -1088,6 +1095,11 @@ static NSString * const kCarafeMetalShaders = @""
 "    float  scrollChild;\n"
 "    float4 layerXf;\n"
 "    float4 layerClip;\n"
+"    int    elasticCount;\n"
+"    float  elasticTailDy;\n"
+"    float2 _elasticPad;\n"
+"    float4 elasticCuts[16];\n"
+"    float4 elasticDys[16];\n"
 "};\n"
 "\n"
 "struct UberInstance {\n"
@@ -1230,13 +1242,32 @@ static NSString * const kCarafeMetalShaders = @""
 "        }\n"
 "    }\n"
 "    if (scrollContent) {\n"
-"        b.y += u.scrollShift.x;\n"
+"        float totalShift = u.scrollShift.x;\n"
+"        if (u.elasticCount >= 0) {\n"
+"            float cy = b.y + 0.5f * b.w + u.scrollShift.x;\n"
+"            float eDy = u.elasticTailDy;\n"
+"            for (int grp = 0; grp < 16; grp++) {\n"
+"                int baseIdx = grp << 2;\n"
+"                if (baseIdx >= u.elasticCount) break;\n"
+"                float4 cv = u.elasticCuts[grp];\n"
+"                int lastInGrp = u.elasticCount - baseIdx - 1;\n"
+"                if (lastInGrp >= 3 && cy >= cv.w) continue;\n"
+"                float4 dv = u.elasticDys[grp];\n"
+"                if (cy < cv.x) { eDy = dv.x; break; }\n"
+"                if (lastInGrp >= 1 && cy < cv.y) { eDy = dv.y; break; }\n"
+"                if (lastInGrp >= 2 && cy < cv.z) { eDy = dv.z; break; }\n"
+"                if (lastInGrp >= 3 && cy < cv.w) { eDy = dv.w; break; }\n"
+"                break;\n"
+"            }\n"
+"            totalShift += eDy;\n"
+"        }\n"
+"        b.y += totalShift;\n"
 "        // The viewport stays fixed. A tighter content clip travels with its primitive.\n"
 "        float scB = u.scrollClip.y + u.scrollClip.w;\n"
-"        if (fabs(q.clip.y - u.scrollClip.y) > 0.5 || fabs((q.clip.y + q.clip.w) - scB) > 0.5) {\n"
-"            float ny0 = max(u.scrollClip.y, c.y + u.scrollShift.x);\n"
-"            float ny1 = min(scB, c.y + c.w + u.scrollShift.x);\n"
-"            c.y = ny0; c.w = max(0.0, ny1 - ny0);\n"
+"        if (fabs(q.clip.y - u.scrollClip.y) > 0.5f || fabs((q.clip.y + q.clip.w) - scB) > 0.5f) {\n"
+"            float ny0 = max(u.scrollClip.y, c.y + totalShift);\n"
+"            float ny1 = min(scB, c.y + c.w + totalShift);\n"
+"            c.y = ny0; c.w = max(0.0f, ny1 - ny0);\n"
 "        } else { c.yw = q.clip.yw; }\n"
 "    }\n"
 "    if (u.layerClip.z > 0.0) {\n"
@@ -1376,17 +1407,62 @@ static NSString * const kCarafeMetalShaders = @""
 // Metal GPU Renderer + White-Mask CoreText Atlas + Dual-Layer Ring VBO + Uniform Scroll
 // ============================================================================
 
+#define CARAFE_MAX_ELASTIC_BANDS 64
+#define CARAFE_ELASTIC_GROUPS    16
+
 typedef struct {
-    float viewport[2];
-    float dpr;
-    float textGamma;
-    float scrollClip[4];
-    float scrollShift[2];
-    float bgLum;
-    float scrollChild;
-    float layerXf[4];
-    float layerClip[4];
+    float   viewport[2];
+    float   dpr;
+    float   textGamma;
+    float   scrollClip[4];
+    float   scrollShift[2];
+    float   bgLum;
+    float   scrollChild;
+    float   layerXf[4];
+    float   layerClip[4];
+    int32_t elasticCount;
+    float   elasticTailDy;
+    float   _elasticPad[2];
+    float   elasticCuts[CARAFE_ELASTIC_GROUPS][4];
+    float   elasticDys[CARAFE_ELASTIC_GROUPS][4];
 } UniformsCPU;
+
+_Static_assert(sizeof(UniformsCPU) == 608, "UniformsCPU must match MSL Uniforms (608 bytes)");
+
+typedef struct {
+    BOOL active;
+    int32_t count;
+    float tailDy;
+    float bands[CARAFE_MAX_ELASTIC_BANDS * 2];
+} CarafeElasticState;
+
+static inline float carafe_sample_elastic_dy(const CarafeElasticState *el, float cy) {
+    if (!el || !el->active) return 0.0f;
+    for (int32_t i = 0; i < el->count; i++) {
+        if (cy < el->bands[i * 2]) return el->bands[i * 2 + 1];
+    }
+    return el->tailDy;
+}
+
+static inline void carafe_pack_elastic_uniforms(UniformsCPU *uni, const CarafeElasticState *el) {
+    if (!el || !el->active) {
+        uni->elasticCount = -1;
+        uni->elasticTailDy = 0.0f;
+        return;
+    }
+    int32_t n = el->count;
+    if (n < 0) n = 0;
+    if (n > CARAFE_MAX_ELASTIC_BANDS) n = CARAFE_MAX_ELASTIC_BANDS;
+    uni->elasticCount = n;
+    uni->elasticTailDy = el->tailDy;
+    memset(uni->elasticCuts, 0, sizeof(uni->elasticCuts));
+    memset(uni->elasticDys, 0, sizeof(uni->elasticDys));
+    for (int32_t i = 0; i < n; i++) {
+        int32_t g = i >> 2, c = i & 3;
+        uni->elasticCuts[g][c] = el->bands[i * 2];
+        uni->elasticDys[g][c] = el->bands[i * 2 + 1];
+    }
+}
 
 typedef struct {
     float bounds[4];
@@ -1519,6 +1595,17 @@ typedef struct {
     float scX, scY, scW, scH, shX, shY;
 } MetalFrameLayer;
 
+static inline BOOL carafe_metal_match_prom_owner(MetalFrameLayer f, BOOL inOv, float cx, float cy, float scR, float scB) {
+    BOOL fInOv = (f.layerId == 1) || (f.layerId >= 16 && (f.flags & 64) != 0);
+    if (f.layerId < 16 || fInOv != inOv || (f.flags & 128) == 0 || f.op <= 0.001f) return NO;
+    if (f.bw <= 0.0f || f.bh <= 0.0f) return NO;
+    float lx0 = f.bx * f.sc + f.tx;
+    float ly0 = f.by * f.sc + f.ty;
+    float lx1 = (f.bx + f.bw) * f.sc + f.tx;
+    float ly1 = (f.by + f.bh) * f.sc + f.ty;
+    return lx0 <= cx + 0.5f && lx1 >= scR - 0.5f && ly0 <= cy + 0.5f && ly1 >= scB - 0.5f;
+}
+
 @interface CarafeMetalLayer : NSObject {
 @public
     int32_t layerId, contentGen, atlasGen, count, batchCount, batchCap, ringSlot;
@@ -1580,7 +1667,7 @@ typedef struct {
     uint32_t _lastBgColor;
     uint64_t _uploadedFrameSeq;
     // Last absolute uniform override for drawable-only redraws.
-    struct { BOOL active, overlay; float x, y, w, h, dy, thumb; } _replay;
+    struct { BOOL active, overlay; float x, y, w, h, dy, thumb; CarafeElasticState elastic; } _replay;
     id<MTLCommandBuffer> _lastCmd;
     UberInstCPU *_instBuf;
     int32_t _instCap;
@@ -1597,6 +1684,7 @@ typedef struct {
 - (void)renderIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 - (void)renderIntoTexture:(id<MTLTexture>)target logicalW:(float)w logicalH:(float)h dpr:(float)dpr;
 - (BOOL)renderCompScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv;
+- (BOOL)renderCompElasticScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy;
 - (void)uploadImageUrl:(NSString *)urlStr base64:(NSString *)b64;
 - (void)invalidateFontCaches;
 @end
@@ -2526,7 +2614,8 @@ void carafe_host_configure_font_slot(
 - (void)submitTarget:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable
              bgColor:(uint32_t)bgColor w:(float)w h:(float)h dpr:(float)dpr
          compScroll:(BOOL)compScroll clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
-             deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv syncTransaction:(BOOL)syncTx {
+             deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv
+            elastic:(const CarafeElasticState *)elastic syncTransaction:(BOOL)syncTx {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -2549,7 +2638,12 @@ void carafe_host_configure_font_slot(
     float bgG = ((bgColor >> 16) & 0xFF) / 255.0f;
     float bgB = ((bgColor >> 8) & 0xFF) / 255.0f;
     float bgLum = bgR * 0.299f + bgG * 0.587f + bgB * 0.114f;
-    UniformsCPU uniFrag = { { w, h }, dpr, 1.0f, { 0, 0, 0, 0 }, { 0, 0 }, bgLum, 0.0f, { 0, 0, 1, 1 }, { 0, 0, 0, 0 } };
+    UniformsCPU uniFrag;
+    memset(&uniFrag, 0, sizeof(uniFrag));
+    uniFrag.viewport[0] = w; uniFrag.viewport[1] = h;
+    uniFrag.dpr = dpr; uniFrag.textGamma = 1.0f; uniFrag.bgLum = bgLum;
+    uniFrag.layerXf[2] = 1.0f; uniFrag.layerXf[3] = 1.0f;
+    uniFrag.elasticCount = -1;
     [enc setFragmentBytes:&uniFrag length:sizeof(uniFrag) atIndex:0];
     id<MTLTexture> boundImg = _dummyTex;
     float invDpr = dpr > 0.0f ? (1.0f / dpr) : 1.0f;
@@ -2558,10 +2652,7 @@ void carafe_host_configure_font_slot(
     BOOL hasPromOwner = NO;
     if (compScroll && !isCompSlide) {
         for (int32_t j = 0; j < _frameLayerCount; j++) {
-            MetalFrameLayer f = _frameLayers[j];
-            BOOL fInOv = (f.layerId == 1) || (f.layerId >= 16 && (f.flags & 64) != 0);
-            if (f.layerId >= 16 && fInOv == inOv && (f.flags & 128) != 0
-                && f.bx < scR + 0.5f && f.bx + f.bw > cx - 0.5f && f.by < scB + 0.5f && f.by + f.bh > cy - 0.5f) {
+            if (carafe_metal_match_prom_owner(_frameLayers[j], inOv, cx, cy, scR, scB)) {
                 hasPromOwner = YES;
                 break;
             }
@@ -2573,6 +2664,7 @@ void carafe_host_configure_font_slot(
         CarafeMetalLayer *ent = _layers[@(fl.layerId)];
         if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->lastBuf) continue;
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
+        const CarafeElasticState *layerElastic = NULL;
         BOOL isOvSlide = (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 8) != 0;
         if (isOvSlide) { scX = 0.0f; scY = 0.0f; scW = -1.0f; scH = h; }
         BOOL hasSc = ((fl.flags & 2) != 0) || isOvSlide;
@@ -2581,13 +2673,13 @@ void carafe_host_configure_font_slot(
             if (layerInOv == inOv) {
                 isOvSlide = NO; hasSc = NO; scX = scY = scW = scH = shX = shY = 0;
                 if (isCompSlide && (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2)) { isOvSlide = YES; hasSc = YES; scW = -1; scH = h; shX = dy; shY = ty; }
-                else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
-                else if (!isCompSlide && hasPromOwner && fl.layerId >= 16 && (fl.flags & 128) != 0
-                    && fl.bx < scR + 0.5f && fl.bx + fl.bw > cx - 0.5f && fl.by < scB + 0.5f && fl.by + fl.bh > cy - 0.5f) {
-                    hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+                else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; layerElastic = elastic; }
+                else if (!isCompSlide && hasPromOwner && carafe_metal_match_prom_owner(fl, inOv, cx, cy, scR, scB)) {
+                    hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; layerElastic = elastic;
                 }
                 else if (!isCompSlide && (fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 32) != 0 && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
-                    hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+                    float eDy = (elastic && elastic->active) ? carafe_sample_elastic_dy(elastic, (fl.by + fl.bh * 0.5f) * fl.sc + fl.ty + dy) : 0.0f;
+                    hasSc = YES; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy + eDy; shY = ty;
                 }
             }
         }
@@ -2596,15 +2688,20 @@ void carafe_host_configure_font_slot(
         float lcw = ((fl.layerId >= 16 || fl.layerId == 2) && fl.cw > 0.0f) ? fl.cw : 0.0f;
         float snapTx = (fl.sc == 1.0f) ? (roundf(fl.tx * dpr) * invDpr) : fl.tx;
         float snapTy = (fl.sc == 1.0f) ? (roundf(fl.ty * dpr) * invDpr) : fl.ty;
-        UniformsCPU uni = {
-            { w, h }, dpr, 1.0f,
-            { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
-            { snapShX, hasSc ? snapShY : 0.0f }, bgLum, (fl.flags & 32) ? 1.0f : 0.0f,
-            { snapTx, snapTy, fl.sc, fl.op },
-            { lcw > 0.0f ? fl.cx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
-        };
+        UniformsCPU uni;
+        memset(&uni, 0, sizeof(uni));
+        uni.viewport[0] = w; uni.viewport[1] = h;
+        uni.dpr = dpr; uni.textGamma = 1.0f;
+        uni.scrollClip[0] = hasSc ? scX : 0.0f; uni.scrollClip[1] = hasSc ? scY : 0.0f;
+        uni.scrollClip[2] = hasSc ? scW : 0.0f; uni.scrollClip[3] = hasSc ? scH : 0.0f;
+        uni.scrollShift[0] = snapShX; uni.scrollShift[1] = hasSc ? snapShY : 0.0f;
+        uni.bgLum = bgLum; uni.scrollChild = (fl.flags & 32) ? 1.0f : 0.0f;
+        uni.layerXf[0] = snapTx; uni.layerXf[1] = snapTy; uni.layerXf[2] = fl.sc; uni.layerXf[3] = fl.op;
+        uni.layerClip[0] = lcw > 0.0f ? fl.cx : 0.0f; uni.layerClip[1] = lcw > 0.0f ? fl.cy : 0.0f;
+        uni.layerClip[2] = lcw; uni.layerClip[3] = lcw > 0.0f ? fl.ch : 0.0f;
+        carafe_pack_elastic_uniforms(&uni, (hasSc && scW > 0.0f) ? layerElastic : NULL);
         [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
-        BOOL cullSc = hasSc && scW > 0.0f;
+        BOOL cullSc = hasSc && scW > 0.0f && uni.elasticCount < 0;
         [self encodeLayer:enc layer:ent boundImg:&boundImg uni:&uni scX:(cullSc ? scX : 0) scY:(cullSc ? scY : 0)
                       scW:(cullSc ? scW : 0) scH:(cullSc ? scH : 0) shiftY:(cullSc ? snapShX : 0)];
     }
@@ -2708,6 +2805,7 @@ void carafe_host_configure_font_slot(
     _lastBgColor = g_bg_color; _lastW = w; _lastH = h; _lastDpr = dpr;
     _uploadedFrameSeq = g_frame_seq;
     _replay.active = NO;
+    _replay.elastic.active = NO;
 }
 
 - (BOOL)renderCompScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable
@@ -2718,9 +2816,39 @@ void carafe_host_configure_font_slot(
         dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
         if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) [self uploadCapturedFrameW:_lastW h:_lastH dpr:_lastDpr];
         if (![self canCompScroll:inOv]) { dispatch_semaphore_signal(_inFlightSem); return NO; }
-        _replay = (typeof(_replay)){ YES, inOv, cx, cy, cw, ch, dy, ty };
+        memset(&_replay, 0, sizeof(_replay));
+        _replay.active = YES; _replay.overlay = inOv;
+        _replay.x = cx; _replay.y = cy; _replay.w = cw; _replay.h = ch; _replay.dy = dy; _replay.thumb = ty;
+        _replay.elastic.active = NO;
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:_lastW h:_lastH dpr:_lastDpr
-                compScroll:YES clipX:cx clipY:cy clipW:cw clipH:ch deltaY:dy thumbY:ty inOverlay:inOv syncTransaction:NO];
+                compScroll:YES clipX:cx clipY:cy clipW:cw clipH:ch deltaY:dy thumbY:ty inOverlay:inOv
+                   elastic:NULL syncTransaction:NO];
+        return YES;
+    }
+}
+
+- (BOOL)renderCompElasticScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable
+                                     clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
+                                    deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv
+                                     bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy {
+    if (!target || !_uberPipe || ![self canCompScroll:inOv]) return NO;
+    if (bandCount < 0) return NO;
+    if (bandCount > CARAFE_MAX_ELASTIC_BANDS) bandCount = CARAFE_MAX_ELASTIC_BANDS;
+    if (bandCount > 0 && !bands) return NO;
+    @autoreleasepool {
+        dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+        if (_uploadedFrameSeq != g_frame_seq && g_op_count > 0 && _lastW > 0.0f) [self uploadCapturedFrameW:_lastW h:_lastH dpr:_lastDpr];
+        if (![self canCompScroll:inOv]) { dispatch_semaphore_signal(_inFlightSem); return NO; }
+        memset(&_replay, 0, sizeof(_replay));
+        _replay.active = YES; _replay.overlay = inOv;
+        _replay.x = cx; _replay.y = cy; _replay.w = cw; _replay.h = ch; _replay.dy = dy; _replay.thumb = ty;
+        _replay.elastic.active = YES;
+        _replay.elastic.count = bandCount;
+        _replay.elastic.tailDy = tailDy;
+        if (bandCount > 0) memcpy(_replay.elastic.bands, bands, (size_t)bandCount * 2u * sizeof(float));
+        [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:_lastW h:_lastH dpr:_lastDpr
+                compScroll:YES clipX:cx clipY:cy clipW:cw clipH:ch deltaY:dy thumbY:ty inOverlay:inOv
+                   elastic:&_replay.elastic syncTransaction:NO];
         return YES;
     }
 }
@@ -2771,7 +2899,9 @@ void carafe_host_configure_font_slot(
         }
         [self submitTarget:target drawable:drawable bgColor:_lastBgColor w:w h:h dpr:dpr
                 compScroll:_replay.active clipX:_replay.x clipY:_replay.y clipW:_replay.w clipH:_replay.h
-                deltaY:_replay.dy thumbY:_replay.thumb inOverlay:_replay.overlay syncTransaction:syncTx];
+                deltaY:_replay.dy thumbY:_replay.thumb inOverlay:_replay.overlay
+                   elastic:(_replay.active && _replay.elastic.active ? &_replay.elastic : NULL)
+           syncTransaction:syncTx];
     }
 }
 @end
@@ -2812,6 +2942,33 @@ static inline int32_t carafe_metal_present_scroll(
     if ([renderer renderCompScrollIntoTexture:drawable.texture drawable:drawable
                                         clipX:cx clipY:cy clipW:cw clipH:ch
                                        deltaY:dy thumbY:ty inOverlay:(inOv != 0)]) {
+        *presentedFlag = YES;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int32_t carafe_metal_present_elastic_scroll(
+    CarafeMetalRenderer *renderer, CAMetalLayer *ml, CGSize sz, CGFloat dpr, CGFloat *lastDpr,
+    BOOL *presentedFlag, float cx, float cy, float cw, float ch, float dy, float ty, int32_t inOv,
+    const float *bands, int32_t bandCount, float tailDy
+) {
+    if (sz.width <= 0 || sz.height <= 0 || !renderer || ![renderer canCompScroll:(inOv != 0)]) return 0;
+#if !CARAFE_IOS
+    if (ml.presentsWithTransaction) return 0;
+#endif
+    if (![renderer matchesViewportW:(float)sz.width h:(float)sz.height dpr:(float)dpr]) return 0;
+    CGSize wantSize = carafe_metal_pixel_size(sz, dpr);
+    id<CAMetalDrawable> drawable = carafe_metal_next_drawable(ml, sz, dpr, lastDpr);
+    if (!drawable) return 0;
+    if (drawable.texture.width != (NSUInteger)wantSize.width ||
+        drawable.texture.height != (NSUInteger)wantSize.height) {
+        return 0;
+    }
+    if ([renderer renderCompElasticScrollIntoTexture:drawable.texture drawable:drawable
+                                               clipX:cx clipY:cy clipW:cw clipH:ch
+                                              deltaY:dy thumbY:ty inOverlay:(inOv != 0)
+                                               bands:bands bandCount:bandCount tailDy:tailDy]) {
         *presentedFlag = YES;
         return 1;
     }

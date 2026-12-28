@@ -9044,6 +9044,7 @@ def main(): Void = {
     testElasticSpacingOverscroll();
     testElasticGalleryNestedAndWheel();
     testElasticLineAndParagraphOverscroll();
+    testWheelZeroDeltaDiagonalNoiseAndElasticGpuGuard();
     testUnifiedWindowChrome();
     testNestedVirtualListOverscanAndPin();
     testTouchDragYieldsToVerticalScrollBox();
@@ -20072,4 +20073,136 @@ def testAdaptiveSheetScrollTopDismissHandoff(): Void = {
     runtimeDispose(shortT.rt);
 
     printLn("[PASS] adaptiveSheet scroll-at-top -> GPU AutoLayer dismiss handoff, multi-detent step-down, spring-back, flick, scroll-first & virtualList")
+}
+
+def testWheelZeroDeltaDiagonalNoiseAndElasticGpuGuard(): Void = {
+    let t = testerNew(420.0, 480.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                let i = cell 0;
+                while (@i < 24) {
+                    let idx = @i;
+                    if (idx == 4) {
+                        let _ = scrollBoxX(() -> {
+                            let _ = row(() -> {
+                                let _ = text("WIDE_HORIZONTAL_CODE_BLOCK_CONTENT_FOR_BREAKOUT_TEST") |> width(900.0);
+                                ()
+                            }) |> width(900.0) |> height(44.0);
+                            ()
+                        }) |> fillW |> height(44.0) |> testId("nested-hscroll");
+                        ()
+                    } else {
+                        let _ = col(() -> {
+                            let _ = text("Row " + intToStr(idx));
+                            ()
+                        }) |> fillW |> height(48.0);
+                        ()
+                    };
+                    i <- @i + 1
+                };
+                ()
+            }) |> fillW |> gap(8.0) |> pad(12.0);
+            ()
+        }) |> fill |> clip |> testId("vscroll-noise");
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    let _ = testerStep(t);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+
+    // 1. Top elastic overscroll via trackpad wheel + interleaved (0,0) AppKit phase bookends & diagonal trackpad jitter
+    let baseRep0 = testerBaseRepaintCount(t);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, -30.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let over1 = carafe.tree.treeElasticOverY(t.rt.tree);
+    assert(over1 < -5.0);
+
+    // Zero-delta phase event (e.g. NSEventPhaseMayBegin / NSEventPhaseEnded) MUST NOT kill CompWheel or snap elastic to 0
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 0.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) <= over1 + 0.05);
+
+    // Diagonal trackpad noise (dx > dy * 1.5) over vertical-only area MUST NOT kill CompWheel or snap elastic to 0
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 3.0, -1.5);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let over2 = carafe.tree.treeElasticOverY(t.rt.tree);
+    assert(over2 < over1 - 0.1);
+
+    // Pure tiny horizontal micro-jitter (dx=1.5, dy=0) while stretched MUST NOT snap elastic back to 0
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 1.5, 0.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) <= over2 + 0.05);
+
+    // Wait for wheel settle timer -> smooth CompInertia spring-back to 0 (no abrupt jump while stretching)
+    let _ = testerAdvanceMs(t, 140);
+    let _ = testerStep(t);
+    let sp = cell 0;
+    while (@sp < 90 && match @t.rt.scroll.comp { Some(_) -> true, None -> false }) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        sp <- @sp + 1
+    };
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    let _ = baseRep0;
+
+    // 2. Normal vertical wheel scrolling + diagonal noise keeps CompWheel active with ZERO redundant Base repaints
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 40.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let repBeforeNoise = testerBaseRepaintCount(t);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 0.0);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 2.5, 1.0);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 1.0, 0.0);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 25.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(testerBaseRepaintCount(t) == repBeforeNoise);
+    assert(match @t.rt.scroll.comp { Some(_) -> true, None -> false });
+
+    // 3. Genuine horizontal swipe over nested scrollBoxX at its LIVE visual screen position DOES break out and scroll horizontally!
+    let liveScrollShift = match @t.rt.scroll.comp {
+        Some(c) -> clampFloat(0.0, c.maxScrollY, @c.curScrollY) - @c.wasmScrollY,
+        None -> 0.0,
+    };
+    let hr = testerBounds(t, "nested-hscroll");
+    let hx = hr.x + hr.w * 0.5;
+    let hy = hr.y + hr.h * 0.5 - liveScrollShift;
+    runtimeScrollWheel(t.rt, hx, hy, 32.0, 1.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    match testerFindTag(t, "nested-hscroll") {
+        Some(hn) -> assert(carafe.tree.nodeScrollX(hn) > 10.0),
+        None -> assert(false),
+    };
+
+    // 4. Bottom elastic overscroll continuity across diagonal noise & (0,0) events
+    match testerFindTag(t, "vscroll-noise") {
+        Some(vn) -> {
+            let maxY = carafe.tree.nodeContentH(vn) - (carafe.tree.nodeInnerRect(vn)).h;
+            runtimeScrollSetY(t.rt, carafe.tree.nodeIdOf(vn), maxY)
+        },
+        None -> assert(false),
+    };
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 35.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let bOver1 = carafe.tree.treeElasticOverY(t.rt.tree);
+    assert(bOver1 > 5.0);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 0.0);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, -3.0, 1.5);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, -1.5, 0.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) > bOver1 + 0.1);
+
+    runtimeDispose(t.rt);
+    printLn("[PASS] wheel zero-delta/diagonal noise preserves CompWheel & elastic overscroll, horizontal scrollBoxX breakout works")
 }
