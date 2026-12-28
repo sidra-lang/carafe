@@ -933,22 +933,25 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     carafe_platform_schedule_redraw();
 }
 
+static inline int32_t carafe_ns_phase_code(NSEventPhase p) {
+    if (p == NSEventPhaseMayBegin) return 1;
+    if (p == NSEventPhaseBegan) return 2;
+    if (p == NSEventPhaseChanged) return 3;
+    if (p == NSEventPhaseStationary) return 4;
+    if (p == NSEventPhaseEnded) return 5;
+    if (p == NSEventPhaseCancelled) return 6;
+    return 0;
+}
+
 - (void)scrollWheel:(NSEvent *)ev {
     double dy = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaY : -ev.scrollingDeltaY * 14.0;
     double dx = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaX : -ev.scrollingDeltaX * 14.0;
-    NSEventPhase ph = ev.phase;
-    NSEventPhase mph = ev.momentumPhase;
-    BOOL isEnd = (ph == NSEventPhaseEnded || ph == NSEventPhaseCancelled ||
-                  mph == NSEventPhaseEnded || mph == NSEventPhaseCancelled);
+    int32_t ph = carafe_ns_phase_code(ev.phase);
+    int32_t mph = carafe_ns_phase_code(ev.momentumPhase);
     BOOL hasDelta = (fabs(dx) >= 1e-6 || fabs(dy) >= 1e-6);
-    if (!hasDelta && !isEnd) return;
-    if (hasDelta) {
-        NSPoint p = [self localPt:ev];
-        carafe_scroll_wheel(p.x, p.y, dx, dy, NULL);
-    }
-    if (isEnd) {
-        carafe_scroll_wheel_end(NULL);
-    }
+    if (!hasDelta && ph == 0 && mph == 0) return;
+    NSPoint p = [self localPt:ev];
+    carafe_scroll_wheel_phase(p.x, p.y, dx, dy, ph, mph, NULL);
     carafe_platform_schedule_redraw();
 }
 

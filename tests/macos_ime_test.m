@@ -28,11 +28,24 @@ void carafe_touch_end(double x, double y, void *fv) { (void)x; (void)y; (void)fv
 static int g_wheel_calls = 0;
 static double g_wheel_last_dx = 0.0, g_wheel_last_dy = 0.0;
 static int g_wheel_end_calls = 0;
+static int g_wheel_phase_calls = 0;
+static int32_t g_wheel_last_phase = -1, g_wheel_last_mphase = -1;
+static double g_wheel_phase_dx = 0.0, g_wheel_phase_dy = 0.0;
 void carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv) {
     (void)x; (void)y; (void)fv;
     g_wheel_calls++; g_wheel_last_dx = dx; g_wheel_last_dy = dy;
 }
 void carafe_scroll_wheel_end(void *fv) { (void)fv; g_wheel_end_calls++; }
+void carafe_scroll_wheel_phase(double x, double y, double dx, double dy, int32_t phase, int32_t momentumPhase, void *fv) {
+    (void)x; (void)y; (void)fv;
+    g_wheel_phase_calls++;
+    g_wheel_phase_dx = dx;
+    g_wheel_phase_dy = dy;
+    g_wheel_last_phase = phase;
+    g_wheel_last_mphase = momentumPhase;
+    if (fabs(dx) >= 1e-6 || fabs(dy) >= 1e-6) { g_wheel_calls++; g_wheel_last_dx = dx; g_wheel_last_dy = dy; }
+    if (phase == 5 || phase == 6 || momentumPhase == 5 || momentumPhase == 6) g_wheel_end_calls++;
+}
 void carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv) { (void)key; (void)shift; (void)cmd; (void)fv; }
 void carafe_text_input(const char *txt, void *fv) { (void)txt; (void)fv; }
 void carafe_blur(void *fv) { (void)fv; }
@@ -310,38 +323,50 @@ int main(void) {
         carafe_host_blur_ime();
         puts("PASS 9: Input switch clears marked state and bridge fallback works");
 
-        // 11. Trackpad scrollWheel: phase semantics (ignore zero-delta MayBegin/Began/Stationary;
-        //     always dispatch carafe_scroll_wheel_end on Ended/Cancelled & momentum Ended/Cancelled)
-        g_wheel_calls = 0; g_wheel_end_calls = 0;
+        // 11. Trackpad scrollWheel: authoritative phase + momentumPhase forwarding
+        g_wheel_calls = 0; g_wheel_end_calls = 0; g_wheel_phase_calls = 0;
+        g_wheel_last_phase = -1; g_wheel_last_mphase = -1;
         MockScrollEvent *ev = [[MockScrollEvent alloc] init];
         ev.hasPreciseScrollingDeltas = YES;
         ev.locationInWindow = NSMakePoint(120.0, 200.0);
 
         ev.phase = NSEventPhaseMayBegin; ev.momentumPhase = NSEventPhaseNone; ev.scrollingDeltaX = 0; ev.scrollingDeltaY = 0;
         [view scrollWheel:(NSEvent *)ev];
-        ev.phase = NSEventPhaseBegan; [view scrollWheel:(NSEvent *)ev];
-        ev.phase = NSEventPhaseStationary; [view scrollWheel:(NSEvent *)ev];
-        assert(g_wheel_calls == 0 && g_wheel_end_calls == 0);
+        assert(g_wheel_phase_calls == 1 && g_wheel_last_phase == 1 && g_wheel_last_mphase == 0 && g_wheel_calls == 0);
 
-        ev.phase = NSEventPhaseChanged; ev.scrollingDeltaY = 14.0;
+        ev.phase = NSEventPhaseBegan; [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_phase_calls == 2 && g_wheel_last_phase == 2 && g_wheel_last_mphase == 0);
+
+        ev.phase = NSEventPhaseStationary; [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_phase_calls == 3 && g_wheel_last_phase == 4 && g_wheel_last_mphase == 0 && g_wheel_end_calls == 0);
+
+        ev.phase = NSEventPhaseChanged; ev.scrollingDeltaY = -14.0;
         [view scrollWheel:(NSEvent *)ev];
-        assert(g_wheel_calls == 1 && g_wheel_end_calls == 0 && fabs(g_wheel_last_dy - (-14.0)) < 1e-6);
+        assert(g_wheel_phase_calls == 4 && g_wheel_last_phase == 3 && g_wheel_last_mphase == 0);
+        assert(fabs(g_wheel_phase_dy - 14.0) < 1e-6);
 
         ev.phase = NSEventPhaseEnded; ev.scrollingDeltaX = 0; ev.scrollingDeltaY = 0;
         [view scrollWheel:(NSEvent *)ev];
-        assert(g_wheel_calls == 1 && g_wheel_end_calls == 1);
+        assert(g_wheel_phase_calls == 5 && g_wheel_last_phase == 5 && g_wheel_last_mphase == 0 && g_wheel_end_calls == 1);
 
-        ev.phase = NSEventPhaseCancelled; [view scrollWheel:(NSEvent *)ev];
-        assert(g_wheel_calls == 1 && g_wheel_end_calls == 2);
-
-        ev.phase = NSEventPhaseNone; ev.momentumPhase = NSEventPhaseEnded;
+        ev.phase = NSEventPhaseNone; ev.momentumPhase = NSEventPhaseBegan; ev.scrollingDeltaY = -18.0;
         [view scrollWheel:(NSEvent *)ev];
-        assert(g_wheel_calls == 1 && g_wheel_end_calls == 3);
+        assert(g_wheel_phase_calls == 6 && g_wheel_last_phase == 0 && g_wheel_last_mphase == 2 && fabs(g_wheel_phase_dy - 18.0) < 1e-6);
+
+        ev.momentumPhase = NSEventPhaseEnded; ev.scrollingDeltaY = 0;
+        [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_phase_calls == 7 && g_wheel_last_phase == 0 && g_wheel_last_mphase == 5 && g_wheel_end_calls == 2);
 
         ev.momentumPhase = NSEventPhaseCancelled;
         [view scrollWheel:(NSEvent *)ev];
-        assert(g_wheel_calls == 1 && g_wheel_end_calls == 4);
-        puts("PASS 10: macOS trackpad scrollWheel phase dispatch (ignore MayBegin/Began/Stationary, release spring on Ended/Cancelled)");
+        assert(g_wheel_phase_calls == 8 && g_wheel_last_phase == 0 && g_wheel_last_mphase == 6 && g_wheel_end_calls == 3);
+
+        // Discrete mouse wheel (phase=0, momentumPhase=0)
+        ev.hasPreciseScrollingDeltas = NO;
+        ev.phase = NSEventPhaseNone; ev.momentumPhase = NSEventPhaseNone; ev.scrollingDeltaY = -2.0;
+        [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_phase_calls == 9 && g_wheel_last_phase == 0 && g_wheel_last_mphase == 0 && fabs(g_wheel_phase_dy - 28.0) < 1e-6);
+        puts("PASS 10: macOS trackpad scrollWheel phase + momentumPhase forwarding");
 
         puts("ALL macOS IME tests PASSED");
     }

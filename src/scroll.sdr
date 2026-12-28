@@ -151,6 +151,9 @@ pub data ScrollEngine {
     longPressTimerId: Cell Int,
     wheelSettleTimerId: Cell Int,
     lastWheelTs: Cell Float,
+    wheelPhase: Cell WheelPhaseState,
+    wheelLastDeltaTs: Cell Float,
+    wheelInstVelY: Cell Float,
     lastTapTs: Cell Float,
     lastTapX: Cell Float,
     lastTapY: Cell Float,
@@ -207,6 +210,9 @@ pub def scrollEngineNew(): ScrollEngine = ScrollEngine {
     longPressTimerId: cell (-1),
     wheelSettleTimerId: cell (-1),
     lastWheelTs: cell 0.0,
+    wheelPhase: cell wheelPhaseInit(),
+    wheelLastDeltaTs: cell 0.0,
+    wheelInstVelY: cell 0.0,
     lastTapTs: cell (-10000.0),
     lastTapX: cell 0.0,
     lastTapY: cell 0.0,
@@ -312,6 +318,89 @@ pub verified def elasticWheelPhaseAction(phase: Int, hasDelta: Bool, hasOverscro
     1
   } else {
     0
+  }
+
+/// Authoritative trackpad / wheel phase state (single source of truth shared by
+/// `carafe.app.runtimeScrollWheelPhase` and `--protocol --induction` proofs).
+///
+/// Phase codes (`phase` / `momentumPhase`):
+///   0 = None (or discrete mouse wheel when both `phase == 0 && momentumPhase == 0`)
+///   1 = MayBegin, 2 = Began, 3 = Changed, 4 = Stationary, 5 = Ended, 6 = Cancelled
+pub data WheelPhaseState {
+    touching: Bool,          // true ONLY while trackpad fingers are physically touching
+    momentumActive: Bool,    // true while OS momentum stream is coasting
+    momentumCaptured: Bool,  // true once native CompInertia spring captured an overscrolling flick
+} : Eq
+
+/// Clean resting wheel/trackpad phase state.
+pub def wheelPhaseInit(): WheelPhaseState = WheelPhaseState {
+    touching: false,
+    momentumActive: false,
+    momentumCaptured: false,
+}
+
+/// Whether the wheel settle timer should be armed (strictly false while trackpad fingers are
+/// touching or OS momentum is active — discrete mouse wheel only).
+pub verified def wheelPhaseShouldArmSettle(touching: Bool, momentumActive: Bool): Bool
+    ensures arm -> (touching ==> !arm)
+        && (momentumActive ==> !arm)
+        && ((!touching && !momentumActive) ==> arm)
+= !touching && !momentumActive
+
+/// Whether frame-level wheel silence may trigger overscroll spring-back (strictly forbidden while
+/// trackpad fingers remain down so holding stretched past an edge NEVER auto-rebounds).
+pub verified def wheelPhaseAllowSilenceRebound(touching: Bool, momentumActive: Bool): Bool
+    ensures allow -> (touching ==> !allow)
+        && (momentumActive ==> !allow)
+        && ((!touching && !momentumActive) ==> allow)
+= !touching && !momentumActive
+
+/// Verified trackpad/momentum/discrete-wheel state transition kernel.
+/// Action codes:
+///   0 = Ignore (noise or already-captured trailing OS momentum tick)
+///   1 = TouchApply (trackpad touch active: catch spring, apply delta, NEVER arm settle timer)
+///   2 = TouchRelease (fingers lifted: apply final delta if any, immediately spring back if overscrolled)
+///   3 = MomentumInRange (OS momentum coasting strictly inside `[0, maxY]`)
+///   4 = MomentumCaptureSpring (OS momentum entered/pushed overscroll: immediate velocity handoff to CompInertia)
+///   5 = MomentumEnd (OS momentum ended/cancelled: clear flags, rebound if still in CompWheel overscroll)
+///   6 = DiscreteWheel (non-phased mouse wheel: apply delta + arm short settle timer)
+pub verified def wheelPhaseStep(
+    s: WheelPhaseState,
+    phase: Int,
+    momentumPhase: Int,
+    hasDelta: Bool,
+    entersOverscroll: Bool
+): (WheelPhaseState, Int)
+    requires phase >= 0 && phase <= 6 && momentumPhase >= 0 && momentumPhase <= 6
+    ensures r -> match r {
+        (ns, act) ->
+            act >= 0 && act <= 6
+            && ((phase >= 1 && phase <= 4) ==> (ns.touching && !ns.momentumActive && !ns.momentumCaptured && act == 1))
+            && ((phase == 5 || phase == 6) ==> (!ns.touching && !ns.momentumActive && !ns.momentumCaptured && act == 2))
+            && ((phase == 0 && (momentumPhase == 5 || momentumPhase == 6)) ==> (!ns.touching && !ns.momentumActive && !ns.momentumCaptured && act == 5))
+            && ((phase == 0 && (momentumPhase == 2 || momentumPhase == 3) && s.momentumCaptured) ==> (!ns.touching && ns.momentumActive && ns.momentumCaptured && act == 0))
+            && ((phase == 0 && (momentumPhase == 2 || momentumPhase == 3) && !s.momentumCaptured && hasDelta && entersOverscroll) ==> (!ns.touching && ns.momentumActive && ns.momentumCaptured && act == 4))
+            && ((phase == 0 && momentumPhase == 0) ==> (!ns.touching && !ns.momentumActive && !ns.momentumCaptured && (hasDelta ==> act == 6) && (!hasDelta ==> act == 0)))
+    }
+= if (phase >= 1 && phase <= 4) {
+    (WheelPhaseState { touching: true, momentumActive: false, momentumCaptured: false }, 1)
+  } else if (phase == 5 || phase == 6) {
+    (WheelPhaseState { touching: false, momentumActive: false, momentumCaptured: false }, 2)
+  } else if (momentumPhase == 5 || momentumPhase == 6) {
+    (WheelPhaseState { touching: false, momentumActive: false, momentumCaptured: false }, 5)
+  } else if (momentumPhase == 2 || momentumPhase == 3) {
+    if (s.momentumCaptured) {
+      (WheelPhaseState { touching: false, momentumActive: true, momentumCaptured: true }, 0)
+    } else if (!hasDelta) {
+      (WheelPhaseState { touching: false, momentumActive: true, momentumCaptured: false }, 0)
+    } else if (entersOverscroll) {
+      (WheelPhaseState { touching: false, momentumActive: true, momentumCaptured: true }, 4)
+    } else {
+      (WheelPhaseState { touching: false, momentumActive: true, momentumCaptured: false }, 3)
+    }
+  } else {
+    let act = if (hasDelta) 6 else 0;
+    (WheelPhaseState { touching: false, momentumActive: false, momentumCaptured: false }, act)
   }
 
 /// First inter-item gap expansion adjacent to the pulled edge (`budget * (1 - r)`).
@@ -1111,6 +1200,9 @@ pub def scrollEngineReset(se: ScrollEngine): Void = {
     se.edgeAutoScrollPrevTs <- 0.0;
     se.caughtInertiaVelY <- 0.0;
     se.lastWheelTs <- 0.0;
+    se.wheelPhase <- wheelPhaseInit();
+    se.wheelLastDeltaTs <- 0.0;
+    se.wheelInstVelY <- 0.0;
     se.lastClickTs <- -10000.0;
     se.lastClickCount <- 0;
     vecClear(se.samples);

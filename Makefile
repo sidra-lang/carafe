@@ -18,6 +18,7 @@ verify-protocol:
 	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_drag_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_resize_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/elastic_overscroll_protocol.sdr --protocol --induction
+	sidra verify --pkg carafe=./src --timeout 30000 verify/trackpad_phase_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_swipe_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/overlay_protocol.sdr --protocol --induction
