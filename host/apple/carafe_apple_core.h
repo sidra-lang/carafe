@@ -59,6 +59,7 @@ __attribute__((weak)) int32_t carafe_file_paste_info(int32_t field, void *fv) { 
 __attribute__((weak)) void    carafe_on_file_pasted(int32_t nodeId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)nodeId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
 __attribute__((weak)) void   carafe_on_sse_chunk(int32_t subId, const char *chunk, void *fv) { (void)subId; (void)chunk; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
+__attribute__((weak)) void   carafe_scroll_wheel_end(void *fv) { (void)fv; }
 extern void    carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv);
 extern void    carafe_text_input(const char *txt, void *fv);
 extern void    carafe_ime_preedit(const char *pre, void *fv);
@@ -1260,15 +1261,21 @@ static NSString * const kCarafeMetalShaders = @""
 "                break;\n"
 "            }\n"
 "            totalShift += eDy;\n"
+"            if (u.dpr > 0.0f) { totalShift = round(totalShift * u.dpr) / u.dpr; }\n"
 "        }\n"
 "        b.y += totalShift;\n"
-"        // The viewport stays fixed. A tighter content clip travels with its primitive.\n"
+"        // Viewport clip stays fixed; tighter or overscan clips travel with their primitive\n"
+"        // and are unconditionally hard-clamped inside u.scrollClip [scX, scY, scW, scH].\n"
+"        float scR = u.scrollClip.x + u.scrollClip.z;\n"
 "        float scB = u.scrollClip.y + u.scrollClip.w;\n"
-"        if (fabs(q.clip.y - u.scrollClip.y) > 0.5f || fabs((q.clip.y + q.clip.w) - scB) > 0.5f) {\n"
+"        if (fabs(c.y - u.scrollClip.y) > 0.5f || fabs((c.y + c.w) - scB) > 0.5f) {\n"
 "            float ny0 = max(u.scrollClip.y, c.y + totalShift);\n"
 "            float ny1 = min(scB, c.y + c.w + totalShift);\n"
 "            c.y = ny0; c.w = max(0.0f, ny1 - ny0);\n"
-"        } else { c.yw = q.clip.yw; }\n"
+"        } else { c.y = u.scrollClip.y; c.w = u.scrollClip.w; }\n"
+"        float cx0 = max(u.scrollClip.x, c.x), cx1 = min(scR, c.x + c.z);\n"
+"        float cy0 = max(u.scrollClip.y, c.y), cy1 = min(scB, c.y + c.w);\n"
+"        c = float4(cx0, cy0, max(0.0f, cx1 - cx0), max(0.0f, cy1 - cy0));\n"
 "    }\n"
 "    if (u.layerClip.z > 0.0) {\n"
 "        bool shiftLayerClip = (u.scrollClip.z < -0.5) && (mode > -1.5)\n"
@@ -2569,6 +2576,7 @@ void carafe_host_configure_font_slot(
     if (!ent->lastBuf || ent->batchCount <= 0) return;
     BOOL cullScroll = (scW > 0.0f && scH > 0.0f);
     float scR = scX + scW, scB = scY + scH;
+    float cullPad = (baseUni && baseUni->elasticCount >= 0) ? 200.0f : 2.0f;
     BOOL uniOverridden = NO;
     [enc setVertexBuffer:ent->lastBuf offset:0 atIndex:1];
     for (int32_t bi = 0; bi < ent->batchCount; bi++) {
@@ -2579,7 +2587,7 @@ void carafe_host_configure_font_slot(
             && fabsf(b.ocW - scW) <= 0.5f && fabsf(b.ocH - scH) <= 0.5f;
         if (cullScroll && !b.hasThumb && (matchesSc || (b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
             && b.maxClipR <= scR + 0.5f && b.maxClipB <= scB + 0.5f))
-            && (b.maxY + shiftY < scY - 2.0f || b.minY + shiftY > scB + 2.0f)) continue;
+            && (b.maxY + shiftY < scY - cullPad || b.minY + shiftY > scB + cullPad)) continue;
         BOOL ocOut = hasOc && (b.minClipY < b.ocY - 0.5f || b.maxClipB > b.ocY + b.ocH + 0.5f);
         if (ocOut && baseUni) {
             UniformsCPU u2 = *baseUni;
@@ -2701,7 +2709,7 @@ void carafe_host_configure_font_slot(
         uni.layerClip[2] = lcw; uni.layerClip[3] = lcw > 0.0f ? fl.ch : 0.0f;
         carafe_pack_elastic_uniforms(&uni, (hasSc && scW > 0.0f) ? layerElastic : NULL);
         [enc setVertexBytes:&uni length:sizeof(uni) atIndex:0];
-        BOOL cullSc = hasSc && scW > 0.0f && uni.elasticCount < 0;
+        BOOL cullSc = hasSc && scW > 0.0f;
         [self encodeLayer:enc layer:ent boundImg:&boundImg uni:&uni scX:(cullSc ? scX : 0) scY:(cullSc ? scY : 0)
                       scW:(cullSc ? scW : 0) scH:(cullSc ? scH : 0) shiftY:(cullSc ? snapShX : 0)];
     }

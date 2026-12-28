@@ -105,15 +105,15 @@ use carafe.{
     testerPickRequests, testerFileDropEnabled, testerDeliverPickedFile, testerSetFileDropActive, testerDropFile,
     testerAbortedHttpIds, testerClosedFileHandles, testerDeliverFileHandle,
     testerFilePasteActive, testerPasteFile,
-    testerSetCompScrollEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll,
+    testerSetCompScrollEnabled, testerSetElasticGpuEnabled, testerPresentCount, testerPresentScrollCount, testerLastCompScroll,
     testerBaseRepaintCount, testerLayerSkipCount, testerSetPresentLatencyMs, testerOverlaySlideReplayCount
 }
 use carafe.scroll.{
     rubberBand, stepEdgeSpring, stepInertiaVelocity, stepInertiaDelta, stackFlickVelocity,
     computeScrollThumbY, isDoubleTap, nextDesktopClickCount,
-    elasticEdgeMaxPx, elasticBudgetMaxPx, elasticOverscrollValue, elasticOverscrollActive,
-    elasticEdgeAnchorPx, elasticTotalBudgetPx, elasticFirstGapPx, elasticNextGapPx,
-    elasticNextShiftPx, elasticSignedOffsetPx, keyboardAvoidScrollTargetInt
+    elasticEdgeMaxPx, elasticBudgetMaxPx, elasticSingleBlockMaxPx, elasticOverscrollValue, elasticOverscrollActive,
+    elasticEdgeAnchorPx, elasticTotalBudgetPx, elasticSingleBlockShiftPx, elasticFirstGapPx, elasticNextGapPx,
+    elasticNextShiftPx, elasticSignedOffsetPx, elasticWheelPhaseAction, keyboardAvoidScrollTargetInt
 }
 use carafe.geom.{Rect, absFloat, rect, rectZero, cursorName, edgesZero, SizeFixed}
 use carafe.text.{TextEdit, measurerNew, measureText, fontFamilyId, fontWireId}
@@ -9045,6 +9045,7 @@ def main(): Void = {
     testElasticGalleryNestedAndWheel();
     testElasticLineAndParagraphOverscroll();
     testWheelZeroDeltaDiagonalNoiseAndElasticGpuGuard();
+    testElasticReboundUnderDirtyOwnerPhaseEndAndSingleBlock();
     testUnifiedWindowChrome();
     testNestedVirtualListOverscanAndPin();
     testTouchDragYieldsToVerticalScrollBox();
@@ -20205,4 +20206,141 @@ def testWheelZeroDeltaDiagonalNoiseAndElasticGpuGuard(): Void = {
 
     runtimeDispose(t.rt);
     printLn("[PASS] wheel zero-delta/diagonal noise preserves CompWheel & elastic overscroll, horizontal scrollBoxX breakout works")
+}
+
+def testElasticReboundUnderDirtyOwnerPhaseEndAndSingleBlock(): Void = {
+    // 1. Verified wheel phase classifier semantics
+    assert(elasticWheelPhaseAction(1, false, true) == 0); // MayBegin (0,0) -> ignore
+    assert(elasticWheelPhaseAction(2, false, true) == 0); // Began (0,0) -> ignore
+    assert(elasticWheelPhaseAction(4, false, true) == 0); // Stationary (0,0) -> ignore
+    assert(elasticWheelPhaseAction(3, true, true) == 1);  // Changed with delta -> apply
+    assert(elasticWheelPhaseAction(5, false, true) == 2); // Ended (0,0) while overscrolled -> immediate spring
+    assert(elasticWheelPhaseAction(6, false, true) == 2); // Cancelled (0,0) while overscrolled -> immediate spring
+    assert(elasticWheelPhaseAction(5, false, false) == 3); // Ended (0,0) at rest -> settle
+
+    // 2. Immediate 120Hz spring-back on runtimeScrollWheelEnd with ZERO Base repaints
+    let t = testerNew(400.0, 320.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = col(() -> {
+                let i = cell 0;
+                while (@i < 16) {
+                    let idx = @i;
+                    let _ = col(() -> {
+                        let _ = text("Item " + intToStr(idx));
+                        ()
+                    }) |> fillW |> height(44.0) |> bg(hex(0xF5F5F7)) |> radius(8.0);
+                    i <- @i + 1
+                };
+                ()
+            }) |> fillW |> gap(8.0) |> pad(12.0);
+            ()
+        }) |> fill |> clip |> testId("el-rebound-scroll");
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    testerSetElasticGpuEnabled(t, true);
+    let _ = testerStep(t);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let baseRep0 = testerBaseRepaintCount(t);
+
+    // Pull past top edge, inject (0,0) noise (keeps stretched), then fire runtimeScrollWheelEnd
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, -45.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let overPeak = carafe.tree.treeElasticOverY(t.rt.tree);
+    assert(overPeak < -10.0);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 0.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) <= overPeak + 0.05);
+
+    // Finger lift (`NSEventPhaseEnded`): immediately transitions CompWheel -> CompInertia without waiting 110ms
+    carafe.runtimeScrollWheelEnd(t.rt);
+    let prevOver = cell overPeak;
+    let steps = cell 0;
+    while (@steps < 100 && carafe.tree.treeElasticNodeId(t.rt.tree) >= 0) {
+        let _ = testerAdvanceMs(t, 8); // 120Hz cadence
+        let _ = testerStep(t);
+        let curOver = carafe.tree.treeElasticOverY(t.rt.tree);
+        assert(curOver >= @prevOver - 0.01 && curOver <= 0.01); // monotone convergence toward 0
+        prevOver <- curOver;
+        steps <- @steps + 1
+    };
+    let _ = testerStep(t);
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    assert(absFloat(carafe.tree.treeElasticOverY(t.rt.tree)) < 0.01);
+    assert(testerBaseRepaintCount(t) == baseRep0); // 0 Base repaints across entire pull + release + 120Hz spring-back!
+
+    // 3. Saturated overscroll cap (`-220`) followed by another wheel delta MUST still arm settle timer & rebound
+    let k = cell 0;
+    while (@k < 12) {
+        runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, -40.0);
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        k <- @k + 1
+    };
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) < -30.0);
+    // Wait for discrete wheel timeout (>110ms) without calling runtimeScrollWheelEnd
+    let _ = testerAdvanceMs(t, 130);
+    let _ = testerStep(t);
+    let sp2 = cell 0;
+    while (@sp2 < 120 && carafe.tree.treeElasticNodeId(t.rt.tree) >= 0) {
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        sp2 <- @sp2 + 1
+    };
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    assert(absFloat(carafe.tree.treeElasticOverY(t.rt.tree)) < 0.01);
+
+    // 4. Continuous dirty scroll owner (e.g. live pulseDot / 1s clock inside scrollBox) MUST NOT freeze CompInertia!
+    match testerFindTag(t, "el-rebound-scroll") {
+        Some(sn) -> {
+            let maxY = carafe.tree.nodeContentH(sn) - (carafe.tree.nodeInnerRect(sn)).h;
+            runtimeScrollSetY(t.rt, carafe.tree.nodeIdOf(sn), maxY)
+        },
+        None -> assert(false),
+    };
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    runtimeScrollWheel(t.rt, 200.0, 120.0, 0.0, 80.0);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let botOver0 = carafe.tree.treeElasticOverY(t.rt.tree);
+    assert(botOver0 > 15.0);
+    carafe.runtimeScrollWheelEnd(t.rt);
+    let prevBot = cell botOver0;
+    let dSteps = cell 0;
+    while (@dSteps < 120 && carafe.tree.treeElasticNodeId(t.rt.tree) >= 0) {
+        // Simulate continuous pulseDot/SSE dirtying the scroll owner on EVERY single frame!
+        carafe.tree.setTreeRootPaintDirty(t.rt.tree, true);
+        let _ = testerAdvanceMs(t, 16);
+        let _ = testerStep(t);
+        let curBot = carafe.tree.treeElasticOverY(t.rt.tree);
+        assert(curBot <= @prevBot + 0.01 && curBot >= -0.01);
+        prevBot <- curBot;
+        dSteps <- @dSteps + 1
+    };
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    assert(absFloat(carafe.tree.treeElasticOverY(t.rt.tree)) < 0.01);
+    runtimeDispose(t.rt);
+
+    // 5. Single-block indivisible container (`nb == 1`) falls back cleanly to rigid 1:1 translation (> 2.5px, < 36px)
+    let tSingle = testerNew(320.0, 240.0, () -> {
+        let _ = scrollBox(() -> {
+            let _ = emptyBox() |> fillW |> height(800.0) |> bg(hex(0x1E293B)) |> radius(8.0);
+            ()
+        }) |> fill |> clip |> testId("el-single-block");
+        ()
+    });
+    let _ = testerStep(tSingle);
+    let sNode = match testerFindTag(tSingle, "el-single-block") { Some(n) -> n, None -> { assert(false); panic("no single scroll") } };
+    let bBuf: MutArray Float32 = arrayNew(128, 0.0f32);
+    let (bcSingle, tdSingle) = prepareElasticGpuBands(tSingle.rt.tree, sNode, 0.0, 240.0, 0.0, -100.0, bBuf);
+    assert(bcSingle == 0);
+    assert(tdSingle > elasticEdgeMaxPx() && tdSingle < elasticSingleBlockMaxPx());
+    assert(absFloat(tdSingle - elasticSingleBlockShiftPx(100.0)) < 0.05);
+    runtimeDispose(tSingle.rt);
+
+    printLn("[PASS] elastic wheel phase-end rebound, saturated cap timeout, dirty-owner CompInertia convergence, and single-block rigid fallback")
 }

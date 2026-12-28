@@ -936,9 +936,19 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)scrollWheel:(NSEvent *)ev {
     double dy = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaY : -ev.scrollingDeltaY * 14.0;
     double dx = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaX : -ev.scrollingDeltaX * 14.0;
-    if (fabs(dx) < 1e-6 && fabs(dy) < 1e-6) return;
-    NSPoint p = [self localPt:ev];
-    carafe_scroll_wheel(p.x, p.y, dx, dy, NULL);
+    NSEventPhase ph = ev.phase;
+    NSEventPhase mph = ev.momentumPhase;
+    BOOL isEnd = (ph == NSEventPhaseEnded || ph == NSEventPhaseCancelled ||
+                  mph == NSEventPhaseEnded || mph == NSEventPhaseCancelled);
+    BOOL hasDelta = (fabs(dx) >= 1e-6 || fabs(dy) >= 1e-6);
+    if (!hasDelta && !isEnd) return;
+    if (hasDelta) {
+        NSPoint p = [self localPt:ev];
+        carafe_scroll_wheel(p.x, p.y, dx, dy, NULL);
+    }
+    if (isEnd) {
+        carafe_scroll_wheel_end(NULL);
+    }
     carafe_platform_schedule_redraw();
 }
 

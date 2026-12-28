@@ -2101,6 +2101,22 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                     let out = applyCompScrollY(rt, c, targetY, false, now, w, h);
                     let more = absFloat(@c.targetScrollY - @c.curScrollY) > 0.05;
                     if (more) { compKeepLoop <- true };
+                    // Belt-and-suspenders guard: an overscrolled CompWheel can never hang
+                    // without a settle timer or if wheel silence exceeded the settle window.
+                    let curOver = elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
+                    if (elasticOverscrollActive(curOver, reducedMotion())) {
+                        let elapsedWheel = now - @se.lastWheelTs;
+                        if (@se.lastWheelTs > 0.0 && elapsedWheel >= 115.0) {
+                            cancelWheelSettleTimer(se);
+                            c.targetScrollY <- clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+                            c.phase <- CompInertia;
+                            c.velY <- 0.0;
+                            se.prevStepTs <- 0.0;
+                            compKeepLoop <- true
+                        } else if (@se.wheelSettleTimerId < 0) {
+                            scheduleWheelSettle(rt)
+                        }
+                    };
                     out
                 },
                 CompDrag -> {
@@ -2183,24 +2199,64 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
             }
         },
         Some(c) -> {
-            // External async update (SSE/timer/resize/layout) arrived during compositor scroll:
-            // sync clamped scroll offset and keep elastic overscroll state coherent before repaint.
-            if (@c.phase == CompWheel) { c.curScrollY <- @c.targetScrollY };
-            let clampedY = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+            // External async update (SSE/timer/pulseDot/resize/layout) arrived during compositor scroll:
+            // Preserve in-range CompInertia / CompDrag coordinates cleanly across layout rebases,
+            // while ALWAYS advancing overscrolled CompInertia edge-spring physics so elastic rebound
+            // NEVER freezes under continuous sibling animations (e.g. pulseDot, 1s clock, streaming)!
             let rmDirty = reducedMotion();
-            let overDirty = if (rmDirty) 0.0 else elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
-            if (elasticOverscrollActive(overDirty, rmDirty)) {
-                c.elasticGpuOnly <- false;
-                setTreeElastic(t, c.nodeId, overDirty)
-            } else if (treeElasticNodeId(t) == c.nodeId) {
-                c.elasticGpuOnly <- false;
-                setTreeElastic(t, -1, 0.0)
+            let settledDirty = cell false;
+            match @c.phase {
+                CompWheel -> {
+                    c.curScrollY <- @c.targetScrollY;
+                    let curOverW = elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
+                    if (elasticOverscrollActive(curOverW, rmDirty)) {
+                        let elapsedW = now - @se.lastWheelTs;
+                        if (@se.lastWheelTs > 0.0 && elapsedW >= 115.0) {
+                            cancelWheelSettleTimer(se);
+                            c.targetScrollY <- clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+                            c.phase <- CompInertia;
+                            c.velY <- 0.0;
+                            se.prevStepTs <- 0.0
+                        } else if (@se.wheelSettleTimerId < 0) {
+                            scheduleWheelSettle(rt)
+                        }
+                    }
+                },
+                CompInertia -> {
+                    let yCur = @c.curScrollY;
+                    if (yCur < 0.0 || yCur > c.maxScrollY) {
+                        let dt = scrollAdvanceFrameDt(se, now);
+                        let target = if (yCur < 0.0) 0.0 else c.maxScrollY;
+                        let (nextY, nextVel, settled) = if (rmDirty) {
+                            (target, 0.0, true)
+                        } else {
+                            stepEdgeSpring(yCur, target, @c.velY, dt)
+                        };
+                        c.velY <- nextVel;
+                        c.curScrollY <- nextY;
+                        if (settled) { settledDirty <- true }
+                    }
+                },
+                _ -> (),
             };
-            syncCompToTree(rt, c, clampedY);
-            compRefillActive <- true;
-            compPostVisualY <- if (rmDirty) clampedY else @c.curScrollY;
-            compPostClampedY <- clampedY;
-            if (scrollEngineHasActiveLoop(se)) { compKeepLoop <- true }
+            if (@settledDirty) {
+                flushCompScroll(rt, true, false)
+            } else {
+                let clampedY = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+                let overDirty = if (rmDirty) 0.0 else elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
+                if (elasticOverscrollActive(overDirty, rmDirty)) {
+                    c.elasticGpuOnly <- false;
+                    setTreeElastic(t, c.nodeId, overDirty)
+                } else if (treeElasticNodeId(t) == c.nodeId) {
+                    c.elasticGpuOnly <- false;
+                    setTreeElastic(t, -1, 0.0)
+                };
+                syncCompToTree(rt, c, clampedY);
+                compRefillActive <- true;
+                compPostVisualY <- if (rmDirty) clampedY else @c.curScrollY;
+                compPostClampedY <- clampedY;
+                if (scrollEngineHasActiveLoop(se)) { compKeepLoop <- true }
+            }
         },
         // Keep the display link running across consecutive transform updates.
         // Without another sample the next clean tick can sleep without drawing.
@@ -3223,12 +3279,17 @@ def armWheelSettleTimer(rt: Runtime, delayMs: Int): Void = {
         match @se.comp {
             Some(c) if (@c.phase == CompWheel) -> {
                 let elapsed = (rt.host.nowMs)() - @se.lastWheelTs;
+                let effY = if (absFloat(@c.targetScrollY - @c.curScrollY) > 0.01) @c.targetScrollY else @c.curScrollY;
+                let over = elasticOverscrollValue(effY, c.maxScrollY);
                 if (elapsed >= 0.0 && elapsed < 100.0) {
                     let rem = floatToInt(110.0 - elapsed);
                     armWheelSettleTimer(rt, if (rem < 16) 16 else rem)
-                } else if (@c.curScrollY < -0.2 || @c.curScrollY > c.maxScrollY + 0.2) {
+                } else if (elasticOverscrollActive(over, reducedMotion())) {
+                    c.curScrollY <- effY;
+                    c.targetScrollY <- clampFloat(0.0, c.maxScrollY, effY);
                     c.phase <- CompInertia;
                     c.velY <- 0.0;
+                    se.prevStepTs <- 0.0;
                     (rt.host.asyncHost.requestRedraw)()
                 } else {
                     flushCompScroll(rt, true, false)
@@ -3244,6 +3305,34 @@ def scheduleWheelSettle(rt: Runtime): Void = {
     se.lastWheelTs <- (rt.host.nowMs)();
     if (@se.wheelSettleTimerId < 0) {
         armWheelSettleTimer(rt, 110)
+    }
+}
+
+/// Notify Carafe that a trackpad/wheel gesture has ended or been cancelled (e.g. AppKit
+/// `NSEventPhaseEnded` / `NSEventPhaseCancelled` with `(0, 0)` delta). Immediately launches
+/// smooth 120Hz `CompInertia` spring-back if overscrolled, or settles cleanly at rest.
+pub def runtimeScrollWheelEnd(rt: Runtime): Void = {
+    discardSupersededScroll(rt);
+    let se = rt.scroll;
+    match @se.comp {
+        Some(c) if (@c.phase == CompWheel) -> {
+            cancelWheelSettleTimer(se);
+            let visualY = if (absFloat(@c.targetScrollY - @c.curScrollY) > 0.01) @c.targetScrollY else @c.curScrollY;
+            let over = elasticOverscrollValue(visualY, c.maxScrollY);
+            if (elasticOverscrollActive(over, reducedMotion())) {
+                c.curScrollY <- visualY;
+                c.targetScrollY <- clampFloat(0.0, c.maxScrollY, visualY);
+                c.phase <- CompInertia;
+                c.velY <- 0.0;
+                se.prevStepTs <- 0.0;
+                (rt.host.asyncHost.requestRedraw)()
+            } else if (absFloat(@c.targetScrollY - @c.curScrollY) <= 0.05) {
+                flushCompScroll(rt, true, false)
+            } else {
+                scheduleWheelSettle(rt)
+            }
+        },
+        _ -> (),
     }
 }
 
@@ -3285,9 +3374,11 @@ pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float
                         c.anchorX <- x;
                         c.anchorY <- y;
                         c.targetScrollY <- nextTarget;
-                        scheduleWheelSettle(rt);
                         (rt.host.asyncHost.requestRedraw)()
-                    }
+                    };
+                    // Always arm/refresh settle timer whenever CompWheel consumes a wheel event —
+                    // even if `nextTarget` is saturated at the overscroll cap (`-220` / `maxY + 220`).
+                    scheduleWheelSettle(rt)
                 } else if (@c.phase == CompWheel) {
                     scheduleWheelSettle(rt)
                 };

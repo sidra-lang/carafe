@@ -882,6 +882,17 @@ static void testMetalElasticOverscrollGpu(void) {
     [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
     assert(px[37][16][2] == 255 && px[89][46][1] == 255);
 
+    // Verify 1:1 rigid pixel height preservation (0% vertical distortion) during active elastic shift
+    int topRedRows = 0, botRedRows = 0, topFirst = -1, topLast = -1, botFirst = -1;
+    for (int y = 8; y < 120; y++) {
+        if (px[y][16][2] == 255 && px[y][16][0] == 0) {
+            if (y < 60) { topRedRows++; if (topFirst < 0) topFirst = y; topLast = y; }
+            else { botRedRows++; if (botFirst < 0) botFirst = y; }
+        }
+    }
+    assert(topRedRows == 10 && botRedRows == 10); // strictly 1:1 height (10px -> 10px, 0% scaling!)
+    assert(topFirst == 32 && topLast == 41 && botFirst == 84); // top shifted +12, bottom +4
+
     // Normal compScroll cleanly clears elastic state back to original rest positions
     assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:64 clipH:112
                                           deltaY:0 thumbY:10 inOverlay:NO]);
@@ -889,8 +900,63 @@ static void testMetalElasticOverscrollGpu(void) {
     assert(px[25][16][2] == 255 && px[37][16][2] == 0);
     assert(px[85][16][2] == 255 && px[85][46][1] == 255);
 
+    // Now test bottom-edge pull widening gap (top -12 -> 8..18, bottom -4 -> 76..86: gap 50px -> 58px!)
+    float botBands[2] = { 55.0f, -12.0f };
+    assert([renderer renderCompElasticScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:64 clipH:112
+                                                 deltaY:0 thumbY:10 inOverlay:NO bands:botBands bandCount:1 tailDy:-4.0f]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    int bTopRows = 0, bBotRows = 0, bTopLast = -1, bBotFirst = -1;
+    for (int y = 8; y < 120; y++) {
+        if (px[y][16][2] == 255 && px[y][16][0] == 0) {
+            if (y < 50) { bTopRows++; bTopLast = y; }
+            else { bBotRows++; if (bBotFirst < 0) bBotFirst = y; }
+        }
+    }
+    assert(bTopRows == 10 && bBotRows == 10); // 0% vertical distortion
+    assert((bBotFirst - (bTopLast + 1)) == 58); // gap expanded from 50px -> 58px (no overlap!)
+
+    // Strict top-header & bottom-dock viewport clipping during elastic overscroll:
+    // Fixed blue header at y=0..24, fixed blue footer at y=104..128, scrollClip=(0,24,64,80).
+    // Include an OP_SCROLL_CLIP overscan batch (q.clip.y=0) + promoted child (flags=32) pushed upward -20px into header!
+    int32_t clipOps[] = { 6, 1, 1, 1, 8, 1, 8, 6, 1 };
+    int32_t clipInts[] = { 0, 2, 6, 22 * 4 + 8, 0, 4, 20, 2, 1, 22, 0, 32 };
+    float clipFloats[] = {
+        0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,24, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,       // fixed blue top header (0..24)
+        0,104,64,24, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,     // fixed blue bottom dock (104..128)
+        4,26,20,16, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,24,64,80,      // Base red item near top of scrollClip
+        0,24,64,80,                                                  // OP_SCROLL_CLIP open
+        28,26,14,16, 1,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,     // Overscan yellow item with q.clip.y=0
+        0,0,0,0,                                                     // OP_SCROLL_CLIP close
+        46,26,14,16, 0,0,1,1, 0,0, 0,24,64,80, 0,0,0,0,0,0,          // Promoted child green item
+        46,26,14,16, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+    };
+    g_ops = clipOps; g_op_count = 9; g_i32s = clipInts; g_i32_count = 12; g_f32s = clipFloats; g_f32_count = 158;
+    g_bg_color = 0x000000FFu; g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    float clipBands[2] = { 60.0f, -20.0f }; // pull upward -20px so y=26..42 -> y=6..22 (completely into header!)
+    assert([renderer renderCompElasticScrollIntoTexture:target drawable:nil clipX:0 clipY:24 clipW:64 clipH:80
+                                                 deltaY:0 thumbY:30 inOverlay:NO bands:clipBands bandCount:1 tailDy:-4.0f]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    // Every pixel in top header (y=0..23) across Base red, overscan yellow, and promoted green MUST remain pure blue!
+    for (int y = 0; y < 24; y++) {
+        assert(px[y][14][0] == 255 && px[y][14][1] == 0 && px[y][14][2] == 0); // BGRA blue over red item
+        assert(px[y][34][0] == 255 && px[y][34][1] == 0 && px[y][34][2] == 0); // BGRA blue over overscan yellow item
+        assert(px[y][52][0] == 255 && px[y][52][1] == 0 && px[y][52][2] == 0); // BGRA blue over promoted green item
+    }
+    // Push downward +20px into bottom dock: every pixel in footer (y=104..127) MUST remain pure blue!
+    float botClipBands[2] = { 60.0f, 90.0f };
+    assert([renderer renderCompElasticScrollIntoTexture:target drawable:nil clipX:0 clipY:24 clipW:64 clipH:80
+                                                 deltaY:0 thumbY:30 inOverlay:NO bands:botClipBands bandCount:1 tailDy:90.0f]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    for (int y = 104; y < 128; y++) {
+        assert(px[y][14][0] == 255 && px[y][14][1] == 0 && px[y][14][2] == 0);
+        assert(px[y][34][0] == 255 && px[y][34][1] == 0 && px[y][34][2] == 0);
+        assert(px[y][52][0] == 255 && px[y][52][1] == 0 && px[y][52][2] == 0);
+    }
+
     g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
-    puts("PASS Metal zero-upload 64-band GPU elastic overscroll + promoted child parity + clean reset");
+    puts("PASS Metal zero-upload 64-band GPU elastic overscroll + 1:1 height + gap widening + strict header/footer clip");
 }
 
 int main(void) {
