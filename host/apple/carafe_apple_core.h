@@ -60,6 +60,10 @@ __attribute__((weak)) void    carafe_on_file_pasted(int32_t nodeId, const char *
 __attribute__((weak)) void   carafe_on_sse_chunk(int32_t subId, const char *chunk, void *fv) { (void)subId; (void)chunk; (void)fv; }
 extern void    carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv);
 __attribute__((weak)) void   carafe_scroll_wheel_end(void *fv) { (void)fv; }
+__attribute__((weak)) void   carafe_scroll_wheel_phase(double x, double y, double dx, double dy, int32_t phase, int32_t momentumPhase, void *fv) {
+    if (fabs(dx) >= 1e-6 || fabs(dy) >= 1e-6) carafe_scroll_wheel(x, y, dx, dy, fv);
+    if (phase == 5 || phase == 6 || momentumPhase == 5 || momentumPhase == 6) carafe_scroll_wheel_end(fv);
+}
 extern void    carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv);
 extern void    carafe_text_input(const char *txt, void *fv);
 extern void    carafe_ime_preedit(const char *pre, void *fv);

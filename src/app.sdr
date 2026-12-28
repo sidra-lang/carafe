@@ -43,6 +43,7 @@ use carafe.scroll.{
     scrollEngineCompInFlight, scrollEngineHasActiveLoop, scrollAdvanceFrameDt,
     rubberBand, applyRubberBandY, rawDragY, stepInertiaVelocity, stepInertiaDelta, stepEdgeSpring,
     elasticOverscrollValue, elasticOverscrollActive,
+    WheelPhaseState, wheelPhaseInit, wheelPhaseShouldArmSettle, wheelPhaseAllowSilenceRebound, wheelPhaseStep,
     computeScrollThumbY, scrollOverscanY, stackFlickVelocity, isDoubleTap, nextDesktopClickCount, matchesCarriedVbo,
     keyboardAvoidScrollTargetInt,
     touchPanSlopPx, exceedsTouchPanSlop, touchPanDeadzoneShift, arbitrateTouchDragVsScrollY, arbitrateScrollTopHandoff, sheetHandoffShouldCrossToDrag,
@@ -1406,7 +1407,7 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
                 se.deferredRedraw <- false;
                 if (doRepaint) {
                     if (wasElasticBaked || treePaintDirty(rt.tree) || treeLayoutDirty(rt.tree) || @rt.dirty) {
-                        if (needsPresent) { setTreeCompositorDirty(rt.tree, true) };
+                        if (needsPresent || wasElastic) { setTreeCompositorDirty(rt.tree, true) };
                         rt.dirty <- true;
                         (rt.host.asyncHost.requestRedraw)()
                     } else if ((needsPresent || wasElastic) && !emitCompScroll(rt, c, clamped)) {
@@ -1424,6 +1425,9 @@ def flushCompScroll(rt: Runtime, doRepaint: Bool, preserveVbo: Bool): Void = {
 def stopScrollMomentum(rt: Runtime, forTouchStart: Bool): Void = {
     let se = rt.scroll;
     cancelWheelSettleTimer(se);
+    se.wheelPhase <- wheelPhaseInit();
+    se.wheelInstVelY <- 0.0;
+    se.wheelLastDeltaTs <- 0.0;
     if (@se.fallback.active) {
         stopFallbackInertia(rt);
         handleSetTouchScrolling(rt.tree, false);
@@ -1472,7 +1476,7 @@ def armCompForNode(
         let curSy = sy;
         let targetSy = if (phase == CompWheel) wheelTargetWithOverscroll(curSy, initDeltaY, maxY, r.h)
                        else clampFloat(0.0, maxY, curSy + initDeltaY);
-        if (phase == CompWheel && absFloat(targetSy - curSy) < 0.01) {
+        if (phase == CompWheel && absFloat(targetSy - curSy) < 0.004) {
             false
         } else {
             let didWheelTopPull = phase == CompWheel && initDeltaY < -1.0 && curSy <= 0.5 && targetSy <= 0.5;
@@ -2101,10 +2105,11 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                     let out = applyCompScrollY(rt, c, targetY, false, now, w, h);
                     let more = absFloat(@c.targetScrollY - @c.curScrollY) > 0.05;
                     if (more) { compKeepLoop <- true };
-                    // Belt-and-suspenders guard: an overscrolled CompWheel can never hang
-                    // without a settle timer or if wheel silence exceeded the settle window.
+                    // Belt-and-suspenders guard for discrete (non-phased) mouse wheel ONLY:
+                    // strictly disabled while trackpad fingers remain down or OS momentum is active.
+                    let wp = @se.wheelPhase;
                     let curOver = elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
-                    if (elasticOverscrollActive(curOver, reducedMotion())) {
+                    if (elasticOverscrollActive(curOver, reducedMotion()) && wheelPhaseAllowSilenceRebound(wp.touching, wp.momentumActive)) {
                         let elapsedWheel = now - @se.lastWheelTs;
                         if (@se.lastWheelTs > 0.0 && elapsedWheel >= 115.0) {
                             cancelWheelSettleTimer(se);
@@ -2208,8 +2213,9 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
             match @c.phase {
                 CompWheel -> {
                     c.curScrollY <- @c.targetScrollY;
+                    let wpW = @se.wheelPhase;
                     let curOverW = elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
-                    if (elasticOverscrollActive(curOverW, rmDirty)) {
+                    if (elasticOverscrollActive(curOverW, rmDirty) && wheelPhaseAllowSilenceRebound(wpW.touching, wpW.momentumActive)) {
                         let elapsedW = now - @se.lastWheelTs;
                         if (@se.lastWheelTs > 0.0 && elapsedW >= 115.0) {
                             cancelWheelSettleTimer(se);
@@ -3276,7 +3282,9 @@ def armWheelSettleTimer(rt: Runtime, delayMs: Int): Void = {
     let se = rt.scroll;
     se.wheelSettleTimerId <- scheduleRuntimeTimer(delayMs, () -> {
         se.wheelSettleTimerId <- -1;
-        match @se.comp {
+        let wp = @se.wheelPhase;
+        if (!wheelPhaseShouldArmSettle(wp.touching, wp.momentumActive)) ()
+        else match @se.comp {
             Some(c) if (@c.phase == CompWheel) -> {
                 let elapsed = (rt.host.nowMs)() - @se.lastWheelTs;
                 let effY = if (absFloat(@c.targetScrollY - @c.curScrollY) > 0.01) @c.targetScrollY else @c.curScrollY;
@@ -3302,17 +3310,110 @@ def armWheelSettleTimer(rt: Runtime, delayMs: Int): Void = {
 
 def scheduleWheelSettle(rt: Runtime): Void = {
     let se = rt.scroll;
-    se.lastWheelTs <- (rt.host.nowMs)();
-    if (@se.wheelSettleTimerId < 0) {
-        armWheelSettleTimer(rt, 110)
+    let wp = @se.wheelPhase;
+    if (wheelPhaseShouldArmSettle(wp.touching, wp.momentumActive)) {
+        se.lastWheelTs <- (rt.host.nowMs)();
+        if (@se.wheelSettleTimerId < 0) {
+            armWheelSettleTimer(rt, 110)
+        }
     }
 }
 
-/// Notify Carafe that a trackpad/wheel gesture has ended or been cancelled (e.g. AppKit
-/// `NSEventPhaseEnded` / `NSEventPhaseCancelled` with `(0, 0)` delta). Immediately launches
-/// smooth 120Hz `CompInertia` spring-back if overscrolled, or settles cleanly at rest.
-pub def runtimeScrollWheelEnd(rt: Runtime): Void = {
-    discardSupersededScroll(rt);
+def recordWheelDeltaVel(se: ScrollEngine, dy: Float, now: Float): Float = {
+    let prevTs = @se.wheelLastDeltaTs;
+    let dt = if (prevTs > 0.0 && now > prevTs && (now - prevTs) >= 3.0 && (now - prevTs) <= 45.0) {
+        now - prevTs
+    } else {
+        clampFloat(6.0, 20.0, @se.frameDtMs)
+    };
+    let instV = dy / dt;
+    let prevV = @se.wheelInstVelY;
+    let blended = if (prevTs > 0.0 && (now - prevTs) <= 45.0 && prevV * instV > 0.0) {
+        prevV * 0.4 + instV * 0.6
+    } else {
+        instV
+    };
+    se.wheelInstVelY <- blended;
+    se.wheelLastDeltaTs <- now;
+    blended
+}
+
+def applyWheelDeltaToComp(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float, armSettle: Bool): Void = {
+    let se = rt.scroll;
+    let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
+    let horizontalDominant = absFloat(dx) > 0.01 && absFloat(dx) > absFloat(dy) * 1.5;
+    let canHorizontalBreakout = horizontalDominant && {
+        match @se.comp {
+            Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
+                && x >= c.clipX && x <= c.clipX + c.clipW
+                && y >= c.clipY && y <= c.clipY + c.clipH) ->
+                syncCompToTreeQuiet(rt, c, clampFloat(0.0, c.maxScrollY, @c.curScrollY)),
+            _ -> (),
+        };
+        let hit = hitTest(rt.tree, x, y);
+        hit >= 0 && (findWheelAncestor(rt.tree, hit) >= 0 || findScrollAncestorX(rt.tree, hit) >= 0)
+    };
+    let reused = if (canHorizontalBreakout) false else match @se.comp {
+        Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
+            && x >= c.clipX && x <= c.clipX + c.clipW
+            && y >= c.clipY && y <= c.clipY + c.clipH) -> {
+            if (absFloat(dy) > 0.01) {
+                let prevTarget = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
+                let nextTarget = wheelTargetWithOverscroll(prevTarget, dy, c.maxScrollY, c.clipH);
+                c.phase <- CompWheel;
+                c.velY <- 0.0;
+                if (dy < -1.0 && @c.curScrollY <= 0.5 && nextTarget <= 0.5 && !(@c.topPullFired)) {
+                    c.topPullFired <- true;
+                    fireTopPullFor(rt.tree, c.nodeId, c.nodeGen)
+                };
+                if (absFloat(nextTarget - @c.targetScrollY) >= 0.005 || absFloat(nextTarget - @c.curScrollY) >= 0.05) {
+                    c.anchorX <- x;
+                    c.anchorY <- y;
+                    c.targetScrollY <- nextTarget;
+                    (rt.host.asyncHost.requestRedraw)()
+                };
+                if (armSettle) { scheduleWheelSettle(rt) }
+            } else if (@c.phase == CompWheel && armSettle) {
+                scheduleWheelSettle(rt)
+            };
+            true
+        },
+        _ -> false,
+    };
+    let handledByComp = if (reused) {
+        true
+    } else if (verticalDominant) {
+        flushCompScroll(rt, false, true);
+        if (runtimeWheelTarget(rt, x, y)) {
+            match treeGetGen(rt.tree, @rt.cachedWheelScrollId, @rt.cachedWheelScrollGen) {
+                Some(n) -> {
+                    if (armCompForNode(rt, n, x, y, CompWheel, true, dy)) {
+                        if (armSettle) { scheduleWheelSettle(rt) };
+                        (rt.host.asyncHost.requestRedraw)();
+                        true
+                    } else {
+                        false
+                    }
+                },
+                None -> false,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if (!handledByComp) {
+        stopScrollMomentum(rt, false);
+        let moved = handleScrollWheel(rt.tree, x, y, dx, dy);
+        if (moved && treeDragMode(rt.tree) == 2) {
+            handlePointerDrag(rt.tree, x, y)
+        };
+        (rt.host.asyncHost.requestRedraw)()
+    }
+}
+
+def launchWheelReleaseSpring(rt: Runtime, velY: Float): Void = {
     let se = rt.scroll;
     match @se.comp {
         Some(c) if (@c.phase == CompWheel) -> {
@@ -3323,7 +3424,7 @@ pub def runtimeScrollWheelEnd(rt: Runtime): Void = {
                 c.curScrollY <- visualY;
                 c.targetScrollY <- clampFloat(0.0, c.maxScrollY, visualY);
                 c.phase <- CompInertia;
-                c.velY <- 0.0;
+                c.velY <- velY;
                 se.prevStepTs <- 0.0;
                 (rt.host.asyncHost.requestRedraw)()
             } else if (absFloat(@c.targetScrollY - @c.curScrollY) <= 0.05) {
@@ -3336,89 +3437,169 @@ pub def runtimeScrollWheelEnd(rt: Runtime): Void = {
     }
 }
 
-pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void = {
-    if (absFloat(dx) <= 0.01 && absFloat(dy) <= 0.01) ()
-    else {
-        discardSupersededScroll(rt);
-        let se = rt.scroll;
+def wheelMomentumEntersOverscroll(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Bool = {
+    let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
+    if (!verticalDominant) false
+    else match @rt.scroll.comp {
+        Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
+            && x >= c.clipX && x <= c.clipX + c.clipW
+            && y >= c.clipY && y <= c.clipY + c.clipH) -> {
+            let baseY = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
+            (baseY <= 0.5 && dy < -0.01)
+                || (baseY >= c.maxScrollY - 0.5 && dy > 0.01)
+                || (baseY + dy < -0.01)
+                || (baseY + dy > c.maxScrollY + 0.01)
+        },
+        _ -> if (runtimeWheelTarget(rt, x, y)) {
+            match treeGetGen(rt.tree, @rt.cachedWheelScrollId, @rt.cachedWheelScrollGen) {
+                Some(n) -> {
+                    let sy = nodeScrollY(n);
+                    let maxY = maxFloat(0.0, nodeContentH(n) - (nodeInnerRect(n)).h);
+                    (sy <= 0.5 && dy < -0.01)
+                        || (sy >= maxY - 0.5 && dy > 0.01)
+                        || (sy + dy < -0.01)
+                        || (sy + dy > maxY + 0.01)
+                },
+                None -> false,
+            }
+        } else false,
+    }
+}
+
+/// Authoritative trackpad / momentum / discrete mouse wheel dispatcher (`phase`, `momentumPhase` in `0..6`:
+/// `0=None/Discrete, 1=MayBegin, 2=Began, 3=Changed, 4=Stationary, 5=Ended, 6=Cancelled`).
+/// Driven directly by the Z3-verified `wheelPhaseStep` state machine:
+/// - Holding 2 fingers on trackpad (`phase in 1..4`) NEVER triggers timeout rebound.
+/// - Lifting fingers (`phase in {5, 6}`) immediately springs back if overscrolled.
+/// - OS momentum entering/pushing overscroll (`momentumPhase in {2, 3}`) immediately hands off velocity
+///   to Carafe's critically-damped edge spring (`CompInertia`) with zero peak-freeze stall.
+/// - Discrete mouse wheel (`phase == 0 && momentumPhase == 0`) uses short settle timeout rebound.
+pub def runtimeScrollWheelPhase(
+    rt: Runtime,
+    x: Float,
+    y: Float,
+    dx: Float,
+    dy: Float,
+    phase: Int,
+    momentumPhase: Int
+): Void = {
+    let ph = if (phase < 0 || phase > 6) 0 else phase;
+    let mph = if (momentumPhase < 0 || momentumPhase > 6) 0 else momentumPhase;
+    let hasDelta = absFloat(dx) > 0.01 || absFloat(dy) > 0.01;
+    discardSupersededScroll(rt);
+    let se = rt.scroll;
+    let entersOver = if (ph == 0 && (mph == 2 || mph == 3) && hasDelta && !((@se.wheelPhase).momentumCaptured)) {
+        wheelMomentumEntersOverscroll(rt, x, y, dx, dy)
+    } else false;
+    let (nextWp, act) = wheelPhaseStep(@se.wheelPhase, ph, mph, hasDelta, entersOver);
+    se.wheelPhase <- nextWp;
+    let now = (rt.host.nowMs)();
+    if (act == 0) {
+        ()
+    } else if (act == 1) {
+        // Trackpad fingers actively touching (MayBegin / Began / Changed / Stationary):
+        // cancel any settle timer, catch running inertia/spring, and NEVER arm timeout rebound.
+        cancelWheelSettleTimer(se);
         scrollEngineResetDesktopClick(se);
         setTreeLastClickTargetId(rt.tree, -1);
         setTreeLastClickCount(rt.tree, 0);
-        let verticalDominant = absFloat(dy) > 0.01 && absFloat(dy) >= absFloat(dx) * 1.5;
-        let horizontalDominant = absFloat(dx) > 0.01 && absFloat(dx) > absFloat(dy) * 1.5;
-        let canHorizontalBreakout = horizontalDominant && {
-            match @se.comp {
-                Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
-                    && x >= c.clipX && x <= c.clipX + c.clipW
-                    && y >= c.clipY && y <= c.clipY + c.clipH) ->
-                    syncCompToTreeQuiet(rt, c, clampFloat(0.0, c.maxScrollY, @c.curScrollY)),
-                _ -> (),
-            };
-            let hit = hitTest(rt.tree, x, y);
-            hit >= 0 && (findWheelAncestor(rt.tree, hit) >= 0 || findScrollAncestorX(rt.tree, hit) >= 0)
+        match @se.comp {
+            Some(c) if (@c.phase == CompInertia) -> {
+                c.phase <- CompWheel;
+                c.velY <- 0.0;
+                c.targetScrollY <- @c.curScrollY
+            },
+            _ -> (),
         };
-        let reused = if (canHorizontalBreakout) false else match @se.comp {
+        if (hasDelta) {
+            let _ = recordWheelDeltaVel(se, dy, now);
+            applyWheelDeltaToComp(rt, x, y, dx, dy, false)
+        }
+    } else if (act == 2) {
+        // Trackpad fingers lifted (Ended / Cancelled): apply final delta if any, then immediately
+        // launch crisp monotone 120Hz spring-back (`v0 = 0.0`) if overscrolled. If OS momentum follows
+        // 4–8ms later, `act == 4` (`MomentumCaptureSpring`) seamlessly injects the real flick velocity.
+        cancelWheelSettleTimer(se);
+        if (hasDelta) {
+            let _ = recordWheelDeltaVel(se, dy, now);
+            applyWheelDeltaToComp(rt, x, y, dx, dy, false)
+        };
+        launchWheelReleaseSpring(rt, 0.0)
+    } else if (act == 3) {
+        // OS momentum coasting smoothly inside `[0, maxY]`.
+        cancelWheelSettleTimer(se);
+        let _ = recordWheelDeltaVel(se, dy, now);
+        applyWheelDeltaToComp(rt, x, y, dx, dy, false)
+    } else if (act == 4) {
+        // OS momentum entered or pushed into overscroll: capture immediately into native
+        // critically-damped edge spring (`CompInertia`) with real kinetic velocity (zero peak stall!).
+        cancelWheelSettleTimer(se);
+        scrollEngineResetDesktopClick(se);
+        let blendedV = recordWheelDeltaVel(se, dy, now);
+        let launchVel = clampFloat(-2.6, 2.6, blendedV * 0.55);
+        let haveComp = match @se.comp {
             Some(c) if ((@c.phase == CompWheel || @c.phase == CompInertia)
                 && x >= c.clipX && x <= c.clipX + c.clipW
-                && y >= c.clipY && y <= c.clipY + c.clipH) -> {
-                if (absFloat(dy) > 0.01) {
-                    let prevTarget = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
-                    let nextTarget = wheelTargetWithOverscroll(prevTarget, dy, c.maxScrollY, c.clipH);
-                    c.phase <- CompWheel;
-                    c.velY <- 0.0;
-                    if (dy < -1.0 && @c.curScrollY <= 0.5 && nextTarget <= 0.5 && !(@c.topPullFired)) {
+                && y >= c.clipY && y <= c.clipY + c.clipH) -> true,
+            _ -> {
+                flushCompScroll(rt, false, true);
+                if (runtimeWheelTarget(rt, x, y)) {
+                    match treeGetGen(rt.tree, @rt.cachedWheelScrollId, @rt.cachedWheelScrollGen) {
+                        Some(n) -> armCompForNode(rt, n, x, y, CompWheel, true, dy),
+                        None -> false,
+                    }
+                } else false
+            },
+        };
+        if (haveComp) {
+            match @se.comp {
+                Some(c) -> {
+                    let baseY = if (@c.phase == CompInertia) @c.curScrollY else @c.targetScrollY;
+                    let nextY = wheelTargetWithOverscroll(baseY, dy, c.maxScrollY, c.clipH);
+                    if (dy < -1.0 && @c.curScrollY <= 0.5 && nextY <= 0.5 && !(@c.topPullFired)) {
                         c.topPullFired <- true;
                         fireTopPullFor(rt.tree, c.nodeId, c.nodeGen)
                     };
-                    if (absFloat(nextTarget - @c.targetScrollY) >= 0.01 || absFloat(nextTarget - @c.curScrollY) >= 0.05) {
-                        c.anchorX <- x;
-                        c.anchorY <- y;
-                        c.targetScrollY <- nextTarget;
+                    if (reducedMotion()) {
+                        c.curScrollY <- clampFloat(0.0, c.maxScrollY, nextY);
+                        c.targetScrollY <- @c.curScrollY;
+                        flushCompScroll(rt, true, false)
+                    } else {
+                        c.curScrollY <- nextY;
+                        c.targetScrollY <- clampFloat(0.0, c.maxScrollY, nextY);
+                        c.phase <- CompInertia;
+                        c.velY <- launchVel;
+                        se.prevStepTs <- 0.0;
                         (rt.host.asyncHost.requestRedraw)()
-                    };
-                    // Always arm/refresh settle timer whenever CompWheel consumes a wheel event —
-                    // even if `nextTarget` is saturated at the overscroll cap (`-220` / `maxY + 220`).
-                    scheduleWheelSettle(rt)
-                } else if (@c.phase == CompWheel) {
-                    scheduleWheelSettle(rt)
-                };
-                true
-            },
-            _ -> false,
-        };
-        let handledByComp = if (reused) {
-            true
-        } else if (verticalDominant) {
-            flushCompScroll(rt, false, true);
-            if (runtimeWheelTarget(rt, x, y)) {
-                match treeGetGen(rt.tree, @rt.cachedWheelScrollId, @rt.cachedWheelScrollGen) {
-                    Some(n) -> {
-                        if (armCompForNode(rt, n, x, y, CompWheel, true, dy)) {
-                            scheduleWheelSettle(rt);
-                            (rt.host.asyncHost.requestRedraw)();
-                            true
-                        } else {
-                            false
-                        }
-                    },
-                    None -> false,
-                }
-            } else {
-                false
+                    }
+                },
+                None -> (),
             }
-        } else {
-            false
-        };
-        if (!handledByComp) {
-            stopScrollMomentum(rt, false);
-            let moved = handleScrollWheel(rt.tree, x, y, dx, dy);
-            if (moved && treeDragMode(rt.tree) == 2) {
-                handlePointerDrag(rt.tree, x, y)
-            };
-            (rt.host.asyncHost.requestRedraw)()
         }
+    } else if (act == 5) {
+        // OS momentum ended/cancelled: flags already cleared in `nextWp`.
+        // Only touch `CompWheel` (never interrupt an in-flight `CompInertia` spring!).
+        cancelWheelSettleTimer(se);
+        se.wheelInstVelY <- 0.0;
+        launchWheelReleaseSpring(rt, 0.0)
+    } else {
+        // act == 6: Discrete (non-phased) mouse wheel: apply delta + arm short settle timeout.
+        scrollEngineResetDesktopClick(se);
+        setTreeLastClickTargetId(rt.tree, -1);
+        setTreeLastClickCount(rt.tree, 0);
+        let _ = recordWheelDeltaVel(se, dy, now);
+        applyWheelDeltaToComp(rt, x, y, dx, dy, true)
     }
 }
+
+/// Notify Carafe that a trackpad/wheel gesture has ended or been cancelled (e.g. AppKit
+/// `NSEventPhaseEnded` / `NSEventPhaseCancelled` with `(0, 0)` delta). Immediately launches
+/// smooth 120Hz `CompInertia` spring-back if overscrolled, or settles cleanly at rest.
+pub def runtimeScrollWheelEnd(rt: Runtime): Void =
+    runtimeScrollWheelPhase(rt, 0.0, 0.0, 0.0, 0.0, 5, 0)
+
+pub def runtimeScrollWheel(rt: Runtime, x: Float, y: Float, dx: Float, dy: Float): Void =
+    runtimeScrollWheelPhase(rt, x, y, dx, dy, 0, 0)
 
 pub def runtimeKeyDown(rt: Runtime, key: String, shift: Bool, cmd: Bool): Void = {
     scrollEngineResetDesktopClick(rt.scroll);
@@ -3956,7 +4137,8 @@ pub def runtimeOnLifecycle(rt: Runtime, foreground: Bool): Void = {
         runtimeResetAnimClock(rt)
     } else {
         setTreeCaretToolbarVisible(rt.tree, false);
-        runtimeTouchCancel(rt)
+        runtimeTouchCancel(rt);
+        runtimeScrollWheelEnd(rt)
     };
     let cur = cell @appState().lifecycleCallbacks;
     while (match @cur { Nil -> false, _ -> true }) {
