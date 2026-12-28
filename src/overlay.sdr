@@ -22,7 +22,7 @@ use carafe.signal.{
 }
 use carafe.anim.{Anim, Instant, easeOut, springSnappy, springGentle, animValue, animToThen, animSnap, getAnim, peekAnim, reducedMotion, animNowMs}
 use carafe.async.{setTimeout, clearTimer}
-use carafe.flex.{UiTree, treeGet, treeAddOverlayChild, treeDisposeNode, markNodeLayoutDirty, pushOverlayDismiss, removeOverlayDismiss}
+use carafe.flex.{UiTree, treeGet, treeAddOverlayChild, treeDisposeNode, layoutTree, markNodeLayoutDirty, pushOverlayDismiss, removeOverlayDismiss}
 use carafe.view.{
     View, PopoverAnchor, PopoverAlign, PopoverStart, PopoverCenter, PopoverEnd,
     popoverAnchor, bindAnchor, anchorRect, currentBuildTree, withBuildScope, allocNode, withNode,
@@ -52,7 +52,7 @@ use carafe.paint.{Shadow, iconFlagStroke}
 use carafe.elevation.{floatingShadows, floatingFill, floatingStroke}
 use carafe.signal.{SlotKey, slotKeyNew, reactorSlot, setEq}
 use carafe.app.{safeAreaInsetsSignal, keyboardHeightSignal}
-use carafe.tree.{nodeEffectiveVisible, nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeIsTextInput, nodeOwner, nodeIsInLogicalSubtree, nodeSelectable, setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeInert, setNodeJustify, setNodeLogicalOverlayParent, setNodeMaxH, setNodeOpacity, setNodePad, setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth, treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen, registerPostLayoutHook, unregisterPostLayoutHook, treeGet, treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority, currentOverlayTree, getFallbackOverlayTree, sameTree, treeHasActiveOverlay, treeHasActiveOverlayForHost, treeHasUnownedActiveOverlay, setOverlayNodeHostId, setOverlayNodeModal, treeOverlayRootId, treeViewportH, treeViewportW, treeDragHandoffKind, markNodePaintDirty, markSelectionPaintDirty}
+use carafe.tree.{nodeContentH, nodeEffectiveVisible, nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeInnerRect, nodeIsTextInput, nodeOwner, nodeIsInLogicalSubtree, nodeScrollable, nodeSelectable, setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeInert, setNodeJustify, setNodeLogicalOverlayParent, setNodeMaxH, setNodeOpacity, setNodePad, setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeScrollExpandDragReady, setNodeVisible, setNodeWidth, treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen, registerPostLayoutHook, unregisterPostLayoutHook, treeGet, treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority, currentOverlayTree, getFallbackOverlayTree, sameTree, treeHasActiveOverlay, treeHasActiveOverlayForHost, treeHasUnownedActiveOverlay, setOverlayNodeHostId, setOverlayNodeModal, treeLayoutDirty, treeOverlayRootId, treeViewportH, treeViewportW, treeDragHandoffKind, treeDragOriginScrollNodeId, setTreeDragResumeScroll, markNodePaintDirty, markSelectionPaintDirty}
 
 // ============================================================================
 // Layer 1: Headless Portal Engine (Skin-Agnostic State & Positioning)
@@ -1605,9 +1605,26 @@ def minDetentFrac(detents: Vec Float, fallback: Float): Float = {
     }
 }
 
+def maxDetentFrac(detents: Vec Float, fallback: Float): Float = {
+    let n = vecLen(detents);
+    if (n <= 0) fallback
+    else {
+        let best = cell (match vecGet(detents, 0) { Some(f) -> f, None -> fallback });
+        let i = cell 1;
+        while (@i < n) {
+            match vecGet(detents, @i) {
+                Some(f) if (f > @best) -> best <- f,
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @best
+    }
+}
+
 /// Adaptive floating surface switching automatically via reactive `SizeClass`:
-/// - `Compact`: Bottom Sheet with drag handle, `snapDetent` inertia detent snapping, swipe-to-dismiss,
-///   and `safeArea(SafeBottom)` + `keyboardAvoiding(0.0)` padding.
+/// - `Compact`: Bottom Sheet with drag handle, expand-first upward gesture & same-gesture scroll handoff,
+///   `snapDetent` inertia detent snapping, swipe-to-dismiss, and `safeArea(SafeBottom)` + `keyboardAvoiding(0.0)` padding.
 /// - `Regular` / `Expanded`: Anchored `Popover` using the integer-pixel SMT-verified flip/clamp kernel.
 pub def (Live s Bool) => adaptiveSheet(
     open: s,
@@ -1620,7 +1637,10 @@ pub def (Live s Bool) => adaptiveSheet(
     let initIdx = if (spec.initialDetentIdx >= 0 && spec.initialDetentIdx < vecLen(detentVec)) spec.initialDetentIdx else 0;
     let initFrac = match vecGet(detentVec, initIdx) { Some(f) -> f, None -> 0.6 };
     let minFrac = minDetentFrac(detentVec, initFrac);
+    let maxFrac = maxDetentFrac(detentVec, initFrac);
     let sheetFracSig: Signal Float = signal(initFrac);
+    let panelIdCell: Cell Int = cell (-1);
+    let panelGenCell: Cell Int = cell 0;
     let dragOriginDy: Cell Float = cell 0.0;
     let lastRawDy: Cell Float = cell 0.0;
     let lastVisualDy: Cell Float = cell 0.0;
@@ -1628,12 +1648,18 @@ pub def (Live s Bool) => adaptiveSheet(
     let lastSampleMs: Cell Float = cell 0.0;
     let dragVelY: Cell Float = cell 0.0;
     let dragKindCell: Cell Int = cell 0;
+    let dragStartFrac: Cell Float = cell initFrac;
+    let dragStartH: Cell Float = cell 0.0;
+    let dragExpandedInGesture: Cell Bool = cell false;
+    let dragRiseRoom: Cell Float = cell 0.0;
     let resetDrag = () -> {
         dragOriginDy <- 0.0;
         lastRawDy <- 0.0;
         lastVisualDy <- 0.0;
         dragVelY <- 0.0;
-        dragKindCell <- 0
+        dragKindCell <- 0;
+        dragExpandedInGesture <- false;
+        dragRiseRoom <- 0.0
     };
 
     mountAnimatedOverlaySlot(
@@ -1643,8 +1669,21 @@ pub def (Live s Bool) => adaptiveSheet(
         spec.transition,
         Some(() -> onClose()),
         (_prog, close, bind) -> {
-            let _ = setEq(sheetFracSig, initFrac);
             let t = Build.tree();
+            let commitSheetFrac = (f: Float) -> {
+                let _ = setEq(sheetFracSig, f);
+                let pid = @panelIdCell;
+                let pgen = @panelGenCell;
+                if (pid >= 0) {
+                    match treeGetGen(t, pid, pgen) {
+                        Some(pn) -> setNodeScrollExpandDragReady(pn, f < maxFrac - 0.001),
+                        None -> (),
+                    }
+                }
+            };
+            panelIdCell <- (-1);
+            panelGenCell <- 0;
+            let _ = setEq(sheetFracSig, initFrac);
             let vpSig = viewportSignal();
             dslSwitchView(() -> (get(vpSig)).sizeClass == Compact, isCompact -> {
                 resetDrag();
@@ -1693,12 +1732,18 @@ pub def (Live s Bool) => adaptiveSheet(
                         |> scrollTopDragHandoff
                         |> onDrag(
                             (_sx, sy) -> {
+                                let effVpH = maxFloat(240.0, treeViewportH(t));
+                                let curFrac = peek(sheetFracSig);
                                 let baseDy = (bind.currentOffsetY)();
                                 dragOriginDy <- baseDy;
                                 lastRawDy <- baseDy;
                                 lastVisualDy <- baseDy;
                                 dragVelY <- 0.0;
                                 dragKindCell <- treeDragHandoffKind(t);
+                                dragStartFrac <- curFrac;
+                                dragStartH <- maxFloat(160.0, effVpH * curFrac);
+                                dragExpandedInGesture <- false;
+                                dragRiseRoom <- 0.0;
                                 lastSampleY <- sy;
                                 lastSampleMs <- animNowMs();
                                 (bind.beginInteractiveDrag)();
@@ -1714,55 +1759,106 @@ pub def (Live s Bool) => adaptiveSheet(
                                     lastSampleY <- y;
                                     lastSampleMs <- now
                                 };
-                                lastRawDy <- dy;
-                                let fromScrollHandoff = @dragKindCell > 0;
-                                let effDy = if (fromScrollHandoff) {
-                                    maxFloat(0.0, dy)
-                                } else if (dy >= 0.0) {
-                                    dy
-                                } else {
-                                    maxFloat(-48.0, rubberBand(dy, 180.0))
-                                };
-                                lastVisualDy <- effDy;
                                 let effVpH = maxFloat(240.0, treeViewportH(t));
-                                let curH = maxFloat(160.0, effVpH * peek(sheetFracSig));
-                                let minDetentH = minFloat(curH, maxFloat(160.0, effVpH * minFrac));
-                                let belowLowest = maxFloat(0.0, minDetentH - (curH - effDy));
-                                let scrimOp = sheetDragScrimOpacity(belowLowest, minDetentH);
-                                (bind.updateInteractiveDrag)(effDy, scrimOp);
+                                let dragKind = @dragKindCell;
+                                let fromScrollDownHandoff = dragKind == 1 || dragKind == 2;
+                                // One-time layout expansion at upward drag start so the entire rise runs
+                                // 100% on GPU AutoLayer translateY (zero bottom gap, zero per-frame layout).
+                                if (!(@dragExpandedInGesture) && !fromScrollDownHandoff
+                                    && @dragStartFrac < maxFrac - 0.001 && dy < 0.0) {
+                                    let maxH = maxFloat(160.0, effVpH * maxFrac);
+                                    dragRiseRoom <- maxFloat(0.0, maxH - @dragStartH);
+                                    dragExpandedInGesture <- true;
+                                    commitSheetFrac(maxFrac)
+                                };
+                                let rawOffset = if (@dragExpandedInGesture) @dragRiseRoom + dy else dy;
+                                lastRawDy <- rawOffset;
+                                // Seamless same-gesture handoff back to inner vertical scroll once the
+                                // sheet reaches its expanded max detent height.
+                                let handedBack = if (dragKind == 3 && @dragExpandedInGesture && rawOffset <= 0.0) {
+                                    let originScId = treeDragOriginScrollNodeId(t);
+                                    if (treeLayoutDirty(t)) {
+                                        layoutTree(t, treeViewportW(t), treeViewportH(t))
+                                    };
+                                    let canScrollAtMax = match treeGet(t, originScId) {
+                                        Some(sn) -> nodeScrollable(sn) && nodeContentH(sn) > (nodeInnerRect(sn)).h + 1.0,
+                                        None -> false,
+                                    };
+                                    if (canScrollAtMax) {
+                                        let zeroCrossY = sy - (@dragRiseRoom - @dragOriginDy);
+                                        resetDrag();
+                                        (bind.cancelInteractiveDrag)();
+                                        setTreeDragResumeScroll(t, true, zeroCrossY);
+                                        true
+                                    } else false
+                                } else false;
+                                if (!handedBack) {
+                                    let effDy = if (fromScrollDownHandoff) {
+                                        maxFloat(0.0, rawOffset)
+                                    } else if (rawOffset >= 0.0) {
+                                        rawOffset
+                                    } else {
+                                        maxFloat(-48.0, rubberBand(rawOffset, 180.0))
+                                    };
+                                    lastVisualDy <- effDy;
+                                    let curLayoutH = if (@dragExpandedInGesture) maxFloat(160.0, effVpH * maxFrac) else @dragStartH;
+                                    let curVisH = curLayoutH - effDy;
+                                    let minDetentH = minFloat(@dragStartH, maxFloat(160.0, effVpH * minFrac));
+                                    let belowLowest = maxFloat(0.0, minDetentH - curVisH);
+                                    let scrimOp = sheetDragScrimOpacity(belowLowest, minDetentH);
+                                    (bind.updateInteractiveDrag)(effDy, scrimOp)
+                                };
                                 ()
                             }
                         )
                         |> onDragCancel(() -> {
+                            let wasExpanded = @dragExpandedInGesture;
+                            let origFrac = @dragStartFrac;
                             resetDrag();
+                            if (wasExpanded) {
+                                commitSheetFrac(origFrac)
+                            };
                             (bind.springInteractiveDragTo)(0.0, 0.0, false, () -> ())
                         })
                         |> onDragEnd((_ex, _ey) -> {
                             let releaseRawDy = @lastRawDy;
                             let releaseVisDy = @lastVisualDy;
                             let dragKind = @dragKindCell;
+                            let startFrac = @dragStartFrac;
+                            let startH = @dragStartH;
+                            let expandedInGesture = @dragExpandedInGesture;
                             let staleMs = animNowMs() - @lastSampleMs;
                             let velDown = if (staleMs > 120.0) 0.0 else @dragVelY;
                             let effVpH = maxFloat(240.0, treeViewportH(t));
-                            let curFrac = peek(sheetFracSig);
-                            let curH = maxFloat(160.0, effVpH * curFrac);
-                            let minDetentH = minFloat(curH, maxFloat(160.0, effVpH * minFrac));
+                            let curLayoutFrac = peek(sheetFracSig);
+                            let curLayoutH = maxFloat(160.0, effVpH * curLayoutFrac);
+                            let effStartH = if (startH > 0.0) startH else maxFloat(160.0, effVpH * startFrac);
+                            let visH = curLayoutH - releaseVisDy;
+                            let minDetentH = minFloat(effStartH, maxFloat(160.0, effVpH * minFrac));
                             let allowFlick = dragKind != 2;
-                            let dismissDy = if (dragKind > 0) releaseVisDy else releaseRawDy;
-                            let curHI = clampIntBounds(roundPxInt(curH), 160, 100000);
-                            let minDetentHI = clampIntBounds(roundPxInt(minDetentH), 160, curHI);
+                            let dismissDy = if (dragKind == 1 || dragKind == 2) {
+                                releaseVisDy
+                            } else if (expandedInGesture) {
+                                effStartH - visH
+                            } else {
+                                releaseRawDy
+                            };
+                            let startHI = clampIntBounds(roundPxInt(effStartH), 160, 100000);
+                            let minDetentHI = clampIntBounds(roundPxInt(minDetentH), 160, startHI);
                             let dismissDyI = clampIntBounds(roundPxInt(dismissDy), -100000, 100000);
                             let velDownI = clampIntBounds(roundPxInt(velDown), -100000, 100000);
                             let vpHI = clampIntBounds(roundPxInt(effVpH), 240, 100000);
                             let shouldDismiss = sheetPullDownReleaseDismissInt(
-                                dismissDyI, velDownI, curHI, minDetentHI, vpHI, allowFlick
+                                dismissDyI, velDownI, startHI, minDetentHI, vpHI, allowFlick
                             );
                             resetDrag();
                             if (shouldDismiss) {
                                 (bind.syncOffsetY)(maxFloat(0.0, releaseVisDy));
                                 close()
                             } else {
-                                let projHI = sheetProjectedHeightInt(curHI, dismissDyI, velDownI, allowFlick);
+                                let curLayoutHI = clampIntBounds(roundPxInt(curLayoutH), 160, 100000);
+                                let releaseVisDyI = clampIntBounds(roundPxInt(releaseVisDy), -100000, 100000);
+                                let projHI = sheetProjectedHeightInt(curLayoutHI, releaseVisDyI, velDownI, allowFlick);
                                 let pxDetents: Vec Float = vecNew();
                                 let n = vecLen(detentVec);
                                 let i = cell 0;
@@ -1776,39 +1872,51 @@ pub def (Live s Bool) => adaptiveSheet(
                                 let candidateFrac = match snapDetent(intToFloat(projHI), 0.0, pxDetents) {
                                     Some(best) -> match vecGet(detentVec, best) {
                                         Some(fr) -> fr,
-                                        None -> curFrac,
+                                        None -> startFrac,
                                     },
-                                    None -> curFrac,
+                                    None -> startFrac,
                                 };
-                                // Handle/header drags can step both up (`medium -> large`) and down (`large -> medium`);
-                                // scroll-at-top handoff drags can step down (`large -> medium`) without expanding upward.
-                                let nextFrac = if (dragKind == 0 || candidateFrac < curFrac - 0.001) candidateFrac else curFrac;
+                                // Handle/header drags (`0`) and expand-first content drags (`3`) can step both up and down;
+                                // scroll-at-top pull-down handoff drags (`1`, `2`) can only step down or snap back.
+                                let canMoveUp = dragKind == 0 || dragKind == 3;
+                                let nextFrac = if (canMoveUp || candidateFrac < startFrac - 0.001) candidateFrac else startFrac;
                                 let nextH = maxFloat(160.0, effVpH * nextFrac);
                                 let animSpring = spec.transition.enter != Instant && !(reducedMotion());
-                                if (nextFrac < curFrac - 0.001) {
-                                    // Shrink (`large -> medium`): spring GPU AutoLayer down to `curH - nextH`
-                                    // (zero bottom gap, zero per-frame layout), then atomically commit `nextFrac` on settle.
-                                    let targetDy = maxFloat(0.0, curH - nextH);
+                                if (nextFrac < curLayoutFrac - 0.001) {
+                                    // Shrink (`large -> medium` or aborted rise): spring GPU AutoLayer down to
+                                    // `curLayoutH - nextH` (zero bottom gap, zero per-frame layout), then commit `nextFrac`.
+                                    let targetDy = maxFloat(0.0, curLayoutH - nextH);
                                     (bind.springInteractiveDragTo)(releaseVisDy, targetDy, animSpring, () -> {
-                                        let _ = setEq(sheetFracSig, nextFrac);
+                                        commitSheetFrac(nextFrac);
                                         ()
                                     })
-                                } else if (nextFrac > curFrac + 0.001) {
+                                } else if (nextFrac > curLayoutFrac + 0.001) {
                                     // Expand (`medium -> large`): commit `nextFrac` and spring GPU AutoLayer
-                                    // upward from `nextH - curH + releaseVisDy -> 0` (pixel-locked top, zero bottom gap).
-                                    let _ = setEq(sheetFracSig, nextFrac);
-                                    let startDy = maxFloat(0.0, nextH - curH + releaseVisDy);
+                                    // upward from `nextH - curLayoutH + releaseVisDy -> 0` (pixel-locked top, zero bottom gap).
+                                    commitSheetFrac(nextFrac);
+                                    let startDy = maxFloat(0.0, nextH - curLayoutH + releaseVisDy);
                                     (bind.springInteractiveDragTo)(startDy, 0.0, animSpring, () -> ())
                                 } else {
-                                    (bind.springInteractiveDragTo)(releaseVisDy, 0.0, animSpring, () -> ())
+                                    (bind.springInteractiveDragTo)(releaseVisDy, 0.0, animSpring, () -> {
+                                        commitSheetFrac(nextFrac);
+                                        ()
+                                    })
                                 }
                             }
                         });
                     let panel = if (strLen(spec.panelTestId) > 0) panel0 |> testId(spec.panelTestId) else panel0;
+                    panelIdCell <- panel.id;
+                    panelGenCell <- panel.gen;
+                    match treeGetGen(t, panel.id, panel.gen) {
+                        Some(pn) -> setNodeScrollExpandDragReady(pn, peek(sheetFracSig) < maxFrac - 0.001),
+                        None -> (),
+                    };
                     (bind.setPanel)(panel);
                     onCleanup(resetDrag);
                     dslStack([bd, dslCol([panel]) |> fill |> alignStretch |> justifyEnd |> pointerPassThrough]) |> fill
                 } else {
+                    panelIdCell <- (-1);
+                    panelGenCell <- 0;
                     buildAnchoredPopoverSurfaceDsl(
                         t, anchor, spec.desktopAlign, spec.desktopWidth, spec.flipThreshold,
                         spec.gapY, spec.margin, transparent(), spec.panelTestId, spec.scrimTestId,
