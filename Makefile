@@ -10,6 +10,7 @@ verify:
 	sidra verify --timeout 15000
 	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/layout_geom_verify.sdr
 	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/elastic_overscroll_verify.sdr
+	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/sheet_handoff_verify.sdr
 	sidra verify --pkg carafe=./src --timeout 15000 --float-model real --equiv caretCompScrollFastEq=caretCompScrollSpecEq verify/comp_scroll_equiv.sdr
 
 verify-protocol:
