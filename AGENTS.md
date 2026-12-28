@@ -55,7 +55,7 @@ Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS
    - Every continuous frame-driven interaction (scrolling, finger drag, tab/page transitions, overlay/zoom motion) must share the same GPU compositor fast path (`DirtyComposite` / layer transforms + 120Hz interactive drag cadence) across both interactive drag and inertia/easing frames, demoting cleanly back to Base Layer 0 at rest — never triggering per-frame `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base/page layers (isolate concurrent header chrome in fixed-size layers).
    - Every new or modified continuous interaction/transition path must ship with regression tests asserting both zero per-frame Base/page relayout & rebuild during motion and cross-transition state invariants (scroll persistence, zero blank first frame, preview-to-settled alignment).
 5. **Host ABI parity**:
-   - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, and `host/web/carafe.js`.
+   - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, `host/windows/carafe_win.cpp`, `host/android/carafe_android.c`, and `host/web/carafe.js`.
 6. **Sidra Taste & Flat Visual Identity**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Rect { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
@@ -75,6 +75,7 @@ make showcase-web && node tests/web_wasm_smoke.mjs
 node tests/web_renderer_test.mjs  # Chrome or CHROME_BIN
 make test-apple-svg test-apple-renderer  # macOS
 MACOSX_DEPLOYMENT_TARGET=14.0 make showcase-native && ./build/carafe-showcase --smoke
+make showcase-android  # Android ARM64 APK (requires Android SDK + NDK + JDK 17)
 ```
 
 ## 纯 Sidra 工程铁律

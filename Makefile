@@ -1,7 +1,7 @@
 MACOSX_DEPLOYMENT_TARGET ?= 14.0
 export MACOSX_DEPLOYMENT_TARGET
 
-.PHONY: check verify verify-protocol test test-apple-svg test-apple-renderer test-macos-paste test-macos-ime test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim shot-native serve clean
+.PHONY: check verify verify-protocol test test-apple-svg test-apple-renderer test-macos-paste test-macos-ime test-ios-input check-host-budget showcase-native showcase-web showcase-ios-sim showcase-android shot-native serve clean
 
 check:
 	sidra check
@@ -62,9 +62,11 @@ check-host-budget:
 	@WEB_LINES=$$(wc -l < host/web/carafe.js | tr -d ' '); \
 	APPLE_MAC_LINES=$$(cat host/apple/carafe_apple_core.h host/apple/carafe_macos.m | wc -l | tr -d ' '); \
 	APPLE_IOS_LINES=$$(wc -l < host/apple/carafe_ios.m | tr -d ' '); \
+	ANDROID_C_LINES=$$(cat host/android/carafe_android.c host/android/carafe_android_shader.h | wc -l | tr -d ' '); \
+	ANDROID_JAVA_LINES=$$(cat host/android/java/org/sidralang/carafe/*.java | wc -l | tr -d ' '); \
 	SMOKE_LINES=$$(wc -l < tests/web_wasm_smoke.mjs | tr -d ' '); \
-	echo "Host line counts (info only, no hard cap): host/web/carafe.js=$${WEB_LINES}, host/apple/(core+macos)=$${APPLE_MAC_LINES}, host/apple/carafe_ios.m=$${APPLE_IOS_LINES}, tests/web_wasm_smoke.mjs=$${SMOKE_LINES}"; \
-	! grep -qE "rubberBand|longPressTimer|ensureScrollLoop|caughtInertiaVelY|0\.998|stripSentinel" host/web/carafe.js || { echo "ERROR: forbidden scroll-physics / gesture / legacy-sentinel logic detected in host/web/carafe.js — must live in pure Sidra (src/scroll.sdr)!"; exit 1; }
+	echo "Host line counts (info only, no hard cap): host/web/carafe.js=$${WEB_LINES}, host/apple/(core+macos)=$${APPLE_MAC_LINES}, host/apple/carafe_ios.m=$${APPLE_IOS_LINES}, host/android/(c+shader)=$${ANDROID_C_LINES}, host/android/java=$${ANDROID_JAVA_LINES}, tests/web_wasm_smoke.mjs=$${SMOKE_LINES}"; \
+	! grep -qE "rubberBand|longPressTimer|ensureScrollLoop|caughtInertiaVelY|0\.998|stripSentinel" host/web/carafe.js host/android/carafe_android.c host/android/java/org/sidralang/carafe/*.java || { echo "ERROR: forbidden scroll-physics / gesture / legacy-sentinel logic detected in host code — must live in pure Sidra (src/scroll.sdr)!"; exit 1; }
 
 showcase-native:
 	cd examples/showcase && sidra build --target native --release -o ../../build/carafe-showcase
@@ -77,6 +79,9 @@ showcase-web:
 
 showcase-ios-sim:
 	cd examples/showcase && sidra build --target ios-sim-app -o ../../build/CarafeShowcase.app
+
+showcase-android:
+	bash host/android/build_apk.sh --app-dir examples/showcase --out-apk build/carafe-showcase-arm64.apk
 
 shot-native: showcase-native
 	./build/carafe-showcase --shot build/showcase_macos.png --width 1040 --height 720
