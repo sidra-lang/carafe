@@ -137,6 +137,32 @@ int32_t carafe_host_dark_mode(void) {
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
 
+static BOOL carafe_uses_custom_window_controls(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        id val = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CarafeCustomWindowControls"];
+        cached = [val respondsToSelector:@selector(boolValue)] && [val boolValue] ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static void carafe_apply_custom_window_controls(NSWindow *win) {
+    if (!win || !carafe_uses_custom_window_controls()) return;
+    NSWindowButton ids[3] = {
+        NSWindowCloseButton,
+        NSWindowMiniaturizeButton,
+        NSWindowZoomButton,
+    };
+    for (int i = 0; i < 3; i++) {
+        NSButton *btn = [win standardWindowButton:ids[i]];
+        if (!btn) continue;
+        // Keep `enabled = YES` so `performClose:` / `performZoom:` / Cmd+W / Cmd+M continue working;
+        // `hidden = YES` removes the button from both rendering and hit-testing.
+        btn.hidden = YES;
+        btn.alphaValue = 0.0;
+    }
+}
+
 void carafe_host_window_action(int32_t action) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *win = g_active_window ?: g_active_view.window;
@@ -144,6 +170,7 @@ void carafe_host_window_action(int32_t action) {
         if (action == 0) [win miniaturize:nil];
         else if (action == 1) [win performZoom:nil];
         else if (action == 2) [win performClose:nil];
+        else if (action == 3) [win toggleFullScreen:nil];
     });
 }
 
@@ -709,16 +736,19 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     BOOL zoomed = win.isZoomed;
     CGFloat insetTop = 0.0;
     CGFloat insetLeft = 0.0;
+    carafe_apply_custom_window_controls(win);
     if (!fs) {
         NSRect lr = win.contentLayoutRect;
         insetTop = MAX(0.0, NSHeight(self.bounds) - NSMaxY(lr));
         if (insetTop < 1.0 && win.contentView) {
             insetTop = MAX(0.0, NSHeight(win.contentView.bounds) - NSMaxY(lr));
         }
-        NSButton *zoomBtn = [win standardWindowButton:NSWindowZoomButton];
-        if (zoomBtn && zoomBtn.superview) {
-            NSRect zr = [zoomBtn convertRect:zoomBtn.bounds toView:self];
-            insetLeft = MAX(0.0, ceil(NSMaxX(zr)) + 12.0);
+        if (!carafe_uses_custom_window_controls()) {
+            NSButton *zoomBtn = [win standardWindowButton:NSWindowZoomButton];
+            if (zoomBtn && zoomBtn.superview) {
+                NSRect zr = [zoomBtn convertRect:zoomBtn.bounds toView:self];
+                insetLeft = MAX(0.0, ceil(NSMaxX(zr)) + 12.0);
+            }
         }
     }
     carafe_set_window_chrome(1, fs ? 1 : 0, zoomed ? 1 : 0, (double)insetTop, (double)insetLeft, 0.0, NULL);
@@ -773,6 +803,10 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 - (void)windowDidExitFullScreen:(NSNotification *)note {
     (void)note;
     [self syncWindowChromeFullscreen:NO];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    carafe_apply_custom_window_controls(self.window ?: g_active_window);
 }
 
 - (void)windowDidResize:(NSNotification *)note {
@@ -1176,6 +1210,7 @@ int main(int argc, char **argv) {
         [win makeFirstResponder:view];
         [view syncWindowChrome];
         [win makeKeyAndOrderFront:nil];
+        carafe_apply_custom_window_controls(win);
         [NSApp activateIgnoringOtherApps:YES];
 
         [view syncWindowChrome];
