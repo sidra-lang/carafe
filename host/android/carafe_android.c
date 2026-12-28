@@ -14,6 +14,7 @@
 #include <jni.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -84,16 +85,28 @@ __attribute__((weak)) const char *carafe_ime_text(void *fv) { (void)fv; return "
 __attribute__((weak)) void carafe_ime_set_selection(int32_t anchorU16, int32_t cursorU16, void *fv) {
     (void)anchorU16; (void)cursorU16; (void)fv;
 }
+__attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) {
+    (void)url; (void)fv; return 0;
+}
+__attribute__((weak)) void carafe_on_open_url(const char *url, void *fv) {
+    (void)url; (void)fv;
+}
 
 // ============================================================================
-// JNI State & Cached Method IDs (UI Thread Only)
+// JNI State & Cached Method IDs (UI Thread + Safe Detached Worker Threads)
 // ============================================================================
 
 static JavaVM *g_jvm = NULL;
+static jobject g_activity = NULL;
 static jobject g_bridge = NULL;
 static jobject g_rasterizer = NULL;
 static bool    g_booted = false;
 static bool    g_inited = false;
+static char    g_files_dir[1024] = {0};
+static char    g_cache_dir[1024] = {0};
+static char   *g_pending_open_url = NULL;
+static pthread_key_t  g_jni_detach_key;
+static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
 
 static jmethodID g_m_requestRedraw = NULL;
 static jmethodID g_m_focusIme = NULL;
@@ -124,6 +137,17 @@ static jmethodID g_m_rasterizeText = NULL;
 static jmethodID g_m_rasterizeIcon = NULL;
 static jmethodID g_m_decodeImageBase64 = NULL;
 
+static void carafe_jni_thread_detach(void *arg) {
+    (void)arg;
+    if (g_jvm) {
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+}
+
+static void carafe_jni_init_key(void) {
+    pthread_key_create(&g_jni_detach_key, carafe_jni_thread_detach);
+}
+
 static JNIEnv *carafe_jni_env(void) {
     if (!g_jvm) return NULL;
     JNIEnv *env = NULL;
@@ -131,10 +155,18 @@ static JNIEnv *carafe_jni_env(void) {
         return env;
     }
     if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+        pthread_once(&g_jni_key_once, carafe_jni_init_key);
+        pthread_setspecific(g_jni_detach_key, (void *)1);
         return env;
     }
     return NULL;
 }
+
+// Thin accessors for downstream Android app host bridges linking into the same `.so`.
+JavaVM *carafe_android_jvm(void) { return g_jvm; }
+jobject carafe_android_activity(void) { return g_activity; }
+const char *carafe_android_files_dir(void) { return g_files_dir; }
+const char *carafe_android_cache_dir(void) { return g_cache_dir; }
 
 static jstring carafe_new_jstring(JNIEnv *env, const char *utf8) {
     return (*env)->NewStringUTF(env, utf8 ? utf8 : "");
@@ -1057,6 +1089,9 @@ static CarafeImageEntry *gl_get_image(const char *url) {
     bool created = false;
     CarafeImageEntry *e = gl_find_or_alloc_image(url, &created);
     if (!e || !created) return e;
+    if (g_inited && carafe_on_image_request(url, NULL) != 0) {
+        return e;
+    }
     JNIEnv *env = carafe_jni_env();
     if (env && g_bridge && g_m_fetchImageAsync) {
         jstring ju = carafe_new_jstring(env, url);
@@ -2158,6 +2193,51 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     return JNI_VERSION_1_6;
 }
 
+JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetAppContext(
+    JNIEnv *env, jclass cls, jobject activity, jstring filesDir, jstring cacheDir
+) {
+    (void)cls;
+    if (g_activity) {
+        (*env)->DeleteGlobalRef(env, g_activity);
+        g_activity = NULL;
+    }
+    if (activity) {
+        g_activity = (*env)->NewGlobalRef(env, activity);
+    }
+    if (filesDir) {
+        const char *u = (*env)->GetStringUTFChars(env, filesDir, NULL);
+        if (u) {
+            snprintf(g_files_dir, sizeof(g_files_dir), "%s", u);
+            if (u[0] != '\0') setenv("HOME", u, 1);
+            (*env)->ReleaseStringUTFChars(env, filesDir, u);
+        }
+    }
+    if (cacheDir) {
+        const char *u = (*env)->GetStringUTFChars(env, cacheDir, NULL);
+        if (u) {
+            snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", u);
+            if (u[0] != '\0') setenv("TMPDIR", u, 1);
+            (*env)->ReleaseStringUTFChars(env, cacheDir, u);
+        }
+    }
+}
+
+JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnOpenUrl(
+    JNIEnv *env, jclass cls, jstring url
+) {
+    (void)cls;
+    if (!url) return;
+    const char *u = (*env)->GetStringUTFChars(env, url, NULL);
+    if (!u) return;
+    if (g_inited) {
+        carafe_on_open_url(u, NULL);
+    } else {
+        free(g_pending_open_url);
+        g_pending_open_url = strdup(u);
+    }
+    (*env)->ReleaseStringUTFChars(env, url, u);
+}
+
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeBoot(
     JNIEnv *env, jclass cls, jobject bridge, jobject rasterizer
 ) {
@@ -2323,6 +2403,12 @@ JNIEXPORT jboolean JNICALL Java_org_sidralang_carafe_CarafeNative_nativeStepFram
     if (!g_inited) {
         g_inited = true;
         carafe_init((double)logicalW, (double)logicalH, NULL);
+        if (g_pending_open_url) {
+            char *pending = g_pending_open_url;
+            g_pending_open_url = NULL;
+            carafe_on_open_url(pending, NULL);
+            free(pending);
+        }
     }
     g_gl.presentedScrollThisStep = false;
     uint8_t changed = carafe_step_frame((double)logicalW, (double)logicalH, NULL);

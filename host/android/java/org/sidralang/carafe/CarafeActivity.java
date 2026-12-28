@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -30,6 +31,11 @@ public class CarafeActivity extends Activity {
         configureEdgeToEdge();
 
         CarafeNative.ensureLoaded(nativeLibraryName());
+        CarafeNative.nativeSetAppContext(
+            this,
+            getFilesDir() != null ? getFilesDir().getAbsolutePath() : "",
+            getCacheDir() != null ? getCacheDir().getAbsolutePath() : ""
+        );
 
         textRasterizer = new CarafeTextRasterizer();
         carafeView = new CarafeView(this);
@@ -38,6 +44,25 @@ public class CarafeActivity extends Activity {
 
         setContentView(carafeView);
         syncSystemTraits();
+        dispatchIntentUrl(getIntent());
+    }
+
+    private void dispatchIntentUrl(Intent intent) {
+        if (intent == null) return;
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            Uri uri = intent.getData();
+            if (uri != null) {
+                CarafeNative.nativeOnOpenUrl(uri.toString());
+                if (carafeView != null) carafeView.requestRedraw();
+            }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        dispatchIntentUrl(intent);
     }
 
     private void configureEdgeToEdge() {
