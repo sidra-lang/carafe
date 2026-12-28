@@ -153,17 +153,22 @@ SO_PATH="$BUILD_DIR/apk/lib/arm64-v8a/lib${LIB_NAME}.so"
 
 # Step 3: Strict symbol verification on the shared library
 echo "[carafe-android] Verifying ELF symbols in $SO_PATH..."
-UNDEF_BAD="$("$LLVM_NM" -D --undefined-only "$SO_PATH" | awk '{print $2}' | grep -E '^(carafe_|__sidra_|sdr_|rc_|__sdr_)' || true)"
+UNDEF_SYMS="$("$LLVM_NM" -D --undefined-only "$SO_PATH" | awk '{print $NF}')"
+UNDEF_BAD="$(printf '%s\n' "$UNDEF_SYMS" | grep -E '^(carafe_|__sidra_|sdr_|rc_|__sdr_)' || true)"
 if [ -n "$UNDEF_BAD" ]; then
     echo "ERROR: Undefined Carafe/Sidra symbols in $SO_PATH:" >&2
     echo "$UNDEF_BAD" >&2
     exit 1
 fi
+DEFINED_SYMS="$("$LLVM_NM" -D --defined-only "$SO_PATH" | awk '{print $NF}' | sed 's/@.*$//')"
 for req in JNI_OnLoad Java_org_sidralang_carafe_CarafeNative_nativeBoot Java_org_sidralang_carafe_CarafeNative_nativeStepFrame carafe_host_present carafe_host_present_elastic_scroll carafe_init carafe_step_frame; do
-    if ! "$LLVM_NM" -D --defined-only "$SO_PATH" | awk '{print $3}' | grep -qx "$req"; then
-        echo "ERROR: Missing required exported symbol '$req' in $SO_PATH" >&2
-        exit 1
-    fi
+    case $'\n'"$DEFINED_SYMS"$'\n' in
+        *$'\n'"$req"$'\n'*) ;;
+        *)
+            echo "ERROR: Missing required exported symbol '$req' in $SO_PATH" >&2
+            exit 1
+            ;;
+    esac
 done
 echo "[carafe-android] ELF symbol audit PASSED ($(wc -c < "$SO_PATH" | tr -d ' ') bytes)"
 if [ -x "$LLVM_READELF" ]; then
