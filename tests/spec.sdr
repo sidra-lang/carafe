@@ -9051,6 +9051,7 @@ def main(): Void = {
     testCoreThemeHooksAndOverlayStyle();
     testTabularNumsAndImageDimsIsolation();
     testNestedScrollMultilineAndKbdAvoidance();
+    testAdaptiveSheetScrollTopDismissHandoff();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -19568,4 +19569,429 @@ def testElasticLineAndParagraphOverscroll(): Void = {
     runtimeDispose(t.rt);
     runtimeDispose(tMany.rt);
     printLn("[PASS] elastic overscroll drills into hairline/clip wrappers, rich/plain text lines, keeps pills/bullets/cards rigid, >16 GPU bands")
+}
+
+def testAdaptiveSheetScrollTopDismissHandoff(): Void = {
+    // End-to-end regression suite for Scroll-at-Top -> Bottom Sheet Dismiss Handoff:
+    // 1. Resting open sheet demotes AutoLayer back to Layer 0 (`testerActiveLayerCount == 0`).
+    // 2. At `scrollY == 0`, dragging DOWN inside inner `scrollBox` suppresses top elastic overscroll
+    //    and hands off 1:1 to sheet GPU `AutoLayer` translation with 0 Base repaints -> dismisses past threshold.
+    // 3. Releasing below dismiss threshold triggers smooth spring-back animation with 0 Base repaints
+    //    and demotes back to Layer 0 at rest.
+    // 4. Quick downward velocity flick at `scrollY == 0` dismisses even under distance threshold.
+    // 5. At `scrollY > 0`, dragging DOWN scrolls list back toward top first (sheet stays at 0);
+    //    a fast flick-to-top crossing `0` by a small margin does NOT accidentally dismiss;
+    //    once at `scrollY == 0`, pulling down dismisses cleanly.
+    // 6. Dragging top handle/header still dismisses even when `scrollY > 0`.
+    // 7. Inner `virtualList` (non-CompScroll path) gets the exact same scroll-top -> sheet dismiss handoff.
+    let shOpen = signal(true);
+    let shAnchor = popoverAnchor();
+    let shScroll = scrollController();
+    let shSpec = SheetSpec {
+        ..sheetSpec(),
+        detents: [0.54, 0.88],
+        initialDetentIdx: 0,
+        panelTestId: "handoff-sh-panel",
+        scrimTestId: "handoff-sh-scrim",
+        transition: slideUpTransition(28.0, easeOut(140.0), easeOut(120.0)),
+    };
+    let mkRow = (idx: Int) ->
+        dsl.emptyBox() |> fillW |> height(56.0) |> bg(rgb(244, 244, 248)) |> testId("handoff-row-" + intToStr(idx));
+    let shT = testerNewDsl(440.0, 956.0, () ->
+        dsl.stack([
+            dsl.emptyBox() |> fill |> bg(rgb(250, 250, 252)) |> testId("handoff-base-bg"),
+            dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(shAnchor),
+            adaptiveSheet(shOpen, shAnchor, shSpec, () -> shOpen := false, (_close, _w, _h) ->
+                dsl.col([
+                    dsl.row([
+                        dsl.text("Live Status") |> grow(1.0) |> size(15.0) |> testId("handoff-hdr"),
+                    ]) |> fillW |> height(44.0) |> alignMid,
+                    dsl.scrollBox([
+                        dsl.col([
+                            mkRow(0), mkRow(1), mkRow(2), mkRow(3), mkRow(4),
+                            mkRow(5), mkRow(6), mkRow(7), mkRow(8), mkRow(9),
+                            mkRow(10), mkRow(11),
+                        ]) |> fillW |> alignStretch,
+                    ]) |> bindScroll(shScroll) |> fillW |> grow(1.0) |> minHeight(0.0) |> testId("handoff-scroll"),
+                ]) |> fill |> alignStretch
+            ),
+        ]) |> fill
+    );
+    testerSetCompScrollEnabled(shT, true);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+
+    // 1. At rest while open: AutoLayer is demoted back to Base Layer 0!
+    assert(peek(shOpen));
+    assert(testerActiveLayerCount(shT) == 0);
+    assert(scrollOffsetY(shScroll) < 0.5);
+
+    // 2. At `scrollY == 0`, pull down inside `handoff-scroll` -> 1:1 sheet pull, 0 elastic overscroll, 0 Base repaint -> dismiss!
+    let scrR = testerBounds(shT, "handoff-scroll");
+    let sx = scrR.x + scrR.w * 0.5;
+    let sy = scrR.y + 80.0;
+    let baseBeforeDrag = testerBaseRepaintCount(shT);
+    runtimeTouchStart(shT.rt, sx, sy);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx, sy + 64.0);
+    let _ = testerStep(shT);
+    // Inner scroll stays pinned at 0 with ZERO top elastic overscroll!
+    assert(scrollOffsetY(shScroll) < 0.5);
+    assert(carafe.tree.treeElasticNodeId(shT.rt.tree) == -1);
+    assert(absFloat(carafe.tree.treeElasticOverY(shT.rt.tree)) < 0.01);
+    let panDrag1 = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> -1.0 };
+    assert(panDrag1 > 45.0 && panDrag1 < 64.5);
+    assert(testerBaseRepaintCount(shT) == baseBeforeDrag);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx, sy + 165.0);
+    let _ = testerStep(shT);
+    let panDrag2 = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> -1.0 };
+    assert(panDrag2 > 140.0);
+    assert(testerBaseRepaintCount(shT) == baseBeforeDrag);
+    runtimeTouchEnd(shT.rt, sx, sy + 165.0);
+    let _ = testerStep(shT);
+    assert(!peek(shOpen));
+    let _ = testerSettleAnims(shT);
+    assert(match testerFindTag(shT, "handoff-sh-panel") { None -> true, Some(_) -> false });
+    assert(testerActiveLayerCount(shT) == 0);
+    assert(testerBaseRepaintCount(shT) == baseBeforeDrag);
+
+    // 3. Reopen, pull down slowly below dismiss threshold & pause -> smooth spring-back with 0 Base repaint & Layer 0 demotion!
+    shOpen := true;
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    assert(peek(shOpen) && testerActiveLayerCount(shT) == 0);
+    let baseBeforeSpring = testerBaseRepaintCount(shT);
+    let scrR2 = testerBounds(shT, "handoff-scroll");
+    let sx2 = scrR2.x + scrR2.w * 0.5;
+    let sy2 = scrR2.y + 80.0;
+    runtimeTouchStart(shT.rt, sx2, sy2);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx2, sy2 + 56.0);
+    let _ = testerStep(shT);
+    let pulledOff = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> 0.0 };
+    assert(pulledOff > 38.0 && pulledOff < 60.0);
+    // Pause finger > 130ms so velocity decays to 0 (slow deliberate release)
+    let _ = testerAdvanceMs(shT, 150);
+    runtimeTouchEnd(shT.rt, sx2, sy2 + 56.0);
+    let _ = testerAdvanceMs(shT, 16);
+    let _ = testerStep(shT);
+    // Sheet stays open and is smoothly springing back (not hard-cut teleported on release)
+    assert(peek(shOpen));
+    assert(testerIsAnimating(shT));
+    let _ = testerSettleAnims(shT);
+    let afterSpringOff = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> 99.0 };
+    assert(absFloat(afterSpringOff) < 0.5);
+    assert(testerActiveLayerCount(shT) == 0);
+    assert(testerBaseRepaintCount(shT) == baseBeforeSpring);
+
+    // 4. Quick downward velocity flick at `scrollY == 0` dismisses even under distance threshold!
+    let baseBeforeFlick = testerBaseRepaintCount(shT);
+    runtimeTouchStart(shT.rt, sx2, sy2);
+    let _ = testerAdvanceMs(shT, 8);
+    runtimeTouchMove(shT.rt, sx2, sy2 + 24.0);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx2, sy2 + 64.0);
+    runtimeTouchEnd(shT.rt, sx2, sy2 + 64.0);
+    let _ = testerStep(shT);
+    assert(!peek(shOpen));
+    let _ = testerSettleAnims(shT);
+    assert(match testerFindTag(shT, "handoff-sh-panel") { None -> true, Some(_) -> false });
+    assert(testerActiveLayerCount(shT) == 0);
+    assert(testerBaseRepaintCount(shT) == baseBeforeFlick);
+
+    // 5. At `scrollY > 0`:
+    //    5a) Dragging UP scrolls list down normally (`scrollY > 80`), sheet stays at 0.
+    //    5b) Dragging DOWN by less than `scrollY` scrolls list back toward top first (sheet stays at 0, open).
+    //    5c) Fast downward flick starting from `scrollY > 0` that slightly crosses `0` scrolls back to `0`
+    //        with zero elastic overscroll and does NOT accidentally dismiss!
+    //    5d) Dragging top handle/header when `scrollY > 0` STILL dismisses immediately!
+    shOpen := true;
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    let scrR3 = testerBounds(shT, "handoff-scroll");
+    let sx3 = scrR3.x + scrR3.w * 0.5;
+    let syBot = scrR3.y + scrR3.h - 40.0;
+    // 5a: Scroll list down (`dy < 0`)
+    runtimeTouchStart(shT.rt, sx3, syBot);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx3, syBot - 140.0);
+    let _ = testerStep(shT);
+    let _ = testerAdvanceMs(shT, 150);
+    runtimeTouchEnd(shT.rt, sx3, syBot - 140.0);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    let yScrolled = scrollOffsetY(shScroll);
+    assert(peek(shOpen) && yScrolled > 90.0);
+    let offWhileScrolled = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> 99.0 };
+    assert(absFloat(offWhileScrolled) < 0.5);
+
+    // 5b: Pull down by 50px (< yScrolled) -> scrolls list back up first, sheet stays pinned at 0!
+    let syMid = scrR3.y + 60.0;
+    runtimeTouchStart(shT.rt, sx3, syMid);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx3, syMid + 50.0);
+    let _ = testerStep(shT);
+    let _ = testerAdvanceMs(shT, 150);
+    runtimeTouchEnd(shT.rt, sx3, syMid + 50.0);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    let yAfterPartial = scrollOffsetY(shScroll);
+    assert(peek(shOpen) && yAfterPartial > 25.0 && yAfterPartial < yScrolled - 20.0);
+    let offAfterPartial = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> 99.0 };
+    assert(absFloat(offAfterPartial) < 0.5);
+
+    // 5c: Fast flick down crossing 0 by ~30px -> pins scrollY at 0, zero top elastic, does NOT dismiss!
+    let crossDist = yAfterPartial + 40.0;
+    runtimeTouchStart(shT.rt, sx3, syMid);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx3, syMid + yAfterPartial);
+    let _ = testerStep(shT);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, sx3, syMid + crossDist);
+    let _ = testerStep(shT);
+    assert(scrollOffsetY(shScroll) < 0.5);
+    assert(carafe.tree.treeElasticNodeId(shT.rt.tree) == -1);
+    runtimeTouchEnd(shT.rt, sx3, syMid + crossDist);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    assert(peek(shOpen));
+    assert(scrollOffsetY(shScroll) < 0.5);
+    let offAfterFlickBack = match testerFindTag(shT, "handoff-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> 99.0 };
+    assert(absFloat(offAfterFlickBack) < 0.5);
+
+    // 5d: Scroll down again, then drag the top grabber handle -> always dismisses immediately!
+    scrollToY(shScroll, 120.0);
+    let _ = testerStep(shT);
+    assert(scrollOffsetY(shScroll) > 100.0);
+    let hdlR = testerBounds(shT, "carafe-sheet-handle");
+    let hx = hdlR.x + hdlR.w * 0.5;
+    let hy = hdlR.y + hdlR.h * 0.5;
+    runtimeTouchStart(shT.rt, hx, hy);
+    let _ = testerAdvanceMs(shT, 16);
+    runtimeTouchMove(shT.rt, hx, hy + 150.0);
+    let _ = testerStep(shT);
+    runtimeTouchEnd(shT.rt, hx, hy + 150.0);
+    let _ = testerStep(shT);
+    let _ = testerSettleAnims(shT);
+    assert(!peek(shOpen));
+    assert(testerActiveLayerCount(shT) == 0);
+    runtimeDispose(shT.rt);
+
+    // 6. `virtualList` inside `adaptiveSheet` (non-CompScroll path) also gets Scroll-at-Top -> Sheet Dismiss Handoff!
+    let vlOpen = signal(true);
+    let vlAnchor = popoverAnchor();
+    let vlItems: Signal (List Int) = signal([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    let vlSpec = SheetSpec {
+        ..sheetSpec(),
+        detents: [0.54, 0.88],
+        initialDetentIdx: 0,
+        panelTestId: "vl-sh-panel",
+        scrimTestId: "vl-sh-scrim",
+        transition: slideUpTransition(28.0, easeOut(120.0), easeOut(100.0)),
+    };
+    let vlT = testerNewDsl(440.0, 956.0, () ->
+        dsl.stack([
+            dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(vlAnchor),
+            adaptiveSheet(vlOpen, vlAnchor, vlSpec, () -> vlOpen := false, (_close, _w, _h) ->
+                carafe.list.virtualList(
+                    vlItems,
+                    item -> item,
+                    carafe.list.fixedVirtualListSpec(52.0),
+                    itemSig -> dsl.emptyBox() |> fillW |> height(52.0) |> bg(rgb(244, 244, 248)) |> testId("vl-row-" + intToStr(peek(itemSig)))
+                ) |> fill |> testId("vl-sh-list")
+            ),
+        ]) |> fill
+    );
+    let _ = testerStep(vlT);
+    let _ = testerSettleAnims(vlT);
+    assert(peek(vlOpen) && testerActiveLayerCount(vlT) == 0);
+    let vlR = testerBounds(vlT, "vl-sh-list");
+    let vx = vlR.x + vlR.w * 0.5;
+    let vy = vlR.y + 80.0;
+    let vlBase0 = testerBaseRepaintCount(vlT);
+    runtimeTouchStart(vlT.rt, vx, vy);
+    let _ = testerAdvanceMs(vlT, 16);
+    runtimeTouchMove(vlT.rt, vx, vy + 160.0);
+    let _ = testerStep(vlT);
+    let vlPanOff = match testerFindTag(vlT, "vl-sh-panel") { Some(pn) -> nodeOffsetY(pn), None -> -1.0 };
+    assert(vlPanOff > 130.0);
+    assert(testerBaseRepaintCount(vlT) == vlBase0);
+    runtimeTouchEnd(vlT.rt, vx, vy + 160.0);
+    let _ = testerStep(vlT);
+    let _ = testerSettleAnims(vlT);
+    assert(!peek(vlOpen));
+    assert(testerActiveLayerCount(vlT) == 0);
+    assert(testerBaseRepaintCount(vlT) == vlBase0);
+    runtimeDispose(vlT.rt);
+
+    // 7. Multi-detent (`[0.54, 0.88]` -> `medium` <-> `large` -> dismiss) native iOS detent state machine:
+    //    7a) Open at `medium` (~516px) -> drag handle UP -> expands cleanly to `large` (~841px), 0 Base repaints.
+    //    7b) From `large`, moderate downward pull on handle (`180px`) steps DOWN to `medium` (does NOT dismiss!).
+    //    7c) From `medium`, re-expand to `large`, then pull down INSIDE `scrollBox` at `scrollY == 0` (`180px`)
+    //        -> hands off to sheet and steps DOWN to `medium` (does NOT dismiss!), 0 Base repaints!
+    //    7d) From `medium`, moderate downward pull (`150px`) crosses lowest-detent dismiss threshold -> dismisses!
+    //    7e) Reopen (resets to `medium`), expand to `large`, then huge continuous downward pull (`480px`)
+    //        past `medium - 110px` -> directly dismisses!
+    //    7f) Reopen, expand to `large`, then ultra-fast downward flick (`vel > 1400 px/s`, `projectedH < dismissH`)
+    //        -> directly dismisses!
+    let mdOpen = signal(true);
+    let mdAnchor = popoverAnchor();
+    let mdScroll = scrollController();
+    let mdSpec = SheetSpec {
+        ..sheetSpec(),
+        detents: [0.54, 0.88],
+        initialDetentIdx: 0,
+        panelTestId: "md-sh-panel",
+        scrimTestId: "md-sh-scrim",
+        transition: slideUpTransition(28.0, easeOut(140.0), easeOut(120.0)),
+    };
+    let mdT = testerNewDsl(440.0, 956.0, () ->
+        dsl.stack([
+            dsl.emptyBox() |> fill |> bg(rgb(250, 250, 252)),
+            dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(mdAnchor),
+            adaptiveSheet(mdOpen, mdAnchor, mdSpec, () -> mdOpen := false, (_close, _w, _h) ->
+                dsl.col([
+                    dsl.row([
+                        dsl.text("Live Status") |> grow(1.0) |> size(15.0) |> testId("md-hdr"),
+                    ]) |> fillW |> height(44.0) |> alignMid,
+                    dsl.scrollBox([
+                        dsl.col([
+                            mkRow(0), mkRow(1), mkRow(2), mkRow(3), mkRow(4),
+                            mkRow(5), mkRow(6), mkRow(7), mkRow(8), mkRow(9),
+                            mkRow(10), mkRow(11), mkRow(12), mkRow(13), mkRow(14),
+                            mkRow(15), mkRow(16), mkRow(17), mkRow(18), mkRow(19),
+                        ]) |> fillW |> alignStretch,
+                    ]) |> bindScroll(mdScroll) |> fillW |> grow(1.0) |> minHeight(0.0) |> testId("md-scroll"),
+                ]) |> fill |> alignStretch
+            ),
+        ]) |> fill
+    );
+    testerSetCompScrollEnabled(mdT, true);
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    let medH = (testerBounds(mdT, "md-sh-panel")).h;
+    assert(medH > 490.0 && medH < 540.0);
+    assert(testerActiveLayerCount(mdT) == 0);
+
+    let expandToLarge = () -> {
+        let hdl = testerBounds(mdT, "carafe-sheet-handle");
+        let x = hdl.x + hdl.w * 0.5;
+        let y = hdl.y + hdl.h * 0.5;
+        runtimeTouchStart(mdT.rt, x, y);
+        let _ = testerAdvanceMs(mdT, 16);
+        runtimeTouchMove(mdT.rt, x, y - 220.0);
+        let _ = testerStep(mdT);
+        runtimeTouchEnd(mdT.rt, x, y - 220.0);
+        let _ = testerStep(mdT);
+        let _ = testerSettleAnims(mdT)
+    };
+
+    // 7a: `medium` -> pull up -> `large`
+    let baseMd0 = testerBaseRepaintCount(mdT);
+    expandToLarge();
+    let largeH = (testerBounds(mdT, "md-sh-panel")).h;
+    assert(peek(mdOpen));
+    assert(largeH > 800.0 && largeH < 860.0);
+    assert(testerActiveLayerCount(mdT) == 0);
+    assert(testerBaseRepaintCount(mdT) == baseMd0);
+
+    // 7b: `large` -> moderate pull down on handle (`180px`, slow pause) -> steps DOWN to `medium` (NOT dismissed!)
+    let hdlLarge = testerBounds(mdT, "carafe-sheet-handle");
+    let hlx = hdlLarge.x + hdlLarge.w * 0.5;
+    let hly = hdlLarge.y + hdlLarge.h * 0.5;
+    runtimeTouchStart(mdT.rt, hlx, hly);
+    let _ = testerAdvanceMs(mdT, 16);
+    runtimeTouchMove(mdT.rt, hlx, hly + 190.0);
+    let _ = testerStep(mdT);
+    let _ = testerAdvanceMs(mdT, 150);
+    runtimeTouchEnd(mdT.rt, hlx, hly + 190.0);
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    assert(peek(mdOpen));
+    let hAfterStepDown = (testerBounds(mdT, "md-sh-panel")).h;
+    assert(absFloat(hAfterStepDown - medH) < 2.0);
+    assert(testerActiveLayerCount(mdT) == 0);
+    assert(testerBaseRepaintCount(mdT) == baseMd0);
+
+    // 7c: Re-expand to `large`, then pull down INSIDE `md-scroll` at `scrollY == 0` -> steps DOWN to `medium`!
+    expandToLarge();
+    assert((testerBounds(mdT, "md-sh-panel")).h > 800.0);
+    let mdScrR = testerBounds(mdT, "md-scroll");
+    let msx = mdScrR.x + mdScrR.w * 0.5;
+    let msy = mdScrR.y + 80.0;
+    runtimeTouchStart(mdT.rt, msx, msy);
+    let _ = testerAdvanceMs(mdT, 16);
+    runtimeTouchMove(mdT.rt, msx, msy + 195.0);
+    let _ = testerStep(mdT);
+    assert(scrollOffsetY(mdScroll) < 0.5);
+    assert(carafe.tree.treeElasticNodeId(mdT.rt.tree) == -1);
+    let _ = testerAdvanceMs(mdT, 150);
+    runtimeTouchEnd(mdT.rt, msx, msy + 195.0);
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    assert(peek(mdOpen));
+    let hAfterContentStepDown = (testerBounds(mdT, "md-sh-panel")).h;
+    assert(absFloat(hAfterContentStepDown - medH) < 2.0);
+    assert(testerActiveLayerCount(mdT) == 0);
+    assert(testerBaseRepaintCount(mdT) == baseMd0);
+
+    // 7d: Now at `medium`, pulling down `150px` inside `md-scroll` -> dismisses!
+    let mdScrMed = testerBounds(mdT, "md-scroll");
+    let mmx = mdScrMed.x + mdScrMed.w * 0.5;
+    let mmy = mdScrMed.y + 80.0;
+    runtimeTouchStart(mdT.rt, mmx, mmy);
+    let _ = testerAdvanceMs(mdT, 16);
+    runtimeTouchMove(mdT.rt, mmx, mmy + 150.0);
+    let _ = testerStep(mdT);
+    runtimeTouchEnd(mdT.rt, mmx, mmy + 150.0);
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    assert(!peek(mdOpen));
+    assert(testerActiveLayerCount(mdT) == 0);
+    assert(testerBaseRepaintCount(mdT) == baseMd0);
+
+    // 7e: Reopen (starts back at `medium`), expand to `large`, continuous huge pull (`480px`) -> directly dismisses!
+    mdOpen := true;
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    assert(absFloat((testerBounds(mdT, "md-sh-panel")).h - medH) < 2.0);
+    expandToLarge();
+    assert((testerBounds(mdT, "md-sh-panel")).h > 800.0);
+    let hdlHuge = testerBounds(mdT, "carafe-sheet-handle");
+    let hhx = hdlHuge.x + hdlHuge.w * 0.5;
+    let hhy = hdlHuge.y + hdlHuge.h * 0.5;
+    runtimeTouchStart(mdT.rt, hhx, hhy);
+    let _ = testerAdvanceMs(mdT, 16);
+    runtimeTouchMove(mdT.rt, hhx, hhy + 480.0);
+    let _ = testerStep(mdT);
+    let _ = testerAdvanceMs(mdT, 150);
+    runtimeTouchEnd(mdT.rt, hhx, hhy + 480.0);
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    assert(!peek(mdOpen));
+    assert(testerActiveLayerCount(mdT) == 0);
+
+    // 7f: Reopen, expand to `large`, ultra-fast downward fling (`vel > 1400 px/s`, `projectedH < dismissH`) -> directly dismisses!
+    mdOpen := true;
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    expandToLarge();
+    assert((testerBounds(mdT, "md-sh-panel")).h > 800.0);
+    let hdlFast = testerBounds(mdT, "carafe-sheet-handle");
+    let hfx = hdlFast.x + hdlFast.w * 0.5;
+    let hfy = hdlFast.y + hdlFast.h * 0.5;
+    runtimeTouchStart(mdT.rt, hfx, hfy);
+    let _ = testerAdvanceMs(mdT, 8);
+    runtimeTouchMove(mdT.rt, hfx, hfy + 45.0);
+    let _ = testerAdvanceMs(mdT, 16);
+    runtimeTouchMove(mdT.rt, hfx, hfy + 115.0);
+    runtimeTouchEnd(mdT.rt, hfx, hfy + 115.0);
+    let _ = testerStep(mdT);
+    let _ = testerSettleAnims(mdT);
+    assert(!peek(mdOpen));
+    assert(testerActiveLayerCount(mdT) == 0);
+    runtimeDispose(mdT.rt);
+
+    printLn("[PASS] adaptiveSheet scroll-at-top -> GPU AutoLayer dismiss handoff, multi-detent step-down, spring-back, flick, scroll-first & virtualList")
 }

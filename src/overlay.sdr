@@ -12,7 +12,7 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.control.{(|>)}
 use carafe.geom.{
     Edges, DirCol, DirStack, SizeFit, SizeFixed, SizeGrow, AlignMid, JustifyStart, JustifyMid, JustifyEnd,
-    CursorPointer, CursorNotAllowed, minFloat, maxFloat, clampFloat
+    CursorPointer, CursorNotAllowed, minFloat, maxFloat, clampFloat, absFloat
 }
 use carafe.color.{Color, colorA, hex, rgba, transparent, withAlpha}
 use carafe.reactive.{Env, EnvKey, envKeyNew, readEnvInFrame, reactorEnvFrame, provideEnvInReactor, withEnvFrameInReactor}
@@ -33,7 +33,7 @@ use carafe.view.{
     alignStart, alignMid, alignStretch, justifyStart, justifyMid, justifyEnd,
     bg, hoverBg, activeBg, border, borderTRBL, focusBorder, radius, shadows, clip,
     opacity, offsetY, scale, pointerEvents, pointerPassThrough,
-    size, lineHeight, weight, bold, mono, wrap, maxLines, ink, onClick, onDrag, onDragCancel, onDragEnd, cursor, ariaLabel, testId
+    size, lineHeight, weight, bold, mono, wrap, maxLines, ink, onClick, onDrag, onDragCancel, onDragEnd, scrollTopDragHandoff, cursor, ariaLabel, testId
 }
 use carafe.dsl.{
     Build, empty as dslEmpty, col as dslCol, row as dslRow, stack as dslStack,
@@ -41,10 +41,10 @@ use carafe.dsl.{
     runBuildViewAndAttach
 }
 use carafe.viewport.{Compact, SafeBottom, viewportSignal}
-use carafe.scroll.{snapDetent, projectLanding}
+use carafe.scroll.{snapDetent, projectLanding, rubberBand}
 use carafe.motion.{
-    AutoLayer, TransitionSpec, slideUpTransition, scaleTransition,
-    autoLayerNew, autoLayerTryBegin, autoLayerApply, layerMotionEndpoint,
+    AutoLayer, AtRest, TransitionSpec, slideUpTransition, scaleTransition,
+    autoLayerNew, autoLayerState, autoLayerTryBegin, autoLayerApply, layerMotionEndpoint,
     autoLayerResetTransform, autoLayerEnd, clearFocusInSubtree
 }
 use carafe.focus.withFocusScope
@@ -52,7 +52,7 @@ use carafe.paint.{Shadow, iconFlagStroke}
 use carafe.elevation.{floatingShadows, floatingFill, floatingStroke}
 use carafe.signal.{SlotKey, slotKeyNew, reactorSlot, setEq}
 use carafe.app.{safeAreaInsetsSignal, keyboardHeightSignal}
-use carafe.tree.{nodeEffectiveVisible, nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeIsTextInput, nodeOwner, nodeIsInLogicalSubtree, nodeSelectable, setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeInert, setNodeJustify, setNodeLogicalOverlayParent, setNodeMaxH, setNodeOpacity, setNodePad, setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth, treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen, registerPostLayoutHook, unregisterPostLayoutHook, treeGet, treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority, currentOverlayTree, getFallbackOverlayTree, sameTree, treeHasActiveOverlay, treeHasActiveOverlayForHost, treeHasUnownedActiveOverlay, setOverlayNodeHostId, setOverlayNodeModal, treeOverlayRootId, treeViewportH, treeViewportW, markNodePaintDirty, markSelectionPaintDirty}
+use carafe.tree.{nodeEffectiveVisible, nodeEnsureChildren, nodeEnsureOwner, nodeGen, nodeIsTextInput, nodeOwner, nodeIsInLogicalSubtree, nodeSelectable, setNodeAlign, setNodeChildrenVec, setNodeDir, setNodeHeight, setNodeInert, setNodeJustify, setNodeLogicalOverlayParent, setNodeMaxH, setNodeOpacity, setNodePad, setNodeOverlayPriority, setNodePointerEvents, setNodePointerEventsSelf, setNodeVisible, setNodeWidth, treeFocusedId, setTreeFocusedId, treeImeStateGen, setTreeImeStateGen, registerPostLayoutHook, unregisterPostLayoutHook, treeGet, treeGetGen, treeAddOverlayChildWithPriority, treeTopActiveOverlayPriority, treeTopActiveModalPriority, pushOverlayDismissWithPriority, currentOverlayTree, getFallbackOverlayTree, sameTree, treeHasActiveOverlay, treeHasActiveOverlayForHost, treeHasUnownedActiveOverlay, setOverlayNodeHostId, setOverlayNodeModal, treeOverlayRootId, treeViewportH, treeViewportW, treeDragHandoffKind, markNodePaintDirty, markSelectionPaintDirty}
 
 // ============================================================================
 // Layer 1: Headless Portal Engine (Skin-Agnostic State & Positioning)
@@ -572,10 +572,92 @@ def removeOverlayChildRef(t: UiTree, childId: Int): Void =
         None -> (),
     }
 
+/// SMT-verified release-decision kernel for multi-detent pull-to-dismiss bottom sheets (`adaptiveSheet`):
+/// - Returns `true` iff the sheet should dismiss; `false` means snap/spring to the best detent.
+/// - At the lowest detent (`curHPx <= minDetentHPx`, including single-detent sheets):
+///   - Never dismisses for tiny or upward drags (`releaseDyPx <= 24`).
+///   - Always dismisses once dragged past `min(110, minDetentHPx / 4)` (`<= 110px`).
+///   - Dismisses on a deliberate downward velocity flick (`velDownPxPerSec > 450 && releaseDyPx > 24`)
+///     or low projected landing height when `allowFlick == true` (disabled for drags that began mid-scroll
+///     so a fast scroll-back-to-top never accidentally closes the sheet).
+/// - At a higher detent (`curHPx > minDetentHPx`, e.g. expanded `large` over `medium`):
+///   - Moderate downward pulls and normal downward flicks NEVER dismiss; they step down to a lower detent
+///     (`large -> medium`), matching native iOS `UISheetPresentationController`.
+///   - Dismisses directly only when pulled continuously below `minDetentHPx - dismissDrop`, or on an
+///     ultra-fast downward fling (`allowFlick && releaseDyPx > 60 && velDownPxPerSec > 1400`) whose
+///     projected landing height also crosses below `minDetentHPx - dismissDrop`.
+pub verified def sheetPullDownReleaseDismissInt(
+    releaseDyPx: Int,
+    velDownPxPerSec: Int,
+    curHPx: Int,
+    minDetentHPx: Int,
+    vpHPx: Int,
+    allowFlick: Bool
+): Bool
+    requires releaseDyPx >= -100000 && releaseDyPx <= 100000
+        && velDownPxPerSec >= -100000 && velDownPxPerSec <= 100000
+        && curHPx >= 160 && curHPx <= 100000
+        && minDetentHPx >= 160 && minDetentHPx <= curHPx
+        && vpHPx >= 240 && vpHPx <= 100000
+    ensures ok -> (releaseDyPx <= 24 ==> !ok)
+        && ((curHPx == minDetentHPx && releaseDyPx > 110) ==> ok)
+        && ((curHPx == minDetentHPx && allowFlick && velDownPxPerSec > 450 && releaseDyPx > 24) ==> ok)
+        && ((curHPx > minDetentHPx && curHPx - releaseDyPx >= minDetentHPx && velDownPxPerSec <= 1400) ==> !ok)
+        && ((curHPx - releaseDyPx < minDetentHPx - 110 && releaseDyPx > 24) ==> ok)
+= {
+    let quarterMin = minDetentHPx / 4;
+    let dismissDrop = if (quarterMin < 110) quarterMin else 110;
+    let dismissH = minDetentHPx - dismissDrop;
+    let curVisH = curHPx - releaseDyPx;
+    let projVel = if (allowFlick) velDownPxPerSec else 0;
+    let projectedH = curVisH - (projVel * 499) / 1000;
+    let minLandingH = (vpHPx * 14) / 100;
+    if (releaseDyPx <= 24) false
+    else if (curHPx <= minDetentHPx) {
+        if (curVisH < dismissH) true
+        else if (allowFlick && velDownPxPerSec > 450) true
+        else allowFlick && projectedH < minLandingH
+    } else {
+        if (curVisH < dismissH) true
+        else allowFlick && releaseDyPx > 60 && velDownPxPerSec > 1400 && projectedH < dismissH
+    }
+}
+
+/// SMT-verified velocity-projected landing height in integer logical pixels under iOS `0.998`/ms deceleration.
+pub verified def sheetProjectedHeightInt(
+    curHPx: Int,
+    releaseDyPx: Int,
+    velDownPxPerSec: Int,
+    allowFlick: Bool
+): Int
+    requires curHPx >= 0 && curHPx <= 100000
+        && releaseDyPx >= -100000 && releaseDyPx <= 100000
+        && velDownPxPerSec >= -100000 && velDownPxPerSec <= 100000
+    ensures h -> (velDownPxPerSec == 0 ==> h == curHPx - releaseDyPx)
+        && (!allowFlick ==> h == curHPx - releaseDyPx)
+= {
+    let curVisH = curHPx - releaseDyPx;
+    let projVel = if (allowFlick) velDownPxPerSec else 0;
+    curVisH - (projVel * 499) / 1000
+}
+
+/// Bottom-sheet scrim opacity in `[0.18, 1.0]` as the sheet is pulled below its lowest detent.
+/// Stays at `1.0` while shrinking between higher detents (`belowLowestPx <= 0.0`).
+pub def sheetDragScrimOpacity(belowLowestPx: Float, minDetentH: Float): Float =
+    if (belowLowestPx <= 0.0) 1.0
+    else {
+        let denom = maxFloat(220.0, minDetentH * 1.15);
+        clampFloat(0.18, 1.0, 1.0 - belowLowestPx / denom)
+    }
+
 data OverlayMotionBind {
     setPanel: View -> Void,
     setScrim: View -> Void,
     syncOffsetY: Float -> Void,
+    currentOffsetY: () -> Float,
+    beginInteractiveDrag: () -> Void,
+    updateInteractiveDrag: (Float, Float) -> Void,
+    springInteractiveDragTo: (Float, Float, Bool, () -> Void) -> Void,
 }
 
 /// Lifecycle-Aware Animated Slot hosted directly under `overlayRootId` (zero base-tree repaints).
@@ -610,6 +692,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
     let first: Cell Bool = cell true;
     let runGen: Cell Int = cell 0;
     let runOwn: Cell (Option Owner) = cell None;
+    let anchorOwnCell: Cell (Option Owner) = cell None;
     let branchOwn: Cell (Option Owner) = cell None;
     let layerCell: Cell (Option AutoLayer) = cell None;
     let scrimCell: Cell (Option (Int, Int)) = cell None;
@@ -671,7 +754,13 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
         }
     };
 
-    let applyPanelAndScrim = (fromT: (Float, Float, Float, Float), toT: (Float, Float, Float, Float), u: Float) -> {
+    let applyPanelAndScrimEx = (
+        fromT: (Float, Float, Float, Float),
+        toT: (Float, Float, Float, Float),
+        fromScrim: Float,
+        toScrim: Float,
+        u: Float
+    ) -> {
         let clampedU = clampFloat(0.0, 1.0, u);
         let (fo, fx, fy, fs) = fromT;
         let (to0, tx, ty, ts) = toT;
@@ -684,7 +773,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
             Some(al) -> autoLayerApply(al, op, dx, dy, sc),
             None -> (),
         };
-        applyScrimOpacity(op)
+        applyScrimOpacity(fromScrim + (toScrim - fromScrim) * clampedU)
     };
 
     let resetPanelAndScrim = () -> {
@@ -698,6 +787,14 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
             None -> (),
         };
         applyScrimOpacity(1.0)
+    };
+
+    let cancelRun = () -> match @runOwn {
+        Some(ro) -> {
+            runOwn <- None;
+            disposeOwner(ro)
+        },
+        None -> (),
     };
 
     let motionBind = OverlayMotionBind {
@@ -723,14 +820,76 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
             let (co, cdx, _, csc) = @curTransformCell;
             curTransformCell <- (co, cdx, oy, csc)
         },
-    };
-
-    let cancelRun = () -> match @runOwn {
-        Some(ro) -> {
-            runOwn <- None;
-            disposeOwner(ro)
+        currentOffsetY: () -> if (@animActiveCell) {
+            let (_, _, curDy, _) = @curTransformCell;
+            curDy
+        } else 0.0,
+        beginInteractiveDrag: () -> {
+            runGen <- @runGen + 1;
+            cancelRun();
+            animActiveCell <- true;
+            match @layerCell {
+                Some(al) -> {
+                    let _ = autoLayerTryBegin(al);
+                    ()
+                },
+                None -> (),
+            }
         },
-        None -> (),
+        updateInteractiveDrag: (dy: Float, scrimOp: Float) -> {
+            curTransformCell <- (1.0, 0.0, dy, 1.0);
+            match @layerCell {
+                Some(al) -> {
+                    if (autoLayerState(al) == AtRest) {
+                        let _ = autoLayerTryBegin(al);
+                        ()
+                    };
+                    autoLayerApply(al, 1.0, 0.0, dy, 1.0)
+                },
+                None -> (),
+            };
+            applyScrimOpacity(scrimOp)
+        },
+        springInteractiveDragTo: (fromDy: Float, toDy: Float, animated: Bool, onSettled: () -> Void) -> {
+            let myGen = @runGen + 1;
+            runGen <- myGen;
+            cancelRun();
+            if (!animated || reducedMotion() || absFloat(fromDy - toDy) <= 0.5) {
+                onSettled();
+                resetPanelAndScrim()
+            } else {
+                match (@layerCell, @anchorOwnCell) {
+                    (Some(al), Some(anOwn)) if (autoLayerTryBegin(al)) -> {
+                        let startT = (1.0, 0.0, fromDy, 1.0);
+                        let endT = (1.0, 0.0, toDy, 1.0);
+                        let startScrim = @curScrimOpCell;
+                        animActiveCell <- true;
+                        applyPanelAndScrimEx(startT, endT, startScrim, 1.0, 0.0);
+                        let ro = withOwner(anOwn, () -> ownerChild());
+                        runOwn <- Some(ro);
+                        withOwner(ro, () -> {
+                            let seg = animValue(0.0);
+                            bindLive(() -> getAnim(seg), u -> {
+                                if (@runGen == myGen && @wantOpen) {
+                                    applyPanelAndScrimEx(startT, endT, startScrim, 1.0, u)
+                                }
+                            });
+                            animToThen(seg, 1.0, springSnappy(), () -> {
+                                if (@runGen == myGen && @wantOpen) {
+                                    cancelRun();
+                                    onSettled();
+                                    resetPanelAndScrim()
+                                }
+                            })
+                        })
+                    },
+                    _ -> {
+                        onSettled();
+                        resetPanelAndScrim()
+                    },
+                }
+            }
+        },
     };
 
     let cascadeChildren = (locked: Bool) -> {
@@ -912,6 +1071,7 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
         Some(an) -> {
             setNodeVisible(an, false);
             let anOwn = nodeEnsureOwner(an);
+            anchorOwnCell <- Some(anOwn);
             withOwner(anOwn, () -> {
                 onCleanup(() -> {
                     runGen <- @runGen + 1;
@@ -950,15 +1110,16 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                                         resetPanelAndScrim()
                                     } else {
                                         let curP = if (wasUnmounted) 0.0 else clampFloat(0.0, 1.0, peekAnim(prog));
+                                        let startScrim = if (wasUnmounted) 0.0 else @curScrimOpCell;
                                         animActiveCell <- true;
-                                        applyPanelAndScrim(startT, endT, 0.0);
+                                        applyPanelAndScrimEx(startT, endT, startScrim, 1.0, 0.0);
                                         let ro = withOwner(anOwn, () -> ownerChild());
                                         runOwn <- Some(ro);
                                         withOwner(ro, () -> {
                                             let seg = animValue(0.0);
                                             bindLive(() -> getAnim(seg), u -> {
                                                 if (@runGen == myGen) {
-                                                    applyPanelAndScrim(startT, endT, u);
+                                                    applyPanelAndScrimEx(startT, endT, startScrim, 1.0, u);
                                                     animSnap(prog, curP + (1.0 - curP) * clampFloat(0.0, 1.0, u))
                                                 }
                                             });
@@ -986,21 +1147,22 @@ def (Live s Bool) => mountAnimatedOverlaySlot(
                                     let startT = @curTransformCell;
                                     let (eo, ex, ey, es) = layerMotionEndpoint(spec.exitStyle);
                                     let (_, _, sy0, _) = startT;
-                                    let endT = if (sy0 > 1.0 && ey > 0.0) (eo, ex, maxFloat(ey, sy0 + maxFloat(64.0, ey * 2.0)), es) else (eo, ex, ey, es);
+                                    let endT = if (sy0 > 1.0 && ey > 0.0) (eo, ex, maxFloat(ey, sy0 + maxFloat(96.0, ey * 3.0)), es) else (eo, ex, ey, es);
                                     if (reducedMotion() || spec.exit == Instant || !(autoLayerTryBegin(al))) {
                                         animSnap(prog, 0.0);
                                         unmount()
                                     } else {
                                         let curP = clampFloat(0.0, 1.0, peekAnim(prog));
+                                        let startScrim = @curScrimOpCell;
                                         animActiveCell <- true;
-                                        applyPanelAndScrim(startT, endT, 0.0);
+                                        applyPanelAndScrimEx(startT, endT, startScrim, 0.0, 0.0);
                                         let ro = withOwner(anOwn, () -> ownerChild());
                                         runOwn <- Some(ro);
                                         withOwner(ro, () -> {
                                             let seg = animValue(0.0);
                                             bindLive(() -> getAnim(seg), u -> {
                                                 if (@runGen == myGen) {
-                                                    applyPanelAndScrim(startT, endT, u);
+                                                    applyPanelAndScrimEx(startT, endT, startScrim, 0.0, u);
                                                     animSnap(prog, curP * (1.0 - clampFloat(0.0, 1.0, u)))
                                                 }
                                             });
@@ -1404,6 +1566,23 @@ def detentsToVec(ds: List Float): Vec Float = {
     out
 }
 
+def minDetentFrac(detents: Vec Float, fallback: Float): Float = {
+    let n = vecLen(detents);
+    if (n <= 0) fallback
+    else {
+        let best = cell (match vecGet(detents, 0) { Some(f) -> f, None -> fallback });
+        let i = cell 1;
+        while (@i < n) {
+            match vecGet(detents, @i) {
+                Some(f) if (f < @best) -> best <- f,
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @best
+    }
+}
+
 /// Adaptive floating surface switching automatically via reactive `SizeClass`:
 /// - `Compact`: Bottom Sheet with drag handle, `snapDetent` inertia detent snapping, swipe-to-dismiss,
 ///   and `safeArea(SafeBottom)` + `keyboardAvoiding(0.0)` padding.
@@ -1418,17 +1597,21 @@ pub def (Live s Bool) => adaptiveSheet(
     let detentVec = detentsToVec(spec.detents);
     let initIdx = if (spec.initialDetentIdx >= 0 && spec.initialDetentIdx < vecLen(detentVec)) spec.initialDetentIdx else 0;
     let initFrac = match vecGet(detentVec, initIdx) { Some(f) -> f, None -> 0.6 };
+    let minFrac = minDetentFrac(detentVec, initFrac);
     let sheetFracSig: Signal Float = signal(initFrac);
-    let dragOffY: Signal Float = signal(0.0);
-    let lastDragDy: Cell Float = cell 0.0;
+    let dragOriginDy: Cell Float = cell 0.0;
+    let lastRawDy: Cell Float = cell 0.0;
+    let lastVisualDy: Cell Float = cell 0.0;
     let lastSampleY: Cell Float = cell 0.0;
     let lastSampleMs: Cell Float = cell 0.0;
     let dragVelY: Cell Float = cell 0.0;
+    let dragKindCell: Cell Int = cell 0;
     let resetDrag = () -> {
-        lastDragDy <- 0.0;
+        dragOriginDy <- 0.0;
+        lastRawDy <- 0.0;
+        lastVisualDy <- 0.0;
         dragVelY <- 0.0;
-        let _ = setEq(dragOffY, 0.0);
-        ()
+        dragKindCell <- 0
     };
 
     mountAnimatedOverlaySlot(
@@ -1438,10 +1621,16 @@ pub def (Live s Bool) => adaptiveSheet(
         spec.transition,
         Some(() -> onClose()),
         (_prog, close, bind) -> {
+            let _ = setEq(sheetFracSig, initFrac);
             let t = Build.tree();
             let vpSig = viewportSignal();
+            let firstSwitch = cell true;
             dslSwitchView(() -> (get(vpSig)).sizeClass == Compact, isCompact -> {
                 resetDrag();
+                if (!(@firstSwitch)) {
+                    (bind.springInteractiveDragTo)(0.0, 0.0, false, () -> ())
+                };
+                firstSwitch <- false;
                 if (isCompact) {
                     let vpH = maxFloat(240.0, treeViewportH(t));
                     let vpW = maxFloat(240.0, treeViewportW(t));
@@ -1477,23 +1666,28 @@ pub def (Live s Bool) => adaptiveSheet(
                     let panel0 = dslCol([handle, body])
                         |> fillW
                         |> height(() -> maxFloat(160.0, maxFloat(240.0, treeViewportH(t)) * get(sheetFracSig)))
-                        |> offsetY(() -> get(dragOffY))
                         |> safeArea(SafeBottom)
                         |> keyboardAvoiding(0.0)
                         |> alignStretch
                         |> coreFloatingSurface
                         |> clip
                         |> onClick(() -> ())
+                        |> scrollTopDragHandoff
                         |> onDrag(
                             (_sx, sy) -> {
-                                lastDragDy <- 0.0;
+                                let baseDy = (bind.currentOffsetY)();
+                                dragOriginDy <- baseDy;
+                                lastRawDy <- baseDy;
+                                lastVisualDy <- baseDy;
                                 dragVelY <- 0.0;
+                                dragKindCell <- treeDragHandoffKind(t);
                                 lastSampleY <- sy;
                                 lastSampleMs <- animNowMs();
+                                (bind.beginInteractiveDrag)();
                                 ()
                             },
                             (_sx, sy, _x, y) -> {
-                                let dy = y - sy;
+                                let dy = @dragOriginDy + (y - sy);
                                 let now = animNowMs();
                                 let dtMs = now - @lastSampleMs;
                                 if (dtMs >= 4.0) {
@@ -1502,34 +1696,55 @@ pub def (Live s Bool) => adaptiveSheet(
                                     lastSampleY <- y;
                                     lastSampleMs <- now
                                 };
-                                lastDragDy <- dy;
-                                let clampedDy = maxFloat(-60.0, dy);
-                                let _ = setEq(dragOffY, clampedDy);
-                                (bind.syncOffsetY)(clampedDy);
+                                lastRawDy <- dy;
+                                let fromScrollHandoff = @dragKindCell > 0;
+                                let effDy = if (fromScrollHandoff) {
+                                    maxFloat(0.0, dy)
+                                } else if (dy >= 0.0) {
+                                    dy
+                                } else {
+                                    maxFloat(-48.0, rubberBand(dy, 180.0))
+                                };
+                                lastVisualDy <- effDy;
+                                let effVpH = maxFloat(240.0, treeViewportH(t));
+                                let curH = maxFloat(160.0, effVpH * peek(sheetFracSig));
+                                let minDetentH = minFloat(curH, maxFloat(160.0, effVpH * minFrac));
+                                let belowLowest = maxFloat(0.0, minDetentH - (curH - effDy));
+                                let scrimOp = sheetDragScrimOpacity(belowLowest, minDetentH);
+                                (bind.updateInteractiveDrag)(effDy, scrimOp);
                                 ()
                             }
                         )
                         |> onDragCancel(() -> {
                             resetDrag();
-                            (bind.syncOffsetY)(0.0)
+                            (bind.springInteractiveDragTo)(0.0, 0.0, false, () -> ())
                         })
                         |> onDragEnd((_ex, _ey) -> {
-                            let releaseDy = @lastDragDy;
-                            let velDown = @dragVelY;
+                            let releaseRawDy = @lastRawDy;
+                            let releaseVisDy = @lastVisualDy;
+                            let dragKind = @dragKindCell;
+                            let staleMs = animNowMs() - @lastSampleMs;
+                            let velDown = if (staleMs > 120.0) 0.0 else @dragVelY;
                             let effVpH = maxFloat(240.0, treeViewportH(t));
-                            let curH = effVpH * peek(sheetFracSig);
-                            let heightVel = if (velDown != 0.0) (0.0 - velDown) else (0.0 - releaseDy * 3.0);
-                            let projectedH = projectLanding(curH - releaseDy, heightVel);
-                            let dismissDist = minFloat(110.0, curH * 0.25);
-                            let shouldDismiss = releaseDy > dismissDist
-                                || (velDown > 450.0 && releaseDy > 24.0)
-                                || (releaseDy > 24.0 && projectedH < effVpH * 0.14);
+                            let curFrac = peek(sheetFracSig);
+                            let curH = maxFloat(160.0, effVpH * curFrac);
+                            let minDetentH = minFloat(curH, maxFloat(160.0, effVpH * minFrac));
+                            let allowFlick = dragKind != 2;
+                            let dismissDy = if (dragKind > 0) releaseVisDy else releaseRawDy;
+                            let curHI = clampIntBounds(roundPxInt(curH), 160, 100000);
+                            let minDetentHI = clampIntBounds(roundPxInt(minDetentH), 160, curHI);
+                            let dismissDyI = clampIntBounds(roundPxInt(dismissDy), -100000, 100000);
+                            let velDownI = clampIntBounds(roundPxInt(velDown), -100000, 100000);
+                            let vpHI = clampIntBounds(roundPxInt(effVpH), 240, 100000);
+                            let shouldDismiss = sheetPullDownReleaseDismissInt(
+                                dismissDyI, velDownI, curHI, minDetentHI, vpHI, allowFlick
+                            );
+                            resetDrag();
                             if (shouldDismiss) {
-                                (bind.syncOffsetY)(maxFloat(0.0, releaseDy));
+                                (bind.syncOffsetY)(maxFloat(0.0, releaseVisDy));
                                 close()
                             } else {
-                                resetDrag();
-                                (bind.syncOffsetY)(0.0);
+                                let projHI = sheetProjectedHeightInt(curHI, dismissDyI, velDownI, allowFlick);
                                 let pxDetents: Vec Float = vecNew();
                                 let n = vecLen(detentVec);
                                 let i = cell 0;
@@ -1540,12 +1755,34 @@ pub def (Live s Bool) => adaptiveSheet(
                                     };
                                     i <- @i + 1
                                 };
-                                match snapDetent(curH - releaseDy, heightVel, pxDetents) {
+                                let candidateFrac = match snapDetent(intToFloat(projHI), 0.0, pxDetents) {
                                     Some(best) -> match vecGet(detentVec, best) {
-                                        Some(fr) -> { let _ = setEq(sheetFracSig, fr); () },
-                                        None -> (),
+                                        Some(fr) -> fr,
+                                        None -> curFrac,
                                     },
-                                    None -> (),
+                                    None -> curFrac,
+                                };
+                                // Handle/header drags can step both up (`medium -> large`) and down (`large -> medium`);
+                                // scroll-at-top handoff drags can step down (`large -> medium`) without expanding upward.
+                                let nextFrac = if (dragKind == 0 || candidateFrac < curFrac - 0.001) candidateFrac else curFrac;
+                                let nextH = maxFloat(160.0, effVpH * nextFrac);
+                                let animSpring = spec.transition.enter != Instant && !(reducedMotion());
+                                if (nextFrac < curFrac - 0.001) {
+                                    // Shrink (`large -> medium`): spring GPU AutoLayer down to `curH - nextH`
+                                    // (zero bottom gap, zero per-frame layout), then atomically commit `nextFrac` on settle.
+                                    let targetDy = maxFloat(0.0, curH - nextH);
+                                    (bind.springInteractiveDragTo)(releaseVisDy, targetDy, animSpring, () -> {
+                                        let _ = setEq(sheetFracSig, nextFrac);
+                                        ()
+                                    })
+                                } else if (nextFrac > curFrac + 0.001) {
+                                    // Expand (`medium -> large`): commit `nextFrac` and spring GPU AutoLayer
+                                    // upward from `nextH - curH + releaseVisDy -> 0` (pixel-locked top, zero bottom gap).
+                                    let _ = setEq(sheetFracSig, nextFrac);
+                                    let startDy = maxFloat(0.0, nextH - curH + releaseVisDy);
+                                    (bind.springInteractiveDragTo)(startDy, 0.0, animSpring, () -> ())
+                                } else {
+                                    (bind.springInteractiveDragTo)(releaseVisDy, 0.0, animSpring, () -> ())
                                 }
                             }
                         });
