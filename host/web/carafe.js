@@ -31,6 +31,7 @@ const UBER_VS = `#version 300 es
 precision highp float;
 
 uniform vec2 u_viewport;
+uniform float u_dpr;
 uniform vec4 u_scrollClip;
 uniform vec2 u_scrollShift;
 uniform float u_scrollChild;
@@ -127,15 +128,23 @@ void main() {
         break;
       }
       totalShift += eDy;
+      if (u_dpr > 0.0) { totalShift = floor(totalShift * u_dpr + 0.5) / u_dpr; }
     }
     b.y += totalShift;
-    // The viewport stays fixed. A tighter or nested overscan content clip travels with its primitive.
+    // Viewport clip stays fixed; tighter or overscan clips travel with their primitive
+    // and are unconditionally hard-clamped inside u_scrollClip [scX, scY, scW, scH].
+    float scR = u_scrollClip.x + u_scrollClip.z;
     float scB = u_scrollClip.y + u_scrollClip.w;
-    if (abs(a_clip.y - u_scrollClip.y) > 0.5 || abs((a_clip.y + a_clip.w) - scB) > 0.5) {
+    if (abs(c.y - u_scrollClip.y) > 0.5 || abs((c.y + c.w) - scB) > 0.5) {
       float ny0 = max(u_scrollClip.y, c.y + totalShift);
       float ny1 = min(scB, c.y + c.w + totalShift);
       c.y = ny0; c.w = max(0.0, ny1 - ny0);
-    } else { c.yw = a_clip.yw; }
+    } else {
+      c.y = u_scrollClip.y; c.w = u_scrollClip.w;
+    }
+    vec2 sc0 = max(c.xy, u_scrollClip.xy);
+    vec2 sc1 = min(c.xy + c.zw, vec2(scR, scB));
+    c = vec4(sc0, max(vec2(0.0), sc1 - sc0));
   }
   if (u_layerClip.z > 0.0) {
     bool shiftLayerClip = (u_scrollClip.z < -0.5) && (mode > -1.5)

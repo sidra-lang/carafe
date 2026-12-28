@@ -596,19 +596,62 @@ static void win_free_strs(char **arr, int32_t n) {
 #define CARAFE_MAX_IMAGES  256
 #define CARAFE_MAX_LAYERS  256
 
+#define CARAFE_MAX_ELASTIC_BANDS 64
+#define CARAFE_ELASTIC_GROUPS    16
+
 typedef struct {
-    float viewport[2];
-    float dpr;
-    float textGamma;
-    float scrollClip[4];
-    float scrollShift[2];
-    float bgLum;
-    float scrollChild;
-    float layerXf[4];
-    float layerClip[4];
+    float   viewport[2];
+    float   dpr;
+    float   textGamma;
+    float   scrollClip[4];
+    float   scrollShift[2];
+    float   bgLum;
+    float   scrollChild;
+    float   layerXf[4];
+    float   layerClip[4];
+    int32_t elasticCount;
+    float   elasticTailDy;
+    float   _elasticPad[2];
+    float   elasticCuts[CARAFE_ELASTIC_GROUPS][4];
+    float   elasticDys[CARAFE_ELASTIC_GROUPS][4];
 } UniformsCPU;
 
-static_assert(sizeof(UniformsCPU) == 80, "UniformsCPU must be 16-byte aligned (80 bytes)");
+static_assert(sizeof(UniformsCPU) == 608, "UniformsCPU must match HLSL Uniforms (608 bytes)");
+
+typedef struct {
+    int     active;
+    int32_t count;
+    float   tailDy;
+    float   bands[CARAFE_MAX_ELASTIC_BANDS * 2];
+} WinElasticState;
+
+static inline float win_sample_elastic_dy(const WinElasticState *el, float cy) {
+    if (!el || !el->active) return 0.0f;
+    for (int32_t i = 0; i < el->count; i++) {
+        if (cy < el->bands[i * 2]) return el->bands[i * 2 + 1];
+    }
+    return el->tailDy;
+}
+
+static inline void win_pack_elastic_uniforms(UniformsCPU *uni, const WinElasticState *el) {
+    if (!el || !el->active) {
+        uni->elasticCount = -1;
+        uni->elasticTailDy = 0.0f;
+        return;
+    }
+    int32_t n = el->count;
+    if (n < 0) n = 0;
+    if (n > CARAFE_MAX_ELASTIC_BANDS) n = CARAFE_MAX_ELASTIC_BANDS;
+    uni->elasticCount = n;
+    uni->elasticTailDy = el->tailDy;
+    memset(uni->elasticCuts, 0, sizeof(uni->elasticCuts));
+    memset(uni->elasticDys, 0, sizeof(uni->elasticDys));
+    for (int32_t i = 0; i < n; i++) {
+        int32_t g = i >> 2, c = i & 3;
+        uni->elasticCuts[g][c] = el->bands[i * 2];
+        uni->elasticDys[g][c] = el->bands[i * 2 + 1];
+    }
+}
 
 typedef struct {
     float bounds[4];
@@ -720,7 +763,7 @@ struct CarafeD3D11Renderer {
     float cachedDpr, lastW, lastH, lastDpr, viewW, viewH, viewDpr;
     uint32_t lastBgColor;
     uint64_t uploadedFrameSeq;
-    struct { int active, overlay; float x, y, w, h, dy, thumb; } replay;
+    struct { int active, overlay; float x, y, w, h, dy, thumb; WinElasticState elastic; } replay;
 
     UberInstCPU *instScratch;
     int32_t instScratchCap;
@@ -1638,12 +1681,14 @@ static void win_upload_captured_frame(CarafeD3D11Renderer *r, float w, float h, 
     r->lastBgColor = g_bg_color; r->lastW = w; r->lastH = h; r->lastDpr = dpr;
     r->uploadedFrameSeq = g_frame_seq;
     r->replay.active = 0;
+    r->replay.elastic.active = 0;
 }
 
 static void win_render_to_rtv(
     CarafeD3D11Renderer *r, ID3D11RenderTargetView *rtv, uint32_t pixW, uint32_t pixH,
     uint32_t bgColor, float w, float h, float dpr,
-    int compScroll, float cx, float cy, float cw, float ch, float dy, float ty, int inOv
+    int compScroll, float cx, float cy, float cw, float ch, float dy, float ty, int inOv,
+    const WinElasticState *elastic
 ) {
     if (!r || !r->dev || !r->ctx || !rtv) return;
     float clearCol[4] = {
@@ -1700,6 +1745,7 @@ static void win_render_to_rtv(
         WinLayerEntry *ent = win_layer_for_id(r, fl.layerId);
         if (!ent || fl.op <= 0.001f || ent->count <= 0 || !ent->instSrv) continue;
         float scX = fl.scX, scY = fl.scY, scW = fl.scW, scH = fl.scH, shX = fl.shX, shY = fl.shY;
+        const WinElasticState *layerElastic = NULL;
         int isOvSlide = (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 8) != 0;
         if (isOvSlide) { scX = 0.0f; scY = 0.0f; scW = -1.0f; scH = h; }
         int hasSc = ((fl.flags & 2) != 0) || isOvSlide;
@@ -1708,13 +1754,14 @@ static void win_render_to_rtv(
             if (layerInOv == inOv) {
                 isOvSlide = 0; hasSc = 0; scX = scY = scW = scH = shX = shY = 0;
                 if (isCompSlide && (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2)) { isOvSlide = 1; hasSc = 1; scW = -1; scH = h; shX = dy; shY = ty; }
-                else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
+                else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; layerElastic = elastic; }
                 else if (!isCompSlide && hasPromOwner && matchPromOwner(fl)) {
-                    hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+                    hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; layerElastic = elastic;
                 }
                 else if (!isCompSlide && (fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 32) != 0
                     && fl.cx >= cx - 0.5f && fl.cy >= cy - 0.5f && fl.cx + fl.cw <= scR + 0.5f && fl.cy + fl.ch <= scB + 0.5f) {
-                    hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
+                    float eDy = (elastic && elastic->active) ? win_sample_elastic_dy(elastic, (fl.by + fl.bh * 0.5f) * fl.sc + fl.ty + dy) : 0.0f;
+                    hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy + eDy; shY = ty;
                 }
             }
         }
@@ -1724,13 +1771,18 @@ static void win_render_to_rtv(
         float snapTx = (fl.sc == 1.0f) ? (roundf(fl.tx * dpr) * invDpr) : fl.tx;
         float snapTy = (fl.sc == 1.0f) ? (roundf(fl.ty * dpr) * invDpr) : fl.ty;
 
-        UniformsCPU uni = {
-            { w, h }, dpr, 1.35f,
-            { hasSc ? scX : 0.0f, hasSc ? scY : 0.0f, hasSc ? scW : 0.0f, hasSc ? scH : 0.0f },
-            { snapShX, hasSc ? snapShY : 0.0f }, bgLum, (fl.flags & 32) ? 1.0f : 0.0f,
-            { snapTx, snapTy, fl.sc, fl.op },
-            { lcw > 0.0f ? fl.cx : 0.0f, lcw > 0.0f ? fl.cy : 0.0f, lcw, lcw > 0.0f ? fl.ch : 0.0f }
-        };
+        UniformsCPU uni;
+        memset(&uni, 0, sizeof(uni));
+        uni.viewport[0] = w; uni.viewport[1] = h;
+        uni.dpr = dpr; uni.textGamma = 1.35f;
+        uni.scrollClip[0] = hasSc ? scX : 0.0f; uni.scrollClip[1] = hasSc ? scY : 0.0f;
+        uni.scrollClip[2] = hasSc ? scW : 0.0f; uni.scrollClip[3] = hasSc ? scH : 0.0f;
+        uni.scrollShift[0] = snapShX; uni.scrollShift[1] = hasSc ? snapShY : 0.0f;
+        uni.bgLum = bgLum; uni.scrollChild = (fl.flags & 32) ? 1.0f : 0.0f;
+        uni.layerXf[0] = snapTx; uni.layerXf[1] = snapTy; uni.layerXf[2] = fl.sc; uni.layerXf[3] = fl.op;
+        uni.layerClip[0] = lcw > 0.0f ? fl.cx : 0.0f; uni.layerClip[1] = lcw > 0.0f ? fl.cy : 0.0f;
+        uni.layerClip[2] = lcw; uni.layerClip[3] = lcw > 0.0f ? fl.ch : 0.0f;
+        win_pack_elastic_uniforms(&uni, (hasSc && scW > 0.0f) ? layerElastic : NULL);
         D3D11_MAPPED_SUBRESOURCE ms;
         if (SUCCEEDED(r->ctx->Map(r->cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
             memcpy(ms.pData, &uni, sizeof(uni));
@@ -1741,6 +1793,7 @@ static void win_render_to_rtv(
         r->ctx->VSSetShaderResources(4, 1, &ent->instSrv);
 
         int cullSc = hasSc && scW > 0.0f;
+        float cullPad = (uni.elasticCount >= 0) ? 200.0f : 2.0f;
         float lscR = scX + scW, lscB = scY + scH;
         int uniOverridden = 0;
         for (int32_t bi = 0; bi < ent->batchCount; bi++) {
@@ -1751,7 +1804,7 @@ static void win_render_to_rtv(
                 && fabsf(b.ocW - scW) <= 0.5f && fabsf(b.ocH - scH) <= 0.5f;
             if (cullSc && !b.hasThumb && (matchesSc || (b.minClipX >= scX - 0.5f && b.minClipY >= scY - 0.5f
                 && b.maxClipR <= lscR + 0.5f && b.maxClipB <= lscB + 0.5f))
-                && (b.maxY + snapShX < scY - 2.0f || b.minY + snapShX > lscB + 2.0f)) continue;
+                && (b.maxY + snapShX < scY - cullPad || b.minY + snapShX > lscB + cullPad)) continue;
             int ocOut = hasOc && (b.minClipY < b.ocY - 0.5f || b.maxClipB > b.ocY + b.ocH + 0.5f);
             if (ocOut) {
                 UniformsCPU u2 = uni;
@@ -1939,7 +1992,7 @@ static int win_render_offscreen_png(const char *outPath, float w, float h, float
     if (FAILED(r->dev->CreateRenderTargetView(rtTex, NULL, &rtv)) || !rtv) { rtTex->Release(); return 1; }
 
     win_upload_captured_frame(r, w, h, dpr);
-    win_render_to_rtv(r, rtv, pxW, pxH, r->lastBgColor, w, h, dpr, 0, 0, 0, 0, 0, 0, 0, 0);
+    win_render_to_rtv(r, rtv, pxW, pxH, r->lastBgColor, w, h, dpr, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
 
     D3D11_TEXTURE2D_DESC std = td;
     std.Usage = D3D11_USAGE_STAGING; std.BindFlags = 0; std.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -2453,8 +2506,9 @@ int32_t carafe_host_present_scroll(
     r->replay.active = 1; r->replay.overlay = (inOverlay != 0);
     r->replay.x = clipX; r->replay.y = clipY; r->replay.w = clipW; r->replay.h = clipH;
     r->replay.dy = deltaY; r->replay.thumb = thumbY;
+    r->replay.elastic.active = 0;
     win_render_to_rtv(r, r->rtv, r->scW, r->scH, r->lastBgColor, r->lastW, r->lastH, r->lastDpr,
-                      1, clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay != 0);
+                      1, clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay != 0, NULL);
     r->swapChain->Present(1, 0);
     g_presented_scroll = 1;
     return 1;
@@ -2463,10 +2517,29 @@ int32_t carafe_host_present_scroll(
 int32_t carafe_host_present_elastic_scroll(
     float clipX, float clipY, float clipW, float clipH,
     float deltaY, float thumbY, int32_t inOverlay,
-    const float *bands, int32_t bandCount, float tailDy
+    const void *bands_arr, int32_t bandCount, float tailDy
 ) {
-    (void)clipX; (void)clipY; (void)clipW; (void)clipH; (void)deltaY; (void)thumbY; (void)inOverlay; (void)bands; (void)bandCount; (void)tailDy;
-    return 0;
+    CarafeD3D11Renderer *r = g_renderer;
+    if (!r || !r->rtv || !r->swapChain || r->lastW <= 0.0f || bandCount < 0) return 0;
+    if (bandCount > CARAFE_MAX_ELASTIC_BANDS) bandCount = CARAFE_MAX_ELASTIC_BANDS;
+    const float *src = (bands_arr && bandCount > 0) ? (const float *)((const char *)bands_arr + 8) : NULL;
+    if (bandCount > 0 && !src) return 0;
+    if (r->uploadedFrameSeq != g_frame_seq && g_op_count > 0) {
+        win_upload_captured_frame(r, r->lastW, r->lastH, r->lastDpr);
+    }
+    memset(&r->replay, 0, sizeof(r->replay));
+    r->replay.active = 1; r->replay.overlay = (inOverlay != 0);
+    r->replay.x = clipX; r->replay.y = clipY; r->replay.w = clipW; r->replay.h = clipH;
+    r->replay.dy = deltaY; r->replay.thumb = thumbY;
+    r->replay.elastic.active = 1;
+    r->replay.elastic.count = bandCount;
+    r->replay.elastic.tailDy = tailDy;
+    if (bandCount > 0) memcpy(r->replay.elastic.bands, src, (size_t)bandCount * 2u * sizeof(float));
+    win_render_to_rtv(r, r->rtv, r->scW, r->scH, r->lastBgColor, r->lastW, r->lastH, r->lastDpr,
+                      1, clipX, clipY, clipW, clipH, deltaY, thumbY, inOverlay != 0, &r->replay.elastic);
+    r->swapChain->Present(1, 0);
+    g_presented_scroll = 1;
+    return 1;
 }
 
 void carafe_host_set_cursor(const char *cursor) {
@@ -2873,7 +2946,8 @@ static void win_redraw(int force) {
                       g_renderer->lastBgColor, g_cur_w, g_cur_h, g_cur_dpr,
                       g_renderer->replay.active, g_renderer->replay.x, g_renderer->replay.y,
                       g_renderer->replay.w, g_renderer->replay.h, g_renderer->replay.dy,
-                      g_renderer->replay.thumb, g_renderer->replay.overlay);
+                      g_renderer->replay.thumb, g_renderer->replay.overlay,
+                      (g_renderer->replay.active && g_renderer->replay.elastic.active) ? &g_renderer->replay.elastic : NULL);
     g_renderer->swapChain->Present(1, 0);
 }
 

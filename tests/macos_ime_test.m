@@ -25,7 +25,14 @@ void carafe_pointer_up(double x, double y, void *fv) { (void)x; (void)y; (void)f
 void carafe_touch_start(double x, double y, void *fv) { (void)x; (void)y; (void)fv; }
 void carafe_touch_move(double x, double y, void *fv) { (void)x; (void)y; (void)fv; }
 void carafe_touch_end(double x, double y, void *fv) { (void)x; (void)y; (void)fv; }
-void carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv) { (void)x; (void)y; (void)dx; (void)dy; (void)fv; }
+static int g_wheel_calls = 0;
+static double g_wheel_last_dx = 0.0, g_wheel_last_dy = 0.0;
+static int g_wheel_end_calls = 0;
+void carafe_scroll_wheel(double x, double y, double dx, double dy, void *fv) {
+    (void)x; (void)y; (void)fv;
+    g_wheel_calls++; g_wheel_last_dx = dx; g_wheel_last_dy = dy;
+}
+void carafe_scroll_wheel_end(void *fv) { (void)fv; g_wheel_end_calls++; }
 void carafe_key_down(const char *key, uint8_t shift, uint8_t cmd, void *fv) { (void)key; (void)shift; (void)cmd; (void)fv; }
 void carafe_text_input(const char *txt, void *fv) { (void)txt; (void)fv; }
 void carafe_blur(void *fv) { (void)fv; }
@@ -117,6 +124,18 @@ double carafe_ime_caret_rect(int32_t u16Pos, int32_t field, void *fv) {
 @end
 @implementation MockWindow
 - (CGFloat)backingScaleFactor { return _fakeScale > 0.0 ? _fakeScale : [super backingScaleFactor]; }
+@end
+
+// Mock scroll wheel event for testing AppKit trackpad phase dispatch semantics
+@interface MockScrollEvent : NSObject
+@property (nonatomic, assign) BOOL hasPreciseScrollingDeltas;
+@property (nonatomic, assign) CGFloat scrollingDeltaX;
+@property (nonatomic, assign) CGFloat scrollingDeltaY;
+@property (nonatomic, assign) NSEventPhase phase;
+@property (nonatomic, assign) NSEventPhase momentumPhase;
+@property (nonatomic, assign) NSPoint locationInWindow;
+@end
+@implementation MockScrollEvent
 @end
 
 // Subclass exposing MockInputContext without swizzling AppKit globals
@@ -290,6 +309,39 @@ int main(void) {
         assertRectEq(gotFallback, expectedScreenRect(win, view, NSMakeRect(10.0, 20.0, 200.0, 36.0)), "fallback g_ime_rect when bridge unavailable");
         carafe_host_blur_ime();
         puts("PASS 9: Input switch clears marked state and bridge fallback works");
+
+        // 11. Trackpad scrollWheel: phase semantics (ignore zero-delta MayBegin/Began/Stationary;
+        //     always dispatch carafe_scroll_wheel_end on Ended/Cancelled & momentum Ended/Cancelled)
+        g_wheel_calls = 0; g_wheel_end_calls = 0;
+        MockScrollEvent *ev = [[MockScrollEvent alloc] init];
+        ev.hasPreciseScrollingDeltas = YES;
+        ev.locationInWindow = NSMakePoint(120.0, 200.0);
+
+        ev.phase = NSEventPhaseMayBegin; ev.momentumPhase = NSEventPhaseNone; ev.scrollingDeltaX = 0; ev.scrollingDeltaY = 0;
+        [view scrollWheel:(NSEvent *)ev];
+        ev.phase = NSEventPhaseBegan; [view scrollWheel:(NSEvent *)ev];
+        ev.phase = NSEventPhaseStationary; [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_calls == 0 && g_wheel_end_calls == 0);
+
+        ev.phase = NSEventPhaseChanged; ev.scrollingDeltaY = 14.0;
+        [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_calls == 1 && g_wheel_end_calls == 0 && fabs(g_wheel_last_dy - (-14.0)) < 1e-6);
+
+        ev.phase = NSEventPhaseEnded; ev.scrollingDeltaX = 0; ev.scrollingDeltaY = 0;
+        [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_calls == 1 && g_wheel_end_calls == 1);
+
+        ev.phase = NSEventPhaseCancelled; [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_calls == 1 && g_wheel_end_calls == 2);
+
+        ev.phase = NSEventPhaseNone; ev.momentumPhase = NSEventPhaseEnded;
+        [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_calls == 1 && g_wheel_end_calls == 3);
+
+        ev.momentumPhase = NSEventPhaseCancelled;
+        [view scrollWheel:(NSEvent *)ev];
+        assert(g_wheel_calls == 1 && g_wheel_end_calls == 4);
+        puts("PASS 10: macOS trackpad scrollWheel phase dispatch (ignore MayBegin/Began/Stationary, release spring on Ended/Cancelled)");
 
         puts("ALL macOS IME tests PASSED");
     }

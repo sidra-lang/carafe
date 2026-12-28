@@ -565,6 +565,70 @@ function testPixels() {
     if (!eqRgb(readPx(48, 24), [0, 255, 0]) || !eqRgb(readPx(16, 36), [255, 0, 0])) {
       throw Error(`Adjacent sibling self scroll failed: sib=${readPx(48, 24)} base=${readPx(16, 36)}`);
     }
+
+    // 10) Zero-distortion 1:1 item height + widened inter-item spacing + strict [scX, scY, scW, scH]
+    //     clipping against fixed top header & bottom dock (Base + OP_SCROLL_CLIP overscan + promoted child)
+    //     with ZERO VBO uploads during elastic frames.
+    const readFull = () => {
+      const fb = new Uint8Array(64 * 64 * 4);
+      renderer.gl.readPixels(0, 0, 64, 64, renderer.gl.RGBA, renderer.gl.UNSIGNED_BYTE, fb);
+      return (x, y) => {
+        const o = ((63 - y) * 64 + x) * 4;
+        return [fb[o], fb[o + 1], fb[o + 2]];
+      };
+    };
+    const clOps = [6, 1, 1, 1, 1, 8, 1, 8, 6, 1];
+    const clInts = [0, 795, 7, 22 * 5 + 8, 0, 4, 21, 795, 1, 22, 0, 32];
+    const clF32 = new Float32Array([
+      0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+      0,0,64,14, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,     // fixed blue top header (y=0..14)
+      0,52,64,12, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,    // fixed blue bottom dock (y=52..64)
+      4,18,16,8, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,14,64,38,    // Base red item 0 (y=18..26, h=8)
+      4,32,16,8, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,14,64,38,    // Base red item 1 (y=32..40, h=8, rest gap=6)
+      0,14,64,38,                                                // OP_SCROLL_CLIP open
+      24,18,16,8, 1,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,    // Overscan yellow item with q.clip.y=0
+      0,0,0,0,                                                   // OP_SCROLL_CLIP close
+      44,18,16,8, 0,0,1,1, 0,0, 0,14,64,38, 0,0,0,0,0,0,        // Promoted child green item
+      44,18,16,8, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+    ]);
+    renderer.present(clOps, clOps.length, clF32, clF32.length, clInts, clInts.length, [], 0, 0xffffffff, 64, 64, 1);
+    const uploadsBefore = renderer.baseUploads;
+    // Top pull: item 0 shifts +2 (20..28), item 1 shifts +8 (40..48) -> heights remain 8px & gap widens 6px -> 12px!
+    if (!renderer.presentCompScroll(0, 14, 64, 38, 0, 20, false, { bands: new Float32Array([29, 2]), count: 1, tailDy: 8 })) {
+      throw Error("Elastic spacing presentCompScroll failed");
+    }
+    if (renderer.baseUploads !== uploadsBefore) throw Error("Elastic scroll must not re-upload Base VBO");
+    const pxGap = readFull();
+    let r0 = 0, r1 = 0, r0Last = -1, r1First = -1;
+    for (let y = 14; y < 52; y++) {
+      if (eqRgb(pxGap(10, y), [255, 0, 0])) {
+        if (y < 34) { r0++; r0Last = y; }
+        else { r1++; if (r1First < 0) r1First = y; }
+      }
+    }
+    if (r0 !== 8 || r1 !== 8) throw Error(`Elastic item height distorted: r0=${r0} r1=${r1} (want 8, 8)`);
+    if ((r1First - (r0Last + 1)) !== 12) throw Error(`Elastic gap did not widen cleanly: gap=${r1First - (r0Last + 1)} (want 12)`);
+
+    // Pull upward -16px into top header (y=18..26 -> y=2..10): header y=0..13 MUST stay 100% pure blue!
+    if (!renderer.presentCompScroll(0, 14, 64, 38, 0, 20, false, { bands: new Float32Array([29, -16]), count: 1, tailDy: -4 })) {
+      throw Error("Elastic top-clip presentCompScroll failed");
+    }
+    const pxTop = readFull();
+    for (let y = 0; y < 14; y++) {
+      if (!eqRgb(pxTop(10, y), [0, 0, 255]) || !eqRgb(pxTop(30, y), [0, 0, 255]) || !eqRgb(pxTop(50, y), [0, 0, 255])) {
+        throw Error(`Elastic overflowed into top header at y=${y}: red=${pxTop(10, y)} yel=${pxTop(30, y)} grn=${pxTop(50, y)}`);
+      }
+    }
+    // Pull downward +40px into bottom dock (y=52..63): footer MUST stay 100% pure blue!
+    if (!renderer.presentCompScroll(0, 14, 64, 38, 0, 20, false, { bands: new Float32Array([29, 40]), count: 1, tailDy: 40 })) {
+      throw Error("Elastic bottom-clip presentCompScroll failed");
+    }
+    const pxBot = readFull();
+    for (let y = 52; y < 64; y++) {
+      if (!eqRgb(pxBot(10, y), [0, 0, 255]) || !eqRgb(pxBot(30, y), [0, 0, 255]) || !eqRgb(pxBot(50, y), [0, 0, 255])) {
+        throw Error(`Elastic overflowed into bottom dock at y=${y}: red=${pxBot(10, y)} yel=${pxBot(30, y)} grn=${pxBot(50, y)}`);
+      }
+    }
   }
 }
 
