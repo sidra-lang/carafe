@@ -542,6 +542,29 @@ function testPixels() {
     if (!eqRgb(readPx(9, 37), [255, 0, 0]) || !eqRgb(readPx(9, 49), [255, 255, 255])) {
       throw Error(`24-band GPU elastic shift failed: y37=${readPx(9, 37)} (want red) y49=${readPx(9, 49)} (want white)`);
     }
+
+    // 9) Adjacent sibling promoted layer (bx == scR, flags = 128) and nested child promoted layer
+    //    (flags = 32 | 128 inside scrollClip) must NOT hijack Base Layer 0 presentCompScroll.
+    const adjOps = [6, 1, 1, 6, 1, 6, 1];
+    const adjInts = [0, 790, 2, 44, 0, 4, 17, 790, 1, 22, 0, 128, 18, 790, 1, 22, 0, 32 | 128];
+    const adjF32 = new Float32Array([
+      0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+      0,0,64,64, 0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64,
+      4,32,24,10, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,4,32,56,
+      32,0,32,64, 0,0,1,1, 0,0, 32,0,32,64, 0,0,0,0,0,0,
+      36,32,24,10, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 32,4,32,56,
+      4,46,24,10, 0,0,1,1, 0,0, 0,4,32,56, 0,0,0,0,0,0,
+      4,46,24,10, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,4,32,56,
+    ]);
+    renderer.present(adjOps, adjOps.length, adjF32, adjF32.length, adjInts, adjInts.length, [], 0, 0x000000ff, 64, 64, 1);
+    if (!renderer.presentCompScroll(0, 4, 32, 56, -16, 10, false)) throw Error("Adjacent sibling Base compScroll failed");
+    if (!eqRgb(readPx(16, 20), [255, 0, 0]) || !eqRgb(readPx(16, 36), [0, 0, 255]) || !eqRgb(readPx(48, 36), [0, 255, 0])) {
+      throw Error(`Adjacent sibling hijacked Base scroll: base=${readPx(16, 20)} child=${readPx(16, 36)} sib=${readPx(48, 36)}`);
+    }
+    if (!renderer.presentCompScroll(32, 4, 32, 56, -12, 10, false)) throw Error("Adjacent sibling self compScroll failed");
+    if (!eqRgb(readPx(48, 24), [0, 255, 0]) || !eqRgb(readPx(16, 36), [255, 0, 0])) {
+      throw Error(`Adjacent sibling self scroll failed: sib=${readPx(48, 24)} base=${readPx(16, 36)}`);
+    }
   }
 }
 

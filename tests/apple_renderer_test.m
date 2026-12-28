@@ -4,6 +4,10 @@
 
 static void carafe_platform_schedule_redraw(void) {}
 static int32_t carafe_platform_present_scroll(float x, float y, float w, float h, float dy, float ty, int32_t ov) { return 0; }
+static int32_t carafe_platform_present_elastic_scroll(float x, float y, float w, float h, float dy, float ty, int32_t ov, const float *bands, int32_t bandCount, float tailDy) {
+    (void)x; (void)y; (void)w; (void)h; (void)dy; (void)ty; (void)ov; (void)bands; (void)bandCount; (void)tailDy;
+    return 0;
+}
 void carafe_on_image_loaded(const char *url, double w, double h, void *fv) {}
 void carafe_on_sse_error(int32_t sid, const char *msg, void *fv) {}
 
@@ -774,6 +778,121 @@ static void testContinuousG2CornersAndExactCircles(void) {
     puts("PASS Metal G2 continuous corners (A1 silhouette, <=0.01px 0..90deg border, exact 34/36px circles & pill, smooth H=48..140)");
 }
 
+static void testAdjacentPromotedLayerDoesNotHijackBaseScroll(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal adjacent promoted layer scroll (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    // Base (Layer 0) has a left scroll viewport (0, 8, 32, 112) containing a red quad at x=4..28, y=48..64.
+    // Layer 17 is an adjacent right sibling promoted layer (bx=32 == scR, bw=32, flags=128 LAYER_FLAG_HAS_SCROLL_CONTAINER)
+    // containing a green quad at x=36..60, y=48..64 (exact layout of Loom Desktop Chat + Live Pane).
+    // Layer 18 is a nested child promoted layer (flags=32|128) strictly inside Base's scroll viewport at x=4..28, y=80..96 (blue).
+    int32_t ops[] = { 6, 1, 1, 6, 1, 6, 1 };
+    int32_t ints[] = {
+        0, 1, 2, 44, 0, 4,
+        17, 1, 1, 22, 0, 128,
+        18, 1, 1, 22, 0, 32 | 128,
+    };
+    float floats[] = {
+        // Layer 0 header + black bg + red quad inside scrollClip(0,8,32,112)
+        0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,128, 0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        4,48,24,16, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,8,32,112,
+        // Layer 17 header (adjacent sibling bx=32, by=0, bw=32, bh=128, flags=128) + green quad
+        32,0,32,128, 0,0,1,1, 0,0, 32,0,32,128, 0,0,0,0,0,0,
+        36,48,24,16, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 32,8,32,112,
+        // Layer 18 header (nested child inside scrollClip(0,8,32,112), flags=32|128) + blue quad
+        4,80,24,16, 0,0,1,1, 0,0, 0,8,32,112, 0,0,0,0,0,0,
+        4,80,24,16, 0,0,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,8,32,112,
+    };
+    g_ops = ops; g_op_count = 7; g_i32s = ints; g_i32_count = 18; g_f32s = floats; g_f32_count = 148;
+    g_bg_color = 0x000000FFu; g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+
+    // 1) Scrolling Base's left viewport (0,8,32,112) by deltaY=-20 MUST move Base red (48..64 -> 28..44)
+    //    AND nested child Layer 18 blue (80..96 -> 60..76), while adjacent sibling Layer 17 green stays at 48..64!
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:32 clipH:112
+                                          deltaY:-20 thumbY:10 inOverlay:NO]);
+    uint8_t px[128][64][4];
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    // Red moved to y=36 (BGRA: R=[2]), cleared at y=56
+    assert(px[36][16][2] == 255 && px[56][16][2] == 0);
+    // Blue nested child moved to y=68 (BGRA: B=[0]), cleared at y=88
+    assert(px[68][16][0] == 255 && px[88][16][0] == 0);
+    // Adjacent sibling green stayed at y=56 (BGRA: G=[1]), NOT moved to y=36
+    assert(px[56][48][1] == 255 && px[36][48][1] == 0);
+
+    // 2) Scrolling inside sibling Layer 17's own viewport (32,8,32,112) by deltaY=-16 MUST move Layer 17 green (48..64 -> 32..48)
+    //    while Base red stays at 48..64 and Layer 18 blue stays at 80..96!
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:32 clipY:8 clipW:32 clipH:112
+                                          deltaY:-16 thumbY:10 inOverlay:NO]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    assert(px[40][48][1] == 255 && px[56][48][1] == 0);
+    assert(px[56][16][2] == 255 && px[36][16][2] == 0);
+    assert(px[88][16][0] == 255 && px[68][16][0] == 0);
+
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal adjacent/nested promoted layers never hijack Base compScroll");
+}
+
+static void testMetalElasticOverscrollGpu(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal GPU elastic overscroll (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    // Base (Layer 0) has two red bars inside scrollClip(0,8,64,112):
+    //   top bar y=20..30 (center 25) and bottom bar y=80..90 (center 85).
+    // Layer 19 is a promoted child (flags=32) at x=36..56, y=80..90 (green).
+    int32_t ops[] = { 6, 1, 1, 1, 6, 1 };
+    int32_t ints[] = { 0, 1, 3, 66, 0, 4, 19, 1, 1, 22, 0, 32 };
+    float floats[] = {
+        0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,0,0,0,0,0,
+        0,0,64,128, 0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        8,20,20,10, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,8,64,112,
+        8,80,20,10, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,8,64,112,
+        36,80,20,10, 0,0,1,1, 0,0, 0,8,64,112, 0,0,0,0,0,0,
+        36,80,20,10, 0,1,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,8,64,112,
+    };
+    g_ops = ops; g_op_count = 6; g_i32s = ints; g_i32_count = 12; g_f32s = floats; g_f32_count = 128;
+    g_bg_color = 0x000000FFu; g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    CarafeMetalLayer *baseLayer = [renderer layerForId:0];
+    id<MTLBuffer> origBuf = baseLayer->lastBuf;
+    assert(origBuf != nil);
+
+    // Elastic band: cut=55 -> dy=+12 (top bar 20..30 -> 32..42), tailDy=+4 (bottom red & green 80..90 -> 84..94)
+    float bands[2] = { 55.0f, 12.0f };
+    assert([renderer renderCompElasticScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:64 clipH:112
+                                                 deltaY:0 thumbY:10 inOverlay:NO bands:bands bandCount:1 tailDy:4.0f]);
+    assert(baseLayer->lastBuf == origBuf); // 0-upload GPU path
+    uint8_t px[128][64][4];
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    assert(px[37][16][2] == 255 && px[24][16][2] == 0);   // top red shifted +12 -> 32..42
+    assert(px[89][16][2] == 255 && px[81][16][2] == 0);   // bottom red shifted +4 -> 84..94
+    assert(px[89][46][1] == 255 && px[81][46][1] == 0);   // child promoted green shifted +4 -> 84..94
+
+    // Drawable-only redraw without a new Sidra frame preserves elastic replay state
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    assert(px[37][16][2] == 255 && px[89][46][1] == 255);
+
+    // Normal compScroll cleanly clears elastic state back to original rest positions
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:8 clipW:64 clipH:112
+                                          deltaY:0 thumbY:10 inOverlay:NO]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    assert(px[25][16][2] == 255 && px[37][16][2] == 0);
+    assert(px[85][16][2] == 255 && px[85][46][1] == 255);
+
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal zero-upload 64-band GPU elastic overscroll + promoted child parity + clean reset");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -790,5 +909,7 @@ int main(void) {
         testDroppedDrawablePreservesInlineLayers();
         testRoundedBorderAAAndCompositing();
         testContinuousG2CornersAndExactCircles();
+        testAdjacentPromotedLayerDoesNotHijackBaseScroll();
+        testMetalElasticOverscrollGpu();
     }
 }

@@ -1678,12 +1678,17 @@ static void win_render_to_rtv(
     int isCompSlide = compScroll && inOv && cw < -0.5f;
     float scR = cx + cw, scB = cy + ch;
     int hasPromOwner = 0;
+    auto matchPromOwner = [&](const WinFrameLayer &f) -> bool {
+        int fInOv = (f.layerId == 1) || (f.layerId >= 16 && (f.flags & 64) != 0);
+        if (f.layerId < 16 || fInOv != inOv || (f.flags & 128) == 0 || f.op <= 0.001f) return false;
+        if (f.bw <= 0.0f || f.bh <= 0.0f) return false;
+        float lx0 = f.bx * f.sc + f.tx, ly0 = f.by * f.sc + f.ty;
+        float lx1 = (f.bx + f.bw) * f.sc + f.tx, ly1 = (f.by + f.bh) * f.sc + f.ty;
+        return lx0 <= cx + 0.5f && lx1 >= scR - 0.5f && ly0 <= cy + 0.5f && ly1 >= scB - 0.5f;
+    };
     if (compScroll && !isCompSlide) {
         for (int32_t j = 0; j < r->frameLayerCount; j++) {
-            WinFrameLayer f = r->frameLayers[j];
-            int fInOv = (f.layerId == 1) || (f.layerId >= 16 && (f.flags & 64) != 0);
-            if (f.layerId >= 16 && fInOv == inOv && (f.flags & 128) != 0
-                && f.bx < scR + 0.5f && f.bx + f.bw > cx - 0.5f && f.by < scB + 0.5f && f.by + f.bh > cy - 0.5f) {
+            if (matchPromOwner(r->frameLayers[j])) {
                 hasPromOwner = 1; break;
             }
         }
@@ -1704,8 +1709,7 @@ static void win_render_to_rtv(
                 isOvSlide = 0; hasSc = 0; scX = scY = scW = scH = shX = shY = 0;
                 if (isCompSlide && (fl.layerId == 1 || fl.layerId >= 16 || fl.layerId == 2)) { isOvSlide = 1; hasSc = 1; scW = -1; scH = h; shX = dy; shY = ty; }
                 else if (!isCompSlide && !hasPromOwner && (fl.layerId == 0 || fl.layerId == 1)) { hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty; }
-                else if (!isCompSlide && hasPromOwner && fl.layerId >= 16 && (fl.flags & 128) != 0
-                    && fl.bx < scR + 0.5f && fl.bx + fl.bw > cx - 0.5f && fl.by < scB + 0.5f && fl.by + fl.bh > cy - 0.5f) {
+                else if (!isCompSlide && hasPromOwner && matchPromOwner(fl)) {
                     hasSc = 1; scX = cx; scY = cy; scW = cw; scH = ch; shX = dy; shY = ty;
                 }
                 else if (!isCompSlide && (fl.layerId >= 16 || fl.layerId == 2) && (fl.flags & 32) != 0

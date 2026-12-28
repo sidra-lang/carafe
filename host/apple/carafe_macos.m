@@ -26,11 +26,17 @@
     uint64_t _resizeTxGen;
     float _lastPacedHz;
     CFTimeInterval _lastResizeDrawTime;
+    BOOL _chromeSynced;
+    BOOL _lastChromeFs;
+    BOOL _lastChromeZoomed;
+    CGFloat _lastChromeInsetTop;
+    CGFloat _lastChromeInsetLeft;
 }
 - (void)syncLayerMetrics;
 - (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx;
 - (void)redrawForResizeOrBackingChange;
 - (int32_t)presentCompScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv;
+- (int32_t)presentCompElasticScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy;
 - (void)wakeDisplayLink;
 - (void)onDisplayLink:(CADisplayLink *)link;
 - (void)clearMarkedState;
@@ -122,6 +128,17 @@ static int32_t carafe_platform_present_scroll(
     if (!g_active_view) return 0;
     return [g_active_view presentCompScrollClipX:clipX clipY:clipY clipW:clipW clipH:clipH
                                           deltaY:deltaY thumbY:thumbY inOverlay:inOverlay];
+}
+
+static int32_t carafe_platform_present_elastic_scroll(
+    float clipX, float clipY, float clipW, float clipH,
+    float deltaY, float thumbY, int32_t inOverlay,
+    const float *bands, int32_t bandCount, float tailDy
+) {
+    if (!g_active_view) return 0;
+    return [g_active_view presentCompElasticScrollClipX:clipX clipY:clipY clipW:clipW clipH:clipH
+                                                 deltaY:deltaY thumbY:thumbY inOverlay:inOverlay
+                                                  bands:bands bandCount:bandCount tailDy:tailDy];
 }
 
 int32_t carafe_host_reduced_motion(void) {
@@ -588,7 +605,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     [self syncLayerMetrics];
     if (self.window && !_displayLink) {
         _displayLink = [self displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
         _lastPacedHz = 0.0f;
         _displayLink.paused = !(_needsFrame || _forceNextFrame);
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -657,6 +674,18 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
                                        &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv);
 }
 
+- (int32_t)presentCompElasticScrollClipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch
+                                  deltaY:(float)dy thumbY:(float)ty inOverlay:(int32_t)inOv
+                                   bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy {
+    if (_metalLayer.presentsWithTransaction || _forceNextFrame) return 0;
+    NSSize sz = self.bounds.size;
+    CGFloat dpr = [self currentBackingScale];
+    if ([self viewportMismatchForSize:sz dpr:dpr]) return 0;
+    return carafe_metal_present_elastic_scroll(_renderer, _metalLayer, sz, dpr, &_lastDpr,
+                                               &_presentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv,
+                                               bands, bandCount, tailDy);
+}
+
 - (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx {
     NSSize sz = self.bounds.size;
     if (sz.width <= 0 || sz.height <= 0) return;
@@ -703,31 +732,38 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     if (sz.width <= 0 || sz.height <= 0) return;
     _resizeTxGen++;
     uint64_t gen = _resizeTxGen;
+    BOOL liveResize = self.inLiveResize;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    // Keep presentsWithTransaction enabled until the enclosing AppKit transaction drains
-    // so back-to-back tiling WM resizes (size -> move -> size) stay paired with layer bounds.
+    // Keep presentsWithTransaction enabled across live resize and enclosing AppKit transactions
+    // so drag ticks and back-to-back tiling WM resizes stay paired with layer bounds without flip-flopping.
     _metalLayer.presentsWithTransaction = YES;
     [self redrawIfDirty:YES syncTransaction:YES];
     [CATransaction commit];
     _lastResizeDrawTime = CACurrentMediaTime();
-    __weak CarafeMetalView *weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        CarafeMetalView *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        if (strongSelf->_resizeTxGen == gen) {
-            strongSelf->_metalLayer.presentsWithTransaction = NO;
-            if (strongSelf->_forceNextFrame ||
-                [strongSelf viewportMismatchForSize:strongSelf.bounds.size dpr:[strongSelf currentBackingScale]]) {
-                [strongSelf redrawIfDirty:YES syncTransaction:NO];
+    if (!liveResize) {
+        __weak CarafeMetalView *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CarafeMetalView *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!strongSelf.inLiveResize && strongSelf->_resizeTxGen == gen) {
+                strongSelf->_metalLayer.presentsWithTransaction = NO;
+                if (strongSelf->_forceNextFrame ||
+                    [strongSelf viewportMismatchForSize:strongSelf.bounds.size dpr:[strongSelf currentBackingScale]]) {
+                    [strongSelf redrawIfDirty:YES syncTransaction:NO];
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
-    [self redrawForResizeOrBackingChange];
+    [self syncLayerMetrics];
+    if (newSize.width > 0 && newSize.height > 0 &&
+        (_forceNextFrame || [self viewportMismatchForSize:newSize dpr:[self currentBackingScale]])) {
+        [self redrawForResizeOrBackingChange];
+    }
 }
 
 - (void)syncWindowChromeFullscreen:(BOOL)fs {
@@ -751,6 +787,16 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
             }
         }
     }
+    if (_chromeSynced && fs == _lastChromeFs && zoomed == _lastChromeZoomed &&
+        fabs(insetTop - _lastChromeInsetTop) <= 0.25 &&
+        fabs(insetLeft - _lastChromeInsetLeft) <= 0.25) {
+        return;
+    }
+    _chromeSynced = YES;
+    _lastChromeFs = fs;
+    _lastChromeZoomed = zoomed;
+    _lastChromeInsetTop = insetTop;
+    _lastChromeInsetLeft = insetLeft;
     carafe_set_window_chrome(1, fs ? 1 : 0, zoomed ? 1 : 0, (double)insetTop, (double)insetLeft, 0.0, NULL);
     carafe_platform_schedule_redraw();
 }
@@ -826,11 +872,20 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     [self invalidateImeCoords];
 }
 
+- (void)windowWillStartLiveResize:(NSNotification *)note {
+    (void)note;
+    _resizeTxGen++;
+    _metalLayer.presentsWithTransaction = YES;
+}
+
 - (void)windowDidEndLiveResize:(NSNotification *)note {
     (void)note;
     [self syncLayerMetrics];
     if (_forceNextFrame || [self viewportMismatchForSize:self.bounds.size dpr:[self currentBackingScale]]) {
         [self redrawForResizeOrBackingChange];
+    } else {
+        _resizeTxGen++;
+        _metalLayer.presentsWithTransaction = NO;
     }
 }
 
@@ -879,9 +934,10 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 }
 
 - (void)scrollWheel:(NSEvent *)ev {
-    NSPoint p = [self localPt:ev];
     double dy = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaY : -ev.scrollingDeltaY * 14.0;
     double dx = ev.hasPreciseScrollingDeltas ? -ev.scrollingDeltaX : -ev.scrollingDeltaX * 14.0;
+    if (fabs(dx) < 1e-6 && fabs(dy) < 1e-6) return;
+    NSPoint p = [self localPt:ev];
     carafe_scroll_wheel(p.x, p.y, dx, dy, NULL);
     carafe_platform_schedule_redraw();
 }
