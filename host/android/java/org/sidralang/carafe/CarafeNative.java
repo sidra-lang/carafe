@@ -1,5 +1,6 @@
 package org.sidralang.carafe;
 
+import android.app.Activity;
 import android.graphics.Bitmap;
 import android.view.Surface;
 
@@ -23,7 +24,9 @@ public final class CarafeNative {
         }
     }
 
+    public static native void nativeSetAppContext(Activity activity, String filesDir, String cacheDir);
     public static native void nativeBoot(CarafeHostBridge bridge, CarafeTextRasterizer rasterizer);
+    public static native void nativeOnOpenUrl(String url);
 
     // EGL / Surface lifecycle
     public static native boolean nativeSurfaceCreated(Surface surface, int pixelW, int pixelH, float dpr);

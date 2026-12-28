@@ -3,7 +3,11 @@ set -euo pipefail
 
 # Build a Carafe Android ARM64 APK directly via Android CLI tools (zero Gradle bloat).
 # Usage:
-#   host/android/build_apk.sh [--app-dir DIR] [--out-apk PATH] [--lib-name NAME] [--manifest PATH] [--runtime PATH]
+#   host/android/build_apk.sh [--app-dir DIR] [--out-apk PATH] [--lib-name NAME]
+#       [--manifest PATH] [--res-dir DIR] [--runtime PATH] [--api LEVEL]
+#       [--extra-c FILE ...] [--extra-cflag FLAG ...] [--extra-ldflag FLAG ...]
+#       [--extra-java-dir DIR ...] [--extra-export SYM ...]
+#       [--work-dir DIR] [--keystore PATH]
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CARAFE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -12,20 +16,36 @@ APP_DIR="$CARAFE_ROOT/examples/showcase"
 OUT_APK="$CARAFE_ROOT/build/carafe-showcase-arm64.apk"
 LIB_NAME="carafe_app"
 MANIFEST="$SCRIPT_DIR/AndroidManifest.xml"
+RES_DIR=""
 RUNTIME_LIB="${SIDRA_ANDROID_RUNTIME:-}"
 ANDROID_API="${ANDROID_API:-28}"
 ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-35}"
 ANDROID_BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-35.0.0}"
 SIDRA_BIN="${SIDRA_BIN:-$(command -v sidra)}"
+WORK_DIR=""
+KEYSTORE=""
+EXTRA_C=()
+EXTRA_CFLAGS=()
+EXTRA_LDFLAGS=()
+EXTRA_JAVA_DIRS=()
+EXTRA_EXPORTS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --app-dir)  APP_DIR="$2"; shift 2 ;;
-        --out-apk)  OUT_APK="$2"; shift 2 ;;
-        --lib-name) LIB_NAME="$2"; shift 2 ;;
-        --manifest) MANIFEST="$2"; shift 2 ;;
-        --runtime)  RUNTIME_LIB="$2"; shift 2 ;;
-        --api)      ANDROID_API="$2"; shift 2 ;;
+        --app-dir)        APP_DIR="$2"; shift 2 ;;
+        --out-apk)        OUT_APK="$2"; shift 2 ;;
+        --lib-name)       LIB_NAME="$2"; shift 2 ;;
+        --manifest)       MANIFEST="$2"; shift 2 ;;
+        --res-dir)        RES_DIR="$2"; shift 2 ;;
+        --runtime)        RUNTIME_LIB="$2"; shift 2 ;;
+        --api)            ANDROID_API="$2"; shift 2 ;;
+        --extra-c)        EXTRA_C+=("$2"); shift 2 ;;
+        --extra-cflag)    EXTRA_CFLAGS+=("$2"); shift 2 ;;
+        --extra-ldflag)   EXTRA_LDFLAGS+=("$2"); shift 2 ;;
+        --extra-java-dir) EXTRA_JAVA_DIRS+=("$2"); shift 2 ;;
+        --extra-export)   EXTRA_EXPORTS+=("$2"); shift 2 ;;
+        --work-dir)       WORK_DIR="$2"; shift 2 ;;
+        --keystore)       KEYSTORE="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -107,7 +127,7 @@ if [ -z "$RUNTIME_LIB" ]; then
     fi
 fi
 
-BUILD_DIR="$CARAFE_ROOT/build/android/work_${LIB_NAME}"
+BUILD_DIR="${WORK_DIR:-$CARAFE_ROOT/build/android/work_${LIB_NAME}}"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/apk/lib/arm64-v8a" "$(dirname "$OUT_APK")"
 
@@ -126,6 +146,9 @@ EXPORTS=(
     carafe_on_timer carafe_on_clipboard carafe_on_image_loaded
     carafe_set_reduced_motion
 )
+for sym in ${EXTRA_EXPORTS[@]+"${EXTRA_EXPORTS[@]}"}; do
+    EXPORTS+=("$sym")
+done
 EXPORT_ARGS=()
 for sym in "${EXPORTS[@]}"; do
     EXPORT_ARGS+=(--export "$sym")
@@ -145,18 +168,29 @@ echo "[carafe-android] Cross-compiling lib${LIB_NAME}.so (aarch64-linux-android$
 "$CC" -O2 -fPIC -ffunction-sections -fdata-sections -Wall -Wextra \
     -I"$SCRIPT_DIR" -c "$SCRIPT_DIR/carafe_android.c" -o "$BUILD_DIR/carafe_android.o"
 
+EXTRA_OBJS=()
+idx=0
+for cfile in ${EXTRA_C[@]+"${EXTRA_C[@]}"}; do
+    obj="$BUILD_DIR/extra_${idx}.o"
+    "$CC" -O2 -fPIC -ffunction-sections -fdata-sections \
+        -I"$SCRIPT_DIR" ${EXTRA_CFLAGS[@]+"${EXTRA_CFLAGS[@]}"} -c "$cfile" -o "$obj"
+    EXTRA_OBJS+=("$obj")
+    idx=$((idx + 1))
+done
+
 SO_PATH="$BUILD_DIR/apk/lib/arm64-v8a/lib${LIB_NAME}.so"
 "$CC" -shared -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
-    "$BUILD_DIR/app.o" "$BUILD_DIR/carafe_android.o" "$RUNTIME_LIB" \
+    "$BUILD_DIR/app.o" "$BUILD_DIR/carafe_android.o" ${EXTRA_OBJS[@]+"${EXTRA_OBJS[@]}"} \
+    "$RUNTIME_LIB" ${EXTRA_LDFLAGS[@]+"${EXTRA_LDFLAGS[@]}"} \
     -lEGL -lGLESv3 -landroid -ljnigraphics -llog -lm -ldl \
     -o "$SO_PATH"
 
 # Step 3: Strict symbol verification on the shared library
 echo "[carafe-android] Verifying ELF symbols in $SO_PATH..."
 UNDEF_SYMS="$("$LLVM_NM" -D --undefined-only "$SO_PATH" | awk '{print $NF}')"
-UNDEF_BAD="$(printf '%s\n' "$UNDEF_SYMS" | grep -E '^(carafe_|__sidra_|sdr_|rc_|__sdr_)' || true)"
+UNDEF_BAD="$(printf '%s\n' "$UNDEF_SYMS" | grep -E '^(carafe_|__sidra_|sdr_|rc_|__sdr_|loom_|SSL_|OSSL_|EVP_|OPENSSL_|HMAC|SHA256|RAND_bytes)' || true)"
 if [ -n "$UNDEF_BAD" ]; then
-    echo "ERROR: Undefined Carafe/Sidra symbols in $SO_PATH:" >&2
+    echo "ERROR: Undefined Carafe/Sidra/App symbols in $SO_PATH:" >&2
     echo "$UNDEF_BAD" >&2
     exit 1
 fi
@@ -180,7 +214,7 @@ echo "[carafe-android] Compiling Java shell & DEX..."
 JAVA_FILES=()
 while IFS= read -r f; do
     JAVA_FILES+=("$f")
-done < <(find "$SCRIPT_DIR/java" -name '*.java' | sort)
+done < <(find "$SCRIPT_DIR/java" ${EXTRA_JAVA_DIRS[@]+"${EXTRA_JAVA_DIRS[@]}"} -name '*.java' | sort)
 
 javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" "${JAVA_FILES[@]}"
 CLASS_FILES=()
@@ -191,11 +225,17 @@ done < <(find "$BUILD_DIR/classes" -name '*.class' | sort)
 
 # Step 5: Package, align (16KB page alignment if supported), sign & verify APK
 echo "[carafe-android] Packaging APK -> $OUT_APK..."
+AAPT2_RES_ARGS=()
+if [ -n "$RES_DIR" ] && [ -d "$RES_DIR" ]; then
+    "$BT_DIR/aapt2" compile --dir "$RES_DIR" -o "$BUILD_DIR/res.zip"
+    AAPT2_RES_ARGS=(-R "$BUILD_DIR/res.zip")
+fi
 "$BT_DIR/aapt2" link \
     --manifest "$MANIFEST" \
     -I "$ANDROID_JAR" \
     --min-sdk-version "$ANDROID_API" \
     --target-sdk-version 35 \
+    ${AAPT2_RES_ARGS[@]+"${AAPT2_RES_ARGS[@]}"} \
     -o "$BUILD_DIR/unsigned.apk"
 
 cp "$BUILD_DIR/dex/classes.dex" "$BUILD_DIR/apk/classes.dex"
@@ -211,7 +251,10 @@ else
     "$BT_DIR/zipalign" -p -f 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 fi
 
-KEYSTORE="$CARAFE_ROOT/build/android/debug.keystore"
+if [ -z "$KEYSTORE" ]; then
+    KEYSTORE="$CARAFE_ROOT/build/android/debug.keystore"
+fi
+mkdir -p "$(dirname "$KEYSTORE")"
 if [ ! -f "$KEYSTORE" ]; then
     keytool -genkeypair -v -keystore "$KEYSTORE" -storepass android -keypass android \
         -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
