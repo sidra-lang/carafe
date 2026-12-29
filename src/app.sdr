@@ -43,7 +43,8 @@ use carafe.scroll.{
     scrollEngineCompInFlight, scrollEngineHasActiveLoop, scrollAdvanceFrameDt,
     rubberBand, applyRubberBandY, rawDragY, stepInertiaVelocity, stepInertiaDelta, stepEdgeSpring,
     elasticOverscrollValue, elasticOverscrollActive,
-    WheelPhaseState, wheelPhaseInit, wheelPhaseShouldArmSettle, wheelPhaseAllowSilenceRebound, wheelPhaseStep,
+    ElasticGpuModeState, elasticGpuStep,
+    WheelPhaseState, wheelPhaseInit, wheelPhaseShouldArmSettle, wheelPhaseAllowSilenceRebound, wheelPhaseRequiresFullRate, wheelPhaseStep,
     computeScrollThumbY, scrollOverscanY, stackFlickVelocity, isDoubleTap, nextDesktopClickCount, matchesCarriedVbo,
     keyboardAvoidScrollTargetInt,
     touchPanSlopPx, exceedsTouchPanSlop, touchPanDeadzoneShift, arbitrateTouchDragVsScrollY, arbitrateScrollTopHandoff, arbitrateSheetScrollHandoff, sheetHandoffShouldCrossToDrag,
@@ -130,6 +131,7 @@ pub data Runtime {
     cachedFilePickerId: Cell Int,
     cachedFilePickerNodeGen: Cell Int,
     elasticBands: MutArray Float32,
+    elasticGpuFailed: Cell Bool,
 }
 
 /// Optional appearance hooks injected by higher layers (e.g. `carafe_components.theme`).
@@ -559,6 +561,7 @@ def runtimeCreateWith(w: Float, h: Float, host: HostBridge, mountFn: UiTree -> V
         cachedFilePickerId: cell (-1),
         cachedFilePickerNodeGen: cell 0,
         elasticBands: arrayNew(128, 0.0f32),
+        elasticGpuFailed: cell false,
     };
     setScrollRequestHook(Some((n: TreeNode) -> match treeGetGen(tree, nodeIdOf(n), nodeGen(n)) {
         Some(local) if (sameOwner(nodeOwner(local), nodeOwner(n))) -> supersedeScroll(rt, n),
@@ -1337,7 +1340,10 @@ def emitCompElastic(rt: Runtime, c: CompSession, clampedY: Float, over: Float): 
                 rt.elasticBands, bandCount, tailDy
             );
             if (ok) {
+                rt.elasticGpuFailed <- false;
                 rt.lastPresentHashValid <- false
+            } else {
+                rt.elasticGpuFailed <- true
             };
             ok
         },
@@ -1346,7 +1352,7 @@ def emitCompElastic(rt: Runtime, c: CompSession, clampedY: Float, over: Float): 
 
 // A VBO refill paints the post-layout offset. Translate every absolute
 // coordinate into that same space, retaining input deltas and inertia velocity.
-def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Float): Option CompScrollSpec = {
+def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Float, skipUniformOver: Bool): Option CompScrollSpec = {
     let se = rt.scroll;
     se.carriedVbo <- None;
     match treeGetGen(rt.tree, c.nodeId, c.nodeGen) {
@@ -1367,8 +1373,9 @@ def rebaseCompAfterLayout(rt: Runtime, c: CompSession, oldY: Float, visualY: Flo
                 rawDragY(y + over, maxY, clip.h) - rawDragY(visualY, c.maxScrollY, c.clipH)
             } else shift;
             next.startScrollY <- @c.startScrollY + dragShift;
-            let elasticActive = treeElasticNodeId(rt.tree) == next.nodeId
-                && elasticOverscrollActive(treeElasticOverY(rt.tree), reducedMotion());
+            let elasticActive = skipUniformOver
+                || (treeElasticNodeId(rt.tree) == next.nodeId
+                    && elasticOverscrollActive(treeElasticOverY(rt.tree), reducedMotion()));
             next.targetScrollY <- if (elasticActive && @c.phase == CompWheel) {
                 if (shift == 0.0 && maxY == c.maxScrollY) @c.targetScrollY
                 else applyRubberBandY(clampFloat(-220.0, maxY + 220.0, rawDragY(@c.targetScrollY, c.maxScrollY, c.clipH) + shift), maxY, clip.h)
@@ -1603,17 +1610,20 @@ pub def runtimeSetSystemLocale(rt: Runtime, tag: String): Void = {
 /// Whether the runtime currently has active in-flight animations requiring vsync frames.
 pub def runtimeIsAnimating(rt: Runtime): Bool = animHasActive() || @rt.ovSlideAnimActive || selOverlayAnimNeedsStep(rt)
 
-// Interactive continuous gestures (scroll drag, horizontal/edge swipe, two-finger pinch,
-// custom `onDrag`) have no autonomous animation loop while fingers are down, yet still
-// require full 120Hz ProMotion vsync cadence and an awake display link.
-def interactiveGestureActive(rt: Runtime): Bool =
+// Interactive continuous gestures (scroll drag, macOS trackpad wheel/momentum, horizontal/edge
+// swipe, two-finger pinch, custom `onDrag`) require full 120Hz ProMotion / native VSync cadence
+// and must never be downgraded to ambient 18Hz/30Hz animation rates.
+def interactiveGestureActive(rt: Runtime): Bool = {
+    let wp = @rt.scroll.wheelPhase;
     treePinchActive(rt.tree)
+        || wheelPhaseRequiresFullRate(wp.touching, wp.momentumActive)
         || (@rt.scroll.touchActive && (
             (treeDragMode(rt.tree) == 4 && @rt.scroll.touchPanned)
             || (treeDragMode(rt.tree) == 1 && treeTouchMoved(rt.tree))
             || treeDragMode(rt.tree) == 3
             || (carafe.tree.treeEdgeSwipe(rt.tree)).phase == 2
         ))
+}
 
 /// Minimum cadence interval (ms) across active animations & scroll physics (`0.0` for full vsync or idle;
 /// `> 0.0` ONLY when frame-rate-paced ambient `animLoopFps` drivers are running alone without scroll/drag).
@@ -1842,7 +1852,7 @@ pub def runtimeResetAnimClock(rt: Runtime): Void = {
 data CompStepOutcome {
     CompStepNone,
     CompStepPresented(Bool),
-    CompStepNeedRepaint { keepActive: Bool, postVisualY: Float, postClampedY: Float },
+    CompStepNeedRepaint { keepActive: Bool, postVisualY: Float, postClampedY: Float, postElasticOver: Float },
 }
 
 def fireTopPullFor(tree: UiTree, nodeId: Int, nodeGen: Int): Void =
@@ -1879,61 +1889,202 @@ def applyCompScrollY(
     let effVisualY = if (rm) clampedY else visualY;
     let elasticNow = elasticOverscrollActive(over, rm);
     let elasticWas = treeElasticNodeId(t) == c.nodeId && absFloat(treeElasticOverY(t)) > 0.05;
+    let elasticBaked = elasticWas && !(@c.elasticGpuOnly);
     if (@c.phase == CompIdle) CompStepNone
     else if (ownerDirtyAfterCb) {
-        if (elasticNow) {
-            c.elasticGpuOnly <- false;
-            setTreeElastic(t, c.nodeId, over)
-        } else if (elasticWas) {
-            c.elasticGpuOnly <- false;
-            setTreeElastic(t, -1, 0.0)
+        let postOver = if (elasticNow) {
+            if (@rt.elasticGpuFailed) {
+                c.elasticGpuOnly <- false;
+                setTreeElastic(t, c.nodeId, over);
+                0.0
+            } else {
+                c.elasticGpuOnly <- false;
+                setTreeElastic(t, -1, 0.0);
+                over
+            }
+        } else {
+            if (elasticWas) {
+                c.elasticGpuOnly <- false;
+                setTreeElastic(t, -1, 0.0)
+            };
+            0.0
         };
         syncCompToTree(rt, c, clampedY);
-        CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+        CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: postOver }
     } else if (elasticNow) {
-        let overChanged = !elasticWas || absFloat(over - treeElasticOverY(t)) >= 0.04;
-        if (overChanged) {
-            let refillAt = maxFloat(160.0, c.overscanY * 0.80);
-            let withinOverscan = absFloat(clampedY - @c.vboScrollY) < refillAt;
-            let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
-                || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
-            let canGpuElastic = (!elasticWas || @c.elasticGpuOnly) && withinOverscan && !hasLayerWork;
-            if (canGpuElastic && emitCompElastic(rt, c, clampedY, over)) {
-                setTreeElastic(t, c.nodeId, over);
-                c.elasticGpuOnly <- true;
-                c.renderedY <- effVisualY;
-                CompStepPresented(true)
-            } else {
+        let refillAt = maxFloat(160.0, c.overscanY * 0.80);
+        let withinOverscan = absFloat(clampedY - @c.vboScrollY) < refillAt;
+        if (!withinOverscan || elasticBaked) {
+            let overChanged = !elasticWas || absFloat(over - treeElasticOverY(t)) >= 0.04;
+            if (!overChanged) {
+                CompStepPresented(false)
+            } else if (@rt.elasticGpuFailed) {
                 c.elasticGpuOnly <- false;
                 setTreeElastic(t, c.nodeId, over);
                 syncCompToTree(rt, c, clampedY);
                 markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
-                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: 0.0 }
+            } else {
+                // Un-bake or refill Base cleanly once, then immediately resume zero-upload GPU elastic!
+                c.elasticGpuOnly <- false;
+                setTreeElastic(t, -1, 0.0);
+                syncCompToTree(rt, c, clampedY);
+                markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
+                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: over }
             }
         } else {
-            CompStepPresented(false)
+            // Tick promoted-layer-safe animations concurrently with GPU elastic overscroll (0 Base rebuild!)
+            let selOverlayMoreComp = stepSelectionOverlayAnim(rt, now);
+            let needsLayerUpload = treeLayoutDirty(t) || treeLayersDirty(t) || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
+            let (stillLayerAnim, deferredBase) = if (animHasActive()) {
+                animTickEx(now, needsLayerUpload, true)
+            } else {
+                (false, false)
+            };
+            if (deferredBase) { se.deferredRedraw <- true };
+            let ownerDirtyAfterAnim = compOwnerDirty(t, c.nodeId, c.inOverlay);
+            if (@c.phase == CompIdle) CompStepNone
+            else if (ownerDirtyAfterAnim) {
+                let postOver = if (@rt.elasticGpuFailed) {
+                    c.elasticGpuOnly <- false;
+                    setTreeElastic(t, c.nodeId, over);
+                    0.0
+                } else {
+                    c.elasticGpuOnly <- false;
+                    setTreeElastic(t, -1, 0.0);
+                    over
+                };
+                syncCompToTree(rt, c, clampedY);
+                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: postOver }
+            } else {
+                let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
+                    || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
+                let overChanged = !elasticWas || absFloat(over - treeElasticOverY(t)) >= 0.04;
+                let (_, gpuAct) = elasticGpuStep(
+                    ElasticGpuModeState { elasticActive: elasticWas, bakedInVbo: elasticBaked },
+                    true, false, true, hasLayerWork, true
+                );
+                if (gpuAct == 2) {
+                    // Unified Concurrent Layer Composite + GPU Elastic: Base stays 0-repaint / 0-upload
+                    // (`LAYER_FLAG_CACHED`) while promoted layers (Shuttle, pulseDot, "Latest" pill) update!
+                    if (treeLayoutDirty(t)) {
+                        layoutTree(t, w, h)
+                    };
+                    let geomChanged = match treeGetGen(t, c.nodeId, c.nodeGen) {
+                        Some(n) if (nodeEffectiveVisible(t, n) && nodeScrollable(n)) -> {
+                            let r = nodeScreenLayoutRect(t, n);
+                            absFloat(nodeContentH(n) - c.contentH) >= 0.5
+                                || absFloat(r.x - c.clipX) >= 0.5
+                                || absFloat(r.y - c.clipY) >= 0.5
+                                || absFloat(r.w - c.clipW) >= 0.5
+                                || absFloat(r.h - c.clipH) >= 0.5
+                        },
+                        _ -> true,
+                    };
+                    if (geomChanged || compOwnerDirty(t, c.nodeId, c.inOverlay)) {
+                        let postOver = if (@rt.elasticGpuFailed) {
+                            c.elasticGpuOnly <- false;
+                            setTreeElastic(t, c.nodeId, over);
+                            0.0
+                        } else {
+                            c.elasticGpuOnly <- false;
+                            setTreeElastic(t, -1, 0.0);
+                            over
+                        };
+                        syncCompToTree(rt, c, clampedY);
+                        CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: postOver }
+                    } else {
+                        setTreeElastic(t, -1, 0.0);
+                        let spec = scrollSpec(c, clampedY);
+                        let (didBase, rebased) = paintTreeUnifiedTracked(t, rt.painter, w, h, false, Some(spec), None);
+                        applyRebasedScrollVbo(rt, rebased);
+                        if (didBase) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 }
+                        else { rt.overlaySkipCount <- @rt.overlaySkipCount + 1 };
+                        let fb = painterFinish(rt.painter);
+                        rt.lastFrame <- Some(fb);
+                        rt.dirty <- false;
+                        rt.lastPresentHashValid <- false;
+                        (rt.host.present)(fb);
+                        if (animHasPendingAnchors()) {
+                            animAnchorPending((rt.host.nowMs)())
+                        };
+                        if (emitCompElastic(rt, c, clampedY, over)) {
+                            setTreeElastic(t, c.nodeId, over);
+                            c.elasticGpuOnly <- true;
+                            c.renderedY <- effVisualY;
+                            if (stillLayerAnim || selOverlayMoreComp || animHasLayerSafeActive() || animHasPendingAnchors()) {
+                                (rt.host.asyncHost.requestRedraw)()
+                            };
+                            CompStepPresented(true)
+                        } else {
+                            c.elasticGpuOnly <- false;
+                            setTreeElastic(t, c.nodeId, over);
+                            syncCompToTree(rt, c, clampedY);
+                            markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
+                            CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: 0.0 }
+                        }
+                    }
+                } else if (!overChanged) {
+                    if (stillLayerAnim || selOverlayMoreComp || animHasLayerSafeActive()) {
+                        (rt.host.asyncHost.requestRedraw)()
+                    };
+                    CompStepPresented(false)
+                } else if (emitCompElastic(rt, c, clampedY, over)) {
+                    setTreeElastic(t, c.nodeId, over);
+                    c.elasticGpuOnly <- true;
+                    c.renderedY <- effVisualY;
+                    if (stillLayerAnim || selOverlayMoreComp || animHasLayerSafeActive()) {
+                        (rt.host.asyncHost.requestRedraw)()
+                    };
+                    CompStepPresented(true)
+                } else {
+                    c.elasticGpuOnly <- false;
+                    setTreeElastic(t, c.nodeId, over);
+                    syncCompToTree(rt, c, clampedY);
+                    markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
+                    CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: 0.0 }
+                }
+            }
         }
     } else if (elasticWas) {
         setTreeElastic(t, -1, 0.0);
         let withinOverscan = absFloat(clampedY - @c.vboScrollY) < maxFloat(160.0, c.overscanY * 0.80);
         let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
             || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
-        if (@c.elasticGpuOnly && withinOverscan && !hasLayerWork && emitCompScroll(rt, c, clampedY)) {
+        if (!elasticBaked && withinOverscan && !hasLayerWork && emitCompScroll(rt, c, clampedY)) {
             c.elasticGpuOnly <- false;
+            c.renderedY <- clampedY;
+            CompStepPresented(true)
+        } else if (!elasticBaked && withinOverscan && hasLayerWork && !compOwnerDirty(t, c.nodeId, c.inOverlay)) {
+            // Base VBO is already clean (un-baked); composite dirty promoted layers with 0 Base repaint!
+            c.elasticGpuOnly <- false;
+            if (treeLayoutDirty(t)) {
+                layoutTree(t, w, h)
+            };
+            let spec = scrollSpec(c, clampedY);
+            let (didBase, rebased) = paintTreeUnifiedTracked(t, rt.painter, w, h, false, Some(spec), None);
+            applyRebasedScrollVbo(rt, rebased);
+            if (didBase) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 }
+            else { rt.overlaySkipCount <- @rt.overlaySkipCount + 1 };
+            let fb = painterFinish(rt.painter);
+            rt.lastFrame <- Some(fb);
+            rt.dirty <- false;
+            rt.lastPresentHashValid <- false;
+            (rt.host.present)(fb);
             c.renderedY <- clampedY;
             CompStepPresented(true)
         } else {
             c.elasticGpuOnly <- false;
             syncCompToTree(rt, c, clampedY);
             markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
-            CompStepNeedRepaint { keepActive: keepActive, postVisualY: clampedY, postClampedY: clampedY }
+            CompStepNeedRepaint { keepActive: keepActive, postVisualY: clampedY, postClampedY: clampedY, postElasticOver: 0.0 }
         }
     } else {
         let refillAt = maxFloat(160.0, c.overscanY * 0.80);
         if (absFloat(clampedY - @c.vboScrollY) >= refillAt) {
             // Crossed overscan window: single tree sync to refill fresh GPU VBO
             syncCompToTree(rt, c, clampedY);
-            CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+            CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: 0.0 }
         } else {
             // Tick promoted-layer-safe animations concurrently with GPU scrolling (zero Base rebuild!)
             let selOverlayMoreComp = stepSelectionOverlayAnim(rt, now);
@@ -1948,7 +2099,7 @@ def applyCompScrollY(
             if (@c.phase == CompIdle) CompStepNone
             else if (ownerDirtyAfterAnim) {
                 syncCompToTree(rt, c, clampedY);
-                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+                CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: 0.0 }
             } else {
                 let hasLayerWork = treeLayoutDirty(t) || treeLayersDirty(t) || treeCompositorDirty(t)
                     || treeRootPaintDirty(t) || treeOverlayPaintDirty(t) || treeSelPaintDirty(t);
@@ -1972,7 +2123,7 @@ def applyCompScrollY(
                     };
                     if (geomChanged) {
                         syncCompToTree(rt, c, clampedY);
-                        CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY }
+                        CompStepNeedRepaint { keepActive: keepActive, postVisualY: effVisualY, postClampedY: clampedY, postElasticOver: 0.0 }
                     } else {
                         let spec = scrollSpec(c, effVisualY);
                         let (didBase, rebased) = paintTreeUnifiedTracked(t, rt.painter, w, h, false, Some(spec), None);
@@ -2013,7 +2164,7 @@ def applyCompScrollY(
                         se.comp <- None;
                         cancelWheelSettleTimer(se)
                     };
-                    CompStepNeedRepaint { keepActive: keepActive && @c.phase != CompWheel, postVisualY: clampedY, postClampedY: clampedY }
+                    CompStepNeedRepaint { keepActive: keepActive && @c.phase != CompWheel, postVisualY: clampedY, postClampedY: clampedY, postElasticOver: 0.0 }
                 }
             }
         }
@@ -2066,6 +2217,7 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
     let compKeepLoop = cell false;
     let compPostVisualY = cell 0.0;
     let compPostClampedY = cell 0.0;
+    let compPostElasticOver = cell 0.0;
     let compShortCircuit = cell 0; // 0=continue to paint, 1=return true (presented), 2=return false (still)
 
     // 1b. Advance pure-Sidra high-refresh GPU Overlay Slide spring & zero-upload replay.
@@ -2192,7 +2344,7 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                             CompStepPresented(drew) -> {
                                 if (drew || moving) { compKeepLoop <- true }
                             },
-                            CompStepNeedRepaint { keepActive, postVisualY: _, postClampedY: _ } -> {
+                            CompStepNeedRepaint { keepActive, postVisualY: _, postClampedY: _, postElasticOver: _ } -> {
                                 if (keepActive) { compKeepLoop <- true }
                             },
                             CompStepNone -> (),
@@ -2250,11 +2402,12 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                     };
                     compShortCircuit <- if (drew) 1 else 2
                 },
-                CompStepNeedRepaint { keepActive, postVisualY, postClampedY } -> {
+                CompStepNeedRepaint { keepActive, postVisualY, postClampedY, postElasticOver } -> {
                     compRefillActive <- true;
                     compKeepLoop <- keepActive;
                     compPostVisualY <- postVisualY;
-                    compPostClampedY <- postClampedY
+                    compPostClampedY <- postClampedY;
+                    compPostElasticOver <- postElasticOver
                 },
                 CompStepNone -> (),
             }
@@ -2307,11 +2460,19 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                 let clampedY = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
                 let overDirty = if (rmDirty) 0.0 else elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
                 if (elasticOverscrollActive(overDirty, rmDirty)) {
-                    c.elasticGpuOnly <- false;
-                    setTreeElastic(t, c.nodeId, overDirty)
+                    if (@rt.elasticGpuFailed) {
+                        c.elasticGpuOnly <- false;
+                        setTreeElastic(t, c.nodeId, overDirty);
+                        compPostElasticOver <- 0.0
+                    } else {
+                        c.elasticGpuOnly <- false;
+                        setTreeElastic(t, -1, 0.0);
+                        compPostElasticOver <- overDirty
+                    }
                 } else if (treeElasticNodeId(t) == c.nodeId) {
                     c.elasticGpuOnly <- false;
-                    setTreeElastic(t, -1, 0.0)
+                    setTreeElastic(t, -1, 0.0);
+                    compPostElasticOver <- 0.0
                 };
                 syncCompToTree(rt, c, clampedY);
                 compRefillActive <- true;
@@ -2491,9 +2652,10 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
             };
             // Include any rubber-band residual in the upload itself. A second
             // replay could expose an unshifted frame or use the old viewport.
+            let deferGpuElastic = absFloat(@compPostElasticOver) > 0.05;
             let frameSpec = if (@compRefillActive) {
                 match @se.comp {
-                    Some(c) -> rebaseCompAfterLayout(rt, c, @compPostClampedY, @compPostVisualY),
+                    Some(c) -> rebaseCompAfterLayout(rt, c, @compPostClampedY, @compPostVisualY, deferGpuElastic),
                     None -> None,
                 }
             } else carriedSpec;
@@ -2531,6 +2693,39 @@ def runtimeStepFrameBody(rt: Runtime, w: Float, h: Float): Bool = {
                 rt.lastPresentH <- h;
                 (rt.host.present)(fb);
                 true
+            };
+
+            // If elastic overscroll is active across a clean Base refill/SSE repaint, apply GPU
+            // elastic uniforms directly on top of the clean Base VBO so subsequent frames remain
+            // 100% zero-upload GPU elastic (`elasticGpuOnly = true`). Fall back to CPU-baked
+            // `paintElasticChildren` only when the host rejects GPU elastic (e.g. headless Tester
+            // with `elasticGpuEnabled = false` or macOS live resize).
+            if (deferGpuElastic) {
+                match @se.comp {
+                    Some(c) -> {
+                        let clampedNow = clampFloat(0.0, c.maxScrollY, @c.curScrollY);
+                        let overNow = elasticOverscrollValue(@c.curScrollY, c.maxScrollY);
+                        if (elasticOverscrollActive(overNow, reducedMotion())) {
+                            if (emitCompElastic(rt, c, clampedNow, overNow)) {
+                                setTreeElastic(t, c.nodeId, overNow);
+                                c.elasticGpuOnly <- true;
+                                c.renderedY <- @c.curScrollY
+                            } else {
+                                c.elasticGpuOnly <- false;
+                                setTreeElastic(t, c.nodeId, overNow);
+                                markScrollOwnerLayerDirty(rt, c.nodeId, c.nodeGen, c.inOverlay);
+                                let (didBaseFb, _) = paintTreeUnifiedTracked(t, rt.painter, w, h, false, None, ovSlideOpt);
+                                if (didBaseFb) { rt.baseRepaintCount <- @rt.baseRepaintCount + 1 };
+                                let fb2 = painterFinish(rt.painter);
+                                rt.lastFrame <- Some(fb2);
+                                rt.lastPresentHashValid <- false;
+                                (rt.host.present)(fb2);
+                                c.renderedY <- @c.curScrollY
+                            }
+                        }
+                    },
+                    None -> (),
+                }
             };
 
             // Unified First-Frame Clock Anchoring: anchor newly mounted animations AFTER Frame-0 layout & upload

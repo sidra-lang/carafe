@@ -15,6 +15,7 @@
     BOOL _needsFrame;
     BOOL _forceNextFrame;
     BOOL _presentedScrollThisStep;
+    int32_t _idleDisplayTicks;
     NSString *_markedText;
     NSRange _markedSelectedRange;
     NSUInteger _markedOrigin;
@@ -636,6 +637,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
 
 - (void)wakeDisplayLink {
     _needsFrame = YES;
+    _idleDisplayTicks = 0;
     if (_displayLink) {
         carafe_update_display_link_rate(_displayLink, &_lastPacedHz);
         if (_displayLink.paused) _displayLink.paused = NO;
@@ -655,10 +657,21 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
         CFTimeInterval frameDur = link.targetTimestamp - link.timestamp;
         if (frameDur > 0.0 && (CACurrentMediaTime() - _lastResizeDrawTime) < frameDur) return;
     }
+    if (!_needsFrame && !_forceNextFrame) {
+        // Keep CADisplayLink hot for 4 VSyncs with 0 CPU/GPU work across inter-event gaps
+        // (e.g. continuous macOS trackpad scrollWheel / elastic overscroll) to eliminate
+        // CoreAnimation pause/unpause VSync misses that halve frame rate.
+        if (++_idleDisplayTicks >= 4) {
+            link.paused = YES;
+        }
+        return;
+    }
+    _idleDisplayTicks = 0;
     _needsFrame = NO;
     [self redrawIfDirty:NO syncTransaction:NO];
-    if (_needsFrame || _forceNextFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
-    else link.paused = YES;
+    if (_needsFrame || _forceNextFrame) {
+        carafe_update_display_link_rate(link, &_lastPacedHz);
+    }
 }
 
 - (BOOL)isFlipped { return YES; }
