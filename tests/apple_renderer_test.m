@@ -959,6 +959,67 @@ static void testMetalElasticOverscrollGpu(void) {
     puts("PASS Metal zero-upload 64-band GPU elastic overscroll + 1:1 height + gap widening + strict header/footer clip");
 }
 
+// Off-screen overscan quota bar whose fill quad uses a local clip (y < scrollClip.y)
+// must stay hidden behind the fixed header at rest and appear with exact fill + track
+// proportions when GPU compScroll shifts it back into the scroll viewport.
+static void testOverscanPushClipBarCompScroll(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal overscan pushClip bar test (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+
+    // Layer 0 (Base): white header (0..24) + OP_SCROLL_CLIP [0, 24, 64, 80] containing:
+    //   Bar A (overscan above viewport at y=-40..-36): light-gray track (x=8..56) + dark fill clipped to x=8..44 (75%)
+    //   Bar B (on-screen at y=60..64): light-gray track (x=8..56) + dark fill clipped to x=8..44 (75%)
+    int32_t ops[] = { 6, 1, 8, 1, 1, 1, 1, 8 };
+    int32_t ints[] = { 0, 1, 7, 22 * 5 + 8, 0, 4 };
+    float floats[] = {
+        0,0,64,128, 0,0,1,1, 0,0, 0,0,64,128, 0,0,0,0,0,0,
+        // Header (white, y=0..24)
+        0,0,64,24, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,128,
+        // OP_SCROLL_CLIP open [0, 24, 64, 80]
+        0,24,64,80,
+        // Bar A track (red=0.9, green=0.9, blue=0.9) at y=-40..h=4, clip=[8, 24, 48, 80]
+        8,-40,48,4, 0.9f,0.9f,0.9f,1, 0,0,0,0, 0,0,0,0, 0,0, 8,24,48,80,
+        // Bar A fill (dark blue-gray 0.2, 0.2, 0.3) at y=-40..h=4, local overscan clip=[8, -40, 36, 4]
+        8,-40,48,4, 0.2f,0.2f,0.3f,1, 0,0,0,0, 0,0,0,0, 0,0, 8,-40,36,4,
+        // Bar B track at y=60..h=4, clip=[8, 60, 48, 4]
+        8,60,48,4, 0.9f,0.9f,0.9f,1, 0,0,0,0, 0,0,0,0, 0,0, 8,60,48,4,
+        // Bar B fill at y=60..h=4, clip=[8, 60, 36, 4]
+        8,60,48,4, 0.2f,0.2f,0.3f,1, 0,0,0,0, 0,0,0,0, 0,0, 8,60,36,4,
+        // OP_SCROLL_CLIP close
+        0,0,0,0,
+    };
+    g_ops = ops; g_op_count = 8; g_i32s = ints; g_i32_count = 6; g_f32s = floats; g_f32_count = 138;
+    g_bg_color = 0xFFFFFFFFu; g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:128 dpr:1];
+
+    uint8_t px[128][64][4];
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    // At rest: header stays pure white; Bar B (y=62) is dark on x=20 (filled) and light-gray on x=50 (track)
+    for (int y = 0; y < 24; y++) {
+        assert(px[y][20][0] == 255 && px[y][20][1] == 255 && px[y][20][2] == 255);
+    }
+    assert(px[62][20][2] < 70 && px[62][50][2] > 210);
+
+    // GPU compScroll down +80px: Bar A moves from y=-40..-36 into y=40..44 (strictly inside viewport 24..104)
+    assert([renderer renderCompScrollIntoTexture:target drawable:nil clipX:0 clipY:24 clipW:64 clipH:80
+                                          deltaY:80 thumbY:24 inOverlay:NO]);
+    [target getBytes:px bytesPerRow:sizeof(px[0]) fromRegion:MTLRegionMake2D(0, 0, 64, 128) mipmapLevel:0];
+    // Header still pure white (zero bleed)
+    for (int y = 0; y < 24; y++) {
+        assert(px[y][20][0] == 255 && px[y][20][1] == 255 && px[y][20][2] == 255);
+    }
+    // Bar A at y=42 MUST show dark fill on x=20 (inside 8..44) and light track on x=50 (inside 44..56)!
+    assert(px[42][20][2] < 70 && px[42][50][2] > 210);
+
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal overscan pushClip quota bar compScroll preserves fill & clips cleanly");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -977,5 +1038,6 @@ int main(void) {
         testContinuousG2CornersAndExactCircles();
         testAdjacentPromotedLayerDoesNotHijackBaseScroll();
         testMetalElasticOverscrollGpu();
+        testOverscanPushClipBarCompScroll();
     }
 }
