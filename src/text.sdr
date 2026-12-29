@@ -4,6 +4,7 @@
 // undo/redo text editing + CJK IME model, and lightweight inline Rich Text spans.
 
 use std.option.{Option, Some, None}
+use std.math.isFinite
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGet, vecGetOr, vecToList, vecClear}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
 use carafe.geom.{minInt, maxInt, clampInt, maxFloat}
@@ -67,12 +68,54 @@ pub data EmphasisMode {
     EmphScriptSplit,
 } : Eq
 
-/// Complete font specification.
+/// Complete font specification (`letterSpacing` is additional inter-character tracking in logical px).
 pub data FontSpec {
     family: FontFamily,
     size: Float,
     weight: Int,
+    letterSpacing: Float,
 } : Eq
+
+/// Sanitize letter-spacing (tracking) in logical pixels (finite, clamped to `[-16.0, 64.0]`).
+pub verified def clampLetterSpacing(ls: Float): Float
+    ensures r -> isFinite(r) && r >= -16.0 && r <= 64.0
+        && (!(isFinite(ls)) ==> r == 0.0)
+= if (!(isFinite(ls))) 0.0
+  else if (ls < -16.0) -16.0
+  else if (ls > 64.0) 64.0
+  else ls
+
+/// Compute tracked text width from base shaped width, codepoint count, and logical letter-spacing.
+/// Adds `(cpCount - 1) * ls` between adjacent codepoints (never after the trailing glyph), clamped to `>= 0.0`.
+pub verified def trackedTextWidth(baseW: Float, cpCount: Int, ls: Float): Float
+    requires cpCount >= 0
+    ensures w -> isFinite(w) && w >= 0.0
+        && (cpCount <= 1 && isFinite(baseW) && baseW >= 0.0 ==> w == baseW)
+= {
+    let safeBase = if (isFinite(baseW) && baseW > 0.0) baseW else 0.0;
+    let safeLs = clampLetterSpacing(ls);
+    if (cpCount <= 1 || (safeLs > -0.0005 && safeLs < 0.0005)) safeBase
+    else {
+        let raw = safeBase + intToFloat(cpCount - 1) * safeLs;
+        if (isFinite(raw) && raw > 0.0) raw else 0.0
+    }
+}
+
+/// Construct a `FontSpec` with zero letter-spacing.
+pub def fontSpec(family: FontFamily, size: Float, weight: Int): FontSpec = FontSpec {
+    family: family,
+    size: size,
+    weight: weight,
+    letterSpacing: 0.0,
+}
+
+/// Return `f` with updated logical `letterSpacing` (clamped to `[-16.0, 64.0]`).
+pub def fontWithTracking(f: FontSpec, ls: Float): FontSpec = FontSpec {
+    family: f.family,
+    size: f.size,
+    weight: f.weight,
+    letterSpacing: clampLetterSpacing(ls),
+}
 
 /// Built-in crisp flat vector icons for inline `SpanChip` cards (drawn via GPU primitives).
 pub data ChipIcon {
@@ -149,6 +192,7 @@ pub def fontSans(size: Float): FontSpec = FontSpec {
     family: FontSans,
     size: size,
     weight: 400,
+    letterSpacing: 0.0,
 }
 
 /// Construct a bold sans-serif `FontSpec` (weight 600).
@@ -156,6 +200,7 @@ pub def fontSansBold(size: Float): FontSpec = FontSpec {
     family: FontSans,
     size: size,
     weight: 600,
+    letterSpacing: 0.0,
 }
 
 /// Construct a monospace `FontSpec` (normal weight 400).
@@ -163,6 +208,7 @@ pub def fontMono(size: Float): FontSpec = FontSpec {
     family: FontMono,
     size: size,
     weight: 400,
+    letterSpacing: 0.0,
 }
 
 /// Construct a sans-serif `FontSpec` with tabular (monospaced) digits (`tabular-nums`, normal weight 400).
@@ -170,6 +216,7 @@ pub def fontSansTabular(size: Float): FontSpec = FontSpec {
     family: FontSansTabular,
     size: size,
     weight: 400,
+    letterSpacing: 0.0,
 }
 
 /// Construct a CJK emphasis upright `FontSpec` (normal weight 400).
@@ -177,6 +224,7 @@ pub def fontCjkEmphasis(size: Float): FontSpec = FontSpec {
     family: FontCjkEmphasis,
     size: size,
     weight: 400,
+    letterSpacing: 0.0,
 }
 
 /// Construct an independent reading-prose `FontSpec` (normal weight 400).
@@ -184,6 +232,7 @@ pub def fontProse(size: Float): FontSpec = FontSpec {
     family: FontProse,
     size: size,
     weight: 400,
+    letterSpacing: 0.0,
 }
 
 /// Construct a bold reading-prose `FontSpec` (weight 600).
@@ -191,6 +240,7 @@ pub def fontProseBold(size: Float): FontSpec = FontSpec {
     family: FontProse,
     size: size,
     weight: 600,
+    letterSpacing: 0.0,
 }
 
 /// Construct a reading-prose `FontSpec` with tabular (monospaced) digits (`tabular-nums`, normal weight 400).
@@ -198,6 +248,7 @@ pub def fontProseTabular(size: Float): FontSpec = FontSpec {
     family: FontProseTabular,
     size: size,
     weight: 400,
+    letterSpacing: 0.0,
 }
 
 /// Enable tabular (monospaced) digits on a `FontFamily`.
@@ -211,11 +262,12 @@ pub def fontFamilyWithTabular(fam: FontFamily): FontFamily = match fam {
     _ -> fam,
 }
 
-/// Enable tabular (monospaced) digits on `f` while preserving its size, weight, and style.
+/// Enable tabular (monospaced) digits on `f` while preserving its size, weight, style, and tracking.
 pub def fontWithTabular(f: FontSpec): FontSpec = FontSpec {
     family: fontFamilyWithTabular(f.family),
     size: f.size,
     weight: f.weight,
+    letterSpacing: f.letterSpacing,
 }
 
 /// Whether `fam` belongs to the independent reading-prose font group (`FontProse*`).
@@ -513,6 +565,24 @@ def makeFontKeyWith(font: FontSpec, autospace: Bool): Int = {
     (fid << 28) | ((szKey & 0xFFFF) << 12) | (font.weight & 0xFFF)
 }
 
+def utf8CodepointCount(s: String): Int = {
+    let n = strLen(s);
+    let i = cell 0;
+    let cnt = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if ((b & 0xC0) != 0x80) { cnt <- @cnt + 1 };
+        i <- @i + 1
+    };
+    @cnt
+}
+
+def applyFontTracking(font: FontSpec, text: String, baseW: Float): Float = {
+    let ls = font.letterSpacing;
+    if (ls > -0.0005 && ls < 0.0005) baseW
+    else trackedTextWidth(baseW, utf8CodepointCount(text), ls)
+}
+
 def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: Bool, autospace: Bool): Float = {
     let n = strLen(text);
     if (n == 0) 0.0
@@ -524,7 +594,7 @@ def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: 
             Some(b) -> mapGet(b, text),
             None -> None,
         };
-        match hitHot {
+        let baseW = match hitHot {
             Some(w) -> w,
             None -> {
                 let hitWarm = match mapGet(@m.warmBuckets, fontKey) {
@@ -573,7 +643,8 @@ def measureTextImpl(m: TextMeasurer, font: FontSpec, text: String, cacheOnMiss: 
                     },
                 }
             },
-        }
+        };
+        applyFontTracking(font, text, baseW)
     }
 }
 

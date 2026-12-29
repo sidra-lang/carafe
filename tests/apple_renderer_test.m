@@ -1020,6 +1020,23 @@ static void testOverscanPushClipBarCompScroll(void) {
     puts("PASS Metal overscan pushClip quota bar compScroll preserves fill & clips cleanly");
 }
 
+static void testLetterSpacingCoreText(void) {
+    NSString *s = @"$24,580";
+    CTFontRef font = carafe_ctfont(0, 24.0f, 600);
+    assert(font != NULL);
+    CTLineRef l0 = carafe_create_ctline_tracked(s, font, 0, 24.0f, 600, 0.0f);
+    CTLineRef lWide = carafe_create_ctline_tracked(s, font, 0, 24.0f, 600, 3.0f);
+    CTLineRef lTight = carafe_create_ctline_tracked(s, font, 0, 24.0f, 600, -0.5f);
+    double w0 = CTLineGetTypographicBounds(l0, NULL, NULL, NULL);
+    double wWide = CTLineGetTypographicBounds(lWide, NULL, NULL, NULL);
+    double wTight = CTLineGetTypographicBounds(lTight, NULL, NULL, NULL);
+    CFRelease(l0); CFRelease(lWide); CFRelease(lTight);
+    // 7 chars -> 6 inter-char gaps: +18.0 and -3.0
+    assert(fabs((wWide - w0) - 18.0) < 0.25);
+    assert(fabs((wTight - w0) - (-3.0)) < 0.25);
+    puts("PASS CoreText letterSpacing tracking bounds (+3.0 / -0.5)");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -1039,5 +1056,6 @@ int main(void) {
         testAdjacentPromotedLayerDoesNotHijackBaseScroll();
         testMetalElasticOverscrollGpu();
         testOverscanPushClipBarCompScroll();
+        testLetterSpacingCoreText();
     }
 }

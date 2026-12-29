@@ -528,14 +528,14 @@ assert(lastStrs.includes("tick 1s"));
     r.pages[1].shelfY = r.atlasSize - 10;
     let pGen = 500;
     const pBase = (ops, f32s, i32s, strs, bg, w, h, dpr) => r.present([6, ...ops], 1 + ops.length, new Float32Array([...mkHdr0(0, 0, w, h, 0, 0, 1, 1, 0, 0), ...f32s]), 20 + f32s.length, [0, ++pGen, ops.length, f32s.length, i32s.length, 4, ...i32s], 6 + i32s.length, strs, strs.length, bg, w, h, dpr);
-    pBase([2, 2], [10, 10, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 10, 32, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400, 1, 0, 400], ["KeepMe", "OverflowTrigger"], 0xFFFFFFFF, 400, 600, 3);
+    pBase([2, 2], [10, 10, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0, 10, 32, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 0, 400, 1, 0, 400], ["KeepMe", "OverflowTrigger"], 0xFFFFFFFF, 400, 600, 3);
     assert.equal(r.activePage, 0);
     assert(r.buf[4] !== r.buf[26] || r.buf[5] !== r.buf[27]);
 
     const longLine = "Streaming token word reuse keeps the glyph atlas warm and avoids full-line churn across very long single-line code or JSON payloads that would otherwise exceed the 4K atlas texture width on 3x Retina mobile displays";
-    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400], [longLine], 0xffffffff, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 0, 400], [longLine], 0xffffffff, 400, 600, 2.0);
     const rAfterLong = r.atlasRasterizations;
-    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400], [longLine + " forever"], 0xffffffff, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 0, 400], [longLine + " forever"], 0xffffffff, 400, 600, 2.0);
     assert(r.atlasRasterizations - rAfterLong <= 2);
 
     // Fractional Windows DPI (1.25 / 1.5) 1:1 atlas texel sizing, physical-pixel quad snapping, Windows font stack & DirectWrite gamma
@@ -548,13 +548,13 @@ assert(lastStrs.includes("tick 1s"));
       assert(Math.abs(lastFill.y * fracDpr - Math.round(lastFill.y * fracDpr)) < 1e-4);
     }
     assert(lastCtxFont.includes('"Segoe UI"') && lastCtxFont.includes('"Microsoft YaHei UI"'));
-    pBase([2, 2], [12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400, 1, 0, 400], ["SnapTest", "😀"], 0xFFFFFFFF, 401, 601, 1.25);
+    pBase([2, 2], [12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0, 22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 0, 400, 1, 0, 400], ["SnapTest", "😀"], 0xFFFFFFFF, 401, 601, 1.25);
     assert(Math.abs(r.buf[0] * 1.25 - Math.round(r.buf[0] * 1.25)) < 1e-4);
     assert(Math.abs(r.buf[1] * 1.25 - Math.round(r.buf[1] * 1.25)) < 1e-4);
     assert.equal(r.buf[12], 1.0);
     assert.equal(r.buf[34], 0.0);
     assert(curBgLum > 0.99);
-    pBase([2, 2], [12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 0, 400, 1, 0, 400], ["SnapTest", "😀"], 0x16161AFF, 401, 601, 1.25);
+    pBase([2, 2], [12.34, 45.67, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0, 22.11, 68.33, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 0, 400, 1, 0, 400], ["SnapTest", "😀"], 0x16161AFF, 401, 601, 1.25);
     assert(curBgLum < 0.15);
     const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     try {
@@ -591,7 +591,7 @@ assert(lastStrs.includes("tick 1s"));
     ctxOps.length = 0;
     texSubUploads.length = 0;
     const cjkPunctLine = "标点挤压：（https://loom.hcyue.me/）：（强刷一次最稳）已发布上线，访问校验正常。";
-    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600], [0, 0, 400], [cjkPunctLine], 0xFFFFFFFF, 600, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600, 0], [0, 0, 400], [cjkPunctLine], 0xFFFFFFFF, 600, 600, 2.0);
     const cjkFillTexts = ctxOps.filter((c) => c.op === "fillText").map((c) => c.txt);
     const textSaves = ctxOps.filter((c) => c.op === "save").length;
     const textClips = ctxOps.filter((c) => c.op === "clip").length;
@@ -624,8 +624,8 @@ assert(lastStrs.includes("tick 1s"));
       const longMixed = "Hello world from Carafe WebGL2 renderer with 中文123（测试），and more English words here!";
       const pFast = (fid, txt) => fastR.present(
         [6, 2], 2,
-        new Float32Array([...mkHdr0(0, 0, 600, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 16, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600]),
-        32, [0, ++pGen, 1, 12, 3, 4, 0, fid, 400], 9, [txt], 1, 0xFFFFFFFF, 600, 600, 2.0
+        new Float32Array([...mkHdr0(0, 0, 600, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 16, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600, 0]),
+        33, [0, ++pGen, 1, 13, 3, 4, 0, fid, 400], 9, [txt], 1, 0xFFFFFFFF, 600, 600, 2.0
       );
       pFast(0, longMixed);
       assert.equal(seenPrefixes.length, 0, `fastCjkPair emitRun must make 0 prefix measureText calls, saw: ${seenPrefixes.join("|")}`);
@@ -676,7 +676,7 @@ assert(lastStrs.includes("tick 1s"));
       r.mtHot.clear(); r.mtWarm.clear(); r.mtN = 0;
       const sample = "cli 来执行。如果切换模型就触v";
       const tx0 = 10;
-      pBase([2], [tx0, 20, 1, 16, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600], [0, 0, 400], [sample], 0xFFFFFFFF, 600, 600, 2.0);
+      pBase([2], [tx0, 20, 1, 16, 0.1, 0.1, 0.1, 1, 0, 0, 600, 600, 0], [0, 0, 400], [sample], 0xFFFFFFFF, 600, 600, 2.0);
       const baseLayer = r.layers.get(0);
       const lastInstOff = (baseLayer.count - 1) * 22;
       const vEntry = r.getAtlasEntry("v", 0, 16, 400, 0.1, 0.1, 0.1, 2.0);
@@ -703,7 +703,7 @@ assert(lastStrs.includes("tick 1s"));
         let s = "";
         for (let k = 0; k < 28; k++) s += vocab[(lineIdx * 7 + k * 3) % vocab.length];
         s += `：（https://loom.hcyue.me/task/${lineIdx % 12}），状态正常。`;
-        mr.present([6, 2], 2, new Float32Array([...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600]), 32, [0, ++mg, 1, 12, 3, 4, 0, 0, 400], 9, [s], 1, 0xFFFFFFFF, 400, 600, 2.0);
+        mr.present([6, 2], 2, new Float32Array([...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0]), 33, [0, ++mg, 1, 13, 3, 4, 0, 0, 400], 9, [s], 1, 0xFFFFFFFF, 400, 600, 2.0);
       }
       const totalLookups = mr.atlasHits + mr.atlasRasterizations;
       const hitRate = totalLookups > 0 ? (mr.atlasHits / totalLookups) : 0;
@@ -713,9 +713,9 @@ assert(lastStrs.includes("tick 1s"));
       assert(maxUploadBytes <= 1024 * 1024, `expected <=1MB coalesced 2D texSubImage2D upload (<=1024x256), got ${maxUploadBytes} bytes`);
       // Verify rotatePage cleans empty sub-Maps & layer raw.strs only slices layer-local strings
       mr.present([6, 2, 6, 1], 4, new Float32Array([
-        ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600,
+        ...mkHdr0(0, 0, 400, 600, 0, 0, 1, 1, 0, 0), 10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0,
         ...mkHdr0(10, 10, 40, 40, 0, 0, 1, 1, 0, 0), 10, 10, 40, 40, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 400, 600,
-      ]), 74, [0, ++mg, 1, 12, 3, 4, 0, 0, 400, 20, 1, 1, 22, 0, 0], 15, ["BaseOnlyString", "UnusedGlobal"], 2, 0xFFFFFFFF, 400, 600, 2.0);
+      ]), 75, [0, ++mg, 1, 13, 3, 4, 0, 0, 400, 20, 1, 1, 22, 0, 0], 15, ["BaseOnlyString", "UnusedGlobal"], 2, 0xFFFFFFFF, 400, 600, 2.0);
       assert.deepEqual(mr.layers.get(0).raw.strs, ["BaseOnlyString"], "layer raw.strs must retain only strings referenced by that layer");
       assert.deepEqual(mr.layers.get(20).raw.strs, [], "quad-only promoted layer must retain 0 strings");
       // Verify bindImgTex invalidates pending-image layers' contentGen
@@ -742,11 +742,11 @@ assert(lastStrs.includes("tick 1s"));
     // Tick a tabular clock across all digits so both subpixel phases warm, then further ticks must cause 0 rasterizations
     for (let s = 0; s < 10; s++) {
       const ds = `${s}${s}:${s}${s}:${s}${s}`;
-      pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 4, 400], [ds], 0xFFFFFFFF, 400, 600, 2.0);
+      pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 4, 400], [ds], 0xFFFFFFFF, 400, 600, 2.0);
     }
     const rAfterTabWarm = r.atlasRasterizations;
-    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 4, 400], ["12:34:56"], 0xFFFFFFFF, 400, 600, 2.0);
-    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600], [0, 4, 400], ["09:58:47"], 0xFFFFFFFF, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 4, 400], ["12:34:56"], 0xFFFFFFFF, 400, 600, 2.0);
+    pBase([2], [10, 20, 1, 14, 0.1, 0.1, 0.1, 1, 0, 0, 400, 600, 0], [0, 4, 400], ["09:58:47"], 0xFFFFFFFF, 400, 600, 2.0);
     assert.equal(r.atlasRasterizations, rAfterTabWarm, "tabular ticking timer must reuse cached digit glyphs with 0 rasterizations");
 
     // OP_ICON (op=7): synchronous white-mask atlas rasterization, pure geometric AA (v_borders.y=0), 0 re-raster on tint change

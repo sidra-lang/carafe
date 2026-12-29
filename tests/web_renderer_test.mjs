@@ -190,12 +190,12 @@ function testPixels() {
       0,0,128,192, 0,0,1,1, 0,0, 0,0,128,192, 0,0,0,0,0,0,
       0,0,128,192, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,128,192,
     ];
-    const i32 = [0, ver, 1 + strs.length, 22 + strs.length * 12, strs.length * 3, 4];
+    const i32 = [0, ver, 1 + strs.length, 22 + strs.length * 13, strs.length * 3, 4];
     for (let i = 0; i < strs.length; i++) {
       ops.push(2);
       const fid = i % 3 === 2 ? 1 : 0;
       const wt = i % 3 === 1 ? 700 : 400;
-      data.push(4, 2 + i * 15, 1.0, 12.0, 0, 0, 0, 1, 0, 0, 128, 192);
+      data.push(4, 2 + i * 15, 1.0, 12.0, 0, 0, 0, 1, 0, 0, 128, 192, 0.0);
       i32.push(i, fid, wt);
     }
     return { ops, data: new Float32Array(data), i32 };
@@ -628,6 +628,32 @@ function testPixels() {
       if (!eqRgb(pxBot(10, y), [0, 0, 255]) || !eqRgb(pxBot(30, y), [0, 0, 255]) || !eqRgb(pxBot(50, y), [0, 0, 255])) {
         throw Error(`Elastic overflowed into bottom dock at y=${y}: red=${pxBot(10, y)} yel=${pxBot(30, y)} grn=${pxBot(50, y)}`);
       }
+    }
+  }
+
+  // Letter-spacing (OP_TEXT float[12]) increases rendered ink span on WebGL2
+  {
+    const renderTracked = (ver, ls) => {
+      const ops = [6, 1, 2];
+      const data = new Float32Array([
+        0,0,128,32, 0,0,1,1, 0,0, 0,0,128,32, 0,0,0,0,0,0,
+        0,0,128,32, 1,1,1,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,128,32,
+        4, 4, 1.0, 14.0, 0, 0, 0, 1, 0, 0, 128, 32, ls,
+      ]);
+      renderer.present(ops, ops.length, data, data.length, [0, ver, 2, 35, 3, 4, 0, 0, 600], 9, ["ABCD"], 1, 0xffffffff, 128, 32, 1);
+      const px = new Uint8Array(128 * 32 * 4);
+      gl.readPixels(0, 0, 128, 32, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      let maxX = -1;
+      for (let y = 0; y < 32; y++) for (let x = 0; x < 128; x++) {
+        const idx = ((31 - y) * 128 + x) * 4;
+        if (px[idx] < 200) { if (x > maxX) maxX = x; }
+      }
+      return maxX;
+    };
+    const right0 = renderTracked(900, 0.0);
+    const rightWide = renderTracked(901, 6.0);
+    if (!(right0 > 20 && rightWide >= right0 + 14)) {
+      throw Error(`OP_TEXT letterSpacing did not expand rendered span: right0=${right0} rightWide=${rightWide}`);
     }
   }
 }
