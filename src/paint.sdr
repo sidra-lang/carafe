@@ -197,6 +197,7 @@ pub opaque data Painter {
     remapBuf: Cell (MutArray Int),
 
     clipBuf: Cell (MutArray Rect),
+    clipMarginBuf: Cell (MutArray Float),
     clipLen: Cell Int,
     opStackBuf: Cell (MutArray Float),
     opStackLen: Cell Int,
@@ -260,6 +261,7 @@ pub opaque data Painter {
 pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
     let vp = rect(0.0, 0.0, w, h);
     let clips = arrayNew(16, vp);
+    let clipMargins = arrayNew(16, 0.0);
     let opsSt = arrayNew(16, 1.0);
     let xfs = arrayNew(16, paintTransformIdentity());
     let fOps = arrayNew(256, 0i32);
@@ -279,6 +281,7 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
         remapBuf: cell arrayNew(64, 0),
 
         clipBuf: cell clips,
+        clipMarginBuf: cell clipMargins,
         clipLen: cell 1,
         opStackBuf: cell opsSt,
         opStackLen: cell 1,
@@ -335,6 +338,7 @@ pub def painterNew(w: Float, h: Float, bg: Color): Painter = {
 
 def resetStacks(p: Painter, vp: Rect): Void = {
     arraySet(@p.clipBuf, 0, vp);
+    arraySet(@p.clipMarginBuf, 0, 0.0);
     p.clipLen <- 1;
     arraySet(@p.opStackBuf, 0, 1.0);
     p.opStackLen <- 1;
@@ -878,7 +882,12 @@ pub def currentCullMarginY(p: Painter): Float = @p.cullMarginY
 
 /// Set vertical overscan cull margin while painting inside a scrollable container.
 pub def setCullMarginY(p: Painter, m: Float): Void = {
-    p.cullMarginY <- if (m > 0.0) m else 0.0
+    let eff = if (m > 0.0) m else 0.0;
+    p.cullMarginY <- eff;
+    let n = @p.clipLen;
+    if (n > 0) {
+        arraySet(@p.clipMarginBuf, n - 1, eff)
+    }
 }
 
 /// Current accumulated opacity in `[0.0, 1.0]`.
@@ -962,20 +971,35 @@ pub def currentClip(p: Painter): Rect = {
     if (n <= 0) @p.viewport else arrayGet(@p.clipBuf, n - 1)
 }
 
-def pushClipRect(p: Painter, next: Rect): Void = {
+def pushClipRectWithMargin(p: Painter, next: Rect, nextMargin: Float): Void = {
     let n = @p.clipLen;
     let buf = @p.clipBuf;
+    let mBuf = @p.clipMarginBuf;
+    let effM = if (nextMargin > 0.0) nextMargin else 0.0;
     if (n >= arrayLen(buf)) {
-        let nb = arrayNew(arrayLen(buf) * 2, @p.viewport);
+        let newCap = arrayLen(buf) * 2;
+        let nb = arrayNew(newCap, @p.viewport);
+        let nmb = arrayNew(newCap, 0.0);
         let i = cell 0;
-        while (@i < n) { arraySet(nb, @i, arrayGet(buf, @i)); i <- @i + 1 };
+        while (@i < n) {
+            arraySet(nb, @i, arrayGet(buf, @i));
+            arraySet(nmb, @i, arrayGet(mBuf, @i));
+            i <- @i + 1
+        };
         arraySet(nb, n, next);
-        p.clipBuf <- nb
+        arraySet(nmb, n, effM);
+        p.clipBuf <- nb;
+        p.clipMarginBuf <- nmb
     } else {
-        arraySet(buf, n, next)
+        arraySet(buf, n, next);
+        arraySet(mBuf, n, effM)
     };
-    p.clipLen <- n + 1
+    p.clipLen <- n + 1;
+    p.cullMarginY <- effM
 }
+
+def pushClipRect(p: Painter, next: Rect): Void =
+    pushClipRectWithMargin(p, next, @p.cullMarginY)
 
 /// A retained layer has its own recording extent. Its stationary viewport is
 /// applied separately by OP_LAYER_DEF after the layer transform.
@@ -986,11 +1010,31 @@ pub def painterSetLayerClip(p: Painter, clip: Rect): Void = {
 /// Push an already screen-space clip rectangle onto the clip stack (caller handles intersection).
 pub def pushClipScreenRect(p: Painter, next: Rect): Void = pushClipRect(p, next)
 
-/// Push a local-space clip rectangle (transformed to screen space and intersected with current clip).
+/// Pure clip intersection kernel for `pushClip` (single source of truth):
+/// when `marginY > 0.0` (inside a vertical scroll overscan band), intersects `sr` horizontally
+/// with `cur` and vertically with `[cur.y - marginY, cur.y + cur.h + marginY]` so off-screen
+/// and straddling `canvas` clips survive into the retained GPU VBO for zero-upload `compScroll`
+/// while `OP_SCROLL_CLIP` still clips them strictly to the scroll viewport on screen.
+/// When `marginY <= 0.0`, intersects strictly with `cur`. Never un-empties an empty clip.
+pub verified def pushClipRectIntersect(cur: Rect, marginY: Float, sr: Rect): Rect
+    ensures next -> isFinite(next.x) && isFinite(next.y) && isFinite(next.w) && isFinite(next.h)
+        && next.w >= 0.0 && next.h >= 0.0
+        && ((cur.w <= 0.0 || cur.h <= 0.0 || sr.w <= 0.0 || sr.h <= 0.0) ==> (next.w == 0.0 && next.h == 0.0))
+=
+    if (isFinite(marginY) && marginY > 0.0) {
+        overscanNestedClipRect(cur, marginY, sr)
+    } else {
+        overscanNestedClipRect(cur, 0.0, sr)
+    }
+
+/// Push a local-space clip rectangle (transformed to screen space and intersected with current clip,
+/// honoring active vertical scroll overscan so off-screen/straddling clipped primitives remain in
+/// the retained GPU VBO). Inside this local clip, `cullMarginY` resets to `0.0` so nested `pushClip`
+/// calls intersect strictly with this clip; `popClip` restores the enclosing `cullMarginY`.
 pub def pushClip(p: Painter, r: Rect): Void = {
     let sr = transformRect(p, r);
-    let next = rectIntersect(currentClip(p), sr);
-    pushClipRect(p, next)
+    let next = pushClipRectIntersect(currentClip(p), @p.cullMarginY, sr);
+    pushClipRectWithMargin(p, next, 0.0)
 }
 
 /// Vertical culling band expanded by a non-negative overscan margin (`top <= clipY`, `bot >= clipY + clipH`).
@@ -1065,6 +1109,7 @@ pub verified def overscanCullBand(clipY: Float, clipH: Float, marginY: Float): C
 pub verified def overscanNestedClipRect(cur: Rect, marginY: Float, sr: Rect): Rect
     ensures next -> isFinite(next.x) && isFinite(next.y) && isFinite(next.w) && isFinite(next.h)
         && next.w >= 0.0 && next.h >= 0.0
+        && ((cur.w <= 0.0 || cur.h <= 0.0 || sr.w <= 0.0 || sr.h <= 0.0) ==> (next.w == 0.0 && next.h == 0.0))
 = {
     let cx = if (isFinite(cur.x)) cur.x else 0.0;
     let cy = if (isFinite(cur.y)) cur.y else 0.0;
@@ -1074,23 +1119,27 @@ pub verified def overscanNestedClipRect(cur: Rect, marginY: Float, sr: Rect): Re
     let sy = if (isFinite(sr.y)) sr.y else 0.0;
     let sw = if (isFinite(sr.w) && sr.w > 0.0) sr.w else 0.0;
     let sh = if (isFinite(sr.h) && sr.h > 0.0) sr.h else 0.0;
-    let band = overscanCullBand(cy, ch, marginY);
-    let cRight = cx + cw;
-    let sRight = sx + sw;
-    let sBot = sy + sh;
-    if (!isFinite(cRight) || !isFinite(sRight) || !isFinite(sBot)) {
+    if (cw <= 0.0 || ch <= 0.0 || sw <= 0.0 || sh <= 0.0) {
         Rect { x: cx, y: cy, w: 0.0, h: 0.0 }
     } else {
-        let x0 = if (sx > cx) sx else cx;
-        let x1 = if (sRight < cRight) sRight else cRight;
-        let y0 = if (sy > band.top) sy else band.top;
-        let y1 = if (sBot < band.bot) sBot else band.bot;
-        let w = x1 - x0;
-        let h = y1 - y0;
-        if (!isFinite(w) || !isFinite(h) || w <= 0.0 || h <= 0.0) {
-            Rect { x: x0, y: y0, w: 0.0, h: 0.0 }
+        let band = overscanCullBand(cy, ch, marginY);
+        let cRight = cx + cw;
+        let sRight = sx + sw;
+        let sBot = sy + sh;
+        if (!isFinite(cRight) || !isFinite(sRight) || !isFinite(sBot)) {
+            Rect { x: cx, y: cy, w: 0.0, h: 0.0 }
         } else {
-            Rect { x: x0, y: y0, w: w, h: h }
+            let x0 = if (sx > cx) sx else cx;
+            let x1 = if (sRight < cRight) sRight else cRight;
+            let y0 = if (sy > band.top) sy else band.top;
+            let y1 = if (sBot < band.bot) sBot else band.bot;
+            let w = x1 - x0;
+            let h = y1 - y0;
+            if (!isFinite(w) || !isFinite(h) || w <= 0.0 || h <= 0.0) {
+                Rect { x: x0, y: y0, w: 0.0, h: 0.0 }
+            } else {
+                Rect { x: x0, y: y0, w: w, h: h }
+            }
         }
     }
 }
@@ -1122,10 +1171,14 @@ pub def pushHorizontalClip(p: Painter, r: Rect): Void = {
     pushClipRect(p, clipHorizontalRect(currentClip(p), sr))
 }
 
-/// Pop the top clip rectangle (never pops the root viewport).
+/// Pop the top clip rectangle and restore its enclosing overscan cull margin (never pops root viewport).
 pub def popClip(p: Painter): Void = {
     let n = @p.clipLen;
-    if (n > 1) { p.clipLen <- n - 1 }
+    if (n > 1) {
+        let nextLen = n - 1;
+        p.clipLen <- nextLen;
+        p.cullMarginY <- arrayGet(@p.clipMarginBuf, nextLen - 1)
+    }
 }
 
 /// Zero-allocation AABB overlap test against `clip` vertically expanded by `margin`.

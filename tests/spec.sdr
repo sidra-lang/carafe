@@ -9055,6 +9055,7 @@ def main(): Void = {
     testNestedScrollMultilineAndKbdAvoidance();
     testAdaptiveSheetScrollTopDismissHandoff();
     testAdaptiveSheetExpandFirstNestedScroll();
+    testPushClipScrollOverscanPreservesFillQuads();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -20770,4 +20771,160 @@ def testElasticReboundUnderDirtyOwnerPhaseEndAndSingleBlock(): Void = {
     runtimeDispose(vlOvT.rt);
 
     printLn("[PASS] trackpad hold-never-rebounds, zero-stall momentum spring handoff, repeatable Pull 1..5, and >40-item virtualList post-update overscroll")
+}
+
+def testPushClipScrollOverscanPreservesFillQuads(): Void = {
+    // 1. Pure Painter stack invariants: pushClip respects active vertical overscan, resets cullMarginY
+    //    inside the local clip so nested pushClip never escapes, restores cullMarginY on popClip,
+    //    and never un-empties an already-empty clip rect.
+    let p = painterNew(360.0, 300.0, hex(0xFFFFFF));
+    carafe.paint.pushClip(p, rect(0.0, 40.0, 360.0, 260.0));
+    carafe.paint.setCullMarginY(p, 600.0);
+    // Off-screen above viewport (within overscan): preserved instead of collapsed to empty
+    carafe.paint.pushClip(p, rect(20.0, -180.0, 75.0, 3.0));
+    let cAbove = carafe.paint.currentClip(p);
+    assert(absFloat(cAbove.x - 20.0) < 0.01 && absFloat(cAbove.y - (-180.0)) < 0.01
+        && absFloat(cAbove.w - 75.0) < 0.01 && absFloat(cAbove.h - 3.0) < 0.01);
+    assert(carafe.paint.currentCullMarginY(p) == 0.0);
+    // Disjoint nested pushClip inside local clip MUST collapse to empty (never expand by outer 600px margin!)
+    carafe.paint.pushClip(p, rect(20.0, -100.0, 75.0, 3.0));
+    let cDisjoint = carafe.paint.currentClip(p);
+    assert(cDisjoint.w == 0.0 && cDisjoint.h == 0.0);
+    carafe.paint.popClip(p);
+    carafe.paint.popClip(p);
+    assert(absFloat(carafe.paint.currentCullMarginY(p) - 600.0) < 0.01);
+    // Straddling viewport bottom (y=299..302 vs clip bottom 300): keeps full 3px height
+    carafe.paint.pushClip(p, rect(20.0, 299.0, 50.0, 3.0));
+    let cStraddle = carafe.paint.currentClip(p);
+    assert(absFloat(cStraddle.y - 299.0) < 0.01 && absFloat(cStraddle.h - 3.0) < 0.01);
+    carafe.paint.popClip(p);
+    assert(absFloat(carafe.paint.currentCullMarginY(p) - 600.0) < 0.01);
+    // Already-empty clip must stay empty even under non-zero cullMarginY
+    let emptyRes = carafe.paint.pushClipRectIntersect(rect(0.0, 40.0, 360.0, 0.0), 600.0, rect(20.0, 100.0, 75.0, 3.0));
+    assert(emptyRes.w == 0.0 && emptyRes.h == 0.0);
+    carafe.paint.popClip(p);
+
+    // 2. End-to-end scrollBox + canvas quota meters (exact reproduction of iOS Accounts clipped fill bar bug):
+    //    Multiple quota meters at top (y=20), mid (y=200), straddling bottom (y=299), and off-screen below (y=460).
+    let fillColor = hex(0x474B56);
+    let trackColor = hex(0xEAECEF);
+    let fillR = floatToF32(71.0 / 255.0);
+    let fillG = floatToF32(75.0 / 255.0);
+    let fillB = floatToF32(86.0 / 255.0);
+    let trackR = floatToF32(234.0 / 255.0);
+    let fillHits: Vec (Float, Float, Float) = vecNew(); // (y, clipY, clipW)
+    let trackCount = cell 0;
+    let sc = scrollController();
+    let tick = signal(0);
+    let host = HostBridge {
+        ..headlessHost(),
+        present: fb -> {
+            std.vec.vecClear(fillHits);
+            trackCount <- 0;
+            let ops = fb.ops;
+            let opCount = fb.opCount;
+            let f32s = fb.f32s;
+            let f32Count = fb.f32Count;
+            let i32Count = fb.i32Count;
+            let oi = cell 0;
+            let fi = cell 0;
+            let ii = cell 0;
+            while (@oi < opCount) {
+                let op = arrayGet(ops, @oi);
+                if (op == 1i32 && @fi + 22 <= f32Count) {
+                    let y = f32ToFloat(arrayGet(f32s, @fi + 1));
+                    let h = f32ToFloat(arrayGet(f32s, @fi + 3));
+                    let r = arrayGet(f32s, @fi + 4);
+                    let g = arrayGet(f32s, @fi + 5);
+                    let b = arrayGet(f32s, @fi + 6);
+                    let cy = f32ToFloat(arrayGet(f32s, @fi + 19));
+                    let cw = f32ToFloat(arrayGet(f32s, @fi + 20));
+                    if (absFloat(h - 3.0) < 0.05) {
+                        if (absFloat(f32ToFloat(r) - f32ToFloat(fillR)) < 0.02
+                            && absFloat(f32ToFloat(g) - f32ToFloat(fillG)) < 0.02
+                            && absFloat(f32ToFloat(b) - f32ToFloat(fillB)) < 0.02) {
+                            vecPush(fillHits, (y, cy, cw))
+                        } else if (absFloat(f32ToFloat(r) - f32ToFloat(trackR)) < 0.02) {
+                            trackCount <- @trackCount + 1
+                        }
+                    };
+                    fi <- @fi + 22
+                } else if (op == 2i32 && @fi + 12 <= f32Count && @ii + 3 <= i32Count) {
+                    fi <- @fi + 12; ii <- @ii + 3
+                } else if (op == 3i32 && @fi + 13 <= f32Count) {
+                    fi <- @fi + 13
+                } else if (op == 4i32 && @fi + 14 <= f32Count && @ii + 1 <= i32Count) {
+                    fi <- @fi + 14; ii <- @ii + 1
+                } else if (op == 6i32 && @fi + 20 <= f32Count && @ii + 6 <= i32Count) {
+                    fi <- @fi + 20; ii <- @ii + 6
+                } else if (op == 7i32 && @fi + 13 <= f32Count && @ii + 2 <= i32Count) {
+                    fi <- @fi + 13; ii <- @ii + 2
+                } else if (op == 8i32 && @fi + 4 <= f32Count) {
+                    fi <- @fi + 4
+                };
+                oi <- @oi + 1
+            }
+        },
+    };
+    let meter = (pct: Int) ->
+        carafe.dsl.canvas((pt: Painter, r: Rect) -> {
+            let _ = get(tick);
+            carafe.paint.drawQuad(pt, r, trackColor, transparent(), carafe.geom.edgesZero(), r.h / 2.0);
+            carafe.paint.pushClip(pt, carafe.geom.rect(r.x, r.y, r.w * intToFloat(pct) / 100.0, r.h));
+            carafe.paint.drawQuad(pt, r, fillColor, transparent(), carafe.geom.edgesZero(), r.h / 2.0);
+            carafe.paint.popClip(pt)
+        }) |> width(100.0) |> height(3.0);
+
+    let rt = carafe.runtimeCreateDsl(360.0, 300.0, host, () ->
+        carafe.dsl.scrollBox([
+            carafe.dsl.emptyBox() |> fillW |> height(20.0),
+            meter(99),                                          // docY = 20..23
+            carafe.dsl.emptyBox() |> fillW |> height(177.0),
+            meter(95),                                          // docY = 200..203
+            carafe.dsl.emptyBox() |> fillW |> height(96.0),
+            meter(80),                                          // docY = 299..302 (straddles bottom at scrollY=0)
+            carafe.dsl.emptyBox() |> fillW |> height(158.0),
+            meter(98),                                          // docY = 460..463 (off-screen below at scrollY=0)
+            carafe.dsl.emptyBox() |> fillW |> height(500.0),
+        ]) |> fill |> bindScroll(sc)
+    );
+    // (a) Initial bake at scrollY = 0: all 4 meters (including straddling y=299 and off-screen y=460) emit track + fill
+    let _ = runtimeStepFrame(rt, 360.0, 300.0);
+    assert(@trackCount == 4);
+    assert(vecLen(fillHits) == 4);
+    match vecGet(fillHits, 2) {
+        Some((y2, cy2, cw2)) -> assert(absFloat(y2 - 299.0) < 0.5 && absFloat(cy2 - 299.0) < 0.5 && absFloat(cw2 - 80.0) < 0.5),
+        None -> assert(false),
+    };
+    match vecGet(fillHits, 3) {
+        Some((y3, cy3, cw3)) -> assert(absFloat(y3 - 460.0) < 0.5 && absFloat(cy3 - 460.0) < 0.5 && absFloat(cw3 - 98.0) < 0.5),
+        None -> assert(false),
+    };
+
+    // (b) Scroll down to scrollY = 350 and trigger a reactive Base repaint (e.g. account refresh / clock tick):
+    //     Top 3 meters (docY = 20, 200, 299 -> screenY = -330, -150, -51) are ALL above the viewport in overscan,
+    //     while meter 4 (docY = 460 -> screenY = 110) is on screen. ALL 4 MUST emit both track AND fill quads!
+    scrollToY(sc, 350.0);
+    tick := 1;
+    let _ = runtimeStepFrame(rt, 360.0, 300.0);
+    assert(@trackCount == 4);
+    assert(vecLen(fillHits) == 4);
+    match vecGet(fillHits, 0) {
+        Some((y0, cy0, cw0)) -> assert(absFloat(y0 - (-330.0)) < 0.5 && absFloat(cy0 - (-330.0)) < 0.5 && absFloat(cw0 - 99.0) < 0.5),
+        None -> assert(false),
+    };
+    match vecGet(fillHits, 1) {
+        Some((y1, cy1, cw1)) -> assert(absFloat(y1 - (-150.0)) < 0.5 && absFloat(cy1 - (-150.0)) < 0.5 && absFloat(cw1 - 95.0) < 0.5),
+        None -> assert(false),
+    };
+    match vecGet(fillHits, 2) {
+        Some((y2, cy2, cw2)) -> assert(absFloat(y2 - (-51.0)) < 0.5 && absFloat(cy2 - (-51.0)) < 0.5 && absFloat(cw2 - 80.0) < 0.5),
+        None -> assert(false),
+    };
+    match vecGet(fillHits, 3) {
+        Some((y3, cy3, cw3)) -> assert(absFloat(y3 - 110.0) < 0.5 && absFloat(cy3 - 110.0) < 0.5 && absFloat(cw3 - 98.0) < 0.5),
+        None -> assert(false),
+    };
+    runtimeDispose(rt);
+    printLn("[PASS] pushClip honors vertical scroll overscan (off-screen/straddling canvas fills preserved, nested pushClip stays tight)")
 }
