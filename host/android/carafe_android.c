@@ -1249,15 +1249,17 @@ static void gl_pack_and_upload_layer(
             gl_push_batch_inst(ent, len / 22, b + len, 0, curOcX, curOcY, curOcW, curOcH);
             len += 22;
             fi += 22;
-        } else if (op == 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
+        } else if (op == 2 && fi + 13 <= f32Count && ii + 3 <= i32Count) {
             float tx = f32s[fi], ty = f32s[fi + 1];
             float tScale = f32s[fi + 2] > 0.001f ? f32s[fi + 2] : 1.0f;
             float sz = f32s[fi + 3];
             float r = f32s[fi + 4], g = f32s[fi + 5], bl = f32s[fi + 6], a = f32s[fi + 7];
             float cx = f32s[fi + 8], cy = f32s[fi + 9], cw = f32s[fi + 10], ch = f32s[fi + 11];
+            float ls = f32s[fi + 12];
             int32_t sid = i32s[ii], fid = i32s[ii + 1], wt = i32s[ii + 2];
-            fi += 12;
+            fi += 13;
             ii += 3;
+            bool hasLs = fabsf(ls) > 0.0005f;
             if (sid >= 0 && sid < strCount && a > 0.001f && strs[sid] && strs[sid][0] != '\0') {
                 const char *full = strs[sid];
                 size_t flen = strlen(full);
@@ -1295,18 +1297,20 @@ static void gl_pack_and_upload_layer(
                         uint32_t cp = utf8_decode(full, flen, &nextPos);
                         if (cp == ' ') {
                             size_t spaces = 1;
-                            while (nextPos < flen && full[nextPos] == ' ') { nextPos++; spaces++; }
+                            if (!hasLs) {
+                                while (nextPos < flen && full[nextPos] == ' ') { nextPos++; spaces++; }
+                            }
                             if (spaceW < 0.0f) {
                                 extern float carafe_host_measure_text(const char *, int32_t, float, int32_t);
                                 spaceW = carafe_host_measure_text(" ", fid & 19, sz, wt);
                             }
-                            curX += spaceW * (float)spaces * tScale;
+                            curX += (spaceW * (float)spaces + (hasLs && nextPos < flen ? ls : 0.0f)) * tScale;
                             pos = nextPos;
                             continue;
                         }
                         size_t tokEnd = nextPos;
                         bool isEmoji = (cp > 0xFFFF);
-                        if (!isEmoji && !is_cjk_single(cp) && !is_cjk_punct(cp)) {
+                        if (!hasLs && !isEmoji && !is_cjk_single(cp) && !is_cjk_punct(cp)) {
                             int chars = 1;
                             while (tokEnd < flen && chars < 20) {
                                 size_t peek = tokEnd;
@@ -1335,7 +1339,7 @@ static void gl_pack_and_upload_layer(
                                 gl_push_batch_inst(ent, len / 22, b + len, 0, curOcX, curOcY, curOcW, curOcH);
                                 len += 22;
                             }
-                            curX += e->adv * tScale;
+                            curX += (e->adv + (hasLs && tokEnd < flen ? ls : 0.0f)) * tScale;
                         }
                         pos = tokEnd;
                     }

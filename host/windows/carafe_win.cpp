@@ -24,6 +24,7 @@
 #include <d3dcompiler.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <dwrite_1.h>
 #include <wincodec.h>
 #include <winhttp.h>
 #include <imm.h>
@@ -1430,12 +1431,13 @@ static int32_t win_pack_ops(
             win_push_uber(&r->instScratch, &instCount, &r->instScratchCap,
                           &ent->batches, &batchCount, &ent->batchCap, &curBatchImgIdx, &q, -1, ent->curOc);
             fi += 22;
-        } else if (op == 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
+        } else if (op == 2 && fi + 13 <= f32Count && ii + 3 <= i32Count) {
             float tx = f32s[fi], ty = f32s[fi + 1], tScale = (f32s[fi + 2] > 0.001f) ? f32s[fi + 2] : 1.0f, sz = f32s[fi + 3];
             float cr = f32s[fi + 4], cg = f32s[fi + 5], cb = f32s[fi + 6], ca = f32s[fi + 7];
             float cx = f32s[fi + 8], cy = f32s[fi + 9], cw = f32s[fi + 10], ch = f32s[fi + 11];
+            float ls = f32s[fi + 12];
             int32_t sid = i32s[ii], fid = i32s[ii + 1], wt = i32s[ii + 2];
-            fi += 12; ii += 3;
+            fi += 13; ii += 3;
             if (sid >= 0 && sid < strCount && ca > 0.001f && strs[sid] && strs[sid][0] != '\0') {
                 WinFontFmtEntry *fe = win_get_text_format(fid, sz, wt);
                 if (fe && fe->fmt) {
@@ -1444,6 +1446,14 @@ static int32_t win_pack_ops(
                     if (ws && wlen > 0) {
                         IDWriteTextLayout *layout = NULL;
                         if (SUCCEEDED(g_dwrite->CreateTextLayout(ws, (UINT32)wlen, fe->fmt, 1000000.0f, 1000000.0f, &layout)) && layout) {
+                            if (fabsf(ls) > 0.0005f && wlen > 1) {
+                                IDWriteTextLayout1 *layout1 = NULL;
+                                if (SUCCEEDED(layout->QueryInterface(__uuidof(IDWriteTextLayout1), (void **)&layout1)) && layout1) {
+                                    DWRITE_TEXT_RANGE tr = { 0, (UINT32)(wlen - 1) };
+                                    layout1->SetCharacterSpacing(0.0f, ls, 0.0f, tr);
+                                    layout1->Release();
+                                }
+                            }
                             float nominalH = sz * 1.44f + 2.0f;
                             float targetBaseOff = (fe->capHeight > sz * 0.25f && fe->capHeight < sz * 1.1f)
                                 ? (nominalH * 0.5f + fe->capHeight * 0.5f)

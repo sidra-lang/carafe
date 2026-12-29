@@ -1461,12 +1461,14 @@ export class CarafeWebGLRenderer {
         b[len + 17] = qf === -3 ? -3 : qf < -1.5 ? -2.0 : (qf < -0.5 ? -1.0 : 0.0);
         pushBatchInst(null, 0);
         len += 22; fi += 22;
-      } else if (op === 2 && fi + 12 <= f32Count && ii + 3 <= i32Count) {
+      } else if (op === 2 && fi + 13 <= f32Count && ii + 3 <= i32Count) {
         const tx = f32s[fi], ty = f32s[fi + 1], tScale = f32s[fi + 2] > 0.001 ? f32s[fi + 2] : 1.0;
         const sz = f32s[fi + 3], r = f32s[fi + 4], g = f32s[fi + 5], bl = f32s[fi + 6], a = f32s[fi + 7];
         const cx = f32s[fi + 8], cy = f32s[fi + 9], cw = f32s[fi + 10], ch = f32s[fi + 11];
+        const ls = f32s[fi + 12];
         const sid = i32s[ii], fid = i32s[ii + 1], wt = i32s[ii + 2];
-        fi += 12; ii += 3;
+        fi += 13; ii += 3;
+        const hasLs = Math.abs(ls) > 0.0005;
         if (sid >= 0 && sid < strCount && a > 0.001) {
           const fullStr = strs[sid];
           const strFlags = scanTextFlags(fullStr);
@@ -1651,6 +1653,27 @@ export class CarafeWebGLRenderer {
               ? (startX + this.measureText(seg, runFid, sz, wt) * tScale)
               : curX;
           };
+          const emitTrackedRun = (seg, startX, trailingLs = false) => {
+            if (!seg) return startX;
+            let pos = 0, cpIdx = 0;
+            const flen = seg.length;
+            while (pos < flen) {
+              const c = seg.charCodeAt(pos);
+              const end = (c >= 0xD800 && c <= 0xDBFF && pos + 1 < flen) ? pos + 2 : pos + 1;
+              if (c !== 32) {
+                const ch = seg.slice(pos, end);
+                const prefW = this.measureText(seg.slice(0, end), runFid, sz, wt);
+                const chW = this.measureText(ch, baseFid, sz, wt);
+                const drawX = startX + (prefW - chW + cpIdx * ls) * tScale;
+                emitChunk(ch, drawX);
+              }
+              cpIdx++;
+              pos = end;
+            }
+            const segW = this.measureText(seg, runFid, sz, wt);
+            const gaps = trailingLs ? cpIdx : Math.max(0, cpIdx - 1);
+            return startX + (segW + gaps * ls) * tScale;
+          };
           if (fullStr && isTab && hasAsciiDigit(fullStr)) {
             const td = this.getTabularDigitMetrics(baseFid, sz, wt);
             const addTabGap = !!(runCaps && !runCaps.nativeAutospace);
@@ -1661,13 +1684,15 @@ export class CarafeWebGLRenderer {
                 if (addTabGap && !prevIsDigit && prevLastCp !== 0 && isAutospaceWideCp(prevLastCp)) curX += sz * 0.125 * tScale;
                 const d = c - 48;
                 emitChunk(fullStr[pos], curX + (td.digitW - td.widths[d]) * 0.5 * tScale);
-                curX += td.digitW * tScale;
+                curX += (td.digitW + (hasLs && pos + 1 < flen ? ls : 0)) * tScale;
                 prevIsDigit = true; prevLastCp = c; pos++;
               } else {
                 let end = pos + 1;
                 while (end < flen) { const cc = fullStr.charCodeAt(end); if (cc >= 48 && cc <= 57) break; end++; }
                 if (addTabGap && prevIsDigit && isAutospaceWideCp(fullStr.codePointAt(pos))) curX += sz * 0.125 * tScale;
-                curX = emitRun(fullStr.slice(pos, end), curX, end < flen);
+                curX = hasLs
+                  ? emitTrackedRun(fullStr.slice(pos, end), curX, end < flen)
+                  : emitRun(fullStr.slice(pos, end), curX, end < flen);
                 prevIsDigit = false;
                 const lc = fullStr.charCodeAt(end - 1);
                 prevLastCp = (lc >= 0xDC00 && lc <= 0xDFFF && end - 2 >= pos) ? fullStr.codePointAt(end - 2) : lc;
@@ -1675,7 +1700,8 @@ export class CarafeWebGLRenderer {
               }
             }
           } else if (fullStr) {
-            emitRun(fullStr, tx, false);
+            if (hasLs) emitTrackedRun(fullStr, tx, false);
+            else emitRun(fullStr, tx, false);
           }
         }
       } else if (op === 3 && fi + 13 <= f32Count) {
