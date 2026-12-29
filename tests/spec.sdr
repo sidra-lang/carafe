@@ -9057,6 +9057,7 @@ def main(): Void = {
     testAdaptiveSheetExpandFirstNestedScroll();
     testPushClipScrollOverscanPreservesFillQuads();
     testLetterSpacingAndTracking();
+    testElasticOverscroll120HzGpuAndDisplayLinkCadence();
     printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -20984,4 +20985,140 @@ def testLetterSpacingAndTracking(): Void = {
     assert(absFloat((r2.w - r1.w) - 12.0) < 0.2);
     runtimeDispose(t.rt);
     printLn("[PASS] letterSpacing / tracking measurement, reactive layout width, and OP_TEXT float[12] ABI")
+}
+
+def testElasticOverscroll120HzGpuAndDisplayLinkCadence(): Void = {
+    // 1. Verified kernel unit assertions: `elasticGpuStep` & `wheelPhaseRequiresFullRate`
+    assert(carafe.scroll.wheelPhaseRequiresFullRate(true, false));
+    assert(carafe.scroll.wheelPhaseRequiresFullRate(false, true));
+    assert(!carafe.scroll.wheelPhaseRequiresFullRate(false, false));
+    let s0 = carafe.scroll.elasticGpuModeInit();
+    let (s1, act1) = carafe.scroll.elasticGpuStep(s0, true, false, true, false, true);
+    assert(act1 == 1 && s1.elasticActive && !s1.bakedInVbo);
+    // Concurrent promoted-layer dirty MUST stay on zero-Base-repaint composite (act == 2, bakedInVbo == false)
+    let (s2, act2) = carafe.scroll.elasticGpuStep(s1, true, false, true, true, true);
+    assert(act2 == 2 && s2.elasticActive && !s2.bakedInVbo);
+    // Genuine owner dirty repaints clean once and recovers bakedInVbo == false (act == 3)
+    let (s3, act3) = carafe.scroll.elasticGpuStep(s2, true, true, true, true, true);
+    assert(act3 == 3 && s3.elasticActive && !s3.bakedInVbo);
+    // Clean settle after un-baked GPU elastic takes 0-Base-repaint settle (act == 5)
+    let (s4, act4) = carafe.scroll.elasticGpuStep(s3, false, false, true, false, true);
+    assert(act4 == 5 && !s4.elasticActive && !s4.bakedInVbo);
+    // CPU baked fallback marks bakedInVbo == true, and recovery on next GPU-ok frame un-bakes (act == 3)
+    let (s5, act5) = carafe.scroll.elasticGpuStep(s0, true, false, true, false, false);
+    assert(act5 == 4 && s5.elasticActive && s5.bakedInVbo);
+    let (s6, act6) = carafe.scroll.elasticGpuStep(s5, true, false, true, false, true);
+    assert(act6 == 3 && s6.elasticActive && !s6.bakedInVbo);
+
+    // 2. Concurrent 18Hz pulseDot promoted layer during trackpad overscroll + rebound:
+    //    - 0 Base repaints, 0 layout passes, >0 Base-skip promoted composites
+    //    - `runtimeAnimStepMs == 0.0` on EVERY trackpad touch & momentum frame (never throttled to 18Hz!)
+    let sseTick = signal(0);
+    let t = testerNew(600.0, 420.0, () -> {
+        let _ = col(() -> {
+            let _ = row(() -> {
+                let _ = text(() -> "Header #" + intToStr(get(sseTick))) |> size(14.0) |> ink(hex(0x111111));
+                let pulse = animLoopFps(() -> true, 950.0, LoopRepeat, Linear, 18.0);
+                let _ = emptyBox() |> width(8.0) |> height(8.0) |> radius(4.0) |> bg(hex(0x3B82F6)) |> layer
+                    |> opacity(() -> 0.4 + 0.6 * getAnim(pulse));
+                ()
+            }) |> fillW |> height(40.0) |> padXY(12.0, 8.0) |> gap(8.0) |> bg(hex(0xFFFFFF));
+            let _ = scrollBox(() -> {
+                let i = cell 0;
+                while (@i < 30) {
+                    let idx = @i;
+                    let _ = col(() -> {
+                        let _ = text("Item " + intToStr(idx)) |> size(14.0) |> ink(hex(0x222222));
+                        ()
+                    }) |> fillW |> height(44.0) |> padXY(12.0, 8.0) |> bg(hex(0xF5F5F7)) |> radius(6.0);
+                    i <- idx + 1
+                }
+            }) |> fill |> clip |> testId("el-120-scroll");
+            ()
+        }) |> fill;
+        ()
+    });
+    testerSetCompScrollEnabled(t, true);
+    testerSetElasticGpuEnabled(t, true);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+    let _ = testerAdvanceMs(t, 16);
+    let _ = testerStep(t);
+
+    // At rest with 18Hz pulseDot, runtimeAnimStepMs is paced (~55.5ms >= 25ms)
+    assert(carafe.app.runtimeAnimStepMs(t.rt) >= 25.0);
+
+    let layout0 = carafe.tree.treeLayoutGen(t.rt.tree);
+    let base0 = testerBaseRepaintCount(t);
+    let skip0 = testerLayerSkipCount(t);
+
+    // 32 frames of trackpad top-overscroll drag at 120Hz (8ms): MUST stay 0 Base repaints, 0 layout, full rate!
+    let f = cell 0;
+    while (@f < 32) {
+        let _ = testerAdvanceMs(t, 8);
+        let ph = if (@f == 0) 2 else 3;
+        carafe.runtimeScrollWheelPhase(t.rt, 300.0, 220.0, 0.0, -4.0, ph, 0);
+        let _ = testerStep(t);
+        assert(carafe.app.runtimeAnimStepMs(t.rt) == 0.0);
+        f <- @f + 1
+    };
+    assert(carafe.tree.treeElasticOverY(t.rt.tree) < -10.0);
+    // Release fingers -> spring rebound at 120Hz until settled
+    let _ = testerAdvanceMs(t, 8);
+    carafe.runtimeScrollWheelPhase(t.rt, 300.0, 220.0, 0.0, 0.0, 5, 0);
+    let r = cell 0;
+    while (@r < 90 && carafe.tree.treeElasticNodeId(t.rt.tree) >= 0) {
+        let _ = testerAdvanceMs(t, 8);
+        let _ = testerStep(t);
+        if (carafe.tree.treeElasticNodeId(t.rt.tree) >= 0) {
+            assert(carafe.app.runtimeAnimStepMs(t.rt) == 0.0)
+        };
+        r <- @r + 1
+    };
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    assert(carafe.tree.treeLayoutGen(t.rt.tree) == layout0);
+    assert(testerBaseRepaintCount(t) == base0);
+    assert(testerLayerSkipCount(t) > skip0); // 18Hz pulseDot composited cleanly with Base cached!
+
+    // 3. Mid-overscroll Base/SSE update MUST repaint Base ONLY ONCE and immediately resume 0-Base-repaint GPU elastic!
+    let baseBeforeSse = testerBaseRepaintCount(t);
+    let d = cell 0;
+    while (@d < 30) {
+        let _ = testerAdvanceMs(t, 8);
+        let ph = if (@d == 0) 2 else 3;
+        if (@d == 5) { sseTick := 1 };
+        carafe.runtimeScrollWheelPhase(t.rt, 300.0, 220.0, 0.0, -4.0, ph, 0);
+        let _ = testerStep(t);
+        assert(carafe.app.runtimeAnimStepMs(t.rt) == 0.0);
+        d <- @d + 1
+    };
+    let _ = testerAdvanceMs(t, 8);
+    carafe.runtimeScrollWheelPhase(t.rt, 300.0, 220.0, 0.0, 0.0, 5, 0);
+    let r2 = cell 0;
+    while (@r2 < 90 && carafe.tree.treeElasticNodeId(t.rt.tree) >= 0) {
+        let _ = testerAdvanceMs(t, 8);
+        let _ = testerStep(t);
+        r2 <- @r2 + 1
+    };
+    assert(carafe.tree.treeElasticNodeId(t.rt.tree) == -1);
+    assert(testerBaseRepaintCount(t) - baseBeforeSse == 1); // Strictly 1 Base repaint for the SSE update, 0 during rest of drag & rebound!
+
+    // 4. Cached elastic band partitions match exact uncached results and invalidate on top<->bottom flip
+    let scNode = match testerFindTag(t, "el-120-scroll") { Some(n) -> n, None -> { assert(false); panic("no scroll") } };
+    let b1: MutArray Float32 = arrayNew(128, 0.0f32);
+    let b2: MutArray Float32 = arrayNew(128, 0.0f32);
+    let (c1, td1) = prepareElasticGpuBands(t.rt.tree, scNode, 40.0, 380.0, 0.0, -32.0, b1);
+    let (c2, td2) = prepareElasticGpuBands(t.rt.tree, scNode, 40.0, 380.0, 0.0, -32.0, b2);
+    assert(c1 > 0 && c1 == c2 && absFloat(td1 - td2) < 0.0001);
+    assert(absFloat(f32ToFloat(arrayGet(b1, 0)) - f32ToFloat(arrayGet(b2, 0))) < 0.0001);
+    assert(absFloat(f32ToFloat(arrayGet(b1, 1)) - f32ToFloat(arrayGet(b2, 1))) < 0.0001);
+    // Stronger pull updates dys via O(nb) cache hit cleanly
+    let (c3, td3) = prepareElasticGpuBands(t.rt.tree, scNode, 40.0, 380.0, 0.0, -80.0, b2);
+    assert(c3 == c1 && td3 > td1);
+    // Flipping top -> bottom invalidates cache and produces negative shifts
+    let (c4, td4) = prepareElasticGpuBands(t.rt.tree, scNode, 40.0, 380.0, 0.0, 60.0, b2);
+    assert(c4 > 0 && td4 < 0.0);
+
+    runtimeDispose(t.rt);
+    printLn("[PASS] 120Hz GPU elastic overscroll: 0 Base repaints with concurrent 18Hz pulseDot, 1-frame SSE recovery, full-rate cadence & cached band parity")
 }

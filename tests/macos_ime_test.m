@@ -2,6 +2,7 @@
 // (flipped Y, non-zero window position, titlebar offset, scroll offset, Retina DPR,
 // live caret/preedit tracking, clamping, and inputContext invalidation).
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -12,6 +13,8 @@
 - (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx;
 - (void)windowDidMove:(NSNotification *)note;
 - (void)syncImeCoordsIfNeeded;
+- (void)wakeDisplayLink;
+- (void)onDisplayLink:(CADisplayLink *)link;
 @end
 
 // Stubs for Sidra runtime + Carafe exports referenced by carafe_macos.m
@@ -151,12 +154,28 @@ double carafe_ime_caret_rect(int32_t u16Pos, int32_t field, void *fv) {
 @implementation MockScrollEvent
 @end
 
+// Mock CADisplayLink to verify idle-coast behavior (no per-frame pause/unpause VSync halving)
+@interface MockDisplayLink : NSObject
+@property (nonatomic, assign) BOOL paused;
+@property (nonatomic, assign) CFTimeInterval timestamp;
+@property (nonatomic, assign) CFTimeInterval targetTimestamp;
+@property (nonatomic, assign) CAFrameRateRange preferredFrameRateRange;
+@end
+@implementation MockDisplayLink
+@end
+
 // Subclass exposing MockInputContext without swizzling AppKit globals
 @interface TestableCarafeView : CarafeMetalView
 @property (nonatomic, strong) MockInputContext *mockContext;
+@property (nonatomic, assign) BOOL suppressMetalDraw;
+@property (nonatomic, assign) int redrawCalls;
 @end
 @implementation TestableCarafeView
 - (NSTextInputContext *)inputContext { return (NSTextInputContext *)self.mockContext; }
+- (void)redrawIfDirty:(BOOL)force syncTransaction:(BOOL)syncTx {
+    if (self.suppressMetalDraw) { self.redrawCalls++; return; }
+    [super redrawIfDirty:force syncTransaction:syncTx];
+}
 @end
 
 static BOOL approx(double a, double b) { return fabs(a - b) < 0.01; }
@@ -367,6 +386,34 @@ int main(void) {
         [view scrollWheel:(NSEvent *)ev];
         assert(g_wheel_phase_calls == 9 && g_wheel_last_phase == 0 && g_wheel_last_mphase == 0 && fabs(g_wheel_phase_dy - 28.0) < 1e-6);
         puts("PASS 10: macOS trackpad scrollWheel phase + momentumPhase forwarding");
+
+        // 12. CADisplayLink idle coast: stays unpaused across 1..3 inter-event VSyncs (preventing
+        //     macOS pause/unpause VSync-miss FPS halving during trackpad overscroll) and pauses cleanly at tick 4.
+        //     Use a fresh view with `_forceNextFrame` cleared via a mocked draw so this runs headlessly in CI.
+        TestableCarafeView *dlView = [[TestableCarafeView alloc] initWithFrame:NSMakeRect(0, 0, viewW, viewH)];
+        dlView.suppressMetalDraw = YES;
+        [dlView setValue:@NO forKey:@"_forceNextFrame"];
+        MockDisplayLink *mockLink = [MockDisplayLink new];
+        mockLink.paused = NO;
+        mockLink.timestamp = 100.0;
+        mockLink.targetTimestamp = 100.0 + 1.0 / 120.0;
+        [dlView wakeDisplayLink];
+        [dlView onDisplayLink:(CADisplayLink *)mockLink]; // draws frame; must NOT pause immediately
+        assert(dlView.redrawCalls == 1 && mockLink.paused == NO);
+        [dlView onDisplayLink:(CADisplayLink *)mockLink]; // idle tick 1 (0 redraw work)
+        assert(dlView.redrawCalls == 1 && mockLink.paused == NO);
+        [dlView onDisplayLink:(CADisplayLink *)mockLink]; // idle tick 2 (0 redraw work)
+        assert(dlView.redrawCalls == 1 && mockLink.paused == NO);
+        [dlView onDisplayLink:(CADisplayLink *)mockLink]; // idle tick 3 (0 redraw work)
+        assert(dlView.redrawCalls == 1 && mockLink.paused == NO);
+        [dlView onDisplayLink:(CADisplayLink *)mockLink]; // idle tick 4 -> clean 0%-idle pause
+        assert(dlView.redrawCalls == 1 && mockLink.paused == YES);
+        // Waking again resets the idle coast counter cleanly
+        mockLink.paused = NO;
+        [dlView wakeDisplayLink];
+        [dlView onDisplayLink:(CADisplayLink *)mockLink];
+        assert(dlView.redrawCalls == 2 && mockLink.paused == NO);
+        puts("PASS 11: macOS CADisplayLink 4-VSync idle coast prevents pause/unpause VSync misses");
 
         puts("ALL macOS IME tests PASSED");
     }

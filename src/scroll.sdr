@@ -355,6 +355,14 @@ pub verified def wheelPhaseAllowSilenceRebound(touching: Bool, momentumActive: B
         && ((!touching && !momentumActive) ==> allow)
 = !touching && !momentumActive
 
+/// Whether an active trackpad gesture or OS momentum stream requires full VSync cadence
+/// (strictly prevents ambient 18Hz/30Hz loops from throttling `CADisplayLink` during scroll/overscroll).
+pub verified def wheelPhaseRequiresFullRate(touching: Bool, momentumActive: Bool): Bool
+    ensures full -> (touching ==> full)
+        && (momentumActive ==> full)
+        && ((!touching && !momentumActive) ==> !full)
+= touching || momentumActive
+
 /// Verified trackpad/momentum/discrete-wheel state transition kernel.
 /// Action codes:
 ///   0 = Ignore (noise or already-captured trailing OS momentum tick)
@@ -547,6 +555,84 @@ pub def elasticCtrlSetReducedMotion(s: ElasticCtrlState, rm: Bool): ElasticCtrlS
 /// Settle elastic overscroll cleanly back to rest.
 pub def elasticCtrlSettle(s: ElasticCtrlState): ElasticCtrlState =
     elasticCtrlInit(s.reducedMotion)
+
+/// Verified GPU elastic compositor cache state (single source of truth shared between
+/// `carafe.app.applyCompScrollY` and `--protocol --induction` proofs).
+/// Tracks whether the owner layer's retained VBO currently has CPU-baked elastic offsets
+/// (`bakedInVbo`), guaranteeing:
+///   - GPU elastic (`act == 1 | 2`) is NEVER applied on top of a CPU-baked VBO (zero double-elastic).
+///   - Concurrent promoted-layer animations (`hasLayerWork`) NEVER dirty Base or poison `bakedInVbo`.
+///   - A genuine Base/owner update (`ownerDirty`) repaints Base clean once and immediately restores
+///     zero-upload GPU elastic (`bakedInVbo == false`) instead of permanently locking into CPU repaints.
+pub data ElasticGpuModeState {
+    elasticActive: Bool,
+    bakedInVbo: Bool,
+} : Eq
+
+/// Clean resting GPU elastic compositor state.
+pub def elasticGpuModeInit(): ElasticGpuModeState = ElasticGpuModeState {
+    elasticActive: false,
+    bakedInVbo: false,
+}
+
+/// Verified transition kernel for elastic overscroll compositing.
+/// Action codes:
+///   0 = Idle / NoOp
+///   1 = PureGpuElastic (0 Base repaint, 0 host.present)
+///   2 = LayerCompositeThenGpuElastic (0 Base repaint; update dirty promoted layer + GPU elastic)
+///   3 = OwnerRepaintCleanThenGpuElastic (1 clean un-baked Base repaint + GPU elastic; recovers bakedInVbo=false)
+///   4 = CpuBakedFallback (host lacks GPU elastic: CPU `paintElasticChildren`, bakedInVbo=true)
+///   5 = GpuElasticSettle (0 Base repaint on exit from overscroll)
+///   6 = CpuBakedSettle (1 clean Base repaint to un-bake VBO on exit)
+pub verified def elasticGpuStep(
+    s: ElasticGpuModeState,
+    elasticNow: Bool,
+    ownerDirty: Bool,
+    withinOverscan: Bool,
+    hasLayerWork: Bool,
+    gpuOk: Bool
+): (ElasticGpuModeState, Int)
+    ensures r -> match r {
+        (ns, act) ->
+            act >= 0 && act <= 6
+            // Never apply GPU elastic on top of a CPU-baked VBO (zero double-elastic).
+            && ((act == 1 || act == 2) ==> !s.bakedInVbo)
+            // When clean owner + within overscan + GPU ok + un-baked, ALWAYS 0 Base repaints.
+            && ((elasticNow && !ownerDirty && withinOverscan && !s.bakedInVbo && gpuOk)
+                ==> ((!hasLayerWork ==> (act == 1 && !ns.bakedInVbo && ns.elasticActive))
+                     && (hasLayerWork ==> (act == 2 && !ns.bakedInVbo && ns.elasticActive))))
+            // When owner dirty or VBO needs un-bake/refill and GPU ok: 1 clean Base repaint + recovery!
+            && ((elasticNow && (ownerDirty || !withinOverscan || s.bakedInVbo) && gpuOk)
+                ==> (act == 3 && !ns.bakedInVbo && ns.elasticActive))
+            // When host lacks GPU elastic: CPU baked fallback.
+            && ((elasticNow && !gpuOk) ==> (act == 4 && ns.bakedInVbo && ns.elasticActive))
+            // Settling from un-baked GPU elastic NEVER requires a Base repaint when owner is clean.
+            && ((!elasticNow && s.elasticActive && !s.bakedInVbo && !ownerDirty && withinOverscan && gpuOk)
+                ==> (act == 5 && !ns.bakedInVbo && !ns.elasticActive))
+            // Settling from CPU-baked VBO cleanly un-bakes back to `bakedInVbo == false`.
+            && ((!elasticNow && s.elasticActive && s.bakedInVbo)
+                ==> (act == 6 && !ns.bakedInVbo && !ns.elasticActive))
+            // Resting frame never leaves bakedInVbo dirty.
+            && (!elasticNow ==> (!ns.elasticActive && !ns.bakedInVbo))
+    }
+= if (elasticNow) {
+    if (!gpuOk) {
+        (ElasticGpuModeState { elasticActive: true, bakedInVbo: true }, 4)
+    } else if (!ownerDirty && withinOverscan && !s.bakedInVbo) {
+        let act = if (hasLayerWork) 2 else 1;
+        (ElasticGpuModeState { elasticActive: true, bakedInVbo: false }, act)
+    } else {
+        (ElasticGpuModeState { elasticActive: true, bakedInVbo: false }, 3)
+    }
+  } else if (s.elasticActive) {
+    if (!s.bakedInVbo && !ownerDirty && withinOverscan && gpuOk) {
+        (ElasticGpuModeState { elasticActive: false, bakedInVbo: false }, 5)
+    } else {
+        (ElasticGpuModeState { elasticActive: false, bakedInVbo: false }, 6)
+    }
+  } else {
+    (ElasticGpuModeState { elasticActive: false, bakedInVbo: false }, 0)
+  }
 
 /// Invert applyRubberBandY when a layout change moves the edge under a
 /// stationary finger. The new drag origin must reproduce the same visual Y.

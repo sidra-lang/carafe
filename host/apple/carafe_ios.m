@@ -65,6 +65,7 @@
     CADisplayLink *_displayLink;
     BOOL _needsFrame;
     BOOL _presentedScrollThisStep;
+    int32_t _idleDisplayTicks;
     BOOL _inited;
     CGFloat _lastDpr;
     float _lastPacedHz;
@@ -673,6 +674,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 
 - (void)wakeDisplayLink {
     _needsFrame = YES;
+    _idleDisplayTicks = 0;
     if (_displayLink) {
         carafe_update_display_link_rate(_displayLink, &_lastPacedHz);
         if (_displayLink.paused) _displayLink.paused = NO;
@@ -688,10 +690,16 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
 }
 
 - (void)onDisplayLink:(CADisplayLink *)link {
+    if (!_needsFrame) {
+        if (++_idleDisplayTicks >= 4) {
+            link.paused = YES;
+        }
+        return;
+    }
+    _idleDisplayTicks = 0;
     _needsFrame = NO;
     [self redrawIfDirty:NO];
     if (_needsFrame) carafe_update_display_link_rate(link, &_lastPacedHz);
-    else link.paused = YES;
 }
 
 - (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView {
