@@ -789,143 +789,89 @@ def elasticOffsetForNode(tree: UiTree, nodeId: Int): Float = {
     }
 }
 
-/// Build the unified, zero-tearing elastic spacing plan shared identically by
-/// both GPU zero-upload `presentElasticScroll` and pure-Sidra `paintElasticChildren`.
-def buildElasticPlan(
-    tree: UiTree,
-    root: TreeNode,
-    clipH: Float,
+def mergeElasticBands(items: Vec ElasticItem): Vec ElasticBand = {
+    sortElasticItems(items);
+    let nItems = vecLen(items);
+    let bands: Vec ElasticBand = vecNew();
+    let ii = cell 0;
+    while (@ii < nItems) {
+        match vecGet(items, @ii) {
+            Some(it) -> {
+                let nb0 = vecLen(bands);
+                if (nb0 == 0) {
+                    vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline })
+                } else {
+                    match vecGet(bands, nb0 - 1) {
+                        Some(last) if (it.y0 < last.y1 - 1.5) -> {
+                            let mergedTg = if (last.textGroup >= 0 && last.textGroup == it.textGroup) last.textGroup else -1;
+                            let mergedHl = last.isHairline && it.isHairline;
+                            let _ = vecSet(bands, nb0 - 1, ElasticBand {
+                                y0: minFloat(last.y0, it.y0),
+                                y1: maxFloat(last.y1, it.y1),
+                                textGroup: mergedTg,
+                                isHairline: mergedHl,
+                            });
+                            ()
+                        },
+                        _ -> vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline }),
+                    }
+                }
+            },
+            None -> (),
+        };
+        ii <- @ii + 1
+    };
+    bands
+}
+
+def computeElasticWeights(
+    bands: Vec ElasticBand,
     visTop: Float,
     visBot: Float,
-    ty: Float,
-    over: Float,
-    sliceForGpu: Bool
-): ElasticPlan = {
-    treeElasticClearOffsets(tree);
-    let pull = absFloat(over);
-    let isTop = over < 0.0;
-    let edgePad = elasticEdgeMaxPx();
-    let items: Vec ElasticItem = vecNew();
-    elasticCollectItems(tree, root, visTop, visBot, ty, edgePad, isTop, 0, items);
-    let nItems = vecLen(items);
-    if (nItems <= 0) {
-        ElasticPlan { cuts: arrayNew(0, 0.0), dys: arrayNew(0, 0.0), cutCount: 0, tailDy: 0.0, active: false }
-    } else {
-        sortElasticItems(items);
-        let bands: Vec ElasticBand = vecNew();
-        let ii = cell 0;
-        while (@ii < nItems) {
-            match vecGet(items, @ii) {
-                Some(it) -> {
-                    let nb0 = vecLen(bands);
-                    if (nb0 == 0) {
-                        vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline })
-                    } else {
-                        match vecGet(bands, nb0 - 1) {
-                            Some(last) if (it.y0 < last.y1 - 1.5) -> {
-                                let mergedTg = if (last.textGroup >= 0 && last.textGroup == it.textGroup) last.textGroup else -1;
-                                let mergedHl = last.isHairline && it.isHairline;
-                                let _ = vecSet(bands, nb0 - 1, ElasticBand {
-                                    y0: minFloat(last.y0, it.y0),
-                                    y1: maxFloat(last.y1, it.y1),
-                                    textGroup: mergedTg,
-                                    isHairline: mergedHl,
-                                });
-                                ()
-                            },
-                            _ -> vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline }),
-                        }
-                    }
-                },
-                None -> (),
-            };
-            ii <- @ii + 1
-        };
-        let nb = vecLen(bands);
-        let bandDys: MutArray Float = arrayNew(nb, 0.0);
-        if (nb == 1) {
-            let shift = elasticSingleBlockShiftPx(pull);
-            arraySet(bandDys, 0, if (isTop) shift else (0.0 - shift))
-        } else {
-            let nGaps = nb - 1;
-            let weights: MutArray Float = arrayNew(nGaps, 0.0);
-            let decayLen = elasticDecayLengthPx(clipH);
-            let sumW = cell 0.0;
-            let gi = cell 0;
-            while (@gi < nGaps) {
-                match (vecGet(bands, @gi), vecGet(bands, @gi + 1)) {
-                    (Some(b0), Some(b1)) -> {
-                        let sameText = b0.textGroup >= 0 && b0.textGroup == b1.textGroup;
-                        let touchesHl = b0.isHairline || b1.isHairline;
-                        let cls = elasticBandGapWeight(sameText, touchesHl);
-                        let dist = if (isTop) maxFloat(0.0, b0.y1 - visTop) else maxFloat(0.0, visBot - b1.y0);
-                        let w = cls * elasticSpatialDecay(dist, decayLen);
-                        arraySet(weights, @gi, w);
-                        sumW <- @sumW + w
-                    },
-                    _ -> (),
-                };
-                gi <- @gi + 1
-            };
-            let budget = elasticTotalBudgetPx(pull);
-            let totalW = @sumW;
-            if (isTop) {
-                let shift = cell elasticEdgeAnchorPx(pull);
-                arraySet(bandDys, 0, @shift);
-                let k = cell 0;
-                while (@k < nGaps) {
-                    let g = elasticDistributeBudget(budget, arrayGet(weights, @k), totalW);
-                    shift <- @shift + g;
-                    arraySet(bandDys, @k + 1, @shift);
-                    k <- @k + 1
-                }
-            } else {
-                let shift = cell elasticEdgeAnchorPx(pull);
-                arraySet(bandDys, nb - 1, 0.0 - @shift);
-                let k = cell (nGaps - 1);
-                while (@k >= 0) {
-                    let g = elasticDistributeBudget(budget, arrayGet(weights, @k), totalW);
-                    shift <- @shift + g;
-                    arraySet(bandDys, @k, 0.0 - @shift);
-                    k <- @k - 1
-                }
-            }
-        };
-        let (startIdx, cutCount) = if (sliceForGpu) elasticGpuBandSlice(nb, isTop, elasticMaxGpuBands()) else (0, if (nb > 0) nb - 1 else 0);
-        let cuts: MutArray Float = arrayNew(cutCount, 0.0);
-        let dys: MutArray Float = arrayNew(cutCount, 0.0);
-        let ci = cell 0;
-        while (@ci < cutCount) {
-            let idxA = startIdx + @ci;
-            let idxB = idxA + 1;
-            let cutY = match (vecGet(bands, idxA), vecGet(bands, idxB)) {
-                (Some(bA), Some(bB)) -> 0.5 * (bA.y1 + bB.y0),
-                (Some(bA), None) -> bA.y1,
-                _ -> visTop,
-            };
-            arraySet(cuts, @ci, cutY);
-            arraySet(dys, @ci, arrayGet(bandDys, idxA));
-            ci <- @ci + 1
-        };
-        let tailDy = arrayGet(bandDys, startIdx + cutCount);
-        let plan = ElasticPlan { cuts: cuts, dys: dys, cutCount: cutCount, tailDy: tailDy, active: true };
-        // Record per-node elastic offsets for hit-testing and selection overlay parity.
-        let ri = cell 0;
-        while (@ri < nItems) {
-            match vecGet(items, @ri) {
-                Some(it) if (it.nodeId >= 0) -> {
-                    let existing = treeElasticLookupOffset(tree, it.nodeId);
-                    if (existing == 0.0) {
-                        let dy = sampleElasticPlanDy(plan, 0.5 * (it.y0 + it.y1));
-                        treeElasticRecordOffset(tree, it.nodeId, dy)
-                    }
+    clipH: Float,
+    isTop: Bool
+): (MutArray Float, Float) = {
+    let nb = vecLen(bands);
+    let nGaps = if (nb > 1) nb - 1 else 0;
+    let weights: MutArray Float = arrayNew(nGaps, 0.0);
+    let sumW = cell 0.0;
+    if (nGaps > 0) {
+        let decayLen = elasticDecayLengthPx(clipH);
+        let gi = cell 0;
+        while (@gi < nGaps) {
+            match (vecGet(bands, @gi), vecGet(bands, @gi + 1)) {
+                (Some(b0), Some(b1)) -> {
+                    let sameText = b0.textGroup >= 0 && b0.textGroup == b1.textGroup;
+                    let touchesHl = b0.isHairline || b1.isHairline;
+                    let cls = elasticBandGapWeight(sameText, touchesHl);
+                    let dist = if (isTop) maxFloat(0.0, b0.y1 - visTop) else maxFloat(0.0, visBot - b1.y0);
+                    let w = cls * elasticSpatialDecay(dist, decayLen);
+                    arraySet(weights, @gi, w);
+                    sumW <- @sumW + w
                 },
                 _ -> (),
             };
-            ri <- @ri + 1
+            gi <- @gi + 1
+        }
+    };
+    (weights, @sumW)
+}
+
+def buildElasticCuts(bands: Vec ElasticBand, startIdx: Int, cutCount: Int, visTop: Float): MutArray Float = {
+    let cuts: MutArray Float = arrayNew(cutCount, 0.0);
+    let ci = cell 0;
+    while (@ci < cutCount) {
+        let idxA = startIdx + @ci;
+        let idxB = idxA + 1;
+        let cutY = match (vecGet(bands, idxA), vecGet(bands, idxB)) {
+            (Some(bA), Some(bB)) -> 0.5 * (bA.y1 + bB.y0),
+            (Some(bA), None) -> bA.y1,
+            _ -> visTop,
         };
-        plan
-    }
+        arraySet(cuts, @ci, cutY);
+        ci <- @ci + 1
+    };
+    cuts
 }
 
 def fillElasticBandDys(
@@ -966,6 +912,62 @@ def fillElasticBandDys(
     }
 }
 
+/// Build the unified, zero-tearing elastic spacing plan shared identically by
+/// both GPU zero-upload `presentElasticScroll` and pure-Sidra `paintElasticChildren`.
+def buildElasticPlan(
+    tree: UiTree,
+    root: TreeNode,
+    clipH: Float,
+    visTop: Float,
+    visBot: Float,
+    ty: Float,
+    over: Float,
+    sliceForGpu: Bool
+): ElasticPlan = {
+    treeElasticClearOffsets(tree);
+    let pull = absFloat(over);
+    let isTop = over < 0.0;
+    let edgePad = elasticEdgeMaxPx();
+    let items: Vec ElasticItem = vecNew();
+    elasticCollectItems(tree, root, visTop, visBot, ty, edgePad, isTop, 0, items);
+    let nItems = vecLen(items);
+    if (nItems <= 0) {
+        ElasticPlan { cuts: arrayNew(0, 0.0), dys: arrayNew(0, 0.0), cutCount: 0, tailDy: 0.0, active: false }
+    } else {
+        let bands = mergeElasticBands(items);
+        let nb = vecLen(bands);
+        let (weights, totalW) = computeElasticWeights(bands, visTop, visBot, clipH, isTop);
+        let bandDys: MutArray Float = arrayNew(nb, 0.0);
+        fillElasticBandDys(nb, isTop, pull, weights, totalW, bandDys);
+        let (startIdx, cutCount) = if (sliceForGpu) elasticGpuBandSlice(nb, isTop, elasticMaxGpuBands()) else (0, if (nb > 0) nb - 1 else 0);
+        let cuts = buildElasticCuts(bands, startIdx, cutCount, visTop);
+        let dys: MutArray Float = arrayNew(cutCount, 0.0);
+        let ci = cell 0;
+        while (@ci < cutCount) {
+            arraySet(dys, @ci, arrayGet(bandDys, startIdx + @ci));
+            ci <- @ci + 1
+        };
+        let tailDy = arrayGet(bandDys, startIdx + cutCount);
+        let plan = ElasticPlan { cuts: cuts, dys: dys, cutCount: cutCount, tailDy: tailDy, active: true };
+        // Record per-node elastic offsets for hit-testing and selection overlay parity.
+        let ri = cell 0;
+        while (@ri < nItems) {
+            match vecGet(items, @ri) {
+                Some(it) if (it.nodeId >= 0) -> {
+                    let existing = treeElasticLookupOffset(tree, it.nodeId);
+                    if (existing == 0.0) {
+                        let dy = sampleElasticPlanDy(plan, 0.5 * (it.y0 + it.y1));
+                        treeElasticRecordOffset(tree, it.nodeId, dy)
+                    }
+                },
+                _ -> (),
+            };
+            ri <- @ri + 1
+        };
+        plan
+    }
+}
+
 def findElasticBandIndex(cuts: MutArray Float, cutCount: Int, startIdx: Int, cy: Float): Int = {
     let i = cell 0;
     let found = cell (-1);
@@ -995,73 +997,12 @@ def buildElasticBandCache(
     if (nItems <= 0) {
         None
     } else {
-        sortElasticItems(items);
-        let bands: Vec ElasticBand = vecNew();
-        let ii = cell 0;
-        while (@ii < nItems) {
-            match vecGet(items, @ii) {
-                Some(it) -> {
-                    let nb0 = vecLen(bands);
-                    if (nb0 == 0) {
-                        vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline })
-                    } else {
-                        match vecGet(bands, nb0 - 1) {
-                            Some(last) if (it.y0 < last.y1 - 1.5) -> {
-                                let mergedTg = if (last.textGroup >= 0 && last.textGroup == it.textGroup) last.textGroup else -1;
-                                let mergedHl = last.isHairline && it.isHairline;
-                                let _ = vecSet(bands, nb0 - 1, ElasticBand {
-                                    y0: minFloat(last.y0, it.y0),
-                                    y1: maxFloat(last.y1, it.y1),
-                                    textGroup: mergedTg,
-                                    isHairline: mergedHl,
-                                });
-                                ()
-                            },
-                            _ -> vecPush(bands, ElasticBand { y0: it.y0, y1: it.y1, textGroup: it.textGroup, isHairline: it.isHairline }),
-                        }
-                    }
-                },
-                None -> (),
-            };
-            ii <- @ii + 1
-        };
+        let bands = mergeElasticBands(items);
         let nb = vecLen(bands);
-        let nGaps = if (nb > 1) nb - 1 else 0;
-        let weights: MutArray Float = arrayNew(nGaps, 0.0);
-        let sumW = cell 0.0;
-        if (nGaps > 0) {
-            let decayLen = elasticDecayLengthPx(clipH);
-            let gi = cell 0;
-            while (@gi < nGaps) {
-                match (vecGet(bands, @gi), vecGet(bands, @gi + 1)) {
-                    (Some(b0), Some(b1)) -> {
-                        let sameText = b0.textGroup >= 0 && b0.textGroup == b1.textGroup;
-                        let touchesHl = b0.isHairline || b1.isHairline;
-                        let cls = elasticBandGapWeight(sameText, touchesHl);
-                        let dist = if (isTop) maxFloat(0.0, b0.y1 - visTop) else maxFloat(0.0, visBot - b1.y0);
-                        let w = cls * elasticSpatialDecay(dist, decayLen);
-                        arraySet(weights, @gi, w);
-                        sumW <- @sumW + w
-                    },
-                    _ -> (),
-                };
-                gi <- @gi + 1
-            }
-        };
+        let (weights, totalW) = computeElasticWeights(bands, visTop, visBot, clipH, isTop);
         let (startIdx, cutCount) = elasticGpuBandSlice(nb, isTop, elasticMaxGpuBands());
-        let cuts: MutArray Float = arrayNew(cutCount, 0.0);
-        let ci = cell 0;
-        while (@ci < cutCount) {
-            let idxA = startIdx + @ci;
-            let idxB = idxA + 1;
-            let cutY = match (vecGet(bands, idxA), vecGet(bands, idxB)) {
-                (Some(bA), Some(bB)) -> 0.5 * (bA.y1 + bB.y0),
-                (Some(bA), None) -> bA.y1,
-                _ -> visTop,
-            };
-            arraySet(cuts, @ci, cutY);
-            ci <- @ci + 1
-        };
+        let cuts = buildElasticCuts(bands, startIdx, cutCount, visTop);
+        let sumW = cell totalW;
         // Deduplicate per-node band index once so per-frame hit-test offset refresh is O(nUniqueNodes)
         let seenIds: Vec Int = vecNew();
         let seenBidxs: Vec Int = vecNew();
@@ -1400,14 +1341,6 @@ pub data OverscanClipPolicy {
     ClipTightVertical,
     ClipHorizontalOnly,
 } : Eq
-
-/// Integer tag for `OverscanClipPolicy` (`0 = ClipTightVertical`, `1 = ClipHorizontalOnly`).
-pub verified def overscanClipPolicyCode(pol: OverscanClipPolicy): Int
-    ensures c -> c == 0 || c == 1
-= match pol {
-    ClipTightVertical -> 0,
-    ClipHorizontalOnly -> 1,
-}
 
 /// Whether `[innerY, innerY + innerH]` fits strictly inside a positive finite viewport `[vpY, vpY + vpH]`.
 pub verified def rectStrictlyInsideY(innerY: Float, innerH: Float, vpY: Float, vpH: Float): Bool

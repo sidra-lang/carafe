@@ -15,7 +15,7 @@ use carafe.geom.{
     Vec2, vec2, DirCol, DirStack, AlignStretch, SizeFit, SizeFixed, SizeGrow,
     maxFloat, clampFloat, absFloat, roundInt, clampInt
 }
-use carafe.reactive.{Env, withEnvFrameInReactor}
+use carafe.reactive.{Env, EnvFrame, withEnvFrameInReactor}
 use carafe.signal.{
     Live, Owner, compatReactor, bindLive, untracked,
     ownerNew, ownerChild, withOwner, onCleanup, disposeOwner
@@ -657,6 +657,121 @@ pub def autoLayerEnd(al: AutoLayer): Void = {
 // Declarative Motion Primitives
 // ============================================================================
 
+def disposeRunOwner(runOwn: Cell (Option Owner)): Void = match @runOwn {
+    Some(ro) -> {
+        runOwn <- None;
+        disposeOwner(ro)
+    },
+    None -> (),
+}
+
+data RevealSlot {
+    view: View,
+    al: AutoLayer,
+    mounted: Cell Bool,
+    own: Cell (Option Owner),
+}
+
+def revealSlotNew(view: View): RevealSlot = RevealSlot {
+    view: view,
+    al: autoLayerNew(view),
+    mounted: cell false,
+    own: cell None,
+}
+
+def revealSlotUnmount(s: RevealSlot): Void = {
+    if (@s.mounted) {
+        s.mounted <- false;
+        treeClearChildren(s.view.tree, s.view.id);
+        match @s.own {
+            Some(ow) -> {
+                s.own <- None;
+                disposeOwner(ow)
+            },
+            None -> (),
+        };
+        match treeGetGen(s.view.tree, s.view.id, s.view.gen) {
+            Some(sn) -> {
+                setNodeVisible(sn, false);
+                setNodeInert(sn, true)
+            },
+            None -> (),
+        };
+        markNodeLayoutDirty(s.view.tree, s.view.id)
+    }
+}
+
+def revealSlotEnsureMounted(s: RevealSlot, capturedEnv: EnvFrame, renderFn: () -> View / {Build, Env}): Void = {
+    if (!(@s.mounted)) {
+        match treeGetGen(s.view.tree, s.view.id, s.view.gen) {
+            Some(sn) -> {
+                s.mounted <- true;
+                let subOwn = ownerNew();
+                s.own <- Some(subOwn);
+                let inOv = nodeInOverlay(sn);
+                let ovTop = nodeOverlayTop(sn);
+                let attached = untracked(() ->
+                    withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
+                        runBuildViewAndAttach(s.view.tree, s.view.id, subOwn, inOv, ovTop, renderFn)
+                    )
+                );
+                setNodeVisible(sn, attached);
+                markNodeLayoutDirty(s.view.tree, s.view.id)
+            },
+            None -> (),
+        }
+    }
+}
+
+def revealSlotSetInteractive(s: RevealSlot, enabled: Bool): Void =
+    match treeGetGen(s.view.tree, s.view.id, s.view.gen) {
+        Some(sn) -> setNodeInert(sn, !enabled),
+        None -> (),
+    }
+
+def revealSlotSnapTo(
+    flag: Bool,
+    closedS: RevealSlot,
+    openS: RevealSlot,
+    capturedEnv: EnvFrame,
+    collapsed: () -> View / {Build, Env},
+    expanded: () -> View / {Build, Env}
+): Void = {
+    if (flag) {
+        revealSlotEnsureMounted(openS, capturedEnv, expanded);
+        revealSlotSetInteractive(openS, true);
+        autoLayerResetTransform(openS.al);
+        revealSlotUnmount(closedS)
+    } else {
+        revealSlotEnsureMounted(closedS, capturedEnv, collapsed);
+        revealSlotSetInteractive(closedS, true);
+        autoLayerResetTransform(closedS.al);
+        revealSlotUnmount(openS)
+    }
+}
+
+def revealSlotPrepareTransition(
+    flag: Bool,
+    closedS: RevealSlot,
+    openS: RevealSlot,
+    capturedEnv: EnvFrame,
+    disablePointerOnExit: Bool,
+    collapsed: () -> View / {Build, Env},
+    expanded: () -> View / {Build, Env}
+): (Bool, Bool) = {
+    let wasClosedUnmounted = !(@closedS.mounted);
+    let wasOpenUnmounted = !(@openS.mounted);
+    revealSlotEnsureMounted(closedS, capturedEnv, collapsed);
+    revealSlotEnsureMounted(openS, capturedEnv, expanded);
+    let (enterS, exitS) = if (flag) (openS, closedS) else (closedS, openS);
+    revealSlotSetInteractive(enterS, true);
+    if (disablePointerOnExit) {
+        revealSlotSetInteractive(exitS, false);
+        clearFocusInSubtree(exitS.view.tree, exitS.view.id)
+    };
+    (wasClosedUnmounted, wasOpenUnmounted)
+}
+
 /// Animated conditional presence backed by managed `AutoLayer` lifecycle.
 /// - Promotes automatically during enter/exit motion (`testerBaseRepaintCount == 0` during motion frames).
 /// - Demotes cleanly back to Base Layer 0 at rest, on cancel, or on unmount (0 leaked layers).
@@ -676,13 +791,7 @@ pub def (Live s Bool) => presence(
     let branchOwn: Cell (Option Owner) = cell None;
     let al = autoLayerNew(slot);
 
-    let cancelRun = () -> match @runOwn {
-        Some(ro) -> {
-            runOwn <- None;
-            disposeOwner(ro)
-        },
-        None -> (),
-    };
+    let cancelRun = () -> disposeRunOwner(runOwn);
 
     let disposeBranch = () -> {
         if ((@trans).mounted) {
@@ -872,73 +981,11 @@ pub def (Live s Bool) => crossfadeReveal(
     let openSlot = col(empty());
     let root = stack([closedSlot, openSlot]);
     let capturedEnv = Env.frame();
-    let closedAl = autoLayerNew(closedSlot);
-    let openAl = autoLayerNew(openSlot);
-    let closedMounted: Cell Bool = cell false;
-    let openMounted: Cell Bool = cell false;
-    let closedOwn: Cell (Option Owner) = cell None;
-    let openOwn: Cell (Option Owner) = cell None;
+    let closedS = revealSlotNew(closedSlot);
+    let openS = revealSlotNew(openSlot);
     let trans: Cell TransitionState = cell transInit(false);
     let runOwn: Cell (Option Owner) = cell None;
     let first: Cell Bool = cell true;
-
-    let cancelRun = () -> match @runOwn {
-        Some(ro) -> {
-            runOwn <- None;
-            disposeOwner(ro)
-        },
-        None -> (),
-    };
-
-    let unmountSlot = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner)) -> {
-        if (@mountedCell) {
-            mountedCell <- false;
-            treeClearChildren(slot.tree, slot.id);
-            match @ownCell {
-                Some(ow) -> {
-                    ownCell <- None;
-                    disposeOwner(ow)
-                },
-                None -> (),
-            };
-            match treeGetGen(slot.tree, slot.id, slot.gen) {
-                Some(sn) -> {
-                    setNodeVisible(sn, false);
-                    setNodeInert(sn, true)
-                },
-                None -> (),
-            };
-            markNodeLayoutDirty(slot.tree, slot.id)
-        }
-    };
-
-    let ensureMounted = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner), renderFn: () -> View / {Build, Env}) -> {
-        if (!(@mountedCell)) {
-            match treeGetGen(slot.tree, slot.id, slot.gen) {
-                Some(sn) -> {
-                    mountedCell <- true;
-                    let subOwn = ownerNew();
-                    ownCell <- Some(subOwn);
-                    let inOv = nodeInOverlay(sn);
-                    let ovTop = nodeOverlayTop(sn);
-                    let attached = untracked(() ->
-                        withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                            runBuildViewAndAttach(slot.tree, slot.id, subOwn, inOv, ovTop, renderFn)
-                        )
-                    );
-                    setNodeVisible(sn, attached);
-                    markNodeLayoutDirty(slot.tree, slot.id)
-                },
-                None -> (),
-            }
-        }
-    };
-
-    let setSlotInteractive = (slot: View, enabled: Bool) ->
-        match treeGetGen(slot.tree, slot.id, slot.gen) {
-            Some(sn) -> setNodeInert(sn, !enabled),
-            None -> (),
-        };
 
     let _ = match (
         treeGetGen(root.tree, root.id, root.gen),
@@ -961,11 +1008,11 @@ pub def (Live s Bool) => crossfadeReveal(
                 let prog = animValue(0.0);
                 onCleanup(() -> {
                     trans <- transDispose(@trans);
-                    cancelRun();
-                    unmountSlot(closedSlot, closedMounted, closedOwn);
-                    unmountSlot(openSlot, openMounted, openOwn);
-                    autoLayerEnd(closedAl);
-                    autoLayerEnd(openAl)
+                    disposeRunOwner(runOwn);
+                    revealSlotUnmount(closedS);
+                    revealSlotUnmount(openS);
+                    autoLayerEnd(closedS.al);
+                    autoLayerEnd(openS.al)
                 });
                 bindLive(open, flag -> {
                     let isFirst = @first;
@@ -973,84 +1020,48 @@ pub def (Live s Bool) => crossfadeReveal(
                     let prevSt = @trans;
                     if (isFirst) {
                         trans <- transInit(flag);
-                        if (flag) {
-                            animSnap(prog, 1.0);
-                            ensureMounted(openSlot, openMounted, openOwn, expanded);
-                            setSlotInteractive(openSlot, true);
-                            autoLayerResetTransform(openAl);
-                            unmountSlot(closedSlot, closedMounted, closedOwn)
-                        } else {
-                            animSnap(prog, 0.0);
-                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
-                            setSlotInteractive(closedSlot, true);
-                            autoLayerResetTransform(closedAl);
-                            unmountSlot(openSlot, openMounted, openOwn)
-                        }
+                        animSnap(prog, if (flag) 1.0 else 0.0);
+                        revealSlotSnapTo(flag, closedS, openS, capturedEnv, collapsed, expanded)
                     } else if (flag != prevSt.wantOpen) {
                         let activeMotion = if (flag) spec.enter else spec.exit;
                         let isAnimated = !(reducedMotion()) && activeMotion != Instant;
                         let nextSt = transSetOpen(prevSt, flag, isAnimated, spec.disablePointerOnExit);
                         let myGen = nextSt.runGen;
                         trans <- nextSt;
-                        cancelRun();
+                        disposeRunOwner(runOwn);
                         if (!isAnimated) {
-                            if (flag) {
-                                animSnap(prog, 1.0);
-                                ensureMounted(openSlot, openMounted, openOwn, expanded);
-                                setSlotInteractive(openSlot, true);
-                                autoLayerResetTransform(openAl);
-                                unmountSlot(closedSlot, closedMounted, closedOwn)
-                            } else {
-                                animSnap(prog, 0.0);
-                                ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
-                                setSlotInteractive(closedSlot, true);
-                                autoLayerResetTransform(closedAl);
-                                unmountSlot(openSlot, openMounted, openOwn)
-                            };
-                            autoLayerEnd(closedAl);
-                            autoLayerEnd(openAl)
+                            animSnap(prog, if (flag) 1.0 else 0.0);
+                            revealSlotSnapTo(flag, closedS, openS, capturedEnv, collapsed, expanded);
+                            autoLayerEnd(closedS.al);
+                            autoLayerEnd(openS.al)
                         } else {
-                            let wasClosedUnmounted = !(@closedMounted);
-                            let wasOpenUnmounted = !(@openMounted);
-                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
-                            ensureMounted(openSlot, openMounted, openOwn, expanded);
-                            if (flag) {
-                                setSlotInteractive(openSlot, true);
-                                if (spec.disablePointerOnExit) {
-                                    setSlotInteractive(closedSlot, false);
-                                    clearFocusInSubtree(closedSlot.tree, closedSlot.id)
-                                }
-                            } else {
-                                setSlotInteractive(closedSlot, true);
-                                if (spec.disablePointerOnExit) {
-                                    setSlotInteractive(openSlot, false);
-                                    clearFocusInSubtree(openSlot.tree, openSlot.id)
-                                }
-                            };
-                            let closedOk = autoLayerTryBegin(closedAl);
-                            let openOk = autoLayerTryBegin(openAl);
+                            let (wasClosedUnmounted, wasOpenUnmounted) = revealSlotPrepareTransition(
+                                flag, closedS, openS, capturedEnv, spec.disablePointerOnExit, collapsed, expanded
+                            );
+                            let closedOk = autoLayerTryBegin(closedS.al);
+                            let openOk = autoLayerTryBegin(openS.al);
                             if (!(closedOk && openOk)) {
                                 trans <- transFinish(nextSt, myGen);
-                                autoLayerEnd(closedAl);
-                                autoLayerEnd(openAl);
+                                autoLayerEnd(closedS.al);
+                                autoLayerEnd(openS.al);
                                 if (flag) {
-                                    autoLayerResetTransform(openAl);
-                                    unmountSlot(closedSlot, closedMounted, closedOwn)
+                                    autoLayerResetTransform(openS.al);
+                                    revealSlotUnmount(closedS)
                                 } else {
-                                    autoLayerResetTransform(closedAl);
-                                    unmountSlot(openSlot, openMounted, openOwn)
+                                    autoLayerResetTransform(closedS.al);
+                                    revealSlotUnmount(openS)
                                 }
                             } else {
-                                let openStart = if (wasOpenUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(openAl);
+                                let openStart = if (wasOpenUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(openS.al);
                                 let openEnd = if (flag) (1.0, 0.0, 0.0, 1.0) else styleEndpoint(spec.exitStyle);
-                                let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedAl);
+                                let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedS.al);
                                 let closedEnd = if (flag) styleEndpoint(spec.exitStyle) else (1.0, 0.0, 0.0, 1.0);
                                 let applyCross = (u: Float) -> {
                                     let uc = animClampUnit(u);
                                     let pNext = if (flag) uc else 1.0 - uc;
                                     trans <- transSyncProgress(@trans, roundInt(pNext * 1000.0));
-                                    autoLayerLerp(openAl, openStart, openEnd, uc);
-                                    autoLayerLerp(closedAl, closedStart, closedEnd, uc)
+                                    autoLayerLerp(openS.al, openStart, openEnd, uc);
+                                    autoLayerLerp(closedS.al, closedStart, closedEnd, uc)
                                 };
                                 applyCross(0.0);
                                 let ro = withOwner(rootOwn, () -> ownerChild());
@@ -1062,18 +1073,18 @@ pub def (Live s Bool) => crossfadeReveal(
                                     });
                                     animToThen(seg, 1.0, activeMotion, () -> {
                                         if ((@trans).runGen == myGen) {
-                                            cancelRun();
+                                            disposeRunOwner(runOwn);
                                             let doneSt = transFinish(@trans, myGen);
                                             trans <- doneSt;
                                             if (doneSt.wantOpen) {
-                                                autoLayerResetTransform(openAl);
-                                                unmountSlot(closedSlot, closedMounted, closedOwn)
+                                                autoLayerResetTransform(openS.al);
+                                                revealSlotUnmount(closedS)
                                             } else {
-                                                autoLayerResetTransform(closedAl);
-                                                unmountSlot(openSlot, openMounted, openOwn)
+                                                autoLayerResetTransform(closedS.al);
+                                                revealSlotUnmount(openS)
                                             };
-                                            autoLayerEnd(closedAl);
-                                            autoLayerEnd(openAl)
+                                            autoLayerEnd(closedS.al);
+                                            autoLayerEnd(openS.al)
                                         }
                                     })
                                 })
@@ -1111,12 +1122,8 @@ pub def (Live s Bool) => collapsibleRevealWith(
     let openSlot = col(empty());
     let root = col([closedSlot, openSlot]);
     let capturedEnv = Env.frame();
-    let closedAl = autoLayerNew(closedSlot);
-    let openAl = autoLayerNew(openSlot);
-    let closedMounted: Cell Bool = cell false;
-    let openMounted: Cell Bool = cell false;
-    let closedOwn: Cell (Option Owner) = cell None;
-    let openOwn: Cell (Option Owner) = cell None;
+    let closedS = revealSlotNew(closedSlot);
+    let openS = revealSlotNew(openSlot);
     let trans: Cell TransitionState = cell transInit(false);
     let runOwn: Cell (Option Owner) = cell None;
     let first: Cell Bool = cell true;
@@ -1124,14 +1131,6 @@ pub def (Live s Bool) => collapsibleRevealWith(
     let measuredOpenH: Cell Float = cell 0.0;
     let lastFixedH: Cell Float = cell (-1.0);
     let curHeight: Cell Float = cell 0.0;
-
-    let cancelRun = () -> match @runOwn {
-        Some(ro) -> {
-            runOwn <- None;
-            disposeOwner(ro)
-        },
-        None -> (),
-    };
 
     let sampleSlotH = (slot: View, fallback: Cell Float) ->
         match treeGetGen(slot.tree, slot.id, slot.gen) {
@@ -1141,56 +1140,6 @@ pub def (Live s Bool) => collapsibleRevealWith(
                 h
             },
             _ -> @fallback,
-        };
-
-    let unmountSlot = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner)) -> {
-        if (@mountedCell) {
-            mountedCell <- false;
-            treeClearChildren(slot.tree, slot.id);
-            match @ownCell {
-                Some(ow) -> {
-                    ownCell <- None;
-                    disposeOwner(ow)
-                },
-                None -> (),
-            };
-            match treeGetGen(slot.tree, slot.id, slot.gen) {
-                Some(sn) -> {
-                    setNodeVisible(sn, false);
-                    setNodeInert(sn, true)
-                },
-                None -> (),
-            };
-            markNodeLayoutDirty(slot.tree, slot.id)
-        }
-    };
-
-    let ensureMounted = (slot: View, mountedCell: Cell Bool, ownCell: Cell (Option Owner), renderFn: () -> View / {Build, Env}) -> {
-        if (!(@mountedCell)) {
-            match treeGetGen(slot.tree, slot.id, slot.gen) {
-                Some(sn) -> {
-                    mountedCell <- true;
-                    let subOwn = ownerNew();
-                    ownCell <- Some(subOwn);
-                    let inOv = nodeInOverlay(sn);
-                    let ovTop = nodeOverlayTop(sn);
-                    let attached = untracked(() ->
-                        withEnvFrameInReactor(compatReactor(), capturedEnv, () ->
-                            runBuildViewAndAttach(slot.tree, slot.id, subOwn, inOv, ovTop, renderFn)
-                        )
-                    );
-                    setNodeVisible(sn, attached);
-                    markNodeLayoutDirty(slot.tree, slot.id)
-                },
-                None -> (),
-            }
-        }
-    };
-
-    let setSlotInteractive = (slot: View, enabled: Bool) ->
-        match treeGetGen(slot.tree, slot.id, slot.gen) {
-            Some(sn) -> setNodeInert(sn, !enabled),
-            None -> (),
         };
 
     let _ = match (
@@ -1235,11 +1184,11 @@ pub def (Live s Bool) => collapsibleRevealWith(
             withOwner(rootOwn, () -> {
                 onCleanup(() -> {
                     trans <- transDispose(@trans);
-                    cancelRun();
-                    unmountSlot(closedSlot, closedMounted, closedOwn);
-                    unmountSlot(openSlot, openMounted, openOwn);
-                    autoLayerEnd(closedAl);
-                    autoLayerEnd(openAl)
+                    disposeRunOwner(runOwn);
+                    revealSlotUnmount(closedS);
+                    revealSlotUnmount(openS);
+                    autoLayerEnd(closedS.al);
+                    autoLayerEnd(openS.al)
                 });
                 bindLive(open, flag -> {
                     let isFirst = @first;
@@ -1247,17 +1196,7 @@ pub def (Live s Bool) => collapsibleRevealWith(
                     let prevSt = @trans;
                     if (isFirst) {
                         trans <- transInit(flag);
-                        if (flag) {
-                            ensureMounted(openSlot, openMounted, openOwn, expanded);
-                            setSlotInteractive(openSlot, true);
-                            autoLayerResetTransform(openAl);
-                            unmountSlot(closedSlot, closedMounted, closedOwn)
-                        } else {
-                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
-                            setSlotInteractive(closedSlot, true);
-                            autoLayerResetTransform(closedAl);
-                            unmountSlot(openSlot, openMounted, openOwn)
-                        };
+                        revealSlotSnapTo(flag, closedS, openS, capturedEnv, collapsed, expanded);
                         restoreRest()
                     } else if (flag != prevSt.wantOpen) {
                         let activeMotion = if (flag) spec.enter else spec.exit;
@@ -1265,10 +1204,10 @@ pub def (Live s Bool) => collapsibleRevealWith(
                         let nextSt = transSetOpen(prevSt, flag, isAnimated, spec.disablePointerOnExit);
                         let myGen = nextSt.runGen;
                         trans <- nextSt;
-                        cancelRun();
+                        disposeRunOwner(runOwn);
                         // Snapshot current measured heights before mutating branch mounts.
-                        if (@closedMounted) { let _ = sampleSlotH(closedSlot, measuredClosedH); () };
-                        if (@openMounted) { let _ = sampleSlotH(openSlot, measuredOpenH); () };
+                        if (@closedS.mounted) { let _ = sampleSlotH(closedSlot, measuredClosedH); () };
+                        if (@openS.mounted) { let _ = sampleSlotH(openSlot, measuredOpenH); () };
                         let liveRootH = if (nodeLayoutValid(rn)) maxFloat(0.0, (nodeLayoutRect(rn)).h) else 0.0;
                         let startH = if (@lastFixedH >= 0.0) @curHeight
                             else if (liveRootH > 0.5) liveRootH
@@ -1276,45 +1215,21 @@ pub def (Live s Bool) => collapsibleRevealWith(
                             else @measuredOpenH;
 
                         if (!isAnimated) {
-                            if (flag) {
-                                ensureMounted(openSlot, openMounted, openOwn, expanded);
-                                setSlotInteractive(openSlot, true);
-                                autoLayerResetTransform(openAl);
-                                unmountSlot(closedSlot, closedMounted, closedOwn)
-                            } else {
-                                ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
-                                setSlotInteractive(closedSlot, true);
-                                autoLayerResetTransform(closedAl);
-                                unmountSlot(openSlot, openMounted, openOwn)
-                            };
-                            autoLayerEnd(closedAl);
-                            autoLayerEnd(openAl);
+                            revealSlotSnapTo(flag, closedS, openS, capturedEnv, collapsed, expanded);
+                            autoLayerEnd(closedS.al);
+                            autoLayerEnd(openS.al);
                             restoreRest();
                             onSettled(flag)
                         } else {
-                            let wasClosedUnmounted = !(@closedMounted);
-                            let wasOpenUnmounted = !(@openMounted);
-                            ensureMounted(closedSlot, closedMounted, closedOwn, collapsed);
-                            ensureMounted(openSlot, openMounted, openOwn, expanded);
-                            if (flag) {
-                                setSlotInteractive(openSlot, true);
-                                if (spec.disablePointerOnExit) {
-                                    setSlotInteractive(closedSlot, false);
-                                    clearFocusInSubtree(closedSlot.tree, closedSlot.id)
-                                }
-                            } else {
-                                setSlotInteractive(closedSlot, true);
-                                if (spec.disablePointerOnExit) {
-                                    setSlotInteractive(openSlot, false);
-                                    clearFocusInSubtree(openSlot.tree, openSlot.id)
-                                }
-                            };
+                            let (wasClosedUnmounted, wasOpenUnmounted) = revealSlotPrepareTransition(
+                                flag, closedS, openS, capturedEnv, spec.disablePointerOnExit, collapsed, expanded
+                            );
                             setAnimatedHeight(startH);
-                            let closedOk = autoLayerTryBegin(closedAl);
-                            let openOk = autoLayerTryBegin(openAl);
-                            let openStart = if (wasOpenUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(openAl);
+                            let closedOk = autoLayerTryBegin(closedS.al);
+                            let openOk = autoLayerTryBegin(openS.al);
+                            let openStart = if (wasOpenUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(openS.al);
                             let openEnd = if (flag) (1.0, 0.0, 0.0, 1.0) else styleEndpoint(spec.exitStyle);
-                            let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedAl);
+                            let closedStart = if (wasClosedUnmounted) styleEndpoint(spec.enterStyle) else autoLayerSnapshot(closedS.al);
                             let closedEnd = if (flag) styleEndpoint(spec.exitStyle) else (1.0, 0.0, 0.0, 1.0);
                             let applyFrame = (uRaw: Float) -> {
                                 let cp = collapsibleChannelProgress(flag, uRaw);
@@ -1331,8 +1246,8 @@ pub def (Live s Bool) => collapsibleRevealWith(
                                 let nextH = collapsibleStepHeight(startH, targetEndH, u);
                                 setAnimatedHeight(nextH);
                                 if (closedOk && openOk) {
-                                    autoLayerLerp(closedAl, closedStart, closedEnd, cp.closedT);
-                                    autoLayerLerp(openAl, openStart, openEnd, cp.openT)
+                                    autoLayerLerp(closedS.al, closedStart, closedEnd, cp.closedT);
+                                    autoLayerLerp(openS.al, openStart, openEnd, cp.openT)
                                 };
                                 onStep(flag, u)
                             };
@@ -1346,20 +1261,20 @@ pub def (Live s Bool) => collapsibleRevealWith(
                                 });
                                 animToThen(seg, 1.0, activeMotion, () -> {
                                     if ((@trans).runGen == myGen) {
-                                        cancelRun();
+                                        disposeRunOwner(runOwn);
                                         let doneSt = transFinish(@trans, myGen);
                                         trans <- doneSt;
                                         if (doneSt.wantOpen) {
                                             let _ = sampleSlotH(openSlot, measuredOpenH);
-                                            autoLayerResetTransform(openAl);
-                                            unmountSlot(closedSlot, closedMounted, closedOwn)
+                                            autoLayerResetTransform(openS.al);
+                                            revealSlotUnmount(closedS)
                                         } else {
                                             let _ = sampleSlotH(closedSlot, measuredClosedH);
-                                            autoLayerResetTransform(closedAl);
-                                            unmountSlot(openSlot, openMounted, openOwn)
+                                            autoLayerResetTransform(closedS.al);
+                                            revealSlotUnmount(openS)
                                         };
-                                        autoLayerEnd(closedAl);
-                                        autoLayerEnd(openAl);
+                                        autoLayerEnd(closedS.al);
+                                        autoLayerEnd(openS.al);
                                         restoreRest();
                                         onSettled(doneSt.wantOpen)
                                     }
@@ -1395,13 +1310,7 @@ pub def enterMotion(spec: TransitionSpec): View -> View = (v: View) -> {
             let owner = nodeEnsureOwner(n);
             let runOwn: Cell (Option Owner) = cell None;
             let done: Cell Bool = cell false;
-            let cancelRun = () -> match @runOwn {
-                Some(ro) -> {
-                    runOwn <- None;
-                    disposeOwner(ro)
-                },
-                None -> (),
-            };
+            let cancelRun = () -> disposeRunOwner(runOwn);
             withOwner(owner, () -> {
                 onCleanup(() -> {
                     done <- true;

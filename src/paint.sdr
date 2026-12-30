@@ -60,8 +60,6 @@ pub def iconFlagFill(): Int = 1
 pub def iconFlagFillStroke(): Int = 2
 
 /// Explicit `OP_QUAD` sub-mode flags (zero shader geometry heuristics across GLSL & MSL).
-pub def quadFlagNormal(): Float = 0.0
-pub def quadFlagThumb(): Float = -1.0
 pub def quadFlagScrim(): Float = -2.0
 // OP_QUAD -3 uses the same stride, clip and cache path. Bounds include the
 // penumbra. Slot 8 = padding, 12..15 = dx, dy, spread, sigma, 16 = caster radius.
@@ -345,50 +343,6 @@ def resetStacks(p: Painter, vp: Rect): Void = {
     arraySet(@p.xfBuf, 0, paintTransformIdentity());
     p.xfLen <- 1;
     p.cullMarginY <- 0.0
-}
-
-/// Reset all buffers in-place for a fresh full-tree frame (zero heap allocations once warmed).
-pub def painterReset(p: Painter, w: Float, h: Float, bg: Color): Void = {
-    if (@p.usingDelta) {
-        if (@p.strCount > @p.deltaStrHigh) { p.deltaStrHigh <- @p.strCount };
-        p.deltaOpsBuf <- @p.opsBuf;
-        p.deltaF32Buf <- @p.f32Buf;
-        p.deltaI32Buf <- @p.i32Buf;
-        p.deltaStrBuf <- @p.strBuf;
-        p.opsBuf <- @p.fullOpsBuf;
-        p.f32Buf <- @p.fullF32Buf;
-        p.i32Buf <- @p.fullI32Buf;
-        p.strBuf <- @p.fullStrBuf;
-        p.usingDelta <- false
-    } else {
-        if (@p.strCount > @p.fullStrHigh) { p.fullStrHigh <- @p.strCount }
-    };
-    let vp = rect(0.0, 0.0, w, h);
-    p.viewport <- vp;
-    p.bgColor <- bg;
-    p.opCount <- 0;
-    p.f32Count <- 0;
-    p.i32Count <- 0;
-    p.strCount <- 0;
-    mapClear(p.strMap);
-    p.quadCount <- 0;
-    p.textCount <- 0;
-    p.lineCount <- 0;
-    p.imageCount <- 0;
-    p.unifiedValid <- false;
-    vecClear(p.activeLayers);
-    p.layerTrackBounds <- false;
-    p.visHash <- 0;
-    p.visHashOpIdx <- 0;
-    p.visHashF32Idx <- 0;
-    p.visHashI32Idx <- 0;
-    resetStacks(p, vp)
-}
-
-/// Invalidate retained base-layer cache (e.g. on theme or layout change).
-pub def painterInvalidateBase(p: Painter): Void = {
-    p.unifiedValid <- false;
-    mapClear(p.layerStats)
 }
 
 /// Enable or disable per-layer `LayerStats.strs` text capture (enabled only in `Tester` / diagnostics; zero-copy in production).
@@ -779,9 +733,6 @@ def trackLayerBounds(p: Painter, x0: Float, y0: Float, x1: Float, y1: Float): Vo
     }
 }
 
-/// Current base-layer generation counter (monotonically incremented on each base repaint).
-pub def painterBaseGen(p: Painter): Int = @p.baseGen
-
 def growCapacity(cap: Int, minNeed: Int, baseCap: Int): Int = {
     let next = cell (if (cap <= 0) baseCap else if (cap < 1024) cap * 2 else cap + cap / 2);
     while (@next < minNeed) {
@@ -868,13 +819,6 @@ def pushOp(p: Painter, op: Int32): Void = {
     let n = @p.opCount;
     arraySet(@p.opsBuf, n, op);
     p.opCount <- n + 1
-}
-
-def pushI32(p: Painter, v: Int32): Void = {
-    ensureI32(p, 1);
-    let n = @p.i32Count;
-    arraySet(@p.i32Buf, n, v);
-    p.i32Count <- n + 1
 }
 
 /// Get current vertical overscan cull margin (GPU clip remains exact; only CPU culling expands).
@@ -1818,8 +1762,7 @@ pub def painterCaptureSegment(
     }
 }
 
-/// Blit a cached `PaintSegment` translated vertically by `dy` (for scroll-offset reuse without subtree walk).
-pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
+def blitSegmentCopyRaw(p: Painter, seg: PaintSegment): (Int, Int, Int) = {
     flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
     let sc = seg.segStrCount;
     if (sc > arrayLen(@p.remapBuf)) {
@@ -1841,7 +1784,6 @@ pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
     ensureF32(p, fN);
     ensureI32(p, iN);
 
-    let dstOps = @p.opsBuf;
     let dstF32 = @p.f32Buf;
     let dstI32 = @p.i32Buf;
     let op0 = @p.opCount;
@@ -1858,6 +1800,30 @@ pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
         arraySet(dstI32, i0 + @ik, arrayGet(seg.segI32s, @ik));
         ik <- @ik + 1
     };
+    (op0, f0, i0)
+}
+
+def blitSegmentCommitCounts(p: Painter, seg: PaintSegment, op0: Int, f0: Int, i0: Int): Void = {
+    p.opCount <- op0 + seg.segOpCount;
+    p.f32Count <- f0 + seg.segF32Count;
+    p.i32Count <- i0 + seg.segI32Count;
+    p.quadCount <- @p.quadCount + seg.segQuadCount;
+    p.textCount <- @p.textCount + seg.segTextCount;
+    p.lineCount <- @p.lineCount + seg.segLineCount;
+    p.imageCount <- @p.imageCount + seg.segImageCount;
+    p.segCacheHits <- @p.segCacheHits + 1
+}
+
+/// Blit a cached `PaintSegment` translated vertically by `dy` (for scroll-offset reuse without subtree walk).
+pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
+    let (op0, f0, i0) = blitSegmentCopyRaw(p, seg);
+    let remap = @p.remapBuf;
+    let opN = seg.segOpCount;
+    let fN = seg.segF32Count;
+    let iN = seg.segI32Count;
+    let dstOps = @p.opsBuf;
+    let dstF32 = @p.f32Buf;
+    let dstI32 = @p.i32Buf;
     let dy32 = floatToF32(dy);
     let oi = cell 0;
     let fi = cell 0;
@@ -1896,57 +1862,19 @@ pub def painterBlitSegmentDy(p: Painter, seg: PaintSegment, dy: Float): Void = {
         oi <- @oi + 1
     };
 
-    p.opCount <- op0 + opN;
-    p.f32Count <- f0 + fN;
-    p.i32Count <- i0 + iN;
-    p.quadCount <- @p.quadCount + seg.segQuadCount;
-    p.textCount <- @p.textCount + seg.segTextCount;
-    p.lineCount <- @p.lineCount + seg.segLineCount;
-    p.imageCount <- @p.imageCount + seg.segImageCount;
-    flushVisHashTo(p, op0 + opN, f0 + fN, i0 + iN);
-    p.segCacheHits <- @p.segCacheHits + 1
+    blitSegmentCommitCounts(p, seg, op0, f0, i0);
+    flushVisHashTo(p, op0 + opN, f0 + fN, i0 + iN)
 }
 
 /// Blit a previously captured `PaintSegment` straight into `p` without walking the UI subtree.
 pub def painterBlitSegment(p: Painter, seg: PaintSegment): Void = {
-    flushVisHashTo(p, @p.opCount, @p.f32Count, @p.i32Count);
-    let sc = seg.segStrCount;
-    if (sc > arrayLen(@p.remapBuf)) {
-        let nc = cell (arrayLen(@p.remapBuf) * 2);
-        while (@nc < sc) { nc <- @nc * 2 };
-        p.remapBuf <- arrayNew(@nc, 0)
-    };
+    let (op0, f0, i0) = blitSegmentCopyRaw(p, seg);
     let remap = @p.remapBuf;
-    let si = cell 0;
-    while (@si < sc) {
-        arraySet(remap, @si, internStr(p, arrayGet(seg.segStrs, @si)));
-        si <- @si + 1
-    };
-
     let opN = seg.segOpCount;
     let fN = seg.segF32Count;
     let iN = seg.segI32Count;
-    ensureOps(p, opN);
-    ensureF32(p, fN);
-    ensureI32(p, iN);
-
     let dstOps = @p.opsBuf;
-    let dstF32 = @p.f32Buf;
     let dstI32 = @p.i32Buf;
-    let op0 = @p.opCount;
-    let f0 = @p.f32Count;
-    let i0 = @p.i32Count;
-
-    let fk = cell 0;
-    while (@fk < fN) {
-        arraySet(dstF32, f0 + @fk, arrayGet(seg.segF32s, @fk));
-        fk <- @fk + 1
-    };
-    let ik = cell 0;
-    while (@ik < iN) {
-        arraySet(dstI32, i0 + @ik, arrayGet(seg.segI32s, @ik));
-        ik <- @ik + 1
-    };
     let oi = cell 0;
     let ii = cell 0;
     while (@oi < opN) {
@@ -1970,18 +1898,11 @@ pub def painterBlitSegment(p: Painter, seg: PaintSegment): Void = {
         oi <- @oi + 1
     };
 
-    p.opCount <- op0 + opN;
-    p.f32Count <- f0 + fN;
-    p.i32Count <- i0 + iN;
-    p.quadCount <- @p.quadCount + seg.segQuadCount;
-    p.textCount <- @p.textCount + seg.segTextCount;
-    p.lineCount <- @p.lineCount + seg.segLineCount;
-    p.imageCount <- @p.imageCount + seg.segImageCount;
+    blitSegmentCommitCounts(p, seg, op0, f0, i0);
     p.visHash <- @p.visHash * seg.segPow + seg.segHash;
     p.visHashOpIdx <- op0 + opN;
     p.visHashF32Idx <- f0 + fN;
-    p.visHashI32Idx <- i0 + iN;
-    p.segCacheHits <- @p.segCacheHits + 1
+    p.visHashI32Idx <- i0 + iN
 }
 
 /// Number of subtree paint cache hits recorded on `p`.

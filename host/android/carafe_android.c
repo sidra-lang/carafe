@@ -1880,19 +1880,6 @@ void carafe_host_present(
             }
             if (!repacked) break;
         }
-    } else if (op_count > 0 && ops) {
-        // Legacy flat stream fallback
-        CarafeLayerEntry *base = gl_get_or_create_layer(0);
-        if (base) {
-            base->lastFrame = g_gl.frameSeq;
-            gl_save_raw_layer(base, ops, 0, op_count, f32s, 0, f32_count, i32s, 0, i32_count, strs, str_count);
-            gl_pack_and_upload_layer(base, ops, 0, op_count, f32s, f32_count, 0, i32s, i32_count, 0, strs, str_count, dpr, (int32_t)g_gl.frameSeq);
-            CarafeFrameLayer *fl = &g_gl.activeFrameLayers[g_gl.activeFrameLayerCount++];
-            memset(fl, 0, sizeof(*fl));
-            fl->ent = base;
-            fl->sc = 1.0f;
-            fl->op = 1.0f;
-        }
     }
 
     free(strs);

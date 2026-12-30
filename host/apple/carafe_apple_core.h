@@ -122,6 +122,31 @@ static CGColorSpaceRef carafe_srgb_colorspace(void) {
     static CGColorSpaceRef cs = NULL; if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); return cs;
 }
 
+static CGContextRef carafe_create_scratch_bgra_ctx(
+    int padW, int padH,
+    uint8_t **scratchPtr, size_t *scratchCap,
+    uint8_t **outBuf, size_t *outBytesPerRow, BOOL *outUsedTemp
+) {
+    size_t bytesPerRow = (size_t)padW * 4u;
+    size_t needBytes = (size_t)padH * bytesPerRow;
+    uint8_t *buf = NULL;
+    BOOL usedTemp = NO;
+    if (needBytes <= 4u * 1024u * 1024u) {
+        if (needBytes > *scratchCap) {
+            size_t nextCap = needBytes < 65536u ? 65536u : needBytes;
+            uint8_t *nb = (uint8_t *)realloc(*scratchPtr, nextCap);
+            if (nb) { *scratchPtr = nb; *scratchCap = nextCap; }
+        }
+        if (*scratchPtr && *scratchCap >= needBytes) { buf = *scratchPtr; memset(buf, 0, needBytes); }
+    }
+    if (!buf) { buf = (uint8_t *)calloc((size_t)padH, bytesPerRow); usedTemp = YES; }
+    *outBuf = buf;
+    *outBytesPerRow = bytesPerRow;
+    *outUsedTemp = usedTemp;
+    return CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, carafe_srgb_colorspace(),
+                                 kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+}
+
 // ============================================================================
 // CoreText Font Cache & Exact Shaping Measurement (`carafe_host_measure_text`)
 // ============================================================================
@@ -2382,20 +2407,11 @@ void carafe_host_configure_font_slot(
     if (_shelfY + pxH + 2 >= ATLAS_SIZE) [self rotateAtlasPage];
 
     int padW = pxW + 2, padH = pxH + 2;
-    size_t bytesPerRow = (size_t)padW * 4, needBytes = (size_t)padH * bytesPerRow;
+    size_t bytesPerRow = 0;
     uint8_t *buf = NULL;
     BOOL usedTemp = NO;
-    if (needBytes <= 4u * 1024u * 1024u) {
-        if (needBytes > _glyphScratchCap) {
-            size_t nextCap = needBytes < 65536u ? 65536u : needBytes;
-            uint8_t *nb = (uint8_t *)realloc(_glyphScratch, nextCap);
-            if (nb) { _glyphScratch = nb; _glyphScratchCap = nextCap; }
-        }
-        if (_glyphScratch && _glyphScratchCap >= needBytes) { buf = _glyphScratch; memset(buf, 0, needBytes); }
-    }
-    if (!buf) { buf = (uint8_t *)calloc((size_t)padH, bytesPerRow); usedTemp = YES; }
-    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, carafe_srgb_colorspace(),
-                                            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGContextRef cg = carafe_create_scratch_bgra_ctx(padW, padH, &_glyphScratch, &_glyphScratchCap,
+                                                      &buf, &bytesPerRow, &usedTemp);
     if (cg) {
         CGContextSetAllowsAntialiasing(cg, true);
         CGContextSetShouldAntialias(cg, true);
@@ -2482,20 +2498,11 @@ void carafe_host_configure_font_slot(
     if (_shelfY + pxH + 2 >= ATLAS_SIZE) [self rotateAtlasPage];
 
     int padW = pxW + 2, padH = pxH + 2;
-    size_t bytesPerRow = (size_t)padW * 4, needBytes = (size_t)padH * bytesPerRow;
+    size_t bytesPerRow = 0;
     uint8_t *buf = NULL;
     BOOL usedTemp = NO;
-    if (needBytes <= 4u * 1024u * 1024u) {
-        if (needBytes > _glyphScratchCap) {
-            size_t nextCap = needBytes < 65536u ? 65536u : needBytes;
-            uint8_t *nb = (uint8_t *)realloc(_glyphScratch, nextCap);
-            if (nb) { _glyphScratch = nb; _glyphScratchCap = nextCap; }
-        }
-        if (_glyphScratch && _glyphScratchCap >= needBytes) { buf = _glyphScratch; memset(buf, 0, needBytes); }
-    }
-    if (!buf) { buf = (uint8_t *)calloc((size_t)padH, bytesPerRow); usedTemp = YES; }
-    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)padW, (size_t)padH, 8, bytesPerRow, carafe_srgb_colorspace(),
-                                            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGContextRef cg = carafe_create_scratch_bgra_ctx(padW, padH, &_glyphScratch, &_glyphScratchCap,
+                                                      &buf, &bytesPerRow, &usedTemp);
     if (cg) {
         CGContextSetAllowsAntialiasing(cg, true);
         CGContextSetShouldAntialias(cg, true);

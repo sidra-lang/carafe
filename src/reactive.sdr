@@ -86,9 +86,6 @@ pub def runEnvRoot(body: () -> res / {Env | e}): res / {Reactive | e} =
 /// Capture the current immutable `EnvFrame` handle (O(1), zero allocation).
 pub def captureEnvFrame(): EnvFrame / Env = Env.frame()
 
-/// Depth of `frame` (`0` for `emptyEnvFrame()`).
-pub def envFrameDepth(frame: EnvFrame): Int = frame.depth
-
 /// Whether `key` has an active provider in `frame` (or any ancestor frame).
 pub def envFrameHas(frame: EnvFrame, keyId: Int): Bool = {
     let cur = cell Some(frame);
@@ -270,13 +267,6 @@ pub opaque data ScopeSnapshot {
 }
 instance !Send ScopeSnapshot
 
-/// Construct a `ScopeSnapshot` carrying an immutable `EnvFrame` and optional legacy hook.
-pub def scopeSnapshotNew(frame: EnvFrame, legacyEnter: Option (() -> (() -> Void))): ScopeSnapshot =
-    ScopeSnapshot { envFrame: frame, legacyEnter: legacyEnter }
-
-/// Extract the immutable `EnvFrame` stored inside a `ScopeSnapshot`.
-pub def scopeSnapshotEnvFrame(snap: ScopeSnapshot): EnvFrame = snap.envFrame
-
 /// Opaque handle to the currently tracking reactive observer (if any).
 pub opaque data Observer {
     inner: Option EffectNode,
@@ -294,7 +284,7 @@ data EffectNode {
     run: Cell (Option (() -> Void)),
     deps: Vec SubList,
     envFrame: EnvFrame,
-    scope: Option ScopeSnapshot,
+    legacyEnter: Option (() -> (() -> Void)),
     owner: Option Owner,
 }
 
@@ -472,14 +462,6 @@ pub def reactorFreshId(r: Reactor): Int = {
 /// Read the currently tracked `EnvFrame` stored on `r`.
 pub def reactorEnvFrame(r: Reactor): EnvFrame = @r.envFrame
 
-/// Execute `body` while updating `r`'s tracked `EnvFrame` with `defer` restoration.
-pub def reactorWithEnvFrame(r: Reactor, frame: EnvFrame, body: () -> a / e): a / e = {
-    let prev = @r.envFrame;
-    r.envFrame <- frame;
-    defer { r.envFrame <- prev };
-    body()
-}
-
 /// Register a legacy scoped-context capturer on `r`.
 pub def reactorRegisterScopeContext(r: Reactor, capturer: () -> (() -> (() -> Void))): Void =
     vecPush(r.scopeContexts, capturer)
@@ -494,14 +476,12 @@ pub def reactorPopScopeDepth(r: Reactor): Void = {
     r.scopeDepth <- if (next < 0) 0 else next
 }
 
-/// Capture the current `EnvFrame` plus any active legacy scoped contexts on `r`.
-pub def reactorCaptureScope(r: Reactor): Option ScopeSnapshot = {
+/// Capture active legacy scoped-context hooks on `r` (zero allocation when no legacy `Context` is active).
+def captureLegacyEnter(r: Reactor): Option (() -> (() -> Void)) = {
     let depth = @r.scopeDepth;
     let n = vecLen(r.scopeContexts);
-    let curEnv = @r.envFrame;
     if (depth <= 0 || n <= 0) {
-        if (curEnv.depth <= 0) None
-        else Some(ScopeSnapshot { envFrame: curEnv, legacyEnter: None })
+        None
     } else {
         let entries: Vec (() -> (() -> Void)) = vecNew();
         let i = cell 0;
@@ -512,31 +492,39 @@ pub def reactorCaptureScope(r: Reactor): Option ScopeSnapshot = {
             };
             i <- @i + 1
         };
-        Some(ScopeSnapshot {
-            envFrame: curEnv,
-            legacyEnter: Some(() -> {
-                let m = vecLen(entries);
-                let restores: Vec (() -> Void) = vecNew();
-                let j = cell 0;
-                while (@j < m) {
-                    match vecGet(entries, @j) {
-                        Some(ent) -> vecPush(restores, ent()),
+        Some(() -> {
+            let m = vecLen(entries);
+            let restores: Vec (() -> Void) = vecNew();
+            let j = cell 0;
+            while (@j < m) {
+                match vecGet(entries, @j) {
+                    Some(ent) -> vecPush(restores, ent()),
+                    None -> (),
+                };
+                j <- @j + 1
+            };
+            () -> {
+                let k = cell (vecLen(restores) - 1);
+                while (@k >= 0) {
+                    match vecGet(restores, @k) {
+                        Some(rest) -> rest(),
                         None -> (),
                     };
-                    j <- @j + 1
-                };
-                () -> {
-                    let k = cell (vecLen(restores) - 1);
-                    while (@k >= 0) {
-                        match vecGet(restores, @k) {
-                            Some(rest) -> rest(),
-                            None -> (),
-                        };
-                        k <- @k - 1
-                    }
+                    k <- @k - 1
                 }
-            }),
+            }
         })
+    }
+}
+
+/// Capture the current `EnvFrame` plus any active legacy scoped contexts on `r`.
+pub def reactorCaptureScope(r: Reactor): Option ScopeSnapshot = {
+    let curEnv = @r.envFrame;
+    match captureLegacyEnter(r) {
+        Some(enter) -> Some(ScopeSnapshot { envFrame: curEnv, legacyEnter: Some(enter) }),
+        None ->
+            if (curEnv.depth <= 0) None
+            else Some(ScopeSnapshot { envFrame: curEnv, legacyEnter: None }),
     }
 }
 
@@ -887,10 +875,10 @@ def runEffectNode(r: Reactor, e: EffectNode): Void = {
                 let prev = @r.observer;
                 let prevOwner = @r.owner;
                 let prevLazy = @r.lazyOwner;
+                let prevEnv = @r.envFrame;
                 r.observer <- Some(e);
                 r.owner <- e.owner;
                 r.lazyOwner <- None;
-                let prevEnv = @r.envFrame;
                 r.envFrame <- e.envFrame;
                 defer {
                     r.envFrame <- prevEnv;
@@ -898,7 +886,18 @@ def runEffectNode(r: Reactor, e: EffectNode): Void = {
                     r.owner <- prevOwner;
                     r.observer <- prev
                 };
-                reactorWithScope(r, e.scope, () -> withEnvFrameInReactor(r, e.envFrame, fn))
+                match e.legacyEnter {
+                    None -> fn(),
+                    Some(enter) -> {
+                        let restore = enter();
+                        reactorPushScopeDepth(r);
+                        defer {
+                            reactorPopScopeDepth(r);
+                            restore()
+                        };
+                        fn()
+                    },
+                }
             },
             None -> (),
         }
@@ -1106,7 +1105,7 @@ pub def reactorEffect(r: Reactor, run: () -> Void): Void = {
         run: cell Some(run),
         deps: vecNew(),
         envFrame: @r.envFrame,
-        scope: reactorCaptureScope(r),
+        legacyEnter: captureLegacyEnter(r),
         owner: ownerOpt,
     };
     match ownerOpt {
