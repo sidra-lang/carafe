@@ -1,5 +1,6 @@
 // Exercise the actual UITextInput & UIEditMenuInteraction adapter against a synchronous UTF-16 document.
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 
 extern int32_t carafe_host_native_input_edit_menu(void);
 extern void carafe_host_clipboard_write(const char *text);
@@ -42,6 +43,11 @@ extern void carafe_host_clipboard_read(void);
 static CarafeIOSView *g_observed_view;
 static NSInteger g_depth_in_set_selection = -1;
 static BOOL g_throw_in_commit = NO;
+static int g_mem_warning_cb_count = 0;
+static int g_rc_trim_cb_count = 0;
+
+void carafe_on_memory_warning(void *fv) { (void)fv; g_mem_warning_cb_count++; }
+void rc_trim(void) { g_rc_trim_cb_count++; }
 
 static NSMutableString *doc;
 static NSRange selection;
@@ -657,8 +663,44 @@ int main(void) {
 
         view.inputDelegate = nil;
 
+        // Memory warning observer & iOS 64 MiB image budget + zero observer leak on dealloc.
+        __weak CarafeIOSView *weakMemView = nil;
+        @autoreleasepool {
+            CarafeIOSView *memView = [[CarafeIOSView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
+            weakMemView = memView;
+            Ivar initedIv = class_getInstanceVariable([memView class], "_inited");
+            *(BOOL *)((char *)(__bridge void *)memView + ivar_getOffset(initedIv)) = YES;
+            Ivar rendererIv = class_getInstanceVariable([memView class], "_renderer");
+            id renderer = object_getIvar(memView, rendererIv);
+            if (renderer) {
+                size_t budget = [[renderer valueForKey:@"imgCacheBudgetBytes"] unsignedLongValue];
+                if (budget != (64u * 1024u * 1024u)) {
+                    fprintf(stderr, "FAIL: expected iOS 64 MiB imgCacheBudgetBytes, got %zu\n", budget);
+                    return 39;
+                }
+            }
+            g_mem_warning_cb_count = 0;
+            g_rc_trim_cb_count = 0;
+            [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+            if (g_mem_warning_cb_count != 1 || g_rc_trim_cb_count != 1) {
+                fprintf(stderr, "FAIL: memory warning expected cb=1 trim=1, got cb=%d trim=%d\n",
+                        g_mem_warning_cb_count, g_rc_trim_cb_count);
+                return 40;
+            }
+        }
+        if (weakMemView != nil) {
+            fprintf(stderr, "FAIL: CarafeIOSView leaked after autoreleasepool (observer retain cycle?)\n");
+            return 41;
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+        if (g_mem_warning_cb_count != 1 || g_rc_trim_cb_count != 1) {
+            fprintf(stderr, "FAIL: memory warning fired after CarafeIOSView dealloc (cb=%d trim=%d)\n",
+                    g_mem_warning_cb_count, g_rc_trim_cb_count);
+            return 42;
+        }
+
         pb.items = @[];
-        fprintf(stderr, "[PASS] iOS UITextInput + UIEditMenuInteraction actions, targetRect, markedText, nested mutation depth, empty insertText & floating cursor contract\n");
+        fprintf(stderr, "[PASS] iOS UITextInput + UIEditMenuInteraction actions, targetRect, markedText, nested mutation depth, empty insertText, floating cursor & memory warning contract\n");
     }
     return 0;
 }

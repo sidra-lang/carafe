@@ -297,6 +297,7 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(onKeyboardFrameChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+    [nc addObserver:self selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     return self;
 }
 
@@ -367,6 +368,24 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     [self dismissEditMenu];
     carafe_set_keyboard_height(0.0, NULL);
     carafe_platform_schedule_redraw();
+}
+
+- (void)onMemoryWarning:(NSNotification *)note {
+    (void)note;
+    void (^work)(void) = ^{
+        if (self->_renderer) {
+            [self->_renderer clearCachesForMemoryWarning];
+        }
+        if (self->_inited) {
+            carafe_on_memory_warning(NULL);
+            if (rc_trim) rc_trim();
+        }
+        if (self.window && [UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
+            carafe_platform_schedule_redraw();
+        }
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
 }
 
 - (BOOL)isInUIKitMutation {

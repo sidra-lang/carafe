@@ -1037,6 +1037,159 @@ static void testLetterSpacingCoreText(void) {
     puts("PASS CoreText letterSpacing tracking bounds (+3.0 / -0.5)");
 }
 
+#import <objc/runtime.h>
+
+static id testIvarObj(id obj, const char *name) {
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    assert(iv != NULL);
+    return object_getIvar(obj, iv);
+}
+
+static BOOL testRendererHasAnyAtlasTex(CarafeMetalRenderer *r) {
+    Ivar iv = class_getInstanceVariable([r class], "_atlasTex");
+    assert(iv != NULL);
+    const void *const *arr = (const void *const *)((const char *)(__bridge const void *)r + ivar_getOffset(iv));
+    for (int i = 0; i < CARAFE_ATLAS_PAGES; i++) if (arr[i] != NULL) return YES;
+    return NO;
+}
+
+static size_t testRendererGlyphScratchCap(CarafeMetalRenderer *r) {
+    Ivar iv = class_getInstanceVariable([r class], "_glyphScratchCap");
+    assert(iv != NULL);
+    return *(const size_t *)((const char *)(__bridge const void *)r + ivar_getOffset(iv));
+}
+
+static id<MTLTexture> makeSolidTexture(id<MTLDevice> device, NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    return [device newTextureWithDescriptor:td];
+}
+
+static void testImageCacheLruAndMemoryWarning(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("SKIP Metal image cache LRU test (no Metal device)"); return; }
+    CarafeMetalRenderer *renderer = [[CarafeMetalRenderer alloc] initWithDevice:device];
+    assert(renderer.imgCacheBudgetBytes == (256u * 1024u * 1024u));
+    assert(renderer.imgCacheBytes == 0 && renderer.imgCacheCount == 0);
+
+    // 1. DPR-scaled SVG byte cost must track pixel dimensions (width * height * 4), not logical outW * outH.
+    NSString *svg = @"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#ff0000\"/></svg>";
+    NSData *svgData = [svg dataUsingEncoding:NSUTF8StringEncoding];
+    [renderer resetAtlasWithDpr:3.0f];
+    float logW = 0, logH = 0;
+    id<MTLTexture> svgTex = [renderer decodeImageData:svgData outW:&logW outH:&logH];
+    assert(svgTex != nil && logW == 100.0f && logH == 100.0f);
+    assert(svgTex.width == 300 && svgTex.height == 300);
+    assert(carafe_mtl_tex_bytes(svgTex) == 300u * 300u * 4u);
+    assert(carafe_mtl_tex_bytes(svgTex) > (size_t)(logW * logH * 4.0f));
+
+    // 2. Byte-budget LRU eviction & hit promotion.
+    const size_t oneTex = 64u * 64u * 4u; // 16 KiB
+    renderer.imgCacheBudgetBytes = oneTex * 2u;
+    renderer.imgCacheMaxEntries = 16u;
+
+    CarafeImgEntry *ea = [renderer imgCacheInsertOrGetEntryForUrl:@"img://a" created:NULL];
+    [renderer imgCacheSetTexture:makeSolidTexture(device, 64, 64) width:64 height:64 forEntry:ea];
+    CarafeImgEntry *eb = [renderer imgCacheInsertOrGetEntryForUrl:@"img://b" created:NULL];
+    [renderer imgCacheSetTexture:makeSolidTexture(device, 64, 64) width:64 height:64 forEntry:eb];
+    assert(renderer.imgCacheCount == 2 && renderer.imgCacheBytes == oneTex * 2u);
+
+    // Touch A so B becomes least recently used.
+    CarafeImgEntry *hitA = [renderer imageEntryForUrl:@"img://a"];
+    assert(hitA == ea);
+
+    NSDictionary *imgCache = testIvarObj(renderer, "_imgCache");
+    // Insert C: must evict B, retaining A and C.
+    CarafeImgEntry *ec = [renderer imgCacheInsertOrGetEntryForUrl:@"img://c" created:NULL];
+    [renderer imgCacheSetTexture:makeSolidTexture(device, 64, 64) width:64 height:64 forEntry:ec];
+    assert(renderer.imgCacheCount == 2 && renderer.imgCacheBytes == oneTex * 2u);
+    assert(imgCache[@"img://a"] == ea);
+    assert(imgCache[@"img://b"] == nil);
+    assert(imgCache[@"img://c"] == ec);
+
+    // Lowering budget immediately evicts oldest entry (A), leaving C.
+    renderer.imgCacheBudgetBytes = oneTex;
+    assert(renderer.imgCacheCount == 1 && renderer.imgCacheBytes == oneTex);
+    assert(imgCache[@"img://a"] == nil);
+    assert(imgCache[@"img://c"] == ec);
+
+    // Oversized single image evicts all older entries without looping.
+    CarafeImgEntry *ebig = [renderer imgCacheInsertOrGetEntryForUrl:@"img://big" created:NULL];
+    [renderer imgCacheSetTexture:makeSolidTexture(device, 128, 128) width:128 height:128 forEntry:ebig];
+    assert(renderer.imgCacheCount == 1 && renderer.imgCacheBytes == 128u * 128u * 4u);
+    assert(imgCache[@"img://big"] == ebig);
+
+    // Clearing an existing entry with empty base64 drops byteCost to 0.
+    [renderer uploadImageUrl:@"img://big" base64:@""];
+    assert(renderer.imgCacheBytes == 0 && ebig->byteCost == 0 && ebig.tex == nil);
+
+    // 3. Entry-count cap bounds zero-byte / failed entries.
+    renderer.imgCacheBudgetBytes = 1024u * 1024u;
+    renderer.imgCacheMaxEntries = 2u;
+    for (int i = 0; i < 4; i++) {
+        NSString *u = [NSString stringWithFormat:@"img://empty-%d", i];
+        CarafeImgEntry *em = [renderer imgCacheInsertOrGetEntryForUrl:u created:NULL];
+        [renderer imgCacheSetTexture:nil width:0 height:0 forEntry:em];
+    }
+    assert(renderer.imgCacheCount == 2);
+    assert(imgCache[@"img://empty-0"] == nil);
+    assert(imgCache[@"img://empty-1"] == nil);
+    assert(imgCache[@"img://empty-2"] != nil);
+    assert(imgCache[@"img://empty-3"] != nil);
+
+    // 4. Memory warning clears image cache, atlas textures, glyph scratch, and layer buffers/imgTexs,
+    //    then a rect-only redraw succeeds safely with nil _atlasTex[0..2].
+    renderer.imgCacheMaxEntries = 16u;
+    CarafeImgEntry *ew = [renderer imgCacheInsertOrGetEntryForUrl:@"img://warm" created:NULL];
+    [renderer imgCacheSetTexture:makeSolidTexture(device, 64, 64) width:64 height:64 forEntry:ew];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:64 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    int32_t ops[] = {6, 1};
+    int32_t ints[] = {0, 1, 1, 22, 0, 4};
+    float floats[] = {
+        0,0,64,64, 0,0,1,1, 0,0, 0,0,64,64, 0,0,0,0,0,0,
+        0,0,64,64, 1,0,0,1, 0,0,0,0, 0,0,0,0, 0,0, 0,0,64,64
+    };
+    g_ops = ops; g_op_count = 2; g_i32s = ints; g_i32_count = 6; g_f32s = floats; g_f32_count = 42;
+    g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:64 dpr:1];
+    CarafeMetalLayer *l0 = [renderer layerForId:0];
+    [l0->imgTexs addObject:ew.tex];
+    CarafeMetalLayer *stale = [renderer layerForId:42];
+    (void)stale;
+    assert(testRendererHasAnyAtlasTex(renderer));
+
+    [renderer clearCachesForMemoryWarning];
+    NSDictionary *layers = testIvarObj(renderer, "_layers");
+    assert(renderer.imgCacheCount == 0 && renderer.imgCacheBytes == 0);
+    assert(testIvarObj(renderer, "_imgLruHead") == nil && testIvarObj(renderer, "_imgLruTail") == nil);
+    assert(!testRendererHasAnyAtlasTex(renderer));
+    assert(testRendererGlyphScratchCap(renderer) == 0);
+    assert(l0->imgTexs.count == 0 && l0->lastBuf == nil && l0->count == 0 && l0->batchCount == 0);
+    assert(layers[@(42)] == nil);
+
+    // Next frame must repack & render cleanly even with _atlasTex[0..2] == nil.
+    g_frame_seq++;
+    [renderer renderIntoTexture:target logicalW:64 logicalH:64 dpr:1];
+    uint8_t px[4] = {0};
+    [target getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
+    assert(px[2] == 255 && px[0] == 0);
+
+    // Subsequent glyph shaping must lazily recreate _atlasTex[0] without crashing.
+    const CarafeGlyphSlot *gs = [renderer glyphSlotForFont:carafe_ctfont(0, 14.0f, 400) fontId:1 glyph:'A'
+                                                textMatrix:CGAffineTransformIdentity hasNonIdTm:NO
+                                                   isColor:NO synthBold:0 dpr:2.0f];
+    assert(gs != NULL && testRendererHasAnyAtlasTex(renderer));
+
+    g_ops = NULL; g_i32s = NULL; g_f32s = NULL;
+    puts("PASS Metal image cache byte-budget LRU, SVG pixel accounting, and memory warning clear");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -1057,5 +1210,6 @@ int main(void) {
         testMetalElasticOverscrollGpu();
         testOverscanPushClipBarCompScroll();
         testLetterSpacingCoreText();
+        testImageCacheLruAndMemoryWarning();
     }
 }

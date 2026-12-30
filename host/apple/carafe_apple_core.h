@@ -51,6 +51,8 @@ __attribute__((weak)) void   carafe_set_system_dark(uint8_t dark, void *fv) { (v
 __attribute__((weak)) void   carafe_set_window_chrome(int32_t kind, int32_t fullscreen, int32_t maximized, double insetTop, double insetLeft, double insetRight, void *fv) { (void)kind; (void)fullscreen; (void)maximized; (void)insetTop; (void)insetLeft; (void)insetRight; (void)fv; }
 __attribute__((weak)) int32_t carafe_window_hit_test(double x, double y, void *fv) { (void)x; (void)y; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_lifecycle(int32_t fg, void *fv) { (void)fg; (void)fv; }
+__attribute__((weak)) void   carafe_on_memory_warning(void *fv) { (void)fv; }
+extern void                  rc_trim(void) __attribute__((weak_import));
 __attribute__((weak)) void   carafe_on_status_bar_tap(void *fv) { (void)fv; }
 __attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv) { (void)url; (void)fv; return 0; }
 __attribute__((weak)) void   carafe_on_file_picked(int32_t reqId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv) { (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv; }
@@ -1583,7 +1585,30 @@ static inline void carafe_push_uber(
 @implementation CarafeAtlasEntry
 @end
 
-@interface CarafeImgEntry : NSObject
+#if CARAFE_IOS
+#define CARAFE_IMG_CACHE_BUDGET_BYTES (64u * 1024u * 1024u)
+#define CARAFE_IMG_CACHE_MAX_ENTRIES  512u
+#else
+#define CARAFE_IMG_CACHE_BUDGET_BYTES (256u * 1024u * 1024u)
+#define CARAFE_IMG_CACHE_MAX_ENTRIES  1024u
+#endif
+
+static inline size_t carafe_mtl_tex_bytes(id<MTLTexture> tex) {
+    if (!tex) return 0;
+    NSUInteger w = tex.width;
+    NSUInteger h = tex.height;
+    if (w == 0 || h == 0) return 0;
+    if (h > SIZE_MAX / 4u / w) return SIZE_MAX;
+    return (size_t)w * (size_t)h * 4u;
+}
+
+@interface CarafeImgEntry : NSObject {
+@public
+    __unsafe_unretained CarafeImgEntry *lruPrev;
+    __unsafe_unretained CarafeImgEntry *lruNext;
+    NSString *key;
+    size_t byteCost;
+}
 @property (nonatomic, strong) id<MTLTexture> tex;
 @property (nonatomic) float width, height;
 @property (nonatomic) BOOL loading;
@@ -1689,6 +1714,11 @@ static inline BOOL carafe_metal_match_prom_owner(MetalFrameLayer f, BOOL inOv, f
     int32_t _fontCount;
     uint32_t _lastFontId;
     NSMutableDictionary<NSString *, CarafeImgEntry *> *_imgCache;
+    __unsafe_unretained CarafeImgEntry *_imgLruHead;
+    __unsafe_unretained CarafeImgEntry *_imgLruTail;
+    size_t _imgCacheBytes;
+    size_t _imgCacheBudgetBytes;
+    NSUInteger _imgCacheMaxEntries;
     // Short immutable CoreText runs recur across cells and overscan refills.
     // Keep shaping independent of atlas coordinates, ink and device scale.
     NSCache<NSArray *, id> *_lines;
@@ -1713,6 +1743,10 @@ static inline BOOL carafe_metal_match_prom_owner(MetalFrameLayer f, BOOL inOv, f
     size_t _glyphScratchCap;
 }
 @property (nonatomic, readonly) id<MTLDevice> device;
+@property (nonatomic) size_t imgCacheBudgetBytes;
+@property (nonatomic) NSUInteger imgCacheMaxEntries;
+@property (nonatomic, readonly) size_t imgCacheBytes;
+@property (nonatomic, readonly) NSUInteger imgCacheCount;
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 - (BOOL)canCompScroll:(BOOL)inOverlay;
 - (void)setViewportW:(float)w h:(float)h dpr:(float)dpr;
@@ -1725,6 +1759,7 @@ static inline BOOL carafe_metal_match_prom_owner(MetalFrameLayer f, BOOL inOv, f
 - (BOOL)renderCompElasticScrollIntoTexture:(id<MTLTexture>)target drawable:(id<CAMetalDrawable>)drawable clipX:(float)cx clipY:(float)cy clipW:(float)cw clipH:(float)ch deltaY:(float)dy thumbY:(float)ty inOverlay:(BOOL)inOv bands:(const float *)bands bandCount:(int32_t)bandCount tailDy:(float)tailDy;
 - (void)uploadImageUrl:(NSString *)urlStr base64:(NSString *)b64;
 - (void)invalidateFontCaches;
+- (void)clearCachesForMemoryWarning;
 @end
 
 static __weak CarafeMetalRenderer *g_active_metal_renderer = nil;
@@ -1782,6 +1817,19 @@ void carafe_host_configure_font_slot(
 @implementation CarafeMetalRenderer
 @synthesize device = _device;
 
+- (size_t)imgCacheBudgetBytes { return _imgCacheBudgetBytes; }
+- (void)setImgCacheBudgetBytes:(size_t)budget {
+    _imgCacheBudgetBytes = budget;
+    [self evictImageCacheToBudget:budget keepEntry:nil];
+}
+- (NSUInteger)imgCacheMaxEntries { return _imgCacheMaxEntries; }
+- (void)setImgCacheMaxEntries:(NSUInteger)maxEntries {
+    _imgCacheMaxEntries = maxEntries;
+    [self evictImageCacheToBudget:_imgCacheBudgetBytes keepEntry:nil];
+}
+- (size_t)imgCacheBytes { return _imgCacheBytes; }
+- (NSUInteger)imgCacheCount { return _imgCache.count; }
+
 - (id<MTLTexture>)createAtlasTexture {
     MTLTextureDescriptor *tDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                      width:ATLAS_SIZE
@@ -1808,6 +1856,11 @@ void carafe_host_configure_font_slot(
     _fontCount = 0;
     _lastFontId = 0;
     _imgCache = [[NSMutableDictionary alloc] initWithCapacity:64];
+    _imgLruHead = nil;
+    _imgLruTail = nil;
+    _imgCacheBytes = 0;
+    _imgCacheBudgetBytes = CARAFE_IMG_CACHE_BUDGET_BYTES;
+    _imgCacheMaxEntries = CARAFE_IMG_CACHE_MAX_ENTRIES;
     _lines = [NSCache new];
     _lines.countLimit = 1024;
     _cachedDpr = 0.0f;
@@ -1866,6 +1919,10 @@ void carafe_host_configure_font_slot(
 
 - (void)dealloc {
     if (_lastCmd) { [_lastCmd waitUntilCompleted]; _lastCmd = nil; }
+    _imgLruHead = nil;
+    _imgLruTail = nil;
+    [_imgCache removeAllObjects];
+    _imgCacheBytes = 0;
     for (int p = 0; p < CARAFE_ATLAS_PAGES; p++) { free(_glyphTables[p]); _glyphTables[p] = NULL; }
     for (int i = 0; i < _fontCount; i++) { if (_fonts[i].font) CFRelease(_fonts[i].font); }
     free(_instBuf); free(_frameLayers); free(_glyphScratch);
@@ -1981,12 +2038,176 @@ void carafe_host_configure_font_slot(
     return tex;
 }
 
+- (void)imgLruLinkHead:(CarafeImgEntry *)e {
+    if (!e) return;
+    e->lruPrev = nil;
+    e->lruNext = _imgLruHead;
+    if (_imgLruHead) _imgLruHead->lruPrev = e;
+    else _imgLruTail = e;
+    _imgLruHead = e;
+}
+
+- (void)imgLruUnlink:(CarafeImgEntry *)e {
+    if (!e) return;
+    CarafeImgEntry *p = e->lruPrev;
+    CarafeImgEntry *n = e->lruNext;
+    if (p) p->lruNext = n;
+    else if (_imgLruHead == e) _imgLruHead = n;
+    if (n) n->lruPrev = p;
+    else if (_imgLruTail == e) _imgLruTail = p;
+    e->lruPrev = nil;
+    e->lruNext = nil;
+}
+
+- (void)imgLruTouch:(CarafeImgEntry *)e {
+    if (!e || _imgLruHead == e) return;
+    [self imgLruUnlink:e];
+    [self imgLruLinkHead:e];
+}
+
+- (void)imgCacheRemoveEntry:(CarafeImgEntry *)e {
+    if (!e) return;
+    size_t cost = e->byteCost;
+    if (_imgCacheBytes >= cost) _imgCacheBytes -= cost;
+    else _imgCacheBytes = 0;
+    e->byteCost = 0;
+    [self imgLruUnlink:e];
+    NSString *k = e->key;
+    e->key = nil;
+    if (k && _imgCache[k] == e) {
+        [_imgCache removeObjectForKey:k];
+    }
+}
+
+- (void)evictImageCacheToBudget:(size_t)budget keepEntry:(CarafeImgEntry *)keep {
+    BOOL clearAll = (budget == 0 && keep == nil);
+    CarafeImgEntry *cur = _imgLruTail;
+    while (cur && (clearAll || _imgCacheBytes > budget || _imgCache.count > _imgCacheMaxEntries)) {
+        CarafeImgEntry *prev = cur->lruPrev;
+        if (clearAll || (cur != keep && !cur.loading)) {
+            [self imgCacheRemoveEntry:cur];
+        }
+        cur = prev;
+    }
+    if (!clearAll && _imgCache.count > _imgCacheMaxEntries) {
+        cur = _imgLruTail;
+        while (cur && _imgCache.count > _imgCacheMaxEntries) {
+            CarafeImgEntry *prev = cur->lruPrev;
+            if (cur != keep) {
+                [self imgCacheRemoveEntry:cur];
+            }
+            cur = prev;
+        }
+    }
+}
+
+- (CarafeImgEntry *)imgCacheInsertOrGetEntryForUrl:(NSString *)urlStr created:(BOOL *)outCreated {
+    CarafeImgEntry *e = _imgCache[urlStr];
+    if (e) {
+        [self imgLruTouch:e];
+        if (outCreated) *outCreated = NO;
+        return e;
+    }
+    e = [[CarafeImgEntry alloc] init];
+    e->key = [urlStr copy];
+    e->byteCost = 0;
+    _imgCache[e->key] = e;
+    [self imgLruLinkHead:e];
+    if (outCreated) *outCreated = YES;
+    return e;
+}
+
+- (void)imgCacheSetTexture:(id<MTLTexture>)tex width:(float)w height:(float)h forEntry:(CarafeImgEntry *)e {
+    if (!e || !e->key || _imgCache[e->key] != e) return;
+    size_t oldCost = e->byteCost;
+    size_t newCost = carafe_mtl_tex_bytes(tex);
+    if (_imgCacheBytes >= oldCost) _imgCacheBytes -= oldCost;
+    else _imgCacheBytes = 0;
+    e.tex = tex;
+    e.width = w;
+    e.height = h;
+    e.loading = NO;
+    e->byteCost = newCost;
+    if (newCost > SIZE_MAX - _imgCacheBytes) _imgCacheBytes = SIZE_MAX;
+    else _imgCacheBytes += newCost;
+    [self imgLruTouch:e];
+    [self evictImageCacheToBudget:_imgCacheBudgetBytes keepEntry:e];
+}
+
+- (void)clearCachesForMemoryWarning {
+    if (_lastCmd) {
+        if (_lastCmd.status < MTLCommandBufferStatusCompleted) [_lastCmd waitUntilCompleted];
+        _lastCmd = nil;
+    }
+    for (int p = 0; p < CARAFE_ATLAS_PAGES; p++) {
+        [self waitForPageIfInFlight:p];
+    }
+
+    [self evictImageCacheToBudget:0 keepEntry:nil];
+
+    [g_ctfont_cache removeAllObjects];
+    [_lines removeAllObjects];
+    for (int32_t i = 0; i < _fontCount; i++) {
+        if (_fonts[i].font) { CFRelease(_fonts[i].font); _fonts[i].font = NULL; }
+    }
+    memset(_fonts, 0, sizeof(_fonts));
+    _fontCount = 0;
+    _lastFontId = 0;
+
+    for (int p = 0; p < CARAFE_ATLAS_PAGES; p++) {
+        _pageUsed[p] = NO;
+        [_textCache[p] removeAllObjects];
+        if (_glyphTables[p]) {
+            if (p == 0) {
+                memset(_glyphTables[p], 0, sizeof(CarafeGlyphSlot) * CARAFE_GLYPH_SLOTS);
+            } else {
+                free(_glyphTables[p]);
+                _glyphTables[p] = NULL;
+            }
+        }
+        _glyphCounts[p] = 0;
+        _atlasTex[p] = nil;
+    }
+    _activePage = 0;
+    _shelfX = 2; _shelfY = 2; _shelfH = 0;
+    _atlasGen++; _atlasEvictionGen++;
+    free(_glyphScratch);
+    _glyphScratch = NULL;
+    _glyphScratchCap = 0;
+
+    NSMutableSet<NSNumber *> *activeIds = [NSMutableSet setWithCapacity:(NSUInteger)_frameLayerCount];
+    for (int32_t i = 0; i < _frameLayerCount; i++) {
+        [activeIds addObject:@(_frameLayers[i].layerId)];
+    }
+    NSMutableArray<NSNumber *> *stale = nil;
+    for (NSNumber *k in _layers) {
+        CarafeMetalLayer *ent = _layers[k];
+        if (ent->layerId >= 16 && ![activeIds containsObject:k]) {
+            if (!stale) stale = [NSMutableArray array];
+            [stale addObject:k];
+            continue;
+        }
+        [ent->imgTexs removeAllObjects];
+        for (int s = 0; s < CARAFE_MAX_IN_FLIGHT; s++) {
+            ent->ring[s] = nil;
+            ent->ringCaps[s] = 0;
+        }
+        ent->lastBuf = nil;
+        ent->batchCount = 0;
+        ent->count = 0;
+        ent->contentGen = -1;
+        ent->atlasGen = -1;
+    }
+    if (stale) [_layers removeObjectsForKeys:stale];
+    _replay.active = NO;
+    _replay.elastic.active = NO;
+}
+
 - (void)uploadImageUrl:(NSString *)urlStr base64:(NSString *)b64 {
     if (!urlStr || urlStr.length == 0) return;
-    CarafeImgEntry *e = _imgCache[urlStr];
-    if (!e) { e = [[CarafeImgEntry alloc] init]; _imgCache[urlStr] = e; }
+    CarafeImgEntry *e = [self imgCacheInsertOrGetEntryForUrl:urlStr created:NULL];
     if (!b64 || b64.length == 0) {
-        e.tex = nil; e.width = 0; e.height = 0; e.loading = NO;
+        [self imgCacheSetTexture:nil width:0 height:0 forEntry:e];
         carafe_on_image_loaded(urlStr.UTF8String ?: "", -1.0, -1.0, NULL);
         carafe_platform_schedule_redraw();
         return;
@@ -1994,7 +2215,7 @@ void carafe_host_configure_font_slot(
     NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
     float w = 0, h = 0;
     id<MTLTexture> tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
-    e.tex = tex; e.width = w; e.height = h; e.loading = NO;
+    [self imgCacheSetTexture:tex width:w height:h forEntry:e];
     if (tex) {
         [self invalidateAllLayers];
         carafe_on_image_loaded(urlStr.UTF8String ?: "", w, h, NULL);
@@ -2006,14 +2227,13 @@ void carafe_host_configure_font_slot(
 
 - (CarafeImgEntry *)imageEntryForUrl:(NSString *)urlStr {
     if (!urlStr || urlStr.length == 0) return nil;
-    CarafeImgEntry *e = _imgCache[urlStr];
-    if (e) return e;
-
-    e = [[CarafeImgEntry alloc] init];
+    BOOL created = NO;
+    CarafeImgEntry *e = [self imgCacheInsertOrGetEntryForUrl:urlStr created:&created];
+    if (!created) return e;
     e.loading = YES;
-    _imgCache[urlStr] = e;
 
     if (![urlStr hasPrefix:@"data:"] && carafe_on_image_request(urlStr.UTF8String ?: "", NULL) != 0) {
+        [self evictImageCacheToBudget:_imgCacheBudgetBytes keepEntry:e];
         return e;
     }
 
@@ -2021,9 +2241,9 @@ void carafe_host_configure_font_slot(
     if ([urlStr hasPrefix:@"data:"]) {
         NSData *d = carafe_decode_data_url(urlStr);
         float w = 0, h = 0;
-        e.tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
-        e.width = w; e.height = h; e.loading = NO;
-        BOOL ok = (e.tex != nil && w > 0.0f && h > 0.0f);
+        id<MTLTexture> tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
+        [self imgCacheSetTexture:tex width:w height:h forEntry:e];
+        BOOL ok = (tex != nil && w > 0.0f && h > 0.0f);
         dispatch_async(dispatch_get_main_queue(), ^{
             carafe_on_image_loaded(urlStr.UTF8String ?: "", ok ? w : -1.0, ok ? h : -1.0, NULL);
             carafe_platform_schedule_redraw();
@@ -2033,9 +2253,9 @@ void carafe_host_configure_font_slot(
         NSString *path = [urlStr hasPrefix:@"file://"] ? [[NSURL URLWithString:urlStr] path] : urlStr;
         NSData *d = [NSData dataWithContentsOfFile:path];
         float w = 0, h = 0;
-        e.tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
-        e.width = w; e.height = h; e.loading = NO;
-        BOOL ok = (e.tex != nil && w > 0.0f && h > 0.0f);
+        id<MTLTexture> tex = d ? [self decodeImageData:d outW:&w outH:&h] : nil;
+        [self imgCacheSetTexture:tex width:w height:h forEntry:e];
+        BOOL ok = (tex != nil && w > 0.0f && h > 0.0f);
         dispatch_async(dispatch_get_main_queue(), ^{
             carafe_on_image_loaded(urlStr.UTF8String ?: "", ok ? w : -1.0, ok ? h : -1.0, NULL);
             carafe_platform_schedule_redraw();
@@ -2054,12 +2274,11 @@ void carafe_host_configure_font_slot(
             float w = 0, h = 0;
             id<MTLTexture> tex = (!err && d) ? [strongSelf decodeImageData:d outW:&w outH:&h] : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
-                e.tex = tex;
-                e.width = w;
-                e.height = h;
-                e.loading = NO;
+                CarafeMetalRenderer *s = weakSelf;
+                if (!s || s->_imgCache[urlStr] != e) return;
+                [s imgCacheSetTexture:tex width:w height:h forEntry:e];
                 if (tex) {
-                    [strongSelf invalidateAllLayers];
+                    [s invalidateAllLayers];
                     carafe_on_image_loaded(urlStr.UTF8String ?: "", w, h, NULL);
                 } else {
                     carafe_on_image_loaded(urlStr.UTF8String ?: "", -1.0, -1.0, NULL);
@@ -2067,6 +2286,8 @@ void carafe_host_configure_font_slot(
                 carafe_platform_schedule_redraw();
             });
         }] resume];
+    } else {
+        [self imgCacheSetTexture:nil width:0 height:0 forEntry:e];
     }
     return e;
 }
@@ -2201,6 +2422,7 @@ void carafe_host_configure_font_slot(
         CGContextRelease(cg);
 
         MTLRegion reg = MTLRegionMake2D((NSUInteger)(_shelfX - 1), (NSUInteger)(_shelfY - 1), (NSUInteger)padW, (NSUInteger)padH);
+        if (!_atlasTex[_activePage]) _atlasTex[_activePage] = [self createAtlasTexture];
         [_atlasTex[_activePage] replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
         _pageUsed[_activePage] = YES;
     }
@@ -2301,6 +2523,7 @@ void carafe_host_configure_font_slot(
         CGContextRelease(cg);
 
         MTLRegion reg = MTLRegionMake2D((NSUInteger)(_shelfX - 1), (NSUInteger)(_shelfY - 1), (NSUInteger)padW, (NSUInteger)padH);
+        if (!_atlasTex[_activePage]) _atlasTex[_activePage] = [self createAtlasTexture];
         [_atlasTex[_activePage] replaceRegion:reg mipmapLevel:0 withBytes:buf bytesPerRow:bytesPerRow];
         _pageUsed[_activePage] = YES;
     }
@@ -2671,7 +2894,7 @@ void carafe_host_configure_font_slot(
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc setRenderPipelineState:_uberPipe];
     [enc setFragmentSamplerState:_sampler atIndex:0];
-    [enc setFragmentTexture:_atlasTex[0] atIndex:0];
+    [enc setFragmentTexture:(_atlasTex[0] ?: _dummyTex) atIndex:0];
     [enc setFragmentTexture:(_atlasTex[1] ?: _dummyTex) atIndex:1];
     [enc setFragmentTexture:_dummyTex atIndex:2];
     [enc setFragmentTexture:(_atlasTex[2] ?: _dummyTex) atIndex:3];
