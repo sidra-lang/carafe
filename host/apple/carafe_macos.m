@@ -214,13 +214,34 @@ void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
     });
 }
 
+static int g_cursor_kind = 0; // 0=default, 1=pointer, 2=text, 3=not-allowed, 4=col-resize
+
+static NSCursor *carafe_cursor_for_kind(int kind) {
+    switch (kind) {
+        case 1: return [NSCursor pointingHandCursor];
+        case 2: return [NSCursor IBeamCursor];
+        case 3: return [NSCursor operationNotAllowedCursor];
+        case 4: return [NSCursor resizeLeftRightCursor];
+        default: return [NSCursor arrowCursor];
+    }
+}
+
 void carafe_host_set_cursor(const char *cursor) {
-    if (!g_active_view || !cursor) return;
-    if (strcmp(cursor, "pointer") == 0) [[NSCursor pointingHandCursor] set];
-    else if (strcmp(cursor, "text") == 0) [[NSCursor IBeamCursor] set];
-    else if (strcmp(cursor, "not-allowed") == 0) [[NSCursor operationNotAllowedCursor] set];
-    else if (strcmp(cursor, "col-resize") == 0) [[NSCursor resizeLeftRightCursor] set];
-    else [[NSCursor arrowCursor] set];
+    if (!cursor) return;
+    int kind = 0;
+    if (strcmp(cursor, "pointer") == 0) kind = 1;
+    else if (strcmp(cursor, "text") == 0) kind = 2;
+    else if (strcmp(cursor, "not-allowed") == 0) kind = 3;
+    else if (strcmp(cursor, "col-resize") == 0) kind = 4;
+    g_cursor_kind = kind;
+    if (!g_active_view) return;
+    if ([NSThread isMainThread]) {
+        [carafe_cursor_for_kind(kind) set];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [carafe_cursor_for_kind(g_cursor_kind) set];
+        });
+    }
 }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
@@ -612,7 +633,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     [self syncLayerMetrics];
 
     NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:NSZeroRect
-                                                      options:(NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                      options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingCursorUpdate | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                         owner:self
                                                      userInfo:nil];
     [self addTrackingArea:ta];
@@ -974,9 +995,27 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
     return [self convertPoint:ev.locationInWindow fromView:nil];
 }
 
+- (void)cursorUpdate:(NSEvent *)ev {
+    (void)ev;
+    [carafe_cursor_for_kind(g_cursor_kind) set];
+}
+
+- (void)mouseEntered:(NSEvent *)ev {
+    NSPoint p = [self localPt:ev];
+    carafe_pointer_move(p.x, p.y, NULL);
+    [carafe_cursor_for_kind(g_cursor_kind) set];
+    carafe_platform_schedule_redraw();
+}
+
+- (void)mouseExited:(NSEvent *)ev {
+    (void)ev;
+    [[NSCursor arrowCursor] set];
+}
+
 - (void)mouseMoved:(NSEvent *)ev {
     NSPoint p = [self localPt:ev];
     carafe_pointer_move(p.x, p.y, NULL);
+    [carafe_cursor_for_kind(g_cursor_kind) set];
     carafe_platform_schedule_redraw();
 }
 
