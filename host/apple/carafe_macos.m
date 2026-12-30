@@ -52,6 +52,8 @@ static CarafeMetalView *g_active_view = nil;
 static NSWindow        *g_active_window = nil;
 static id               g_app_delegate = nil;
 static NSMutableArray<NSDictionary *> *g_pending_menu_items = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *g_menu_last_was_update = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *g_pending_last_was_update = nil;
 static NSRect           g_ime_rect = { {0, 0}, {0, 0} };
 static int32_t          g_ime_input_id = -1;
 static BOOL             g_ime_active = NO;
@@ -1482,6 +1484,7 @@ static NSEventModifierFlags carafe_mod_mask_to_ns(int32_t modMask) {
 static void carafe_insert_menu_item_now(NSString *menuTitle, NSString *itemTitle, NSString *keyEquiv, int32_t modMask, int32_t actionId) {
     NSMenu *mainMenu = NSApp ? NSApp.mainMenu : nil;
     if (!mainMenu || menuTitle.length == 0 || itemTitle.length == 0) return;
+    if (!g_menu_last_was_update) g_menu_last_was_update = [[NSMutableDictionary alloc] init];
 
     NSMenu *targetSub = nil;
     NSInteger winIdx = -1;
@@ -1504,11 +1507,28 @@ static void carafe_insert_menu_item_now(NSString *menuTitle, NSString *itemTitle
     }
 
     if ([itemTitle isEqualToString:@"-"]) {
+        if ([g_menu_last_was_update[menuTitle] boolValue]) return;
+        if (targetSub.numberOfItems == 0) return;
+        if ([targetSub itemAtIndex:targetSub.numberOfItems - 1].isSeparatorItem) return;
         [targetSub addItem:[NSMenuItem separatorItem]];
+        g_menu_last_was_update[menuTitle] = @NO;
         return;
     }
 
     NSString *ke = keyEquiv ?: @"";
+    for (NSMenuItem *existing in targetSub.itemArray) {
+        if (!existing.isSeparatorItem &&
+            existing.action == @selector(carafeCustomMenuAction:) &&
+            [existing.title isEqualToString:itemTitle]) {
+            existing.tag = (NSInteger)actionId;
+            existing.target = g_app_delegate;
+            existing.keyEquivalent = ke;
+            existing.keyEquivalentModifierMask = (ke.length > 0 && modMask != 0) ? carafe_mod_mask_to_ns(modMask) : 0;
+            g_menu_last_was_update[menuTitle] = @YES;
+            return;
+        }
+    }
+
     NSMenuItem *mi = [targetSub addItemWithTitle:itemTitle
                                           action:@selector(carafeCustomMenuAction:)
                                    keyEquivalent:ke];
@@ -1517,6 +1537,7 @@ static void carafe_insert_menu_item_now(NSString *menuTitle, NSString *itemTitle
     if (ke.length > 0 && modMask != 0) {
         mi.keyEquivalentModifierMask = carafe_mod_mask_to_ns(modMask);
     }
+    g_menu_last_was_update[menuTitle] = @NO;
 }
 
 void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, const char *keyEquiv, int32_t modMask, int32_t actionId) {
@@ -1525,18 +1546,50 @@ void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, con
     NSString *ke = (keyEquiv && keyEquiv[0]) ? [NSString stringWithUTF8String:keyEquiv] : @"";
     if (mt.length == 0 || it.length == 0) return;
     if (NSApp && NSApp.mainMenu) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        if ([NSThread isMainThread]) {
             carafe_insert_menu_item_now(mt, it, ke, modMask, actionId);
-        });
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                carafe_insert_menu_item_now(mt, it, ke, modMask, actionId);
+            });
+        }
     } else {
         if (!g_pending_menu_items) g_pending_menu_items = [[NSMutableArray alloc] init];
-        [g_pending_menu_items addObject:@{
+        if (!g_pending_last_was_update) g_pending_last_was_update = [[NSMutableDictionary alloc] init];
+        if ([it isEqualToString:@"-"]) {
+            if ([g_pending_last_was_update[mt] boolValue]) return;
+            NSString *lastForMenu = nil;
+            for (NSDictionary *d in g_pending_menu_items) {
+                if ([d[@"menu"] isEqualToString:mt]) lastForMenu = d[@"item"];
+            }
+            if (!lastForMenu || [lastForMenu isEqualToString:@"-"]) return;
+            [g_pending_menu_items addObject:@{
+                @"menu": mt,
+                @"item": it,
+                @"key": ke,
+                @"mods": @(modMask),
+                @"id": @(actionId),
+            }];
+            g_pending_last_was_update[mt] = @NO;
+            return;
+        }
+        NSDictionary *entry = @{
             @"menu": mt,
             @"item": it,
             @"key": ke,
             @"mods": @(modMask),
             @"id": @(actionId),
-        }];
+        };
+        for (NSUInteger i = 0; i < g_pending_menu_items.count; i++) {
+            NSDictionary *d = g_pending_menu_items[i];
+            if ([d[@"menu"] isEqualToString:mt] && [d[@"item"] isEqualToString:it]) {
+                g_pending_menu_items[i] = entry;
+                g_pending_last_was_update[mt] = @YES;
+                return;
+            }
+        }
+        [g_pending_menu_items addObject:entry];
+        g_pending_last_was_update[mt] = @NO;
     }
 }
 
@@ -1626,6 +1679,7 @@ static void carafe_setup_main_menu(CarafeAppDelegate *delegate, NSString *appNam
     if (g_pending_menu_items.count > 0) {
         NSArray<NSDictionary *> *items = [g_pending_menu_items copy];
         [g_pending_menu_items removeAllObjects];
+        [g_pending_last_was_update removeAllObjects];
         for (NSDictionary *d in items) {
             carafe_insert_menu_item_now(d[@"menu"], d[@"item"], d[@"key"], [d[@"mods"] intValue], [d[@"id"] intValue]);
         }
@@ -1700,6 +1754,16 @@ int main(int argc, char **argv) {
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        NSString *iconFile = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleIconFile"];
+        if ([iconFile isKindOfClass:[NSString class]] && iconFile.length > 0) {
+            NSString *iconBase = [iconFile hasSuffix:@".icns"] ? [iconFile stringByDeletingPathExtension] : iconFile;
+            NSString *iconPath = [NSBundle.mainBundle pathForResource:iconBase ofType:@"icns"]
+                ?: [NSBundle.mainBundle pathForResource:iconFile ofType:nil];
+            if (iconPath.length > 0) {
+                NSImage *appIcon = [[NSImage alloc] initWithContentsOfFile:iconPath];
+                if (appIcon) [NSApp setApplicationIconImage:appIcon];
+            }
+        }
         NSString *bundleName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Carafe";
         CarafeAppDelegate *appDelegate = [[CarafeAppDelegate alloc] init];
         g_app_delegate = appDelegate;
