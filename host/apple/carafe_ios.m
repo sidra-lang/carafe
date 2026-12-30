@@ -252,6 +252,26 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     (void)enabled; (void)maxBytes;
 }
 
+void carafe_host_open_path_dialog(int32_t reqId, const char *title, int32_t multiple) {
+    (void)title; (void)multiple;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        carafe_on_path_dialog(reqId, "", 1, "unsupported", NULL);
+        carafe_platform_schedule_redraw();
+    });
+}
+
+void carafe_host_save_path_dialog(int32_t reqId, const char *title, const char *suggestedName) {
+    (void)title; (void)suggestedName;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        carafe_on_path_dialog(reqId, "", 1, "unsupported", NULL);
+        carafe_platform_schedule_redraw();
+    });
+}
+
+void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, const char *keyEquiv, int32_t modMask, int32_t actionId) {
+    (void)menuTitle; (void)itemTitle; (void)keyEquiv; (void)modMask; (void)actionId;
+}
+
 @implementation CarafeIOSView
 
 + (Class)layerClass { return [CAMetalLayer class]; }

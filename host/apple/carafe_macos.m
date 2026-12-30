@@ -50,6 +50,8 @@
 
 static CarafeMetalView *g_active_view = nil;
 static NSWindow        *g_active_window = nil;
+static id               g_app_delegate = nil;
+static NSMutableArray<NSDictionary *> *g_pending_menu_items = nil;
 static NSRect           g_ime_rect = { {0, 0}, {0, 0} };
 static int32_t          g_ime_input_id = -1;
 static BOOL             g_ime_active = NO;
@@ -474,6 +476,56 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     (void)enabled; (void)maxBytes;
 }
 
+void carafe_host_open_path_dialog(int32_t reqId, const char *title, int32_t flags) {
+    NSString *titleStr = (title && title[0]) ? [NSString stringWithUTF8String:title] : nil;
+    BOOL multiple = (flags & 1) != 0;
+    BOOL dirsOnly = (flags & 2) != 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseFiles = !dirsOnly;
+        panel.canChooseDirectories = dirsOnly;
+        panel.allowsMultipleSelection = dirsOnly ? NO : multiple;
+        panel.resolvesAliases = YES;
+        if (titleStr.length > 0) panel.title = titleStr;
+        [NSApp activateIgnoringOtherApps:YES];
+        [panel beginWithCompletionHandler:^(NSModalResponse result) {
+            if (result != NSModalResponseOK || panel.URLs.count == 0) {
+                carafe_on_path_dialog(reqId, "", 1, "cancelled", NULL);
+                carafe_platform_schedule_redraw();
+                return;
+            }
+            NSArray<NSURL *> *urls = panel.URLs;
+            NSUInteger count = urls.count;
+            for (NSUInteger i = 0; i < count; i++) {
+                NSString *p = urls[i].path ?: @"";
+                int32_t isLast = (i + 1 == count) ? 1 : 0;
+                carafe_on_path_dialog(reqId, p.UTF8String ?: "", isLast, "", NULL);
+            }
+            carafe_platform_schedule_redraw();
+        }];
+    });
+}
+
+void carafe_host_save_path_dialog(int32_t reqId, const char *title, const char *suggestedName) {
+    NSString *titleStr = (title && title[0]) ? [NSString stringWithUTF8String:title] : nil;
+    NSString *nameStr = (suggestedName && suggestedName[0]) ? [NSString stringWithUTF8String:suggestedName] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSSavePanel *panel = NSSavePanel.savePanel;
+        panel.canCreateDirectories = YES;
+        if (titleStr.length > 0) panel.title = titleStr;
+        if (nameStr.length > 0) panel.nameFieldStringValue = nameStr;
+        [NSApp activateIgnoringOtherApps:YES];
+        [panel beginWithCompletionHandler:^(NSModalResponse result) {
+            if (result == NSModalResponseOK && panel.URL.path.length > 0) {
+                carafe_on_path_dialog(reqId, panel.URL.path.UTF8String ?: "", 1, "", NULL);
+            } else {
+                carafe_on_path_dialog(reqId, "", 1, "cancelled", NULL);
+            }
+            carafe_platform_schedule_redraw();
+        }];
+    });
+}
+
 // ============================================================================
 // Offscreen Retina Metal Screenshot Exporter (`--shot out.png`)
 // ============================================================================
@@ -564,6 +616,7 @@ static int render_offscreen_png(const char *outPath, float w, float h, float dpr
                                                         owner:self
                                                      userInfo:nil];
     [self addTrackingArea:ta];
+    [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     return self;
 }
 
@@ -1196,7 +1249,349 @@ static inline int32_t carafe_ns_phase_code(NSEventPhase p) {
         carafe_key_down("End", 0, 0, NULL);
 }
 
+// Standard Edit responder actions so native macOS Edit menu shortcuts route to
+// CarafeMetalView when active while leaving NSOpenPanel/NSSavePanel text fields untouched.
+- (void)undo:(id)sender { (void)sender; carafe_key_down("z", 0, 1, NULL); carafe_platform_schedule_redraw(); }
+- (void)redo:(id)sender { (void)sender; carafe_key_down("z", 1, 1, NULL); carafe_platform_schedule_redraw(); }
+- (void)cut:(id)sender { (void)sender; carafe_key_down("x", 0, 1, NULL); carafe_platform_schedule_redraw(); }
+- (void)copy:(id)sender { (void)sender; carafe_key_down("c", 0, 1, NULL); carafe_platform_schedule_redraw(); }
+- (void)paste:(id)sender {
+    (void)sender;
+    if (carafe_ime_info(0, NULL) == 0 && carafe_try_deliver_pasteboard_files([NSPasteboard generalPasteboard])) {
+        carafe_platform_schedule_redraw();
+        return;
+    }
+    carafe_key_down("v", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+- (void)selectAll:(id)sender { (void)sender; carafe_key_down("a", 0, 1, NULL); carafe_platform_schedule_redraw(); }
+
+// Native macOS Drag-and-Drop of local files onto the window.
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pb = sender.draggingPasteboard;
+    if ([pb canReadObjectForClasses:@[[NSURL class]]
+                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]) {
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pb = sender.draggingPasteboard;
+    NSArray *raw = [pb readObjectsForClasses:@[[NSURL class]]
+                                     options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    BOOL anyHandled = NO;
+    for (id obj in raw) {
+        if (![obj isKindOfClass:[NSURL class]]) continue;
+        NSURL *u = (NSURL *)obj;
+        if (!u.isFileURL || u.path.length == 0) continue;
+        if (carafe_on_open_file_path(u.path.UTF8String ?: "", NULL)) {
+            anyHandled = YES;
+        }
+    }
+    if (anyHandled) {
+        [g_active_window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        carafe_platform_schedule_redraw();
+    }
+    return anyHandled;
+}
+
 @end
+
+// ============================================================================
+// Native macOS Application Delegate (Finder "Open With", Dock Drop, Menu Bar)
+// ============================================================================
+
+@interface CarafeAppDelegate : NSObject <NSApplicationDelegate> {
+    NSMutableArray<NSString *> *_pendingOpenPaths;
+    BOOL _ready;
+}
+- (void)markReadyAndFlush;
+@end
+
+@implementation CarafeAppDelegate
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _pendingOpenPaths = [[NSMutableArray alloc] init];
+        _ready = NO;
+    }
+    return self;
+}
+
+- (void)deliverOpenPath:(NSString *)path {
+    if (path.length == 0) return;
+    if (!_ready) {
+        [_pendingOpenPaths addObject:path];
+        return;
+    }
+    if (carafe_on_open_file_path(path.UTF8String ?: "", NULL)) {
+        [g_active_window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        carafe_platform_schedule_redraw();
+    }
+}
+
+- (void)markReadyAndFlush {
+    _ready = YES;
+    if (_pendingOpenPaths.count == 0) return;
+    NSArray<NSString *> *paths = [_pendingOpenPaths copy];
+    [_pendingOpenPaths removeAllObjects];
+    for (NSString *p in paths) {
+        [self deliverOpenPath:p];
+    }
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    for (NSURL *u in urls) {
+        if (u.isFileURL && u.path.length > 0) {
+            [self deliverOpenPath:u.path];
+        }
+    }
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    if (!flag && g_active_window) {
+        [g_active_window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    return YES;
+}
+
+- (void)carafeMenuNew:(id)sender {
+    (void)sender;
+    if (g_active_window) [g_active_window makeKeyAndOrderFront:nil];
+    carafe_key_down("n", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuOpen:(id)sender {
+    (void)sender;
+    if (g_active_window) [g_active_window makeKeyAndOrderFront:nil];
+    carafe_key_down("o", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuOpenFolder:(id)sender {
+    (void)sender;
+    if (g_active_window) [g_active_window makeKeyAndOrderFront:nil];
+    carafe_key_down("o", 1, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuSave:(id)sender {
+    (void)sender;
+    if (NSApp.keyWindow && NSApp.keyWindow != g_active_window) return;
+    carafe_key_down("s", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuSaveAs:(id)sender {
+    (void)sender;
+    if (NSApp.keyWindow && NSApp.keyWindow != g_active_window) return;
+    carafe_key_down("s", 1, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuClose:(id)sender {
+    NSWindow *kw = NSApp.keyWindow;
+    if (kw && kw != g_active_window) {
+        [kw performClose:sender];
+        return;
+    }
+    carafe_key_down("w", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuFind:(id)sender {
+    (void)sender;
+    if (NSApp.keyWindow && NSApp.keyWindow != g_active_window) return;
+    carafe_key_down("f", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeMenuSettings:(id)sender {
+    (void)sender;
+    if (g_active_window) [g_active_window makeKeyAndOrderFront:nil];
+    carafe_key_down(",", 0, 1, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+- (void)carafeCustomMenuAction:(id)sender {
+    NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
+    if (!item) return;
+    if (g_active_window) [g_active_window makeKeyAndOrderFront:nil];
+    carafe_on_menu_action((int32_t)item.tag, NULL);
+    carafe_platform_schedule_redraw();
+}
+
+@end
+
+static NSEventModifierFlags carafe_mod_mask_to_ns(int32_t modMask) {
+    NSEventModifierFlags f = 0;
+    if (modMask & 1) f |= NSEventModifierFlagOption;
+    if (modMask & 2) f |= NSEventModifierFlagControl;
+    if (modMask & 4) f |= NSEventModifierFlagCommand;
+    if (modMask & 8) f |= NSEventModifierFlagShift;
+    return f;
+}
+
+static void carafe_insert_menu_item_now(NSString *menuTitle, NSString *itemTitle, NSString *keyEquiv, int32_t modMask, int32_t actionId) {
+    NSMenu *mainMenu = NSApp ? NSApp.mainMenu : nil;
+    if (!mainMenu || menuTitle.length == 0 || itemTitle.length == 0) return;
+
+    NSMenu *targetSub = nil;
+    NSInteger winIdx = -1;
+    for (NSInteger i = 0; i < mainMenu.numberOfItems; i++) {
+        NSMenuItem *top = [mainMenu itemAtIndex:i];
+        if ([top.title isEqualToString:menuTitle] && top.submenu) {
+            targetSub = top.submenu;
+            break;
+        }
+        if ([top.title isEqualToString:@"Window"]) {
+            winIdx = i;
+        }
+    }
+    if (!targetSub) {
+        NSMenuItem *topItem = [[NSMenuItem alloc] initWithTitle:menuTitle action:nil keyEquivalent:@""];
+        targetSub = [[NSMenu alloc] initWithTitle:menuTitle];
+        topItem.submenu = targetSub;
+        if (winIdx >= 0) [mainMenu insertItem:topItem atIndex:winIdx];
+        else [mainMenu addItem:topItem];
+    }
+
+    if ([itemTitle isEqualToString:@"-"]) {
+        [targetSub addItem:[NSMenuItem separatorItem]];
+        return;
+    }
+
+    NSString *ke = keyEquiv ?: @"";
+    NSMenuItem *mi = [targetSub addItemWithTitle:itemTitle
+                                          action:@selector(carafeCustomMenuAction:)
+                                   keyEquivalent:ke];
+    mi.tag = (NSInteger)actionId;
+    mi.target = g_app_delegate;
+    if (ke.length > 0 && modMask != 0) {
+        mi.keyEquivalentModifierMask = carafe_mod_mask_to_ns(modMask);
+    }
+}
+
+void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, const char *keyEquiv, int32_t modMask, int32_t actionId) {
+    NSString *mt = (menuTitle && menuTitle[0]) ? [NSString stringWithUTF8String:menuTitle] : @"";
+    NSString *it = (itemTitle && itemTitle[0]) ? [NSString stringWithUTF8String:itemTitle] : @"";
+    NSString *ke = (keyEquiv && keyEquiv[0]) ? [NSString stringWithUTF8String:keyEquiv] : @"";
+    if (mt.length == 0 || it.length == 0) return;
+    if (NSApp && NSApp.mainMenu) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            carafe_insert_menu_item_now(mt, it, ke, modMask, actionId);
+        });
+    } else {
+        if (!g_pending_menu_items) g_pending_menu_items = [[NSMutableArray alloc] init];
+        [g_pending_menu_items addObject:@{
+            @"menu": mt,
+            @"item": it,
+            @"key": ke,
+            @"mods": @(modMask),
+            @"id": @(actionId),
+        }];
+    }
+}
+
+static void carafe_setup_main_menu(CarafeAppDelegate *delegate, NSString *appName) {
+    NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@""];
+
+    // App Menu
+    NSMenuItem *appMenuItem = [[NSMenuItem alloc] initWithTitle:appName action:nil keyEquivalent:@""];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:appName];
+    [appMenu addItemWithTitle:[NSString stringWithFormat:@"About %@", appName]
+                       action:@selector(orderFrontStandardAboutPanel:)
+                keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *settingsItem = [appMenu addItemWithTitle:@"Settings…"
+                                                  action:@selector(carafeMenuSettings:)
+                                           keyEquivalent:@","];
+    settingsItem.target = delegate;
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:[NSString stringWithFormat:@"Hide %@", appName]
+                       action:@selector(hide:)
+                keyEquivalent:@"h"];
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others"
+                                                action:@selector(hideOtherApplications:)
+                                         keyEquivalent:@"h"];
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", appName]
+                       action:@selector(terminate:)
+                keyEquivalent:@"q"];
+    appMenuItem.submenu = appMenu;
+    [mainMenu addItem:appMenuItem];
+
+    // File Menu
+    NSMenuItem *fileMenuItem = [[NSMenuItem alloc] initWithTitle:@"File" action:nil keyEquivalent:@""];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *newItem = [fileMenu addItemWithTitle:@"New Tab" action:@selector(carafeMenuNew:) keyEquivalent:@"n"];
+    newItem.target = delegate;
+    NSMenuItem *openItem = [fileMenu addItemWithTitle:@"Open…" action:@selector(carafeMenuOpen:) keyEquivalent:@"o"];
+    openItem.target = delegate;
+    NSMenuItem *openFolderItem = [fileMenu addItemWithTitle:@"Open Folder…" action:@selector(carafeMenuOpenFolder:) keyEquivalent:@"O"];
+    openFolderItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    openFolderItem.target = delegate;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *saveItem = [fileMenu addItemWithTitle:@"Save" action:@selector(carafeMenuSave:) keyEquivalent:@"s"];
+    saveItem.target = delegate;
+    NSMenuItem *saveAsItem = [fileMenu addItemWithTitle:@"Save As…" action:@selector(carafeMenuSaveAs:) keyEquivalent:@"S"];
+    saveAsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    saveAsItem.target = delegate;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *closeItem = [fileMenu addItemWithTitle:@"Close Tab" action:@selector(carafeMenuClose:) keyEquivalent:@"w"];
+    closeItem.target = delegate;
+    fileMenuItem.submenu = fileMenu;
+    [mainMenu addItem:fileMenuItem];
+
+    // Edit Menu (targets nil = first responder so NSOpenPanel/NSSavePanel text fields keep native shortcuts)
+    NSMenuItem *editMenuItem = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    NSMenuItem *redoItem = [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    redoItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *findItem = [editMenu addItemWithTitle:@"Find…" action:@selector(carafeMenuFind:) keyEquivalent:@"f"];
+    findItem.target = delegate;
+    editMenuItem.submenu = editMenu;
+    [mainMenu addItem:editMenuItem];
+
+    // Window Menu
+    NSMenuItem *winMenuItem = [[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    [winMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fsItem = [winMenu addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    fsItem.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    winMenuItem.submenu = winMenu;
+    [mainMenu addItem:winMenuItem];
+
+    [NSApp setMainMenu:mainMenu];
+    [NSApp setWindowsMenu:winMenu];
+
+    if (g_pending_menu_items.count > 0) {
+        NSArray<NSDictionary *> *items = [g_pending_menu_items copy];
+        [g_pending_menu_items removeAllObjects];
+        for (NSDictionary *d in items) {
+            carafe_insert_menu_item_now(d[@"menu"], d[@"item"], d[@"key"], [d[@"mods"] intValue], [d[@"id"] intValue]);
+        }
+    }
+}
 
 // ============================================================================
 // Main Entry Point (Interactive AppKit Window OR `--smoke` / Metal `--shot`)
@@ -1266,6 +1661,11 @@ int main(int argc, char **argv) {
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        NSString *bundleName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Carafe";
+        CarafeAppDelegate *appDelegate = [[CarafeAppDelegate alloc] init];
+        g_app_delegate = appDelegate;
+        [NSApp setDelegate:appDelegate];
+        carafe_setup_main_menu(appDelegate, bundleName);
 
         NSRect rect = NSMakeRect(120, 120, winW, winH);
         NSWindow *win = [[NSWindow alloc]
@@ -1275,7 +1675,7 @@ int main(int argc, char **argv) {
                                  NSWindowStyleMaskFullSizeContentView)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        [win setTitle:[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Carafe — Pure Sidra GPU UI"];
+        [win setTitle:bundleName];
         [win setTitlebarAppearsTransparent:YES];
         [win setTitleVisibility:NSWindowTitleHidden];
         [win setTitlebarSeparatorStyle:NSTitlebarSeparatorStyleNone];
@@ -1307,6 +1707,7 @@ int main(int argc, char **argv) {
 
         [view syncWindowChrome];
         [view syncLayerMetrics];
+        [appDelegate markReadyAndFlush];
         [view redrawIfDirty:YES syncTransaction:NO];
         [NSApp run];
     }
