@@ -8,7 +8,7 @@ Pure-Sidra, fine-grained **Signals + Retained-Mode Node Tree** cross-platform GP
   - Multi-parameter `concept Live s a | s -> a`: one unified API (`text`, `richText`, `image`, `bg`, `border`, `visible`, `width`, `ink`) accepts static constants, `Signal a`, `Memo a`, or `() -> a` closures—static values allocate zero effects after monomorphization.
   - Implicit scoped parent stack + `|>` pipe modifiers (`col(() -> { ... }) |> fill |> pad(24.0) |> gap(12.0)`).
   - Ergonomic signal operators (`:=`, `+=`, `-=`, `~=`).
-  - **Zero-macro `std.generic` UI deriving**: `data Tab : Eq, Choice { ... }` → `tabs(active)`; `data Prefs : Eq, Form { ... }` → `form(prefs)` with compile-time `KnownLabel` field & constructor names.
+  - **Zero-macro `std.generic` UI deriving**: `data Tab { ... } : Eq, Choice` → `tabs(active)`; `data Prefs { ... } : Eq, Form` → `form(prefs)` (via `carafe-ui`) with compile-time `KnownLabel` field & constructor names.
 - **4-Primitive Flat GPU Pipeline**:
   - `OP_QUAD` (SDF rounded rects + independent 4-side crisp borders), `OP_TEXT` (native GPU Glyph Atlas with dual-page eviction on Web), `OP_LINE`, and `OP_IMAGE` (async GPU image textures with rounded SDF clip & aspect fit modes), packed into flat `MutArray Float32`/`Int32`/`String` for 1-shot submission.
 - **General-Purpose Controls, `carafe.kit` & Native GPU Charts (`carafe.kit`, `carafe.overlay`, `carafe.chart`)**:
