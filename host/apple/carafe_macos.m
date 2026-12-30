@@ -155,6 +155,16 @@ int32_t carafe_host_dark_mode(void) {
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
 
+int32_t carafe_host_modifiers(void) {
+    CGEventFlags f = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    int32_t m = 0;
+    if (f & kCGEventFlagMaskAlternate) m |= 1;
+    if (f & kCGEventFlagMaskControl)   m |= 2;
+    if (f & kCGEventFlagMaskCommand)   m |= 4;
+    if (f & kCGEventFlagMaskShift)     m |= 8;
+    return m;
+}
+
 static BOOL carafe_uses_custom_window_controls(void) {
     static int cached = -1;
     if (cached < 0) {

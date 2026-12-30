@@ -2808,6 +2808,15 @@ void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
 
+int32_t carafe_host_modifiers(void) {
+    int32_t m = 0;
+    if (GetKeyState(VK_MENU) < 0)    m |= 1;
+    if (GetKeyState(VK_CONTROL) < 0) m |= 2;
+    if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) m |= 4;
+    if (GetKeyState(VK_SHIFT) < 0)   m |= 8;
+    return m;
+}
+
 const char *carafe_host_system_locale(void) {
     static char buf[64];
     wchar_t wloc[LOCALE_NAME_MAX_LENGTH] = {};

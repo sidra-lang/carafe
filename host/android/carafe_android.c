@@ -2098,6 +2098,8 @@ int32_t carafe_host_dark_mode(void) {
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
 
+int32_t carafe_host_modifiers(void) { return 0; }
+
 const char *carafe_host_system_locale(void) {
     static char locBuf[64] = "en-US";
     JNIEnv *env = carafe_jni_env();

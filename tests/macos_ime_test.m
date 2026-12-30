@@ -61,6 +61,7 @@ void carafe_on_image_loaded(const char *url, double w, double h, void *fv) { (vo
 
 extern void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint);
 extern void carafe_host_blur_ime(void);
+extern int32_t carafe_host_modifiers(void);
 
 // Controllable mock IME bridge state
 static int32_t g_mock_bridge_enabled = 1;
@@ -414,6 +415,11 @@ int main(void) {
         [dlView onDisplayLink:(CADisplayLink *)mockLink];
         assert(dlView.redrawCalls == 2 && mockLink.paused == NO);
         puts("PASS 11: macOS CADisplayLink 4-VSync idle coast prevents pause/unpause VSync misses");
+
+        // 13. Live keyboard modifier query returns canonical 4-bit mask (0..15)
+        int32_t liveMods = carafe_host_modifiers();
+        assert((liveMods & ~0xF) == 0);
+        puts("PASS 12: macOS carafe_host_modifiers returns normalized 4-bit mask");
 
         puts("ALL macOS IME tests PASSED");
     }

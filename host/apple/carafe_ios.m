@@ -170,6 +170,8 @@ int32_t carafe_host_native_input_edit_menu(void) {
     return 0;
 }
 
+int32_t carafe_host_modifiers(void) { return 0; }
+
 void carafe_host_window_action(int32_t action) {
     (void)action;
 }

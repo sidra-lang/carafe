@@ -98,6 +98,7 @@ static int32_t carafe_platform_present_elastic_scroll(
 int32_t carafe_host_reduced_motion(void);
 int32_t carafe_host_dark_mode(void);
 int32_t carafe_host_native_input_edit_menu(void);
+int32_t carafe_host_modifiers(void);
 const char *carafe_host_system_locale(void) {
     static char buf[64];
     @autoreleasepool { NSString *l = NSLocale.preferredLanguages.firstObject ?: NSLocale.currentLocale.localeIdentifier ?: @""; strlcpy(buf, l.UTF8String ?: "", sizeof(buf)); }

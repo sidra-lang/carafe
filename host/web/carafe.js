@@ -3063,6 +3063,7 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     carafe_host_dark_mode: () =>
       (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)").matches) ? 1 : 0,
     carafe_host_native_input_edit_menu: () => 0,
+    carafe_host_modifiers: () => 0,
     carafe_host_system_locale: () =>
       (typeof navigator !== "undefined" && ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) || "",
     carafe_host_pick_files: (reqId, accept, multiple, maxBytes) => {
