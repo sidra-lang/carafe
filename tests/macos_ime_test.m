@@ -62,6 +62,7 @@ void carafe_on_image_loaded(const char *url, double w, double h, void *fv) { (vo
 extern void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint);
 extern void carafe_host_blur_ime(void);
 extern int32_t carafe_host_modifiers(void);
+extern void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, const char *keyEquiv, int32_t modMask, int32_t actionId);
 
 // Controllable mock IME bridge state
 static int32_t g_mock_bridge_enabled = 1;
@@ -420,6 +421,32 @@ int main(void) {
         int32_t liveMods = carafe_host_modifiers();
         assert((liveMods & ~0xF) == 0);
         puts("PASS 12: macOS carafe_host_modifiers returns normalized 4-bit mask");
+
+        // 14. Native menu registration is strictly idempotent (re-registering a full menu group
+        //     never duplicates items or separators and updates action tags in place).
+        NSMenu *testMainMenu = [[NSMenu alloc] initWithTitle:@""];
+        NSMenuItem *winItem = [[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
+        winItem.submenu = [[NSMenu alloc] initWithTitle:@"Window"];
+        [testMainMenu addItem:winItem];
+        [NSApp setMainMenu:testMainMenu];
+        for (int pass = 0; pass < 2; pass++) {
+            int32_t baseId = pass * 100;
+            carafe_host_add_menu_item("View", "Command Palette…", "P", 12, baseId + 1);
+            carafe_host_add_menu_item("View", "Live Filter Lens…", "F", 12, baseId + 2);
+            carafe_host_add_menu_item("View", "-", "", 0, baseId + 3);
+            carafe_host_add_menu_item("View", "Toggle Sidebar", "b", 4, baseId + 4);
+            carafe_host_add_menu_item("View", "-", "", 0, baseId + 5);
+            carafe_host_add_menu_item("View", "Toggle Light / Dark Theme", "T", 12, baseId + 6);
+        }
+        NSMenuItem *viewTop = [testMainMenu itemWithTitle:@"View"];
+        assert(viewTop != nil && viewTop.submenu != nil);
+        assert(viewTop.submenu.numberOfItems == 6); // 4 items + 2 separators, zero duplicates!
+        assert([viewTop.submenu itemAtIndex:0].tag == 101);
+        assert([viewTop.submenu itemAtIndex:2].isSeparatorItem);
+        assert([viewTop.submenu itemAtIndex:3].tag == 104);
+        assert([viewTop.submenu itemAtIndex:4].isSeparatorItem);
+        assert([viewTop.submenu itemAtIndex:5].tag == 106);
+        puts("PASS 13: macOS carafe_host_add_menu_item is strictly idempotent");
 
         puts("ALL macOS IME tests PASSED");
     }
