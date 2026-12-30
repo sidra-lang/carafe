@@ -2115,6 +2115,18 @@ void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     (void)enabled; (void)maxBytes;
 }
 
+void carafe_host_open_path_dialog(int32_t reqId, const char *title, int32_t multiple) {
+    (void)reqId; (void)title; (void)multiple;
+}
+
+void carafe_host_save_path_dialog(int32_t reqId, const char *title, const char *suggestedName) {
+    (void)reqId; (void)title; (void)suggestedName;
+}
+
+void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, const char *keyEquiv, int32_t modMask, int32_t actionId) {
+    (void)menuTitle; (void)itemTitle; (void)keyEquiv; (void)modMask; (void)actionId;
+}
+
 void carafe_host_upload_image(const char *url, const char *dataBase64) {
     if (!url || url[0] == '\0') return;
     CarafeImageEntry *e = gl_find_or_alloc_image(url, NULL);

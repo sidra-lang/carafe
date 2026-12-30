@@ -48,6 +48,9 @@ pub data AsyncHost {
     openUrl: String -> Void,
     requestRedraw: () -> Void,
     pickFiles: (Int, String, Bool, Int) -> Void,
+    openPathDialog: (Int, String, Int) -> Void,
+    savePathDialog: (Int, String, String) -> Void,
+    addMenuItem: (String, String, String, Int, Int) -> Void,
     setFileDrop: (Bool, Int) -> Void,
     uploadImage: (String, String) -> Void,
     configureFontSlot: (Int, String, Float, Int, Int) -> Void,
@@ -80,9 +83,12 @@ data AsyncState {
     timerCallbacks: Map Int TimerEntry,
     pasteCallbacks: Cell (List (String -> Void)),
     filePickCallbacks: Map Int (PickedFile -> Void),
+    pathDialogCallbacks: Map Int ((String, String) -> Void),
+    menuActionCallbacks: Map Int (() -> Void),
     fileDropCallbacks: Map Int FileDropEntry,
     imageRequestCallback: Cell (Option (String -> Void)),
     fileHandleCallback: Cell (Option ((String, Int, PickedFileHandle) -> Void)),
+    openFilePathCallback: Cell (Option (String -> Void)),
     fontInvalidatorHook: Cell (Option (() -> Void)),
 }
 
@@ -94,9 +100,12 @@ def asyncStateKey: SlotKey AsyncState = slotKeyNew(() -> AsyncState {
     timerCallbacks: mapNew(),
     pasteCallbacks: cell Nil,
     filePickCallbacks: mapNew(),
+    pathDialogCallbacks: mapNew(),
+    menuActionCallbacks: mapNew(),
     fileDropCallbacks: mapNew(),
     imageRequestCallback: cell None,
     fileHandleCallback: cell None,
+    openFilePathCallback: cell None,
     fontInvalidatorHook: cell None,
 })
 
@@ -126,6 +135,9 @@ pub def noopAsyncHost(): AsyncHost = AsyncHost {
     openUrl: _ -> (),
     requestRedraw: () -> (),
     pickFiles: (_, _, _, _) -> (),
+    openPathDialog: (_, _, _) -> (),
+    savePathDialog: (_, _, _) -> (),
+    addMenuItem: (_, _, _, _, _) -> (),
     setFileDrop: (_, _) -> (),
     uploadImage: (_, _) -> (),
     configureFontSlot: (_, _, _, _, _) -> (),
@@ -139,10 +151,13 @@ pub def installAsyncHost(h: AsyncHost): Void = {
     mapClear(asyncState().sseCallbacks);
     mapClear(asyncState().timerCallbacks);
     mapClear(asyncState().filePickCallbacks);
+    mapClear(asyncState().pathDialogCallbacks);
+    mapClear(asyncState().menuActionCallbacks);
     mapClear(asyncState().fileDropCallbacks);
     asyncState().pasteCallbacks <- Nil;
     asyncState().imageRequestCallback <- None;
     asyncState().fileHandleCallback <- None;
+    asyncState().openFilePathCallback <- None;
     asyncState().fontInvalidatorHook <- None
 }
 
@@ -173,9 +188,12 @@ pub def disposeAsyncHost(): Void = {
     mapClear(asyncState().sseCallbacks);
     mapClear(asyncState().timerCallbacks);
     mapClear(asyncState().filePickCallbacks);
+    mapClear(asyncState().pathDialogCallbacks);
+    mapClear(asyncState().menuActionCallbacks);
     mapClear(asyncState().fileDropCallbacks);
     (h.setFileDrop)(false, 0);
     asyncState().pasteCallbacks <- Nil;
+    asyncState().openFilePathCallback <- None;
     asyncState().host <- noopAsyncHost()
 }
 
@@ -217,6 +235,36 @@ pub def pickFiles(accept: String, multiple: Bool, maxBytes: Int, onFile: PickedF
     let id = nextAsyncId();
     mapInsert(asyncState().filePickCallbacks, id, onFile);
     (@asyncState().host).pickFiles(id, accept, multiple, maxBytes);
+    id
+}
+
+/// Open the OS native file-open dialog (`NSOpenPanel` on macOS, `GetOpenFileNameW` on Windows,
+/// `zenity`/`kdialog` on Linux) returning real local disk paths with zero temp-file copy and
+/// zero file-size limit.
+/// Invokes `onPath(path, err)` once per selected file (`err == ""`), or once with `("", "cancelled")` / error.
+pub def openFilePathDialog(title: String, multiple: Bool, onPath: (String, String) -> Void): Int = {
+    let id = nextAsyncId();
+    mapInsert(asyncState().pathDialogCallbacks, id, onPath);
+    (@asyncState().host).openPathDialog(id, title, if (multiple) 1 else 0);
+    id
+}
+
+/// Open the OS native folder-open dialog (`NSOpenPanel` with directories on macOS,
+/// `SHBrowseForFolderW` on Windows, `zenity`/`kdialog` on Linux) returning the real local folder path.
+pub def openFolderPathDialog(title: String, onPath: (String, String) -> Void): Int = {
+    let id = nextAsyncId();
+    mapInsert(asyncState().pathDialogCallbacks, id, onPath);
+    (@asyncState().host).openPathDialog(id, title, 2);
+    id
+}
+
+/// Open the OS native file-save dialog (`NSSavePanel` on macOS, `GetSaveFileNameW` on Windows,
+/// `zenity`/`kdialog` on Linux) returning the chosen local destination path.
+/// Invokes `onPath(path, err)` once with `(path, "")` or `("", "cancelled")` / error.
+pub def saveFilePathDialog(title: String, suggestedName: String, onPath: (String, String) -> Void): Int = {
+    let id = nextAsyncId();
+    mapInsert(asyncState().pathDialogCallbacks, id, onPath);
+    (@asyncState().host).savePathDialog(id, title, suggestedName);
     id
 }
 
@@ -534,5 +582,50 @@ pub def onFileHandle(cb: (String, Int, PickedFileHandle) -> Void): Void =
 /// Dispatch a host-held `PickedFileHandle` delivery; returns `true` if handled by Sidra.
 pub def dispatchFileHandle(kind: String, targetId: Int, f: PickedFileHandle): Bool = match @asyncState().fileHandleCallback {
     Some(cb) -> { cb(kind, targetId, f); true },
+    None -> false,
+}
+
+/// Deliver a local path selected via `openFilePathDialog` or `saveFilePathDialog`.
+pub def dispatchPathDialog(reqId: Int, path: String, isLast: Bool, err: String): Void =
+    match mapGet(asyncState().pathDialogCallbacks, reqId) {
+        Some(cb) -> {
+            if (isLast) {
+                let _ = mapRemove(asyncState().pathDialogCallbacks, reqId);
+                ()
+            };
+            cb(path, err)
+        },
+        None -> (),
+    }
+
+/// Register a handler for OS-initiated local file opens (Finder "Open With", double-clicking
+/// an associated document, Dock drop, or dragging local files onto the window).
+pub def onOpenFilePath(cb: String -> Void): Void =
+    asyncState().openFilePathCallback <- Some(cb)
+
+/// Dispatch an OS-initiated local file open; returns `true` if handled by Sidra.
+pub def dispatchOpenFilePath(path: String): Bool = match @asyncState().openFilePathCallback {
+    Some(cb) -> { cb(path); true },
+    None -> false,
+}
+
+/// Register a native desktop menu bar item (macOS `NSMenu`; no-op on mobile/Web).
+/// Pass `itemTitle == "-"` to insert a separator. `modMask` bits: 1=Alt, 2=Ctrl, 4=Cmd, 8=Shift.
+pub def addNativeMenuItem(
+    menuTitle: String,
+    itemTitle: String,
+    keyEquiv: String,
+    modMask: Int,
+    onAction: () -> Void
+): Int = {
+    let id = nextAsyncId();
+    mapInsert(asyncState().menuActionCallbacks, id, onAction);
+    (@asyncState().host).addMenuItem(menuTitle, itemTitle, keyEquiv, modMask, id);
+    id
+}
+
+/// Dispatch a native menu bar action by ID; returns `true` if handled by Sidra.
+pub def dispatchMenuAction(actionId: Int): Bool = match mapGet(asyncState().menuActionCallbacks, actionId) {
+    Some(cb) -> { cb(); true },
     None -> false,
 }

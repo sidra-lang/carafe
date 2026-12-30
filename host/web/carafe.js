@@ -3091,6 +3091,21 @@ export async function mountCarafe(canvas, glueUrl, opts) {
       fileDropMaxBytes = (maxBytes | 0) > 0 ? (maxBytes | 0) : DEFAULT_MAX_FILE_BYTES;
       if (!fileDropEnabled) fileDragDepth = 0;
     },
+    carafe_host_open_path_dialog: (reqId, _title, _multiple) => {
+      if (gen !== instanceGen) return;
+      if (api && typeof api.carafe_on_path_dialog === "function") {
+        api.carafe_on_path_dialog(reqId | 0, "", 1, "unsupported");
+        scheduleRedraw(inStepFrame);
+      }
+    },
+    carafe_host_save_path_dialog: (reqId, _title, _suggestedName) => {
+      if (gen !== instanceGen) return;
+      if (api && typeof api.carafe_on_path_dialog === "function") {
+        api.carafe_on_path_dialog(reqId | 0, "", 1, "unsupported");
+        scheduleRedraw(inStepFrame);
+      }
+    },
+    carafe_host_add_menu_item: (_menuTitle, _itemTitle, _keyEquiv, _modMask, _actionId) => {},
     carafe_host_upload_image: (url, dataBase64) => {
       if (gen === instanceGen) renderer.uploadImage(url, dataBase64);
     },

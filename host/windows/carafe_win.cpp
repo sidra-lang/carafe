@@ -31,6 +31,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 
 #include <ctype.h>
@@ -102,6 +103,9 @@ extern void        carafe_on_status_bar_tap(void *fv);
 extern uint8_t     carafe_on_image_request(const char *url, void *fv);
 extern void        carafe_on_file_picked(int32_t reqId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv);
 extern uint8_t     carafe_on_file_handle(const char *kind, int32_t targetId, int32_t handleId, const char *name, const char *mime, int32_t sz, const char *err, void *fv);
+extern void        carafe_on_path_dialog(int32_t reqId, const char *path, int32_t isLast, const char *err, void *fv);
+extern uint8_t     carafe_on_open_file_path(const char *path, void *fv);
+extern uint8_t     carafe_on_menu_action(int32_t actionId, void *fv);
 extern int32_t     carafe_file_paste_info(int32_t field, void *fv);
 extern void        carafe_on_file_pasted(int32_t nodeId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv);
 extern void        carafe_on_sse_chunk(int32_t subId, const char *chunk, void *fv);
@@ -126,6 +130,9 @@ void        carafe_def_on_status_bar_tap(void *fv) { (void)fv; }
 uint8_t     carafe_def_on_image_request(const char *u, void *fv) { (void)u;(void)fv; return 0; }
 void        carafe_def_on_file_picked(int32_t r, const char *n, const char *m, int32_t s, const char *b, const char *e, void *fv) { (void)r;(void)n;(void)m;(void)s;(void)b;(void)e;(void)fv; }
 uint8_t     carafe_def_on_file_handle(const char *k, int32_t t, int32_t h, const char *n, const char *m, int32_t s, const char *e, void *fv) { (void)k;(void)t;(void)h;(void)n;(void)m;(void)s;(void)e;(void)fv; return 0; }
+void        carafe_def_on_path_dialog(int32_t r, const char *p, int32_t l, const char *e, void *fv) { (void)r;(void)p;(void)l;(void)e;(void)fv; }
+uint8_t     carafe_def_on_open_file_path(const char *p, void *fv) { (void)p;(void)fv; return 0; }
+uint8_t     carafe_def_on_menu_action(int32_t id, void *fv) { (void)id;(void)fv; return 0; }
 int32_t     carafe_def_file_paste_info(int32_t f, void *fv) { (void)f;(void)fv; return 0; }
 void        carafe_def_on_file_pasted(int32_t nid, const char *n, const char *m, int32_t s, const char *b, const char *e, void *fv) { (void)nid;(void)n;(void)m;(void)s;(void)b;(void)e;(void)fv; }
 void        carafe_def_on_sse_chunk(int32_t id, const char *c, void *fv) { (void)id;(void)c;(void)fv; }
@@ -152,6 +159,9 @@ int32_t     carafe_def_ime_move_vertical(int32_t p, int32_t l, void *fv) { (void
 #pragma comment(linker, "/alternatename:carafe_on_image_request=carafe_def_on_image_request")
 #pragma comment(linker, "/alternatename:carafe_on_file_picked=carafe_def_on_file_picked")
 #pragma comment(linker, "/alternatename:carafe_on_file_handle=carafe_def_on_file_handle")
+#pragma comment(linker, "/alternatename:carafe_on_path_dialog=carafe_def_on_path_dialog")
+#pragma comment(linker, "/alternatename:carafe_on_open_file_path=carafe_def_on_open_file_path")
+#pragma comment(linker, "/alternatename:carafe_on_menu_action=carafe_def_on_menu_action")
 #pragma comment(linker, "/alternatename:carafe_file_paste_info=carafe_def_file_paste_info")
 #pragma comment(linker, "/alternatename:carafe_on_file_pasted=carafe_def_on_file_pasted")
 #pragma comment(linker, "/alternatename:carafe_on_sse_chunk=carafe_def_on_sse_chunk")
@@ -284,6 +294,7 @@ enum AsyncMsgKind {
     ASYNC_IMG_DATA  = 4,
     ASYNC_IMG_FAIL  = 5,
     ASYNC_FILE_PICK = 6,
+    ASYNC_PATH_DIALOG = 7,
 };
 
 typedef struct AsyncMsg {
@@ -2450,6 +2461,136 @@ static DWORD WINAPI win_pick_files_thread(LPVOID lp) {
     return 0;
 }
 
+typedef struct { int32_t reqId; int32_t flags; char *title; char *suggestedName; } PathDialogArg;
+
+static DWORD WINAPI win_open_path_dialog_thread(LPVOID lp) {
+    PathDialogArg *a = (PathDialogArg *)lp;
+    int multiple = (a->flags & 1) != 0;
+    int dirsOnly = (a->flags & 2) != 0;
+    wchar_t *wTitle = (a->title && a->title[0]) ? win_utf8_to_wide(a->title, -1, NULL) : NULL;
+
+    if (dirsOnly) {
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        BROWSEINFOW bi = {};
+        bi.hwndOwner = g_hwnd;
+        bi.lpszTitle = wTitle ? wTitle : L"Open Folder";
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+        wchar_t dirBuf[MAX_PATH * 2] = {};
+        if (pidl && SHGetPathFromIDListW(pidl, dirBuf)) {
+            char *u8 = win_wide_to_utf8(dirBuf, -1, NULL);
+            AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+            if (m) {
+                m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = 1;
+                m->s1 = u8 ? u8 : win_strdup(""); m->s3 = win_strdup("");
+                win_post_async(m);
+            } else free(u8);
+        } else {
+            AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+            if (m) {
+                m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = 1;
+                m->s1 = win_strdup(""); m->s3 = win_strdup("cancelled");
+                win_post_async(m);
+            }
+        }
+        if (pidl) CoTaskMemFree(pidl);
+        CoUninitialize();
+        free(wTitle); free(a->title); free(a->suggestedName); free(a);
+        return 0;
+    }
+
+    wchar_t fileBuf[32768] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"All Files\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = 32768;
+    ofn.lpstrTitle = wTitle;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_EXPLORER | (multiple ? OFN_ALLOWMULTISELECT : 0);
+
+    if (!GetOpenFileNameW(&ofn)) {
+        AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+        if (m) {
+            m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = 1;
+            m->s1 = win_strdup(""); m->s3 = win_strdup("cancelled");
+            win_post_async(m);
+        }
+        free(wTitle); free(a->title); free(a->suggestedName); free(a);
+        return 0;
+    }
+
+    size_t firstLen = wcslen(fileBuf);
+    if (fileBuf[firstLen + 1] == 0) {
+        char *u8 = win_wide_to_utf8(fileBuf, -1, NULL);
+        AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+        if (m) {
+            m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = 1;
+            m->s1 = u8 ? u8 : win_strdup(""); m->s3 = win_strdup("");
+            win_post_async(m);
+        } else free(u8);
+    } else {
+        const wchar_t *dir = fileBuf;
+        const wchar_t *p = fileBuf + firstLen + 1;
+        while (*p) {
+            const wchar_t *next = p + wcslen(p) + 1;
+            wchar_t full[MAX_PATH * 2];
+            _snwprintf(full, MAX_PATH * 2, L"%s\\%s", dir, p);
+            char *u8 = win_wide_to_utf8(full, -1, NULL);
+            AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+            if (m) {
+                m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = (*next == 0) ? 1 : 0;
+                m->s1 = u8 ? u8 : win_strdup(""); m->s3 = win_strdup("");
+                win_post_async(m);
+            } else free(u8);
+            p = next;
+        }
+    }
+    free(wTitle); free(a->title); free(a->suggestedName); free(a);
+    return 0;
+}
+
+static DWORD WINAPI win_save_path_dialog_thread(LPVOID lp) {
+    PathDialogArg *a = (PathDialogArg *)lp;
+    wchar_t fileBuf[32768] = {};
+    if (a->suggestedName && a->suggestedName[0]) {
+        wchar_t *wName = win_utf8_to_wide(a->suggestedName, -1, NULL);
+        if (wName) {
+            wcsncpy(fileBuf, wName, 32767);
+            fileBuf[32767] = 0;
+            free(wName);
+        }
+    }
+    wchar_t *wTitle = (a->title && a->title[0]) ? win_utf8_to_wide(a->title, -1, NULL) : NULL;
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"All Files\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = 32768;
+    ofn.lpstrTitle = wTitle;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_EXPLORER | OFN_PATHMUSTEXIST;
+
+    if (!GetSaveFileNameW(&ofn)) {
+        AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+        if (m) {
+            m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = 1;
+            m->s1 = win_strdup(""); m->s3 = win_strdup("cancelled");
+            win_post_async(m);
+        }
+    } else {
+        char *u8 = win_wide_to_utf8(fileBuf, -1, NULL);
+        AsyncMsg *m = (AsyncMsg *)calloc(1, sizeof(AsyncMsg));
+        if (m) {
+            m->kind = ASYNC_PATH_DIALOG; m->id = a->reqId; m->extra = 1;
+            m->s1 = u8 ? u8 : win_strdup(""); m->s3 = win_strdup("");
+            win_post_async(m);
+        } else free(u8);
+    }
+    free(wTitle); free(a->title); free(a->suggestedName); free(a);
+    return 0;
+}
+
 typedef struct { int used; int32_t id; int repeat; } WinTimerEntry;
 #define MAX_WIN_TIMERS 128
 static WinTimerEntry g_timers[MAX_WIN_TIMERS];
@@ -2836,6 +2977,29 @@ void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple,
     if (th) CloseHandle(th); else free(a);
 }
 
+void carafe_host_open_path_dialog(int32_t reqId, const char *title, int32_t flags) {
+    PathDialogArg *a = (PathDialogArg *)calloc(1, sizeof(PathDialogArg));
+    if (!a) return;
+    a->reqId = reqId; a->flags = flags;
+    a->title = title ? win_strdup(title) : NULL;
+    HANDLE th = CreateThread(NULL, 0, win_open_path_dialog_thread, a, 0, NULL);
+    if (th) CloseHandle(th); else { free(a->title); free(a); }
+}
+
+void carafe_host_save_path_dialog(int32_t reqId, const char *title, const char *suggestedName) {
+    PathDialogArg *a = (PathDialogArg *)calloc(1, sizeof(PathDialogArg));
+    if (!a) return;
+    a->reqId = reqId;
+    a->title = title ? win_strdup(title) : NULL;
+    a->suggestedName = suggestedName ? win_strdup(suggestedName) : NULL;
+    HANDLE th = CreateThread(NULL, 0, win_save_path_dialog_thread, a, 0, NULL);
+    if (th) CloseHandle(th); else { free(a->title); free(a->suggestedName); free(a); }
+}
+
+void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, const char *keyEquiv, int32_t modMask, int32_t actionId) {
+    (void)menuTitle; (void)itemTitle; (void)keyEquiv; (void)modMask; (void)actionId;
+}
+
 void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
     g_file_drop_max = maxBytes;
     if (g_hwnd) DragAcceptFiles(g_hwnd, enabled != 0);
@@ -2942,6 +3106,9 @@ static void win_drain_async(void) {
                 if (m->extra) carafe_host_file_close(m->extra);
                 carafe_on_file_picked(m->id, m->s1 ? m->s1 : "", m->s2 ? m->s2 : "", m->status, "", m->s3 ? m->s3 : "", NULL);
             }
+            dirty = 1;
+        } else if (m->kind == ASYNC_PATH_DIALOG) {
+            carafe_on_path_dialog(m->id, m->s1 ? m->s1 : "", m->extra, m->s3 ? m->s3 : "", NULL);
             dirty = 1;
         }
         free(m->s1); free(m->s2); free(m->s3); free(m->bytes); free(m);
@@ -3231,6 +3398,10 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             for (UINT i = 0; i < count; i++) {
                 wchar_t fpath[MAX_PATH * 2];
                 if (DragQueryFileW(hDrop, i, fpath, MAX_PATH * 2)) {
+                    char *fullUtf8 = win_wide_to_utf8(fpath, -1, NULL);
+                    uint8_t openedDirect = fullUtf8 ? carafe_on_open_file_path(fullUtf8, NULL) : 0;
+                    free(fullUtf8);
+                    if (openedDirect) continue;
                     WIN32_FILE_ATTRIBUTE_DATA fad;
                     if (GetFileAttributesExW(fpath, GetFileExInfoStandard, &fad) && !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                         uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
@@ -3351,6 +3522,7 @@ int main(int argc, char **argv) {
     if (GetModuleFileNameW(NULL, exePath, MAX_PATH)) {
         const wchar_t *base = PathFindFileNameW(exePath);
         if (base && _wcsnicmp(base, L"carafe", 6) == 0) winTitle = L"Carafe — Pure Sidra GPU UI";
+        else if (base && _wcsnicmp(base, L"tamp", 4) == 0) winTitle = L"Tamp";
     }
 
     g_hwnd = CreateWindowExW(
@@ -3359,6 +3531,7 @@ int main(int argc, char **argv) {
         NULL, NULL, hInst, NULL
     );
     if (!g_hwnd) return 1;
+    DragAcceptFiles(g_hwnd, TRUE);
 
     // Extend a 1px DWM frame into the client area to keep Win11 rounded corners, shadow & Aero Snap.
     MARGINS dwmMargins = { 0, 0, 1, 0 };
