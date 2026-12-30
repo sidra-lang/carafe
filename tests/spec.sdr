@@ -9034,6 +9034,7 @@ def main(): Void = {
     testWave4BR2ReviewRegressions();
     testWave4BR3EntryIdBatchRegression();
     testInputAutocompleteKeyAndRangePrimitives();
+    testAdaptiveSheetSkirtAndPressFocusCallbacks();
     testWave4BMicrofixSelectionNavPopover();
     testOverlayAnimFboAndFocusRootfix();
     testIosLongPressSelect();
@@ -21203,4 +21204,115 @@ def testInputAutocompleteKeyAndRangePrimitives(): Void = {
 
     runtimeDispose(t.rt);
     printLn("[PASS] Input autocomplete primitives: onKey Escape/Tab interception, replaceInputRange mid-text caret & Cmd+Z undo")
+}
+
+def testAdaptiveSheetSkirtAndPressFocusCallbacks(): Void = {
+    // 1. adaptiveSheet upward rubber-band overdrag (-48px) must show 76px bottom skirt with zero scrim gap & 0 Base repaints
+    let open = signal(true);
+    let anchor = popoverAnchor();
+    let sp = SheetSpec { ..sheetSpec(), detents: [0.6], initialDetentIdx: 0, panelTestId: "skirt-sh-panel" };
+    let t = testerNewDsl(390.0, 844.0, () ->
+        dsl.stack([
+            dsl.emptyBox() |> fill |> bg(rgb(250, 250, 252)),
+            dsl.emptyBox() |> width(80.0) |> height(32.0) |> bindAnchor(anchor),
+            adaptiveSheet(open, anchor, sp, () -> open := false, (_close, _w, _h) ->
+                dsl.col([dsl.text("Sheet Content") |> size(14.0)]) |> fill |> alignStretch
+            ),
+        ]) |> fill
+    );
+    let _ = testerStep(t);
+    let _ = testerSettleAnims(t);
+    // At rest: skirt is hidden (opacity == 0)
+    match testerFindTag(t, "carafe-sheet-skirt") {
+        Some(sk) -> assert(nodeOpacity(sk) < 0.01),
+        None -> assert(false),
+    };
+    let base0 = testerBaseRepaintCount(t);
+    let hRect = testerBounds(t, "carafe-sheet-handle");
+    let hx = hRect.x + hRect.w * 0.5;
+    let hy = hRect.y + hRect.h * 0.5;
+    // Drag upward 320px at max detent -> triggers rubberBand up to -48px
+    runtimeTouchStart(t.rt, hx, hy);
+    let _ = testerAdvanceMs(t, 16);
+    runtimeTouchMove(t.rt, hx, hy - 320.0);
+    let _ = testerStep(t);
+    let panDy = match testerFindTag(t, "skirt-sh-panel") {
+        Some(pn) -> nodeOffsetY(pn),
+        None -> 0.0,
+    };
+    assert(panDy < -15.0 && panDy >= -48.5);
+    match testerFindTag(t, "carafe-sheet-skirt") {
+        Some(sk) -> {
+            let sr = testerBounds(t, "carafe-sheet-skirt");
+            let visTop = sr.y + nodeOffsetY(sk);
+            let visBot = visTop + sr.h;
+            let panVisBot = 844.0 + panDy;
+            assert(nodeOpacity(sk) > 0.99);
+            assert(visTop <= panVisBot + 1.0);
+            assert(visBot >= 844.0 - 0.5)
+        },
+        None -> assert(false),
+    };
+    assert(testerBaseRepaintCount(t) == base0);
+    runtimeTouchEnd(t.rt, hx, hy - 320.0);
+    let _ = testerStep(t);
+    let _ = testerSettleAnims(t);
+    match testerFindTag(t, "carafe-sheet-skirt") {
+        Some(sk) -> assert(nodeOpacity(sk) < 0.01),
+        None -> assert(false),
+    };
+    runtimeDispose(t.rt);
+
+    // 2. onPressChange fires immediately on pointerDown (true) and pointerUp (false)
+    //    onFocusChange fires focusWithin enter (true) and leave (false)
+    let pressLog: Vec Bool = vecNew();
+    let focusLog: Vec Bool = vecNew();
+    let clicks = cell 0;
+    let fc1 = focusController();
+    let fc2 = focusController();
+    let t2 = testerNewDsl(360.0, 200.0, () -> {
+        let btn = dsl.row([dsl.text("Press Me") |> size(13.0)])
+            |> width(120.0)
+            |> height(36.0)
+            |> carafe.view.onPressChange(p -> vecPush(pressLog, p))
+            |> onClick(() -> { clicks <- @clicks + 1 })
+            |> testId("press-btn");
+        let inp1 = dsl.emptyBox()
+            |> width(140.0)
+            |> height(32.0)
+            |> bindFocus(fc1)
+            |> testId("focus-inp1");
+        let _ = carafe.view.withNode(inp1, (n: TreeNode) -> { setNodeIsTextInput(n, true); setNodeFocusable(n, true) });
+        let inp2 = dsl.emptyBox()
+            |> width(140.0)
+            |> height(32.0)
+            |> bindFocus(fc2)
+            |> testId("focus-inp2");
+        let _ = carafe.view.withNode(inp2, (n: TreeNode) -> { setNodeIsTextInput(n, true); setNodeFocusable(n, true) });
+        let wrap1 = dsl.col([inp1])
+            |> carafe.view.onFocusChange(f -> vecPush(focusLog, f))
+            |> testId("focus-wrap");
+        dsl.col([btn, wrap1, inp2]) |> fill
+    });
+    let _ = testerStep(t2);
+    let br = testerBounds(t2, "press-btn");
+    let bx = br.x + br.w * 0.5;
+    let by = br.y + br.h * 0.5;
+    let _ = carafe.headless.handlePointerDown(t2.rt.tree, bx, by);
+    assert(vecLen(pressLog) == 1 && match vecGet(pressLog, 0) { Some(true) -> true, _ -> false });
+    assert(@clicks == 0);
+    let _ = carafe.headless.handlePointerUp(t2.rt.tree, bx, by);
+    assert(vecLen(pressLog) == 2 && match vecGet(pressLog, 1) { Some(false) -> true, _ -> false });
+    assert(@clicks == 1);
+
+    // Focus inp1 inside wrap1 -> wrap1 onFocusChange(true); focus inp2 -> wrap1 onFocusChange(false)
+    focusInput(fc1);
+    let _ = testerStep(t2);
+    assert(vecLen(focusLog) == 1 && match vecGet(focusLog, 0) { Some(true) -> true, _ -> false });
+    focusInput(fc2);
+    let _ = testerStep(t2);
+    assert(vecLen(focusLog) == 2 && match vecGet(focusLog, 1) { Some(false) -> true, _ -> false });
+    runtimeDispose(t2.rt);
+
+    printLn("[PASS] adaptiveSheet 64px anti-gap bottom skirt, onPressChange pointerDown/Up & onFocusChange focusWithin")
 }
