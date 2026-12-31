@@ -8,6 +8,9 @@ use carafe.apple.ffi.{isAppleHost, cfStringIsSurrogateLow}
 use carafe.apple.ios.{
   u16Slice, u16Prefix, u16Suffix, u16DeleteRange, u16UnitAt,
   iosSnapPosOffset, iosCanPerformEditAction,
+  IosPasteKind, PasteNone, PastePlainText, PasteFile,
+  iosIsConcreteFileUti, iosIsTextOrMetadataUti, iosSelectPasteProviderType,
+  iosClassifyPaste, iosSanitizePasteFilename, iosFallbackMimeForExt, iosFallbackExtForUti,
 }
 
 def testUtf16AndSurrogateSnap(): Void = {
@@ -109,9 +112,103 @@ def testNestedMutationAndOsVersion(): Void = {
   }
 }
 
+def testIosPasteClassificationAndFilenames(): Void = {
+  // 1. Concrete file UTIs vs plain-text / web / dynamic UTIs
+  assert(iosIsConcreteFileUti("com.apple.log"));
+  assert(iosIsConcreteFileUti("com.adobe.pdf"));
+  assert(iosIsConcreteFileUti("public.json"));
+  assert(iosIsConcreteFileUti("net.daringfireball.markdown"));
+  assert(iosIsConcreteFileUti("public.zip-archive"));
+  assert(iosIsConcreteFileUti("public.file-url"));
+  assert(iosIsConcreteFileUti("org.openxmlformats.wordprocessingml.document"));
+  assert(!iosIsConcreteFileUti("public.utf8-plain-text"));
+  assert(!iosIsConcreteFileUti("public.plain-text"));
+  assert(!iosIsConcreteFileUti("public.html"));
+  assert(!iosIsConcreteFileUti("public.rtf"));
+  assert(!iosIsConcreteFileUti("public.url"));
+  assert(!iosIsConcreteFileUti("dyn.ah62d4rv4ge80n5db"));
+
+  assert(iosIsTextOrMetadataUti("public.utf8-plain-text"));
+  assert(iosIsTextOrMetadataUti("public.html"));
+  assert(iosIsTextOrMetadataUti("public.rtf"));
+  assert(iosIsTextOrMetadataUti("org.chromium.web-custom-data"));
+  assert(iosIsTextOrMetadataUti("dyn.ah62d4rv4ge80n5db"));
+  assert(!iosIsTextOrMetadataUti("com.apple.log"));
+  assert(!iosIsTextOrMetadataUti("com.adobe.pdf"));
+
+  // 2. Ordinary copied text MUST NEVER become a .txt attachment!
+  let plainUtis = ["public.utf8-plain-text"];
+  assert(iosSelectPasteProviderType(plainUtis, "", false, true) == "");
+  assert(iosClassifyPaste(true, false, false, "", true, false) == PastePlainText);
+
+  let richWebUtis = ["public.utf8-plain-text", "public.html", "org.chromium.web-custom-data", "dyn.ah62d4rv4ge80n5db"];
+  assert(iosSelectPasteProviderType(richWebUtis, "", false, true) == "");
+  assert(iosClassifyPaste(true, false, false, "", true, false) == PastePlainText);
+
+  let urlUtis = ["public.url", "public.utf8-plain-text"];
+  assert(iosSelectPasteProviderType(urlUtis, "", false, true) == "");
+  assert(iosClassifyPaste(true, false, false, "", true, false) == PastePlainText);
+
+  let notesRtfUtis = ["public.rtf", "com.apple.flat-rtfd", "public.utf8-plain-text", "com.apple.notes.richtext"];
+  assert(iosSelectPasteProviderType(notesRtfUtis, "", false, true) == "");
+  assert(iosClassifyPaste(true, false, false, "", true, false) == PastePlainText);
+
+  // 3. Copied files (from Files app or Loom diag log "Copy file") MUST route as PasteFile!
+  let logUtis = ["com.apple.log", "public.plain-text"];
+  assert(iosSelectPasteProviderType(logUtis, "loom-conn-debug-20261231-174000.log", false, true) == "com.apple.log");
+  assert(iosClassifyPaste(true, false, true, "com.apple.log", true, false) == PasteFile);
+  // Even without suggestedName, com.apple.log is a concrete file UTI
+  assert(iosSelectPasteProviderType(logUtis, "", false, true) == "com.apple.log");
+  assert(iosClassifyPaste(true, false, false, "com.apple.log", true, false) == PasteFile);
+
+  // Plain-text file WITH suggestedName (e.g. notes.txt copied as file) -> PasteFile
+  let txtFileUtis = ["public.plain-text"];
+  assert(iosSelectPasteProviderType(txtFileUtis, "notes.txt", false, true) == "public.plain-text");
+  assert(iosClassifyPaste(true, false, true, "public.plain-text", true, false) == PasteFile);
+
+  // File URL even when paired with string path -> prefer public.file-url and route as PasteFile
+  assert(iosSelectPasteProviderType(["public.file-url", "public.utf8-plain-text"], "", true, true) == "public.file-url");
+  assert(iosClassifyPaste(true, true, false, "public.file-url", true, false) == PasteFile);
+
+  // PDF / JSON / ZIP / MP4 -> PasteFile
+  assert(iosSelectPasteProviderType(["com.adobe.pdf"], "report.pdf", false, false) == "com.adobe.pdf");
+  assert(iosSelectPasteProviderType(["public.json"], "", false, true) == "public.json");
+  assert(iosSelectPasteProviderType(["public.zip-archive"], "archive.zip", false, false) == "public.zip-archive");
+
+  // Image without strings -> PasteFile
+  assert(iosClassifyPaste(true, false, false, "", false, true) == PasteFile);
+
+  // When filePasteEnabled is false, only plain text is pasteable
+  assert(iosClassifyPaste(false, true, true, "com.apple.log", true, true) == PastePlainText);
+  assert(iosClassifyPaste(false, true, true, "com.adobe.pdf", false, true) == PasteNone);
+
+  // 4. Filename sanitization & fallback MIME/extension
+  assert(iosSanitizePasteFilename("loom-conn-debug-20261231-174000.log", "log") == "loom-conn-debug-20261231-174000.log");
+  assert(iosSanitizePasteFilename("../../etc/passwd", "txt") == "passwd.txt");
+  assert(iosSanitizePasteFilename("report", "pdf") == "report.pdf");
+  assert(iosSanitizePasteFilename("", "txt") == "pasted-file.txt");
+  assert(iosSanitizePasteFilename("..", "log") == "pasted-file.log");
+  assert(iosSanitizePasteFilename(".secret", "txt") == "pasted-file.secret");
+  assert(iosSanitizePasteFilename("photo.HEIC", "jpg") == "photo.HEIC");
+
+  assert(iosFallbackMimeForExt("log") == "text/plain");
+  assert(iosFallbackMimeForExt(".TXT") == "text/plain");
+  assert(iosFallbackMimeForExt("md") == "text/markdown");
+  assert(iosFallbackMimeForExt("json") == "application/json");
+  assert(iosFallbackMimeForExt("pdf") == "application/pdf");
+  assert(iosFallbackMimeForExt("unknown") == "application/octet-stream");
+
+  assert(iosFallbackExtForUti("com.apple.log") == "log");
+  assert(iosFallbackExtForUti("public.plain-text") == "txt");
+  assert(iosFallbackExtForUti("com.adobe.pdf") == "pdf");
+  assert(iosFallbackExtForUti("public.json") == "json");
+  assert(iosFallbackExtForUti("public.data") == "bin")
+}
+
 def main(): Void = {
   testUtf16AndSurrogateSnap();
   testEditMenuActionMatrix();
   testNestedMutationAndOsVersion();
+  testIosPasteClassificationAndFilenames();
   printLn("ALL iOS text-input contract tests PASSED")
 }

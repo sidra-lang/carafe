@@ -56,6 +56,7 @@ use carafe.apple.ffi.{
   rcTrimIfAvailable, cfStringIsSurrogateLow,
   lmsg0, lmsg1Ptr, lmsg1LPtr, lmsgVoid0, lmsgVoid1LPtr, lmsgI64_0, lmsgF64_0,
   isKindOfClassRaw, nsMutDictNew, nsMutDictSetRawKeyValId, nsMutArrayNew, nsMutArrayAddId,
+  formatTimestampedPasteName,
   cbAddMethod, cbAddClassMethod,
 }
 use carafe.apple.callbacks.{
@@ -128,6 +129,7 @@ extern "objc_msgSend" def c_imB64Enc(o: local Ptr, s: Sel, opts: Int): Option Pt
 extern "objc_msgSend" def c_imSceneCfg(o: local Ptr, s: Sel, nm: local Ptr, role: local Ptr): Option Ptr
 extern "objc_msgSend" def c_imRangeEnclosing(tok: local Ptr, s: Sel, pos: local Ptr, gran: Int, dir: Int): Option Ptr
 extern "objc_msgSend" def c_imDataForPbType(pb: local Ptr, s: Sel, t: local Ptr): Option Ptr
+extern "objc_msgSend" def c_imContainsPbTypes(pb: local Ptr, s: Sel, types: local Ptr): Bool
 extern "objc_msgSend" def c_imAddCompletion(anim: local Ptr, s: Sel, blk: local Ptr): Void
 
 extern "objc_msgSendSuper" def c_isupVoid0(sup: local Ptr, s: Sel): Void
@@ -660,7 +662,9 @@ def iosDismissEditMenu(st: IosViewState): Void = {
 def iosCanPasteFromPb(pbRaw: Ptr): Bool =
   if (!ptrIsNonNull(pbRaw)) false
   else if (c_imBool0(pbRaw, sel("hasStrings"))) true
-  else c_imBool0(pbRaw, sel("hasImages")) && cbCarafeFilePasteInfo(0) > 0
+  else if (cbCarafeFilePasteInfo(0) <= 0) false
+  else if (c_imBool0(pbRaw, sel("hasImages")) || c_imBool0(pbRaw, sel("hasURLs"))) true
+  else iosPasteboardHasFileTypesSafe(pbRaw)
 
 def iosHasAvailableEditMenuActions(viewPtr: Ptr, st: IosViewState): Bool =
   if (!c_imBool0(viewPtr, sel("isFirstResponder")) || !@st.ivImeFocused || strLen(@st.ivMarkedText) > 0) false
@@ -902,12 +906,426 @@ def iosTopPresentingVc(viewPtr: Ptr): Option Ptr = {
 // iOS Pasteboard Image Delivery & File Pickers
 // ============================================================================
 
+// ============================================================================
+// iOS Pasteboard File/Image Classification & Delivery (Pure Sidra)
+// ============================================================================
+
+/// High-level paste routing result for `UIPasteboard` on iOS.
+pub data IosPasteKind {
+  PasteNone,
+  PastePlainText,
+  PasteFile,
+} : Eq
+
+/// True when `uti` is a concrete non-ambiguous file UTI (e.g. `.log`, `.pdf`, `.json`,
+/// `.md`, archives, media, Office/iWork docs, source code, or `public.file-url`) rather
+/// than a generic plain-text/HTML/RTF/web/dynamic clipboard metadata representation.
+pub def iosIsConcreteFileUti(uti: String): Bool = {
+  let u = asciiLower(strTrim(uti));
+  if (strLen(u) == 0 || strStartsWith(u, "dyn.")) false
+  else if (
+    u == "public.file-url"
+    || u == "com.apple.log"
+    || u == "net.daringfireball.markdown"
+    || u == "public.json"
+    || u == "public.xml"
+    || u == "public.yaml"
+    || u == "public.comma-separated-values-text"
+    || u == "public.source-code"
+    || u == "public.shell-script"
+    || u == "public.python-script"
+    || u == "public.c-source"
+    || u == "public.c-header"
+    || u == "public.c-plus-plus-source"
+    || u == "public.objective-c-source"
+    || u == "public.swift-source"
+    || u == "public.script"
+    || u == "com.adobe.pdf"
+    || u == "public.archive"
+    || u == "public.zip-archive"
+    || u == "org.gnu.gnu-zip-archive"
+    || u == "org.tukaani.tar-archive"
+    || u == "com.rarlab.rar-archive"
+    || u == "org.7-zip.7-zip-archive"
+    || u == "public.image"
+    || u == "public.png"
+    || u == "public.jpeg"
+    || u == "public.heic"
+    || u == "public.heif"
+    || u == "com.compuserve.gif"
+    || u == "org.webmproject.webp"
+    || u == "public.svg-image"
+    || u == "public.tiff"
+    || u == "public.movie"
+    || u == "public.video"
+    || u == "public.mpeg-4"
+    || u == "com.apple.quicktime-movie"
+    || u == "public.avi"
+    || u == "public.audio"
+    || u == "public.mp3"
+    || u == "public.mpeg-4-audio"
+    || u == "com.microsoft.waveform-audio"
+  ) true
+  else strStartsWith(u, "org.openxmlformats.")
+    || strStartsWith(u, "com.microsoft.word.")
+    || strStartsWith(u, "com.microsoft.excel.")
+    || strStartsWith(u, "com.microsoft.powerpoint.")
+    || strStartsWith(u, "com.apple.iwork.")
+}
+
+/// True when `uti` is ordinary text/rich-text/web/app-private metadata that commonly
+/// accompanies plain-text copies from Safari, Chrome, Notes, or chat apps.
+pub def iosIsTextOrMetadataUti(uti: String): Bool = {
+  let u = asciiLower(strTrim(uti));
+  strLen(u) == 0
+    || strStartsWith(u, "dyn.")
+    || strStartsWith(u, "org.chromium.")
+    || strStartsWith(u, "com.apple.webkit.")
+    || strStartsWith(u, "com.apple.safari.")
+    || strStartsWith(u, "com.apple.notes.")
+    || strStartsWith(u, "com.apple.pasteboard.")
+    || strStartsWith(u, "com.apple.coreanimation.")
+    || u == "public.utf8-plain-text"
+    || u == "public.utf16-plain-text"
+    || u == "public.utf16-external-plain-text"
+    || u == "public.plain-text"
+    || u == "public.text"
+    || u == "public.html"
+    || u == "public.rtf"
+    || u == "public.rtfd"
+    || u == "com.apple.flat-rtfd"
+    || u == "public.url"
+    || u == "public.utf8-tab-separated-values-text"
+    || u == "com.apple.uikit.attributedstring"
+    || u == "com.apple.webarchive"
+}
+
+/// Choose the best type identifier to load from an `NSItemProvider` when treating it as a file.
+/// Returns `""` when the provider carries only plain-text/web metadata with no `suggestedName`.
+pub def iosSelectPasteProviderType(
+  utis: List String,
+  suggestedName: String,
+  hasFileUrl: Bool,
+  hasStrings: Bool,
+): String = {
+  let hasSug = strLen(strTrim(suggestedName)) > 0;
+  let concrete = cell "";
+  let textLike = cell "";
+  let fallback = cell "";
+  for raw in utis {
+    let u = strTrim(raw);
+    let ul = asciiLower(u);
+    if (strLen(u) > 0 && ul != "public.file-url") {
+      if (strLen(@concrete) == 0 && iosIsConcreteFileUti(ul)) {
+        concrete <- u
+      } else if (strLen(@textLike) == 0 && (ul == "public.plain-text" || ul == "public.utf8-plain-text" || ul == "public.text")) {
+        textLike <- u
+      } else if (strLen(@fallback) == 0 && !iosIsTextOrMetadataUti(ul)) {
+        fallback <- u
+      }
+    }
+  };
+  if (strLen(@concrete) > 0) @concrete
+  else if (hasFileUrl) "public.file-url"
+  else if (hasSug) {
+    if (strLen(@fallback) > 0) @fallback
+    else if (strLen(@textLike) > 0) @textLike
+    else "public.data"
+  } else if (!hasStrings && strLen(@fallback) > 0) {
+    @fallback
+  } else {
+    ""
+  }
+}
+
+/// Pure classifier determining whether a paste operation should attach files or insert plain text.
+/// Ordinary copied sentences (`hasStrings == true`, no file URL, no `suggestedName`, only text/web/dyn UTIs)
+/// ALWAYS stay `PastePlainText`.
+pub def iosClassifyPaste(
+  filePasteEnabled: Bool,
+  hasFileUrls: Bool,
+  hasSuggestedName: Bool,
+  providerSelectedType: String,
+  hasStrings: Bool,
+  hasImages: Bool,
+): IosPasteKind =
+  if (!filePasteEnabled) {
+    if (hasStrings) PastePlainText else PasteNone
+  } else if (hasFileUrls || hasSuggestedName || strLen(strTrim(providerSelectedType)) > 0) {
+    PasteFile
+  } else if (hasStrings) {
+    PastePlainText
+  } else if (hasImages) {
+    PasteFile
+  } else {
+    PasteNone
+  }
+
+/// Sanitize a suggested/pasted filename to a safe leaf name without path separators or `..`.
+pub def iosSanitizePasteFilename(rawName: String, fallbackExt: String): String = {
+  let cleanExt0 = asciiLower(strTrim(fallbackExt));
+  let cleanExt = if (strStartsWith(cleanExt0, ".")) strSlice(cleanExt0, 1, strLen(cleanExt0)) else cleanExt0;
+  let ext = if (strLen(cleanExt) > 0) cleanExt else "bin";
+  let trimmed = strTrim(rawName);
+  let base = cell "";
+  let i = cell 0;
+  let n = strLen(trimmed);
+  let seg = cell "";
+  while (@i < n) {
+    let ch = strByteAt(trimmed, @i);
+    if (ch == 47 || ch == 92 || ch == 0) {
+      if (strLen(strTrim(@seg)) > 0) base <- strTrim(@seg);
+      seg <- ""
+    } else {
+      seg <- @seg + strSlice(trimmed, @i, @i + 1)
+    };
+    i <- @i + 1
+  };
+  let last = strTrim(@seg);
+  let leaf = if (strLen(last) > 0) last else @base;
+  let safe = if (strLen(leaf) == 0 || leaf == "." || leaf == "..") "pasted-file." + ext else leaf;
+  if (strStartsWith(safe, ".")) "pasted-file" + safe
+  else if (strLen(cleanExt) > 0 && !strEndsWith(asciiLower(safe), "." + cleanExt) && !iosHasFilenameExt(safe)) safe + "." + cleanExt
+  else safe
+}
+
+def iosHasFilenameExt(name: String): Bool = {
+  let n = strLen(name);
+  let i = cell (n - 1);
+  let found = cell false;
+  while (@i > 0 && !@found) {
+    let b = strByteAt(name, @i);
+    if (b == 46) found <- (@i < n - 1)
+    else if (b == 47 || b == 92) i <- 0;
+    i <- @i - 1
+  };
+  @found
+}
+
+/// Resolve a fallback MIME type when `UTType.preferredMIMEType` is missing (e.g. `com.apple.log`).
+pub def iosFallbackMimeForExt(ext: String): String = {
+  let e0 = asciiLower(strTrim(ext));
+  let e = if (strStartsWith(e0, ".")) strSlice(e0, 1, strLen(e0)) else e0;
+  if (e == "log" || e == "txt" || e == "text" || e == "ini" || e == "cfg" || e == "conf" || e == "env") "text/plain"
+  else if (e == "md" || e == "markdown") "text/markdown"
+  else if (e == "json") "application/json"
+  else if (e == "yaml" || e == "yml") "text/yaml"
+  else if (e == "csv") "text/csv"
+  else if (e == "xml") "application/xml"
+  else if (e == "pdf") "application/pdf"
+  else if (e == "zip") "application/zip"
+  else if (e == "png") "image/png"
+  else if (e == "jpg" || e == "jpeg") "image/jpeg"
+  else if (e == "gif") "image/gif"
+  else if (e == "webp") "image/webp"
+  else if (e == "heic") "image/heic"
+  else if (e == "heif") "image/heif"
+  else if (e == "svg") "image/svg+xml"
+  else if (e == "mp4") "video/mp4"
+  else if (e == "mov") "video/quicktime"
+  else if (e == "mp3") "audio/mpeg"
+  else if (e == "m4a") "audio/mp4"
+  else if (e == "wav") "audio/wav"
+  else "application/octet-stream"
+}
+
+/// Infer a sensible filename extension from a UTI when neither `suggestedName` nor temp URL has one.
+pub def iosFallbackExtForUti(uti: String): String = {
+  let u = asciiLower(strTrim(uti));
+  if (u == "com.apple.log") "log"
+  else if (u == "public.plain-text" || u == "public.utf8-plain-text" || u == "public.text") "txt"
+  else if (u == "net.daringfireball.markdown") "md"
+  else if (u == "public.json") "json"
+  else if (u == "public.xml") "xml"
+  else if (u == "public.yaml") "yaml"
+  else if (u == "public.comma-separated-values-text") "csv"
+  else if (u == "com.adobe.pdf") "pdf"
+  else if (u == "public.zip-archive") "zip"
+  else if (u == "public.png") "png"
+  else if (u == "public.jpeg") "jpg"
+  else if (u == "public.heic") "heic"
+  else if (u == "public.heif") "heif"
+  else if (u == "com.compuserve.gif") "gif"
+  else if (u == "org.webmproject.webp") "webp"
+  else if (u == "public.svg-image") "svg"
+  else if (u == "public.mpeg-4") "mp4"
+  else if (u == "com.apple.quicktime-movie") "mov"
+  else if (u == "public.mp3") "mp3"
+  else if (u == "public.mpeg-4-audio") "m4a"
+  else if (u == "com.microsoft.waveform-audio") "wav"
+  else "bin"
+}
+
+/// Privacy-safe pasteboard UTI metadata check (does NOT trigger the iOS 14+ paste permission banner).
+def iosPasteboardHasFileTypesSafe(pbRaw: Ptr): Bool = {
+  let types = nsMutArrayNew();
+  let add = (s: String) -> nsMutArrayAddId(types, unsafeCastId(nsString(s)));
+  add("public.file-url");
+  add("com.apple.log");
+  add("net.daringfireball.markdown");
+  add("com.adobe.pdf");
+  add("public.json");
+  add("public.zip-archive");
+  add("public.archive");
+  add("public.movie");
+  add("public.audio");
+  add("public.image");
+  withId(types, (tp: local Ptr) -> c_imContainsPbTypes(pbRaw, sel("containsPasteboardTypes:"), tp))
+}
+
+def iosDeliverPasteResult(
+  nid: Int, name: String, mime: String, sz: Int,
+  hid: Int, fallbackData: Option (Id NSData), err: String
+): Void = {
+  let effMime = if (strLen(mime) > 0) mime else "application/octet-stream";
+  let send = () -> {
+    if ((strLen(err) > 0 || hid > 0) && cbCarafeOnFileHandle("paste", nid, hid, name, effMime, sz, err)) {
+      appleScheduleRedraw()
+    } else {
+      if (hid > 0) appleFileClose(hid);
+      if (strLen(err) > 0) {
+        cbCarafeOnFilePasted(nid, name, effMime, sz, "", err)
+      } else match fallbackData {
+        Some(fd) if (withId(fd, (dp: local Ptr) -> lmsgI64_0(dp, "length")) > 0) -> {
+          let b64 = fromNSStringPtr(withId(fd, (dp: local Ptr) -> c_imB64Enc(dp, sel("base64EncodedStringWithOptions:"), 0)));
+          cbCarafeOnFilePasted(nid, name, effMime, sz, b64, "")
+        },
+        _ -> cbCarafeOnFilePasted(nid, name, effMime, sz, "", if (hid > 0) "file handles unsupported" else "read failed"),
+      };
+      appleScheduleRedraw()
+    }
+  };
+  if (dispatchIsMainThread()) send() else dispatchMainAsync(send)
+}
+
+def iosDeliverPastedFileUrl(u: Id NSURL, suggestedName: String, typeId: String, nid: Int, maxBytes: Int): Void =
+  withAutoreleasePool(() -> {
+    let scoped = withId(u, (up: local Ptr) -> c_imBool0(up, sel("startAccessingSecurityScopedResource")));
+    let resOpt = withId(u, (up: local Ptr) -> { let r = lmsg0(up, "URLByResolvingSymlinksInPath"); if (ptrIsNonNull(r)) Some(idRetain(r)) else None });
+    let effU: Id NSURL = match resOpt { Some(r) -> unsafeCastId(r), None -> u };
+    let resPath = match nsurlPath(effU) { Some(ps) -> fromNSString(ps), None -> "" };
+    let uName = match nsurlLastPathComponent(u) { Some(s) -> fromNSString(s), None -> "" };
+    let rName = match nsurlLastPathComponent(effU) { Some(s) -> fromNSString(s), None -> "" };
+    let uExt = match nsurlPathExtension(u) { Some(s) -> fromNSString(s), None -> "" };
+    let rExt = match nsurlPathExtension(effU) { Some(s) -> fromNSString(s), None -> "" };
+    let utExt = match iosUtTypeForId(typeId) {
+      Some(ut) -> fromNSStringPtr({ let r = withId(ut, (up: local Ptr) -> lmsg0(up, "preferredFilenameExtension")); if (ptrIsNonNull(r)) Some(r) else None }),
+      None -> "",
+    };
+    let ext = if (strLen(uExt) > 0) uExt else if (strLen(rExt) > 0) rExt else if (strLen(utExt) > 0) utExt else iosFallbackExtForUti(typeId);
+    let rawBase = if (strLen(strTrim(suggestedName)) > 0) suggestedName else if (strLen(uName) > 0) uName else rName;
+    let name = iosSanitizePasteFilename(rawBase, ext);
+    let resolvedMime = iosMimeForUtType(match iosUtTypeForExt(ext) { Some(ut) -> Some(ut), None -> iosUtTypeForId(typeId) });
+    let mime = if (resolvedMime == "application/octet-stream") iosFallbackMimeForExt(ext) else resolvedMime;
+    let fm = nsFileManagerDefaultManager();
+    let (isDir, fsize) = match (appleConstPtr("NSFileType"), appleConstPtr("NSFileTypeDirectory"), appleConstPtr("NSFileSize")) {
+      (Some(kFt), Some(kDir), Some(kSz)) -> {
+        let nsP = nsString(resPath);
+        match withId(fm, (fp: local Ptr) -> withId(nsP, (pp: local Ptr) -> c_imAttrsErr(fp, sel("attributesOfItemAtPath:error:"), pp, None))) {
+          Some(attrs) -> {
+            let ftRaw = lmsg1Ptr(attrs, "objectForKey:", kFt);
+            let dir = ptrIsNonNull(ftRaw) && fromNSStringPtr(Some(ftRaw)) == fromNSStringPtr(Some(kDir));
+            let szObj = lmsg1Ptr(attrs, "objectForKey:", kSz);
+            let sz0 = if (ptrIsNonNull(szObj)) lmsgI64_0(szObj, "longLongValue") else 0;
+            (dir, sz0)
+          },
+          None -> (false, 0),
+        }
+      },
+      _ -> (false, 0),
+    };
+    let sz = if (fsize > 0x7FFFFFFF) 0x7FFFFFFF else fsize;
+    if (isDir) {
+      if (scoped) withId(u, (up: local Ptr) -> lmsgVoid0(up, "stopAccessingSecurityScopedResource"));
+      iosDeliverPasteResult(nid, name, "inode/directory", 0, 0, None, "directories are not supported")
+    } else if (fsize > maxBytes) {
+      if (scoped) withId(u, (up: local Ptr) -> lmsgVoid0(up, "stopAccessingSecurityScopedResource"));
+      iosDeliverPasteResult(nid, name, mime, sz, 0, None, "file exceeds size limit")
+    } else {
+      let uuid = fromNSString(nsuuidUUIDString(nsuuidUUID()));
+      let dotExt = if (strLen(ext) > 0) "." + ext else ".bin";
+      let tmpPath = iosJoinPath(iosTempDir(), "carafe_paste_" + uuid + dotExt);
+      let dstUrl = nsurlFileURLWithPath(nsString(tmpPath));
+      let copied = withId(fm, (fp: local Ptr) -> withId(effU, (sp: local Ptr) -> withId(dstUrl, (dp: local Ptr) ->
+        c_imCopyUrlErr(fp, sel("copyItemAtURL:toURL:error:"), sp, dp, None)
+      )));
+      if (scoped) withId(u, (up: local Ptr) -> lmsgVoid0(up, "stopAccessingSecurityScopedResource"));
+      let hid = if (copied) appleRegisterFileHandlePath(tmpPath) else 0;
+      let err = if (hid > 0) "" else "read failed";
+      iosDeliverPasteResult(nid, name, mime, sz, hid, None, err)
+    }
+  })
+
+def iosDeliverPastedData(d: Id NSData, suggestedName: String, typeId: String, nid: Int, maxBytes: Int): Void =
+  withAutoreleasePool(() -> {
+    let utExt = match iosUtTypeForId(typeId) {
+      Some(ut) -> fromNSStringPtr({ let r = withId(ut, (up: local Ptr) -> lmsg0(up, "preferredFilenameExtension")); if (ptrIsNonNull(r)) Some(r) else None }),
+      None -> "",
+    };
+    let ext = if (strLen(utExt) > 0) utExt else iosFallbackExtForUti(typeId);
+    let rawName = if (strLen(strTrim(suggestedName)) > 0) suggestedName
+      else if (strStartsWith(asciiLower(typeId), "public.image") || ext == "png" || ext == "jpg" || ext == "gif" || ext == "webp" || ext == "heic") formatTimestampedPasteName(ext)
+      else "pasted-file." + ext;
+    let name = iosSanitizePasteFilename(rawName, ext);
+    let resolvedMime = iosMimeForUtType(match iosUtTypeForExt(ext) { Some(ut) -> Some(ut), None -> iosUtTypeForId(typeId) });
+    let mime = if (resolvedMime == "application/octet-stream") iosFallbackMimeForExt(ext) else resolvedMime;
+    let fsize = withId(d, (dp: local Ptr) -> lmsgI64_0(dp, "length"));
+    let sz = if (fsize > 0x7FFFFFFF) 0x7FFFFFFF else fsize;
+    if (fsize <= 0) {
+      iosDeliverPasteResult(nid, name, mime, 0, 0, None, "read failed")
+    } else if (fsize > maxBytes) {
+      iosDeliverPasteResult(nid, name, mime, sz, 0, None, "file exceeds size limit")
+    } else {
+      let uuid = fromNSString(nsuuidUUIDString(nsuuidUUID()));
+      let dotExt = if (strLen(ext) > 0) "." + ext else ".bin";
+      let tmpPath = iosJoinPath(iosTempDir(), "carafe_paste_" + uuid + dotExt);
+      let nsP = nsString(tmpPath);
+      let wrote = withId(d, (dp: local Ptr) -> withId(nsP, (pp: local Ptr) -> c_imWriteAtom(dp, sel("writeToFile:atomically:"), pp, true)));
+      let hid = if (wrote) appleRegisterFileHandlePath(tmpPath) else 0;
+      let err = if (hid > 0) "" else "write failed";
+      iosDeliverPasteResult(nid, name, mime, sz, hid, if (hid > 0) None else Some(d), err)
+    }
+  })
+
+def iosLoadProviderAsFile(prov: Id NSObject, typeId: String, suggestedName: String, nid: Int, maxBytes: Int): Void = {
+  let dataFallback = () -> {
+    let dBlk = objcBlock2Ptr((dataPtr: Ptr, errPtr: Ptr) -> {
+      if (!ptrIsNonNull(errPtr) && ptrIsNonNull(dataPtr)) {
+        let d: Id NSData = idRetain(dataPtr);
+        iosDeliverPastedData(d, suggestedName, typeId, nid, maxBytes)
+      } else {
+        let ext = iosFallbackExtForUti(typeId);
+        let nm = iosSanitizePasteFilename(suggestedName, ext);
+        iosDeliverPasteResult(nid, nm, iosFallbackMimeForExt(ext), 0, 0, None, "read failed")
+      }
+    });
+    withId(prov, (pRaw: local Ptr) ->
+      withId(nsString(typeId), (tp: local Ptr) -> withForeign(dBlk, (bp: local Ptr) -> {
+        let _ = c_imLoadFileRep(pRaw, sel("loadDataRepresentationForTypeIdentifier:completionHandler:"), tp, bp); ()
+      }))
+    )
+  };
+  let fBlk = objcBlock2Ptr((urlPtr: Ptr, errPtr: Ptr) -> {
+    if (!ptrIsNonNull(errPtr) && ptrIsNonNull(urlPtr)) {
+      let u: Id NSURL = idRetain(urlPtr);
+      iosDeliverPastedFileUrl(u, suggestedName, typeId, nid, maxBytes)
+    } else {
+      dataFallback()
+    }
+  });
+  withId(prov, (pRaw: local Ptr) ->
+    withId(nsString(typeId), (tp: local Ptr) -> withForeign(fBlk, (bp: local Ptr) -> {
+      let _ = c_imLoadFileRep(pRaw, sel("loadFileRepresentationForTypeIdentifier:completionHandler:"), tp, bp); ()
+    }))
+  )
+}
+
 def iosDeliverPastedImage(pbRaw: Ptr): Bool =
   if (!ptrIsNonNull(pbRaw) || !c_imBool0(pbRaw, sel("hasImages")) || cbCarafeFilePasteInfo(0) <= 0) false
   else withAutoreleasePool(() -> {
     let nid = cbCarafeFilePasteInfo(1);
     let maxB0 = cbCarafeFilePasteInfo(2);
-    let maxBytes = if (maxB0 > 0) maxB0 else 16 * 1024 * 1024;
+    let maxBytes = if (maxB0 > 0) maxB0 else 72 * 1024 * 1024;
     let tryType = (uti: String) -> {
       let ns = nsString(uti);
       match withId(ns, (tp: local Ptr) -> c_imDataForPbType(pbRaw, sel("dataForPasteboardType:"), tp)) {
@@ -941,7 +1359,7 @@ def iosDeliverPastedImage(pbRaw: Ptr): Bool =
     match chosen {
       None -> false,
       Some((imgData, ext, mime)) -> {
-        let name = "pasted-image." + ext;
+        let name = formatTimestampedPasteName(ext);
         let fsize = withId(imgData, (dp: local Ptr) -> lmsgI64_0(dp, "length"));
         let sz = if (fsize > 0x7FFFFFFF) 0x7FFFFFFF else fsize;
         let err = if (fsize > maxBytes) "file exceeds size limit" else "";
@@ -963,6 +1381,131 @@ def iosDeliverPastedImage(pbRaw: Ptr): Bool =
           cbCarafeOnFilePasted(nid, name, mime, sz, b64, err);
           appleScheduleRedraw();
           true
+        }
+      },
+    }
+  })
+
+/// Inspect `pbRaw` (`UIPasteboard *`) for file URLs, file `NSItemProvider`s, or images
+/// when `onFilePaste` is active. Returns `true` if the paste was consumed as file attachment(s);
+/// returns `false` for ordinary plain-text pastes so normal text insertion runs untouched.
+pub def iosTryDeliverPasteboardFiles(pbRaw: Ptr): Bool =
+  if (!ptrIsNonNull(pbRaw) || cbCarafeFilePasteInfo(0) <= 0) false
+  else withAutoreleasePool(() -> {
+    let nid = cbCarafeFilePasteInfo(1);
+    let maxB0 = cbCarafeFilePasteInfo(2);
+    let maxBytes = if (maxB0 > 0) maxB0 else 72 * 1024 * 1024;
+    let hasStrings = c_imBool0(pbRaw, sel("hasStrings"));
+    let hasImages = c_imBool0(pbRaw, sel("hasImages"));
+
+    // 1. Check explicit file:// URLs on UIPasteboard.URLs (preferred when Files/Finder puts both URL and string)
+    let fileUrlAcc: Cell (List (Id NSURL)) = cell Nil;
+    if (c_imBool0(pbRaw, sel("hasURLs"))) {
+      let urlsRaw = lmsg0(pbRaw, "URLs");
+      if (ptrIsNonNull(urlsRaw)) {
+        let uCnt = lmsgI64_0(urlsRaw, "count");
+        let ui = cell (uCnt - 1);
+        while (@ui >= 0) {
+          match c_imItemAtIdx(urlsRaw, sel("objectAtIndex:"), @ui) {
+            Some(obj) if (isKindOfClassRaw(obj, "NSURL")) -> {
+              let u: Id NSURL = idRetain(obj);
+              if (nsurlIsFileURL(u)) fileUrlAcc <- Cons(u, @fileUrlAcc)
+            },
+            _ -> (),
+          };
+          ui <- @ui - 1
+        }
+      }
+    };
+    let fileUrls = @fileUrlAcc;
+    match fileUrls {
+      Cons(_, _) -> {
+        for u in fileUrls {
+          iosDeliverPastedFileUrl(u, "", "", nid, maxBytes)
+        };
+        true
+      },
+      Nil -> {
+        // 2. Check UIPasteboard.itemProviders (suggestedName / file-url / concrete file UTIs)
+        let provJobs: Cell (List (Id NSObject, String, String)) = cell Nil;
+        let provsRaw = lmsg0(pbRaw, "itemProviders");
+        if (ptrIsNonNull(provsRaw)) {
+          let pCnt = lmsgI64_0(provsRaw, "count");
+          let pi = cell (pCnt - 1);
+          while (@pi >= 0) {
+            match c_imItemAtIdx(provsRaw, sel("objectAtIndex:"), @pi) {
+              Some(pObj) -> {
+                let prov: Id NSObject = idRetain(pObj);
+                let sug = fromNSStringPtr({ let r = lmsg0(pObj, "suggestedName"); if (ptrIsNonNull(r)) Some(r) else None });
+                let hasFu = withId(nsString("public.file-url"), (up: local Ptr) -> c_imBool1Ptr(pObj, sel("hasItemConformingToTypeIdentifier:"), up));
+                let regRaw = lmsg0(pObj, "registeredTypeIdentifiers");
+                let utiAcc: Cell (List String) = cell Nil;
+                if (ptrIsNonNull(regRaw)) {
+                  let rCnt = lmsgI64_0(regRaw, "count");
+                  let ri = cell (rCnt - 1);
+                  while (@ri >= 0) {
+                    match c_imItemAtIdx(regRaw, sel("objectAtIndex:"), @ri) {
+                      Some(tObj) -> {
+                        let ts = fromNSStringPtr(Some(tObj));
+                        if (strLen(ts) > 0) utiAcc <- Cons(ts, @utiAcc)
+                      },
+                      None -> (),
+                    };
+                    ri <- @ri - 1
+                  }
+                };
+                let chosen = iosSelectPasteProviderType(@utiAcc, sug, hasFu, hasStrings);
+                let kind = iosClassifyPaste(true, hasFu, strLen(strTrim(sug)) > 0, chosen, hasStrings, hasImages);
+                if (kind == PasteFile && strLen(chosen) > 0) {
+                  provJobs <- Cons((prov, chosen, sug), @provJobs)
+                }
+              },
+              None -> (),
+            };
+            pi <- @pi - 1
+          }
+        };
+        let jobs = @provJobs;
+        match jobs {
+          Cons(_, _) -> {
+            for job in jobs {
+              match job {
+                (prov, typeId, sug) -> {
+                  if (asciiLower(typeId) == "public.file-url") {
+                    // `loadFileRepresentationForTypeIdentifier:@"public.file-url"` yields a tiny temp file
+                    // containing the URL text rather than the target file bytes. Load the URL string via
+                    // `loadDataRepresentationForTypeIdentifier:@"public.file-url"` and resolve the real file URL.
+                    let uBlk = objcBlock2Ptr((dataPtr: Ptr, errPtr: Ptr) -> {
+                      let resolvedOpt: Option (Id NSURL) =
+                        if (!ptrIsNonNull(errPtr) && ptrIsNonNull(dataPtr)) {
+                          let d: Id NSData = idRetain(dataPtr);
+                          let urlStr = strTrim(carafe.apple.ffi.nsDataToString(d));
+                          if (strLen(urlStr) > 0) {
+                            match nsurlURLWithString(nsString(urlStr)) {
+                              Some(u) if (nsurlIsFileURL(u)) -> Some(u),
+                              _ -> None,
+                            }
+                          } else None
+                        } else None;
+                      match resolvedOpt {
+                        Some(u) -> iosDeliverPastedFileUrl(u, sug, "", nid, maxBytes),
+                        None -> iosLoadProviderAsFile(prov, "public.data", sug, nid, maxBytes),
+                      }
+                    });
+                    withId(prov, (pr: local Ptr) ->
+                      withId(nsString("public.file-url"), (tp: local Ptr) -> withForeign(uBlk, (bp: local Ptr) -> {
+                        let _ = c_imLoadFileRep(pr, sel("loadDataRepresentationForTypeIdentifier:completionHandler:"), tp, bp); ()
+                      }))
+                    )
+                  } else {
+                    iosLoadProviderAsFile(prov, typeId, sug, nid, maxBytes)
+                  }
+                },
+              }
+            };
+            true
+          },
+          Nil -> if (!hasStrings && hasImages) iosDeliverPastedImage(pbRaw) else false,
         }
       },
     }
@@ -2086,12 +2629,11 @@ def impIosPaste(selfPtr: Ptr, _c: Ptr, _sender: Ptr): Void =
       if (strLen(@st.ivMarkedText) > 0) iosUnmarkTextInternal(selfPtr, st);
       match c_imPtrCls0(cls("UIPasteboard"), sel("generalPasteboard")) {
         Some(pb) -> {
-          if (c_imBool0(pb, sel("hasStrings"))) {
+          let handledFile = if (cbCarafeFilePasteInfo(0) > 0) iosTryDeliverPasteboardFiles(pb) else false;
+          if (!handledFile && c_imBool0(pb, sel("hasStrings"))) {
             cbCarafeKeyDown("v", false, true);
             if (c_imBool0(selfPtr, sel("isFirstResponder")) && @st.ivUiKitMutationDepth == 0) iosSyncImeFromSidra(selfPtr, st, true);
             appleScheduleRedraw()
-          } else if (c_imBool0(pb, sel("hasImages"))) {
-            let _ = iosDeliverPastedImage(pb); ()
           }
         },
         None -> (),
@@ -2786,10 +3328,10 @@ def iosClipboardRead(): Void =
   match c_imPtrCls0(cls("UIPasteboard"), sel("generalPasteboard")) {
     None -> (),
     Some(pb) -> {
-      let sRaw = lmsg0(pb, "string");
-      let s = fromNSStringPtr(if (ptrIsNonNull(sRaw)) Some(sRaw) else None);
-      if (strLen(s) == 0 && c_imBool0(pb, sel("hasImages")) && iosDeliverPastedImage(pb)) ()
+      if (cbCarafeFilePasteInfo(0) > 0 && iosTryDeliverPasteboardFiles(pb)) ()
       else {
+        let sRaw = lmsg0(pb, "string");
+        let s = fromNSStringPtr(if (ptrIsNonNull(sRaw)) Some(sRaw) else None);
         cbCarafeOnClipboard(s);
         match (activeIosViewPtrOpt(), @gActiveIosViewState) {
           (Some(vp), Some(st)) if (c_imBool0(vp, sel("isFirstResponder"))) -> iosSyncImeFromSidra(vp, st, true),
