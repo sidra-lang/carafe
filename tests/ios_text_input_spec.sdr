@@ -1,0 +1,117 @@
+/// Pure-Sidra iOS text-input contract spec (cross-platform port of `tests/ios_text_input_test.m`
+/// core invariants: UTF-16 slicing/deletion, emoji surrogate pair snapping, UIEditMenuInteraction
+/// `canPerformAction:` action matrix, and `objcTryFinally` nested mutation-depth guard).
+
+use std.option.{Option, Some, None}
+use objc.{utf16Length, objcTryFinally, objcOsVersionAtLeast}
+use carafe.apple.ffi.{isAppleHost, cfStringIsSurrogateLow}
+use carafe.apple.ios.{
+  u16Slice, u16Prefix, u16Suffix, u16DeleteRange, u16UnitAt,
+  iosSnapPosOffset, iosCanPerformEditAction,
+}
+
+def testUtf16AndSurrogateSnap(): Void = {
+  // "Hi你好😀!" -> UTF-16 lengths: H(1) i(1) 你(1) 好(1) 😀(2: 4..5) !(1) = 7
+  let doc = "Hi你好😀!";
+  assert(utf16Length(doc) == 7);
+  assert(u16Slice(doc, 0, 2) == "Hi");
+  assert(u16Slice(doc, 2, 2) == "你好");
+  assert(u16Slice(doc, 4, 2) == "😀");
+  assert(u16Prefix(doc, 4) == "Hi你好");
+  assert(u16Suffix(doc, 6) == "!");
+  assert(u16DeleteRange("你😀好世界", 1, 3) == "你世界");
+
+  // Low surrogate detection at index 5 inside "Hi你好😀!"
+  assert(!cfStringIsSurrogateLow(u16UnitAt(doc, 4))); // high surrogate 0xD83D
+  assert(cfStringIsSurrogateLow(u16UnitAt(doc, 5))); // low surrogate 0xDE00
+  assert(!cfStringIsSurrogateLow(u16UnitAt(doc, 6))); // '!'
+
+  // Floating cursor / custom keyboard surrogate pair snapping:
+  // Moving +1 from 4 -> 5 lands on low surrogate -> snaps right to 6
+  assert(match iosSnapPosOffset(doc, 4, 1) { Some(6) -> true, _ -> false });
+  // Moving -1 from 6 -> 5 lands on low surrogate -> snaps left to 4
+  assert(match iosSnapPosOffset(doc, 6, -1) { Some(4) -> true, _ -> false });
+  // Out-of-bounds returns None
+  assert(match iosSnapPosOffset(doc, 0, -1) { None -> true, _ -> false });
+  assert(match iosSnapPosOffset(doc, 7, 1) { None -> true, _ -> false });
+  // Zero offset returns clamped current position
+  assert(match iosSnapPosOffset(doc, 3, 0) { Some(3) -> true, _ -> false })
+}
+
+def testEditMenuActionMatrix(): Void = {
+  // 1. Empty input + empty clipboard -> no actions
+  assert(!iosCanPerformEditAction("cut:", true, true, false, 0, 0, false));
+  assert(!iosCanPerformEditAction("copy:", true, true, false, 0, 0, false));
+  assert(!iosCanPerformEditAction("paste:", true, true, false, 0, 0, false));
+  assert(!iosCanPerformEditAction("select:", true, true, false, 0, 0, false));
+  assert(!iosCanPerformEditAction("selectAll:", true, true, false, 0, 0, false));
+
+  // 2. Empty input + pasteable clipboard -> only paste
+  assert(!iosCanPerformEditAction("cut:", true, true, false, 0, 0, true));
+  assert(!iosCanPerformEditAction("copy:", true, true, false, 0, 0, true));
+  assert(iosCanPerformEditAction("paste:", true, true, false, 0, 0, true));
+  assert(!iosCanPerformEditAction("select:", true, true, false, 0, 0, true));
+  assert(!iosCanPerformEditAction("selectAll:", true, true, false, 0, 0, true));
+
+  // 3. Non-empty input + collapsed caret -> select, selectAll, paste (no cut/copy)
+  assert(!iosCanPerformEditAction("cut:", true, true, false, 11, 0, true));
+  assert(!iosCanPerformEditAction("copy:", true, true, false, 11, 0, true));
+  assert(iosCanPerformEditAction("paste:", true, true, false, 11, 0, true));
+  assert(iosCanPerformEditAction("select:", true, true, false, 11, 0, true));
+  assert(iosCanPerformEditAction("selectAll:", true, true, false, 11, 0, true));
+
+  // 4. Active markedText suppresses all edit menu actions
+  assert(!iosCanPerformEditAction("select:", true, true, true, 11, 0, true));
+  assert(!iosCanPerformEditAction("selectAll:", true, true, true, 11, 0, true));
+  assert(!iosCanPerformEditAction("paste:", true, true, true, 11, 0, true));
+  assert(!iosCanPerformEditAction("cut:", true, true, true, 11, 5, true));
+
+  // 5. Partial selection -> cut, copy, paste, selectAll (NOT select)
+  assert(iosCanPerformEditAction("cut:", true, true, false, 11, 5, true));
+  assert(iosCanPerformEditAction("copy:", true, true, false, 11, 5, true));
+  assert(iosCanPerformEditAction("paste:", true, true, false, 11, 5, true));
+  assert(!iosCanPerformEditAction("select:", true, true, false, 11, 5, true));
+  assert(iosCanPerformEditAction("selectAll:", true, true, false, 11, 5, true));
+
+  // 6. Full selection -> cut, copy, paste (NOT select, NOT selectAll)
+  assert(iosCanPerformEditAction("cut:", true, true, false, 11, 11, true));
+  assert(iosCanPerformEditAction("copy:", true, true, false, 11, 11, true));
+  assert(!iosCanPerformEditAction("select:", true, true, false, 11, 11, true));
+  assert(!iosCanPerformEditAction("selectAll:", true, true, false, 11, 11, true));
+
+  // 7. Non-first-responder or unfocused -> disallows all actions
+  assert(!iosCanPerformEditAction("paste:", false, true, false, 11, 5, true));
+  assert(!iosCanPerformEditAction("selectAll:", false, true, false, 11, 0, true));
+  assert(!iosCanPerformEditAction("paste:", true, false, false, 11, 5, true))
+}
+
+def testNestedMutationAndOsVersion(): Void = {
+  let depth = cell 0;
+  let observedInner = cell -1;
+  let observedAfterInner = cell -1;
+  let withMut = (body: () -> Void) -> {
+    depth <- @depth + 1;
+    objcTryFinally(body, () -> {
+      if (@depth > 0) depth <- @depth - 1
+    })
+  };
+  withMut(() -> {
+    withMut(() -> {
+      observedInner <- @depth
+    });
+    observedAfterInner <- @depth
+  });
+  assert(@observedInner == 2);
+  assert(@observedAfterInner == 1);
+  assert(@depth == 0);
+  if (isAppleHost()) {
+    assert(objcOsVersionAtLeast(14, 0, 0))
+  }
+}
+
+def main(): Void = {
+  testUtf16AndSurrogateSnap();
+  testEditMenuActionMatrix();
+  testNestedMutationAndOsVersion();
+  printLn("ALL iOS text-input contract tests PASSED")
+}

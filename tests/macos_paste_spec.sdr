@@ -1,0 +1,359 @@
+/// Pure-Sidra port of `tests/macos_paste_test.m` (macOS NSPasteboard file & image paste contract).
+/// Uses an isolated `[NSPasteboard pasteboardWithUniqueName]` so the user's clipboard is untouched.
+/// Gracefully passes as no-op on non-macOS hosts (`linux` / `windows` CI).
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecClear}
+use std.str.{strStartsWith, strEndsWith}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+use sys.fs.{readFile, writeFile, mkdirAll, fileExists, removeDirAll}
+use sys.ffi.{withStack, withForeign, toInt, ptrFromInt, fnPtrTyped, writeI32Le}
+use objc.{
+  Id, NSObject, NSData, NSString, Sel, Class,
+  sel, cls, nsString, fromNSString, fromNSStringPtr, unsafeCastId,
+  idAdopt, idRetain, withId, withAutoreleasePool,
+  objcClass, objcSel, msgSend0,
+}
+use carafe.apple.ffi.{
+  isMacHost, ptrIsNonNull,
+  cgImageCreateFromBgra, cgImageEncodeToNsData, cgImageRelease,
+  lmsg0, lmsgVoid0, lmsgI64_0,
+  nsMutArrayNew, nsMutArrayAddId, nsDataFromString, nsDataToString,
+}
+use carafe.apple.callbacks.{
+  setAppleFilePasteInfoHook, setAppleOnFileHandleHook, setAppleOnFilePastedHook,
+}
+use carafe.apple.async_host.{appleFilePath, appleFileClose}
+use carafe.apple.macos.{macosTryDeliverPasteboardFiles}
+use carafe.sdk_apple.foundation.{
+  nsurlFileURLWithPath, nsFileManagerDefaultManager, nsuuidUUID, nsuuidUUIDString,
+}
+
+extern "objc_msgSend" def c_pbCls0(c: Class, s: Sel): Option Ptr
+extern "objc_msgSend" def c_pbSetStrType(o: local Ptr, s: Sel, v: local Ptr, t: local Ptr): Bool
+extern "objc_msgSend" def c_pbSetDataType(o: local Ptr, s: Sel, v: local Ptr, t: local Ptr): Bool
+extern "objc_msgSend" def c_pbWriteObjs(o: local Ptr, s: Sel, arr: local Ptr): Bool
+extern "objc_msgSend" def c_pbDataInitB64(o: local Ptr, s: Sel, b64: local Ptr, opts: Int): Option Ptr
+extern "objc_msgSend" def c_pbSymlink(o: local Ptr, s: Sel, atPath: local Ptr, dest: local Ptr, err: Option Ptr): Bool
+extern "objc_msgSend" def c_pbRunLoopDate(c: Class, s: Sel, secs: Float): Option Ptr
+extern "objc_msgSend" def c_pbRunUntil(o: local Ptr, s: Sel, mode: local Ptr, date: local Ptr): Bool
+extern "objc_msgSend" def c_pbDataLen(o: local Ptr, s: Sel): Int
+extern "objc_msgSend" def c_pbDataBytes(o: local Ptr, s: Sel): Ptr
+
+data PastedRecord {
+  prKind: String,
+  prTargetId: Int,
+  prHandleId: Int,
+  prName: String,
+  prMime: String,
+  prSize: Int,
+  prErr: String,
+  prB64: String,
+  prFileCopy: String,
+}
+
+def pumpMainRunLoopForCount(records: Vec PastedRecord, want: Int): Void = {
+  let step = cell 0;
+  while (vecLen(records) < want && @step < 400) {
+    withAutoreleasePool(() -> {
+      let rl = msgSend0(objcClass("NSRunLoop"), objcSel("mainRunLoop"));
+      match c_pbRunLoopDate(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), 0.01) {
+        Some(d) -> {
+          let mode = nsString("kCFRunLoopDefaultMode");
+          let _ = withId(mode, (mp: local Ptr) -> c_pbRunUntil(rl, sel("runMode:beforeDate:"), mp, d));
+          ()
+        },
+        None -> (),
+      }
+    });
+    step <- @step + 1
+  }
+}
+
+def makeTestImageData(uti: String): Option (Id NSData) =
+  withStack(16, (px: local Ptr) -> {
+    writeI32Le(px, 0, -16776961);
+    writeI32Le(px, 4, -16711936);
+    writeI32Le(px, 8, -65536);
+    writeI32Le(px, 12, -1);
+    match cgImageCreateFromBgra(px, 2, 2, 8) {
+      None -> None,
+      Some(img) -> {
+        let out = cgImageEncodeToNsData(img, uti);
+        cgImageRelease(img);
+        out
+      },
+    }
+  })
+
+def decodeBase64ToStr(b64: String): String = {
+  let b64Ns = nsString(b64);
+  let alloc = msgSend0(objcClass("NSData"), objcSel("alloc"));
+  match withId(b64Ns, (bp: local Ptr) -> c_pbDataInitB64(alloc, sel("initWithBase64EncodedString:options:"), bp, 0)) {
+    Some(p) -> nsDataToString(idAdopt(p)),
+    None -> "",
+  }
+}
+
+def isPngBytes(s: String): Bool =
+  strLen(s) >= 8
+  && strByteAt(s, 0) == 0x89
+  && strByteAt(s, 1) == 0x50
+  && strByteAt(s, 2) == 0x4E
+  && strByteAt(s, 3) == 0x47
+  && strByteAt(s, 4) == 0x0D
+  && strByteAt(s, 5) == 0x0A
+  && strByteAt(s, 6) == 0x1A
+  && strByteAt(s, 7) == 0x0A
+
+def assertTrue(label: String, ok: Bool): Void =
+  if (!ok) {
+    eprintLn("FAIL: " + label);
+    exit(1)
+  }
+
+def main(): Void = {
+  if (!isMacHost()) {
+    printLn("  [SKIP] Non-macOS host: skipped macOS NSPasteboard tests")
+  } else {
+    withAutoreleasePool(() -> {
+      let pasteActive = cell 1;
+      let pasteNodeId = cell 42;
+      let pasteMaxBytes = cell (1024 * 1024);
+      let handleMode = cell true;
+      let records: Vec PastedRecord = vecNew();
+
+      setAppleFilePasteInfoHook(Some((field: Int) ->
+        if (@pasteActive == 0) (if (field == 1) -1 else 0)
+        else if (field == 0) 1
+        else if (field == 1) @pasteNodeId
+        else if (field == 2) @pasteMaxBytes
+        else 0
+      ));
+      setAppleOnFileHandleHook(Some((kind: String, tid: Int, hid: Int, name: String, mime: String, sz: Int, err: String) ->
+        if (!@handleMode) false
+        else {
+          let contentCopy = if (hid > 0) {
+            let p = appleFilePath(hid);
+            let txt = if (strLen(p) > 0) match readFile(p) { Ok(s) -> s, Err(_) -> "" } else "";
+            appleFileClose(hid);
+            txt
+          } else "";
+          vecPush(records, PastedRecord {
+            prKind: kind, prTargetId: tid, prHandleId: hid, prName: name,
+            prMime: mime, prSize: sz, prErr: err, prB64: "", prFileCopy: contentCopy,
+          });
+          true
+        }
+      ));
+      setAppleOnFilePastedHook(Some((nodeId: Int, name: String, mime: String, sz: Int, b64: String, err: String) -> {
+        vecPush(records, PastedRecord {
+          prKind: "fallback", prTargetId: nodeId, prHandleId: 0, prName: name,
+          prMime: mime, prSize: sz, prErr: err, prB64: b64, prFileCopy: "",
+        })
+      }));
+
+      let pbOpt = c_pbCls0(cls("NSPasteboard"), sel("pasteboardWithUniqueName"));
+      assert(match pbOpt { Some(_) -> true, None -> false });
+      let pb: Id NSObject = match pbOpt { Some(p) -> idRetain(p), None -> idRetain(objcClass("NSObject")) };
+
+      let uuid = fromNSString(nsuuidUUIDString(nsuuidUUID()));
+      let dir = "/tmp/carafe_macos_paste_spec_" + uuid;
+      let _ = mkdirAll(dir);
+
+      let typeStr = nsString("public.utf8-plain-text");
+      let typePng = nsString("public.png");
+      let typeTiff = nsString("public.tiff");
+      let typeJpg = nsString("public.jpeg");
+
+      // 1. Plain text only -> returns false (falls through to normal text paste).
+      withId(pb, (pp: local Ptr) -> {
+        let _ = lmsgI64_0(pp, "clearContents");
+        let hello = nsString("hello text");
+        let _ = withId(hello, (hp: local Ptr) -> withId(typeStr, (tp: local Ptr) ->
+          c_pbSetStrType(pp, sel("setString:forType:"), hp, tp)
+        ));
+        assert(!macosTryDeliverPasteboardFiles(match ptrFromInt(toInt(pp)) { Some(p) -> p, None -> objcClass("NSObject") }))
+      });
+
+      // 2. Inactive onFilePaste target -> returns false even for PNG image.
+      let pngOpt = makeTestImageData("public.png");
+      assert(match pngOpt { Some(_) -> true, None -> false });
+      let pngData = match pngOpt { Some(d) -> d, None -> idRetain(objcClass("NSData")) };
+      let pngLen = withId(pngData, (dp: local Ptr) -> c_pbDataLen(dp, sel("length")));
+      assert(pngLen > 8);
+
+      withId(pb, (pp: local Ptr) -> {
+        let _ = lmsgI64_0(pp, "clearContents");
+        let _ = withId(pngData, (dp: local Ptr) -> withId(typePng, (tp: local Ptr) ->
+          c_pbSetDataType(pp, sel("setData:forType:"), dp, tp)
+        ));
+        pasteActive <- 0;
+        let pbRaw = match ptrFromInt(toInt(pp)) { Some(p) -> p, None -> objcClass("NSObject") };
+        assert(!macosTryDeliverPasteboardFiles(pbRaw));
+        pasteActive <- 1;
+
+        // 3. PNG image paste -> delivers timestamped pasted-image-*.png via file handle.
+        vecClear(records);
+        assert(macosTryDeliverPasteboardFiles(pbRaw));
+        pumpMainRunLoopForCount(records, 1);
+        assert(vecLen(records) == 1);
+        match vecGet(records, 0) {
+          Some(r) -> {
+            assert(r.prKind == "paste");
+            assert(r.prTargetId == 42);
+            assert(strStartsWith(r.prName, "pasted-image-") && strEndsWith(r.prName, ".png"));
+            assert(r.prMime == "image/png");
+            assert(r.prSize == pngLen && strLen(r.prErr) == 0)
+          },
+          None -> assert(false),
+        };
+
+        // 4. TIFF image paste -> converts to PNG and delivers valid PNG bytes via base64 fallback.
+        let tiffOpt = makeTestImageData("public.tiff");
+        assert(match tiffOpt { Some(_) -> true, None -> false });
+        match tiffOpt {
+          Some(tiffData) -> {
+            let _ = lmsgI64_0(pp, "clearContents");
+            let _ = withId(tiffData, (dp: local Ptr) -> withId(typeTiff, (tp: local Ptr) ->
+              c_pbSetDataType(pp, sel("setData:forType:"), dp, tp)
+            ));
+            vecClear(records);
+            handleMode <- false;
+            assert(macosTryDeliverPasteboardFiles(pbRaw));
+            pumpMainRunLoopForCount(records, 1);
+            handleMode <- true;
+            assert(vecLen(records) == 1);
+            match vecGet(records, 0) {
+              Some(r) -> {
+                assert(r.prKind == "fallback");
+                assert(r.prMime == "image/png" && strEndsWith(r.prName, ".png"));
+                let decoded = decodeBase64ToStr(r.prB64);
+                assert(isPngBytes(decoded))
+              },
+              None -> assert(false),
+            }
+          },
+          None -> assert(false),
+        };
+
+        // 5. JPEG image paste -> keeps image/jpeg and .jpg extension.
+        let jpgOpt = makeTestImageData("public.jpeg");
+        assert(match jpgOpt { Some(_) -> true, None -> false });
+        match jpgOpt {
+          Some(jpgData) -> {
+            let jpgLen = withId(jpgData, (dp: local Ptr) -> c_pbDataLen(dp, sel("length")));
+            let _ = lmsgI64_0(pp, "clearContents");
+            let _ = withId(jpgData, (dp: local Ptr) -> withId(typeJpg, (tp: local Ptr) ->
+              c_pbSetDataType(pp, sel("setData:forType:"), dp, tp)
+            ));
+            vecClear(records);
+            assert(macosTryDeliverPasteboardFiles(pbRaw));
+            pumpMainRunLoopForCount(records, 1);
+            assert(vecLen(records) == 1);
+            match vecGet(records, 0) {
+              Some(r) -> {
+                assert(r.prMime == "image/jpeg" && strEndsWith(r.prName, ".jpg"));
+                assert(r.prSize == jpgLen && strLen(r.prErr) == 0)
+              },
+              None -> assert(false),
+            }
+          },
+          None -> assert(false),
+        };
+
+        // 6. Corrupt TIFF + plain text -> returns false so plain text paste still works.
+        let _ = lmsgI64_0(pp, "clearContents");
+        let badTiff = nsDataFromString("not-a-tiff");
+        match badTiff {
+          Some(bd) -> {
+            let _ = withId(bd, (dp: local Ptr) -> withId(typeTiff, (tp: local Ptr) ->
+              c_pbSetDataType(pp, sel("setData:forType:"), dp, tp)
+            )); ()
+          },
+          None -> assert(false),
+        };
+        let fbStr = nsString("fallback text");
+        let _ = withId(fbStr, (fp: local Ptr) -> withId(typeStr, (tp: local Ptr) ->
+          c_pbSetStrType(pp, sel("setString:forType:"), fp, tp)
+        ));
+        assert(!macosTryDeliverPasteboardFiles(pbRaw));
+
+        // 7. Oversized PNG -> returns true and delivers explicit size limit error.
+        let _ = lmsgI64_0(pp, "clearContents");
+        let _ = withId(pngData, (dp: local Ptr) -> withId(typePng, (tp: local Ptr) ->
+          c_pbSetDataType(pp, sel("setData:forType:"), dp, tp)
+        ));
+        pasteMaxBytes <- 8;
+        vecClear(records);
+        assert(macosTryDeliverPasteboardFiles(pbRaw));
+        pumpMainRunLoopForCount(records, 1);
+        pasteMaxBytes <- 1024 * 1024;
+        assert(vecLen(records) == 1);
+        match vecGet(records, 0) {
+          Some(r) -> assert(r.prErr == "file exceeds size limit"),
+          None -> assert(false),
+        };
+
+        // 8. Finder-style multi-file paste: regular file + directory + json + symlink + string filename
+        let f1 = dir + "/notes.txt";
+        let f2 = dir + "/data.json";
+        let sub = dir + "/folder";
+        let link = dir + "/link.txt";
+        let _ = writeFile(f1, "hello finder");
+        let _ = writeFile(f2, "{\"ok\":true}");
+        let _ = mkdirAll(sub);
+        let fm = nsFileManagerDefaultManager();
+        let lNs = nsString(link);
+        let dNs = nsString(f1);
+        let _ = withId(fm, (fmp: local Ptr) -> withId(lNs, (lp: local Ptr) -> withId(dNs, (dp: local Ptr) ->
+          c_pbSymlink(fmp, sel("createSymbolicLinkAtPath:withDestinationPath:error:"), lp, dp, None)
+        )));
+
+        let urlArr = nsMutArrayNew();
+        nsMutArrayAddId(urlArr, unsafeCastId(nsurlFileURLWithPath(nsString(f1))));
+        nsMutArrayAddId(urlArr, unsafeCastId(nsurlFileURLWithPath(nsString(sub))));
+        nsMutArrayAddId(urlArr, unsafeCastId(nsurlFileURLWithPath(nsString(f2))));
+        nsMutArrayAddId(urlArr, unsafeCastId(nsurlFileURLWithPath(nsString(link))));
+
+        let _ = lmsgI64_0(pp, "clearContents");
+        let _ = withId(urlArr, (ap: local Ptr) -> c_pbWriteObjs(pp, sel("writeObjects:"), ap));
+        let fnameNs = nsString("notes.txt");
+        let _ = withId(fnameNs, (fp: local Ptr) -> withId(typeStr, (tp: local Ptr) ->
+          c_pbSetStrType(pp, sel("setString:forType:"), fp, tp)
+        ));
+        vecClear(records);
+        assert(macosTryDeliverPasteboardFiles(pbRaw));
+        pumpMainRunLoopForCount(records, 4);
+        assert(vecLen(records) == 4);
+        match vecGet(records, 0) {
+          Some(r) -> assert(r.prName == "notes.txt" && r.prMime == "text/plain" && r.prFileCopy == "hello finder" && strLen(r.prErr) == 0),
+          None -> assert(false),
+        };
+        match vecGet(records, 1) {
+          Some(r) -> assert(r.prName == "folder" && r.prErr == "directories are not supported"),
+          None -> assert(false),
+        };
+        match vecGet(records, 2) {
+          Some(r) -> assert(r.prName == "data.json" && r.prMime == "application/json" && r.prFileCopy == "{\"ok\":true}" && strLen(r.prErr) == 0),
+          None -> assert(false),
+        };
+        match vecGet(records, 3) {
+          Some(r) -> assert(r.prName == "link.txt" && r.prMime == "text/plain" && r.prFileCopy == "hello finder" && strLen(r.prErr) == 0),
+          None -> assert(false),
+        };
+
+        // Originals must never be deleted by appleFileClose
+        assert(fileExists(f1) && fileExists(f2) && fileExists(link));
+        lmsgVoid0(pp, "releaseGlobally")
+      });
+
+      let _ = removeDirAll(dir);
+      setAppleFilePasteInfoHook(None);
+      setAppleOnFileHandleHook(None);
+      setAppleOnFilePastedHook(None);
+      printLn("[PASS] macOS NSPasteboard paste contract (plain text, PNG, TIFF->PNG, JPEG, corrupt TIFF fallback, size limit, multi-file, directory error, symlink)")
+    })
+  }
+}

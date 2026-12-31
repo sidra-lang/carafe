@@ -1,0 +1,3456 @@
+/// Pure-Sidra Apple Metal GPU Renderer & 3-Page CoreText Glyph Atlas (`carafe.apple.metal_renderer`).
+///
+/// Full zero-Objective-C-source migration of the Metal rendering pipeline in `host/apple/carafe_apple_core.h`:
+/// - Embedded MSL Uber Shader (`uber_vs` / `uber_fs`: G2 continuous corners, SDF shadows, lines,
+///   3-page CoreText glyph/icon atlas with text gamma, rounded `OP_IMAGE`, 64-band GPU elastic overscroll)
+/// - Exact binary-layout writers for 608-byte `UniformsCPU` and 96-byte `UberInstCPU`
+/// - Safe direct Sidra reads of `MutArray Int32` / `MutArray Float32` / `MutArray String`
+///   (zero C-side `+8` offset layout assumptions)
+/// - 3-page 4096x4096 Metal glyph & SVG icon atlas with shelf packing, in-flight command-buffer wait,
+///   synthetic bold stroke synthesis, and `CTLine` shaping cache
+/// - Byte-budget & entry-count LRU `OP_IMAGE` texture cache (SVG via `carafe.apple.svg` + ImageIO + `NSURLSession`)
+/// - Dual-layer 3-slot ring VBO (`MetalLayer`), `saveRawLayer` / `repackLayerRaw`,
+///   `encodeLayer` scroll culling & `oc` clip override, `renderCompScrollIntoTexture`,
+///   `renderCompElasticScrollIntoTexture`, `ingestCapturedFrame`, and `clearCachesForMemoryWarning`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecSet, vecClear}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapContains, mapEntries, mapLen, mapClear}
+use std.math.{abs, floor, ceil, isNaN, isInfinite}
+use std.str.{strStartsWith, intToStr}
+use sys.io.{eprintLn}
+use sys.ffi.{
+  withStack, withBytes, withForeign, foreignAlloc, ptrFromInt, toInt, offset,
+  readU16Le, readF64Le, writeI32Le, writeF32Le, copyBytes, zeroBytes,
+}
+use objc.{
+  Id, Ref, Sel, Class, NSObject, NSString, NSData,
+  sel, cls, nsString, fromNSString, fromNSStringPtr, unsafeCastId,
+  idAdopt, idRetain, withId, withAutoreleasePool, objcClass, objcSel,
+  objcBlock1Ptr, objcBlock3Ptr, dispatchMainAsync,
+  msgSend0,
+}
+use carafe.sdk_apple.types.{
+  CGPoint, CGSize, CGRect,
+  MTLOrigin, MTLSize, MTLRegion, MTLClearColor,
+  MTLPixelFormat, MTLTextureUsage, MTLResourceOptions, MTLStorageMode,
+  MTLBlendFactor, MTLSamplerMinMagFilter, MTLLoadAction, MTLStoreAction,
+  MTLPrimitiveType, MTLCommandBufferStatus,
+  mtlPixelFormatBGRA8Unorm, mtlTextureUsageShaderRead, mtlTextureUsageRenderTarget,
+  mtlResourceStorageModeShared,
+  mtlStorageModeManaged, mtlBlendFactorOne, mtlBlendFactorOneMinusSourceAlpha,
+  mtlSamplerMinMagFilterLinear, mtlLoadActionClear, mtlStoreActionStore,
+  mtlPrimitiveTypeTriangleStrip, mtlCommandBufferStatusCompleted,
+}
+use carafe.sdk_apple.classes.{
+  MTLDevice, MTLCommandQueue, MTLCommandBuffer, MTLRenderCommandEncoder,
+  MTLBlitCommandEncoder, MTLRenderPipelineState, MTLSamplerState,
+  MTLTexture, MTLBuffer, MTLLibrary, MTLFunction,
+  CAMetalLayer, CAMetalDrawable,
+  MTLTextureDescriptor, MTLSamplerDescriptor, MTLRenderPassDescriptor,
+  MTLRenderPassColorAttachmentDescriptor, MTLRenderPipelineDescriptor,
+  asMTLResource, asMTLDrawable, asMTLCommandEncoder,
+}
+use carafe.sdk_apple.foundation.{
+  nsurlURLWithString, nsurlFileURLWithPath, nsurlPath, nsurlSessionSharedSession,
+  nsErrorLocalizedDescription,
+}
+use carafe.sdk_apple.metal.{
+  caLayerContentsScale, caLayerSetContentsScale,
+  caMetalLayerDrawableSize, caMetalLayerSetDrawableSize, caMetalLayerNextDrawable,
+  caMetalLayerPresentsWithTransaction,
+  caMetalDrawableTexture,
+  mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped,
+  mtlTextureDescriptorSetUsage, mtlTextureDescriptorSetStorageMode,
+  mtlSamplerDescriptorInit, mtlSamplerDescriptorSetMinFilter, mtlSamplerDescriptorSetMagFilter,
+  mtlRenderPipelineDescriptorInit, mtlRenderPipelineDescriptorSetVertexFunction,
+  mtlRenderPipelineDescriptorSetFragmentFunction, mtlRenderPipelineDescriptorColorAttachments,
+  mtlRenderPipelineColorAttachmentDescriptorArrayObjectAtIndexedSubscript,
+  mtlRenderPipelineColorAttachmentDescriptorSetPixelFormat,
+  mtlRenderPipelineColorAttachmentDescriptorSetBlendingEnabled,
+  mtlRenderPipelineColorAttachmentDescriptorSetSourceRGBBlendFactor,
+  mtlRenderPipelineColorAttachmentDescriptorSetDestinationRGBBlendFactor,
+  mtlRenderPipelineColorAttachmentDescriptorSetSourceAlphaBlendFactor,
+  mtlRenderPipelineColorAttachmentDescriptorSetDestinationAlphaBlendFactor,
+  mtlRenderPassDescriptorRenderPassDescriptor, mtlRenderPassDescriptorColorAttachments,
+  mtlRenderPassColorAttachmentDescriptorArrayObjectAtIndexedSubscript,
+  mtlRenderPassColorAttachmentDescriptorSetClearColor,
+  mtlDeviceNewCommandQueue, mtlDeviceNewBufferWithLengthOptions,
+  mtlDeviceNewTextureWithDescriptor, mtlDeviceNewSamplerStateWithDescriptor,
+  mtlDeviceNewLibraryWithSourceOptionsError,
+  mtlDeviceNewRenderPipelineStateWithDescriptorError,
+  mtlLibraryNewFunctionWithName,
+  mtlCommandQueueCommandBuffer,
+  mtlCommandBufferCommit, mtlCommandBufferPresentDrawable,
+  mtlCommandBufferWaitUntilScheduled, mtlCommandBufferWaitUntilCompleted,
+  mtlCommandBufferBlitCommandEncoder, mtlCommandBufferRenderCommandEncoderWithDescriptor,
+  mtlCommandBufferStatus,
+  mtlCommandEncoderEndEncoding,
+  mtlRenderCommandEncoderSetRenderPipelineState,
+  mtlRenderCommandEncoderSetVertexBytesLengthAtIndex,
+  mtlRenderCommandEncoderSetVertexBufferOffsetAtIndex,
+  mtlRenderCommandEncoderSetVertexBufferOffsetAtIndexInst,
+  mtlRenderCommandEncoderSetFragmentBytesLengthAtIndex,
+  mtlRenderCommandEncoderSetFragmentTextureAtIndex,
+  mtlRenderCommandEncoderSetFragmentSamplerStateAtIndex,
+  mtlRenderCommandEncoderDrawPrimitivesVertexStartVertexCountInstanceCount,
+  mtlBlitCommandEncoderSynchronizeResource,
+  mtlTextureWidth, mtlTextureHeight,
+  mtlTextureReplaceRegionMipmapLevelWithBytesBytesPerRow,
+  mtlTextureGetBytesBytesPerRowFromRegionMipmapLevel,
+  mtlBufferContents,
+  mtlResourceStorageMode,
+  mtlDrawablePresent,
+}
+use carafe.apple.ffi.{
+  CGAffineTransform, CAFrameRateRange, cgAffineIdentity, cgAffineIsIdentity, cgAffineEqual,
+  cgRectMake, cgRectApplyAffineTransform,
+  isIosHost, isAppleHost, ptrIsNonNull, appleConstPtr,
+  cfRelease, cfRetain, cfEqual, cfArrayGetCount, cfArrayGetValueAtIndex, cfDictGetValue,
+  carafeSrgbColorSpace, cgBitmapContextCreate, cgContextRelease,
+  cgContextSetAllowsAntialiasing, cgContextSetShouldAntialias,
+  cgContextSetAllowsFontSmoothing, cgContextSetShouldSmoothFonts,
+  cgContextClipToRect, cgContextTranslateCTM, cgContextScaleCTM, cgContextConcatCTM,
+  cgContextSetRGBFillColor, cgContextSetRGBStrokeColor,
+  cgContextSetLineWidth, cgContextSetLineCap, cgContextSetLineJoin,
+  cgContextSetTextDrawingMode, cgContextAddPath, cgContextFillPath, cgContextStrokePath,
+  cgContextDrawImage, cgPathRelease,
+  cgImageSourceCreateWithData, cgImageSourceCreateImageAtIndex,
+  cgImageGetWidth, cgImageGetHeight, cgImageRelease,
+  cgImageCreateFromBgra, cgImageWritePngToUrl,
+  ctFontGetSize, ctFontGetAscent, ctFontGetDescent, ctFontGetCapHeight,
+  ctFontGetSymbolicTraits, ctFontCopyTraits, ctFontGetBoundingRectForGlyph, ctFontDrawSingleGlyph,
+  ctLineGetGlyphRuns, ctRunGetGlyphCount, ctRunGetAttributes, ctRunGetTextMatrix,
+  ctRunGetGlyphsPtr, ctRunGetGlyphs, ctRunGetPositionsPtr, ctRunGetPositions,
+  mtlCreateSystemDefaultDevice,
+  dispatchSemaphoreCreate, dispatchSemaphoreWaitForever, dispatchSemaphoreSignal,
+  lmsg0, lmsgI64_0, lmsgF64_0, lmsgVoid0,
+  nsDataFromString, nsDataRawToString,
+}
+use carafe.apple.svg.{
+  SvgBitmap, isSvgData, decodeDataUrl, decodeBase64IgnoreUnknown,
+  svgRasterizeBgra, svgParsePathToCgPath,
+}
+use carafe.apple.callbacks.{
+  appleScheduleRedraw, setAppleInvalidateFontCachesHook,
+  cbCarafeOnImageLoaded, cbCarafeOnImageRequest, cbCarafeAnimStepMs,
+}
+use carafe.apple.async_host.{
+  FontSlotCfg, appleFontSlotIndex, appleEffectiveFontSlot,
+  appleCtFontId, appleCreateCtLineTracked, appleClearFontCachesInternal,
+}
+
+// ============================================================================
+// Extra ObjC `objc_msgSend` Helpers for Inherited MTLRenderPassAttachment & Blocks
+// ============================================================================
+
+extern "objc_msgSend" def c_msgAttSetTex(att: local Ptr, s: Sel, tex: local Ptr): Void
+extern "objc_msgSend" def c_msgAttSetLoad(att: local Ptr, s: Sel, act: Int): Void
+extern "objc_msgSend" def c_msgAttSetStore(att: local Ptr, s: Sel, act: Int): Void
+extern "objc_msgSend" def c_msgCmdAddComp(cmd: local Ptr, s: Sel, blk: local Ptr): Void
+extern "objc_msgSend" def c_msgDataWithFile(c: Class, s: Sel, path: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgDataTaskWithUrlBlk(sess: local Ptr, s: Sel, url: local Ptr, blk: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgSetFrameRateRange(link: local Ptr, s: Sel, rng: CAFrameRateRange): Void
+
+// ============================================================================
+// Constants & Embedded MSL Uber Shader
+// ============================================================================
+
+def kAtlasSize: Int = 4096
+def kAtlasPages: Int = 3
+def kMaxInFlight: Int = 3
+def kMaxFonts: Int = 256
+def kMaxElasticBands: Int = 64
+def kUniformsSize: Int = 608
+def kUberInstSize: Int = 96
+def kCtLineCacheLimit: Int = 1024
+def kGlyphPageMaxCount: Int = 12000
+
+def defaultImgBudgetBytes(): Int =
+  if (isIosHost()) 64 * 1024 * 1024 else 256 * 1024 * 1024
+
+def defaultImgMaxEntries(): Int =
+  if (isIosHost()) 512 else 1024
+
+def roundF(x: Float): Float = if (x >= 0.0) floor(x + 0.5) else ceil(x - 0.5)
+
+def mtlRegion2D(x: Int, y: Int, w: Int, h: Int): MTLRegion =
+  MTLRegion {
+    origin: MTLOrigin { x: x, y: y, z: 0 },
+    size: MTLSize { width: w, height: h, depth: 1 },
+  }
+
+def carafeMetalShaderSource(): String =
+  "#include <metal_stdlib>\n"
+  + "using namespace metal;\n"
+  + "\n"
+  + "struct Uniforms {\n"
+  + "    float2 viewport;\n"
+  + "    float  dpr;\n"
+  + "    float  textGamma;\n"
+  + "    float4 scrollClip;\n"
+  + "    float2 scrollShift;\n"
+  + "    float  bgLum;\n"
+  + "    float  scrollChild;\n"
+  + "    float4 layerXf;\n"
+  + "    float4 layerClip;\n"
+  + "    int    elasticCount;\n"
+  + "    float  elasticTailDy;\n"
+  + "    float2 _elasticPad;\n"
+  + "    float4 elasticCuts[16];\n"
+  + "    float4 elasticDys[16];\n"
+  + "};\n"
+  + "\n"
+  + "struct UberInstance {\n"
+  + "    float4 bounds;\n"
+  + "    float4 fill;\n"
+  + "    float4 borderColor;\n"
+  + "    float4 borders;\n"
+  + "    float4 extra;\n"
+  + "    float4 clip;\n"
+  + "};\n"
+  + "\n"
+  + "struct UberOut {\n"
+  + "    float4 pos [[position]];\n"
+  + "    float2 uv;\n"
+  + "    float2 localPos;\n"
+  + "    float2 size [[flat]];\n"
+  + "    float4 fill [[flat]];\n"
+  + "    float4 borderColor [[flat]];\n"
+  + "    float4 borders [[flat]];\n"
+  + "    float  radius [[flat]];\n"
+  + "    float  mode [[flat]];\n"
+  + "};\n"
+  + "\n"
+  + "static float sdRoundedBox(float2 p, float2 halfSize, float r) {\n"
+  + "    float minHalf = max(0.0f, min(halfSize.x, halfSize.y));\n"
+  + "    float cr = clamp(r, 0.0f, minHalf);\n"
+  + "    float room = (cr > 0.001f) ? clamp((minHalf / cr - 1.0f) * 1.90342921f, 0.0f, 1.0f) : 0.0f;\n"
+  + "    if (room < 0.02f) {\n"
+  + "        float2 q = abs(p) - halfSize + cr;\n"
+  + "        return min(max(q.x, q.y), 0.0f) + length(max(q, 0.0f)) - cr;\n"
+  + "    }\n"
+  + "    float2 inP = (halfSize - abs(p)) / cr;\n"
+  + "    float u = max(inP.x, inP.y);\n"
+  + "    float v = min(inP.x, inP.y);\n"
+  + "    if (u >= 1.52536758f) {\n"
+  + "        return -v * cr;\n"
+  + "    }\n"
+  + "    float c = 0.94204524f, Ra = 0.92f, sp = 0.31730466f, cp = 0.94832366f;\n"
+  + "    float p3x = 0.65012495f, p3y = 0.06958748f, L = 1.52536758f;\n"
+  + "    float ax = -1.26039433f, bx = 0.51898590f, cx = -0.13383420f;\n"
+  + "    if (room < 0.9999f) {\n"
+  + "        float s = room, s2 = s * s;\n"
+  + "        float phi = 0.32288591f * s;\n"
+  + "        float dRa = 0.08f * s2;\n"
+  + "        Ra = 1.0f - dRa;\n"
+  + "        float cMinusRa = dRa * 0.29289322f - 0.00138622f * s2;\n"
+  + "        c = Ra + cMinusRa;\n"
+  + "        sp = sin(phi);\n"
+  + "        cp = cos(phi);\n"
+  + "        float sh = sin(phi * 0.5f);\n"
+  + "        p3y = cMinusRa + 2.0f * Ra * sh * sh;\n"
+  + "        p3x = c - Ra * sp;\n"
+  + "        float h = p3y / sp;\n"
+  + "        float x2 = p3x + h * cp;\n"
+  + "        float b = 1.5f * h * h / (Ra * sp);\n"
+  + "        float x1 = x2 + b;\n"
+  + "        L = x1 + 1.70f * b;\n"
+  + "        ax = 3.0f * (x1 - L);\n"
+  + "        bx = 3.0f * (x2 - 2.0f * x1 + L);\n"
+  + "        cx = p3x - 3.0f * x2 + 3.0f * x1 - L;\n"
+  + "    }\n"
+  + "    if (u >= L) {\n"
+  + "        return -v * cr;\n"
+  + "    }\n"
+  + "    if ((p3x - u) * cp + (v - p3y) * sp >= 0.0f) {\n"
+  + "        return (length(float2(u - c, v - c)) - Ra) * cr;\n"
+  + "    }\n"
+  + "    float dx03 = p3x - L;\n"
+  + "    float t = clamp(((u - L) * dx03 + v * p3y) / max(dx03 * dx03 + p3y * p3y, 1e-10f), 0.0f, 1.0f);\n"
+  + "    for (int i = 0; i < 3; i++) {\n"
+  + "        float t2 = t * t;\n"
+  + "        float xt = L + t * (ax + t * (bx + t * cx));\n"
+  + "        float yt = p3y * t2 * t;\n"
+  + "        float dxt = ax + t * (2.0f * bx + 3.0f * cx * t);\n"
+  + "        float dyt = 3.0f * p3y * t2;\n"
+  + "        float ddxt = 2.0f * bx + 6.0f * cx * t;\n"
+  + "        float ddyt = 6.0f * p3y * t;\n"
+  + "        float rx = xt - u, ry = yt - v;\n"
+  + "        float f = rx * dxt + ry * dyt;\n"
+  + "        float spd2 = dxt * dxt + dyt * dyt;\n"
+  + "        float df = spd2 + rx * ddxt + ry * ddyt;\n"
+  + "        t = clamp(t - f / max(df, spd2 * 0.1f), 0.0f, 1.0f);\n"
+  + "    }\n"
+  + "    float t2 = t * t;\n"
+  + "    float xt = L + t * (ax + t * (bx + t * cx));\n"
+  + "    float yt = p3y * t2 * t;\n"
+  + "    float dxt = ax + t * (2.0f * bx + 3.0f * cx * t);\n"
+  + "    float dyt = 3.0f * p3y * t2;\n"
+  + "    float rx = u - xt, ry = v - yt;\n"
+  + "    float sgn = ((-rx * dyt + ry * dxt) >= 0.0f) ? 1.0f : -1.0f;\n"
+  + "    return sgn * length(float2(rx, ry)) * cr;\n"
+  + "}\n"
+  + "\n"
+  + "static float aaCov(float d, float dpr) {\n"
+  + "    return clamp(0.5 - d * dpr, 0.0, 1.0);\n"
+  + "}\n"
+  + "\n"
+  + "vertex UberOut uber_vs(\n"
+  + "    uint vid [[vertex_id]],\n"
+  + "    uint iid [[instance_id]],\n"
+  + "    constant Uniforms &u [[buffer(0)]],\n"
+  + "    constant UberInstance *insts [[buffer(1)]]\n"
+  + ") {\n"
+  + "    UberInstance q = insts[iid];\n"
+  + "    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));\n"
+  + "    float4 b = q.bounds, c = q.clip, fill = q.fill, borderCol = q.borderColor, borders = q.borders;\n"
+  + "    float rad = q.extra.x, mode = q.extra.y;\n"
+  + "    bool scrollContent = false;\n"
+  + "    if (u.scrollClip.z > 0.0) {\n"
+  + "        float scR = u.scrollClip.x + u.scrollClip.z;\n"
+  + "        float scB = u.scrollClip.y + u.scrollClip.w;\n"
+  + "        bool inScroll = u.scrollChild > 0.5 || ((c.x >= u.scrollClip.x - 0.5) && (c.y >= u.scrollClip.y - 0.5)\n"
+  + "                     && (c.x + c.z <= scR + 0.5) && (c.y + c.w <= scB + 0.5));\n"
+  + "        bool isOwnThumb = (mode < -0.5 && mode > -1.5) && (u.scrollChild < 0.5)\n"
+  + "                       && fabs(c.x - u.scrollClip.x) <= 0.5 && fabs(c.y - u.scrollClip.y) <= 0.5\n"
+  + "                       && fabs(c.z - u.scrollClip.z) <= 0.5 && fabs(c.w - u.scrollClip.w) <= 0.5;\n"
+  + "        if (inScroll) {\n"
+  + "            if (isOwnThumb) { b.y = u.scrollShift.y; }\n"
+  + "            else { scrollContent = true; }\n"
+  + "        }\n"
+  + "    }\n"
+  + "    if (u.layerXf.z != 1.0 || u.layerXf.x != 0.0 || u.layerXf.y != 0.0 || u.layerXf.w < 0.999 || u.layerClip.z > 0.0) {\n"
+  + "        float ls = u.layerXf.z;\n"
+  + "        b.xy = b.xy * ls + u.layerXf.xy; b.zw *= ls;\n"
+  + "        c.xy = c.xy * ls + u.layerXf.xy; c.zw *= ls;\n"
+  + "        rad *= ls;\n"
+  + "        if (mode < -2.5) borderCol.x *= ls;\n"
+  + "        if (mode < 0.5 || (mode > 3.5 && mode < 4.5)) { borders *= ls; fill.a *= u.layerXf.w; borderCol.a *= u.layerXf.w; }\n"
+  + "        else { borderCol.a *= u.layerXf.w; }\n"
+  + "    }\n"
+  + "    if (u.scrollClip.z < -0.5) {\n"
+  + "        if (mode == -2.0) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
+  + "        else {\n"
+  + "            b.x += u.scrollShift.x; c.x += u.scrollShift.x;\n"
+  + "            if (mode < -2.5) { fill.a *= clamp(u.scrollShift.y, 0.0, 1.0); }\n"
+  + "        }\n"
+  + "    }\n"
+  + "    if (scrollContent) {\n"
+  + "        float totalShift = u.scrollShift.x;\n"
+  + "        if (u.elasticCount >= 0) {\n"
+  + "            float cy = b.y + 0.5f * b.w + u.scrollShift.x;\n"
+  + "            float eDy = u.elasticTailDy;\n"
+  + "            for (int grp = 0; grp < 16; grp++) {\n"
+  + "                int baseIdx = grp << 2;\n"
+  + "                if (baseIdx >= u.elasticCount) break;\n"
+  + "                float4 cv = u.elasticCuts[grp];\n"
+  + "                int lastInGrp = u.elasticCount - baseIdx - 1;\n"
+  + "                if (lastInGrp >= 3 && cy >= cv.w) continue;\n"
+  + "                float4 dv = u.elasticDys[grp];\n"
+  + "                if (cy < cv.x) { eDy = dv.x; break; }\n"
+  + "                if (lastInGrp >= 1 && cy < cv.y) { eDy = dv.y; break; }\n"
+  + "                if (lastInGrp >= 2 && cy < cv.z) { eDy = dv.z; break; }\n"
+  + "                if (lastInGrp >= 3 && cy < cv.w) { eDy = dv.w; break; }\n"
+  + "                break;\n"
+  + "            }\n"
+  + "            totalShift += eDy;\n"
+  + "            if (u.dpr > 0.0f) { totalShift = round(totalShift * u.dpr) / u.dpr; }\n"
+  + "        }\n"
+  + "        b.y += totalShift;\n"
+  + "        float scR = u.scrollClip.x + u.scrollClip.z;\n"
+  + "        float scB = u.scrollClip.y + u.scrollClip.w;\n"
+  + "        if (fabs(c.y - u.scrollClip.y) > 0.5f || fabs((c.y + c.w) - scB) > 0.5f) {\n"
+  + "            float ny0 = max(u.scrollClip.y, c.y + totalShift);\n"
+  + "            float ny1 = min(scB, c.y + c.w + totalShift);\n"
+  + "            c.y = ny0; c.w = max(0.0f, ny1 - ny0);\n"
+  + "        } else { c.y = u.scrollClip.y; c.w = u.scrollClip.w; }\n"
+  + "        float cx0 = max(u.scrollClip.x, c.x), cx1 = min(scR, c.x + c.z);\n"
+  + "        float cy0 = max(u.scrollClip.y, c.y), cy1 = min(scB, c.y + c.w);\n"
+  + "        c = float4(cx0, cy0, max(0.0f, cx1 - cx0), max(0.0f, cy1 - cy0));\n"
+  + "    }\n"
+  + "    if (u.layerClip.z > 0.0) {\n"
+  + "        bool shiftLayerClip = (u.scrollClip.z < -0.5) && (mode > -1.5)\n"
+  + "            && (u.layerClip.x > 0.5 || u.layerClip.z < u.viewport.x - 0.5);\n"
+  + "        float lcx = u.layerClip.x + (shiftLayerClip ? u.scrollShift.x : 0.0);\n"
+  + "        float2 c0 = max(c.xy, float2(lcx, u.layerClip.y));\n"
+  + "        float2 c1 = min(c.xy + c.zw, float2(lcx + u.layerClip.z, u.layerClip.y + u.layerClip.w));\n"
+  + "        c = float4(c0, max(float2(0.0), c1 - c0));\n"
+  + "    }\n"
+  + "    float pad = (mode > -2.5 && mode < 0.5 && (rad > 0.001 || borderCol.a > 0.001)) ? 1.0 : 0.0;\n"
+  + "    float2 visMin = max(b.xy - pad, c.xy), visMax = min(b.xy + b.zw + pad, c.xy + c.zw);\n"
+  + "    UberOut o;\n"
+  + "    if (c.z <= 0.0 || c.w <= 0.0 || visMin.x >= visMax.x || visMin.y >= visMax.y) {\n"
+  + "        o.pos = float4(-2.0, -2.0, 0.0, 1.0); o.uv = o.localPos = o.size = float2(0.0);\n"
+  + "        o.fill = o.borderColor = o.borders = float4(0.0); o.radius = o.mode = 0.0; return o;\n"
+  + "    }\n"
+  + "    float2 p = mix(visMin, visMax, corner);\n"
+  + "    o.pos = float4((p.x / u.viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u.viewport.y) * 2.0, 0.0, 1.0);\n"
+  + "    o.localPos = p - b.xy; o.size = b.zw; o.fill = fill; o.borderColor = borderCol; o.borders = borders;\n"
+  + "    o.radius = rad; o.mode = mode;\n"
+  + "    o.uv = mix(q.fill.xy, q.fill.zw, (p - b.xy) / max(b.zw, float2(0.00001)));\n"
+  + "    return o;\n"
+  + "}\n"
+  + "\n"
+  + "fragment float4 uber_fs(\n"
+  + "    UberOut in [[stage_in]],\n"
+  + "    constant Uniforms &u [[buffer(0)]],\n"
+  + "    texture2d<float> atlas0 [[texture(0)]],\n"
+  + "    texture2d<float> atlas1 [[texture(1)]],\n"
+  + "    texture2d<float> imgTex [[texture(2)]],\n"
+  + "    texture2d<float> atlas2 [[texture(3)]],\n"
+  + "    sampler smp [[sampler(0)]]\n"
+  + ") {\n"
+  + "    if (in.mode < -2.5) {\n"
+  + "        float2 pos = in.localPos - in.size * 0.5;\n"
+  + "        float2 extent = in.size * 0.5 - in.borderColor.x;\n"
+  + "        float spread = in.borders.z, sigma = in.borders.w;\n"
+  + "        float aa = 0.65 / max(1.0, u.dpr);\n"
+  + "        float caster = sdRoundedBox(pos + in.borders.xy, extent - spread, in.radius);\n"
+  + "        if (caster <= -aa) discard_fragment();\n"
+  + "        float r = max(0.0, in.radius + spread);\n"
+  + "        float d = sdRoundedBox(pos, extent, sqrt(r * r + 1.5 * sigma * sigma));\n"
+  + "        float z = clamp(d / max(sigma, aa * 0.5), -4.0, 4.0);\n"
+  + "        float coverage = 0.5 - 0.5 * tanh(0.79788456 * z * (1.0 + 0.044715 * z * z));\n"
+  + "        float al = in.fill.a * coverage * smoothstep(-aa, aa, caster);\n"
+  + "        return float4(in.fill.rgb * al, al);\n"
+  + "    }\n"
+  + "    if (in.mode > 3.5 && in.mode < 4.5) {\n"
+  + "        float2 a = in.borders.xy, ba = in.borders.zw - a, pa = in.localPos - a;\n"
+  + "        float d = length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0)) - in.radius;\n"
+  + "        float al = in.fill.a * aaCov(d, max(0.001, u.dpr));\n"
+  + "        if (al <= 0.001) discard_fragment();\n"
+  + "        return float4(in.fill.rgb * al, al);\n"
+  + "    }\n"
+  + "    if (in.mode < 0.5) {\n"
+  + "        if (in.radius <= 0.001 && in.borderColor.a <= 0.001) {\n"
+  + "            float a = in.fill.a;\n"
+  + "            return float4(in.fill.rgb * a, a);\n"
+  + "        }\n"
+  + "        float dpr = max(0.001, u.dpr);\n"
+  + "        float2 halfSz = in.size * 0.5;\n"
+  + "        float outerR = clamp(in.radius, 0.0, min(halfSz.x, halfSz.y));\n"
+  + "        float outerD = sdRoundedBox(in.localPos - halfSz, halfSz, outerR);\n"
+  + "        float outerCov = aaCov(outerD, dpr);\n"
+  + "        if (outerCov <= 0.001) discard_fragment();\n"
+  + "        float4 fillPm = float4(in.fill.rgb * in.fill.a, in.fill.a);\n"
+  + "        float bT = in.borders.x, bR = in.borders.y, bB = in.borders.z, bL = in.borders.w;\n"
+  + "        if (in.borderColor.a > 0.001 && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0)) {\n"
+  + "            float innerCov = 0.0;\n"
+  + "            bool uniformB = (fabs(bT - bR) < 0.0005 && fabs(bT - bB) < 0.0005 && fabs(bT - bL) < 0.0005);\n"
+  + "            if (uniformB && outerR >= bT && bT < min(halfSz.x, halfSz.y)) {\n"
+  + "                innerCov = min(outerCov, aaCov(outerD + bT, dpr));\n"
+  + "            } else {\n"
+  + "                float2 innerMin = float2(bL > 0.0 ? bL : -2.0, bT > 0.0 ? bT : -2.0);\n"
+  + "                float2 innerMax = in.size - float2(bR > 0.0 ? bR : -2.0, bB > 0.0 ? bB : -2.0);\n"
+  + "                if (innerMax.x > innerMin.x && innerMax.y > innerMin.y) {\n"
+  + "                    float2 innerHalf = (innerMax - innerMin) * 0.5;\n"
+  + "                    float2 innerCenter = innerMin + innerHalf;\n"
+  + "                    float maxB = max(max(bT, bB), max(bL, bR));\n"
+  + "                    float innerR = max(0.0, outerR - maxB);\n"
+  + "                    float innerD = sdRoundedBox(in.localPos - innerCenter, innerHalf, innerR);\n"
+  + "                    innerCov = min(outerCov, aaCov(innerD, dpr));\n"
+  + "                }\n"
+  + "            }\n"
+  + "            float borderCov = max(0.0, outerCov - innerCov);\n"
+  + "            float4 borderPm = float4(in.borderColor.rgb * in.borderColor.a, in.borderColor.a);\n"
+  + "            float4 ringPm = borderPm + fillPm * (1.0 - borderPm.a);\n"
+  + "            return fillPm * innerCov + ringPm * borderCov;\n"
+  + "        }\n"
+  + "        return fillPm * outerCov;\n"
+  + "    }\n"
+  + "    bool isImage = (in.mode > 2.5 && in.mode < 3.5);\n"
+  + "    float4 c = isImage\n"
+  + "        ? imgTex.sample(smp, in.uv)\n"
+  + "        : ((in.mode < 1.5) ? atlas0.sample(smp, in.uv)\n"
+  + "           : ((in.mode < 2.5) ? atlas1.sample(smp, in.uv) : atlas2.sample(smp, in.uv)));\n"
+  + "    if (!isImage) {\n"
+  + "        if (in.borders.x > 0.5 && in.borders.y > 0.5 && u.textGamma > 1.01) {\n"
+  + "            float aW = clamp(c.a, 0.0, 1.0);\n"
+  + "            if (aW > 0.001 && aW < 0.999) {\n"
+  + "                float fgLum = dot(in.borderColor.rgb, float3(0.299, 0.587, 0.114));\n"
+  + "                float lightTheme = smoothstep(0.35, 0.65, u.bgLum);\n"
+  + "                float darkWeight = mix(\n"
+  + "                    1.0 - smoothstep(0.08, 0.32, fgLum),\n"
+  + "                    1.0 - smoothstep(0.10, 0.92, fgLum),\n"
+  + "                    lightTheme\n"
+  + "                );\n"
+  + "                float cov = pow(aW, u.textGamma);\n"
+  + "                float aB = 1.0 - pow(max(0.0, 1.0 - cov), 1.0 / u.textGamma);\n"
+  + "                c = float4(mix(aW, aB, darkWeight));\n"
+  + "            }\n"
+  + "        }\n"
+  + "        if (in.borders.x > 0.5) {\n"
+  + "            c *= float4(in.borderColor.rgb * in.borderColor.a, in.borderColor.a);\n"
+  + "        } else {\n"
+  + "            c *= in.borderColor.a;\n"
+  + "        }\n"
+  + "    } else {\n"
+  + "        c *= in.borderColor.a;\n"
+  + "    }\n"
+  + "    if (c.a <= 0.001) discard_fragment();\n"
+  + "    if (in.radius > 0.001) {\n"
+  + "        float2 halfSz = in.size * 0.5;\n"
+  + "        float mask = aaCov(sdRoundedBox(in.localPos - halfSz, halfSz, in.radius), max(0.001, u.dpr));\n"
+  + "        if (mask <= 0.001) discard_fragment();\n"
+  + "        c *= mask;\n"
+  + "    }\n"
+  + "    return c;\n"
+  + "}\n"
+
+// ============================================================================
+// Captured Frame Buffer (Pure Sidra — Zero C Raw Layout Reads)
+// ============================================================================
+
+pub data CapturedFrame {
+  cfOps: Cell (MutArray Int32),
+  cfOpCount: Cell Int,
+  cfF32s: Cell (MutArray Float32),
+  cfF32Count: Cell Int,
+  cfI32s: Cell (MutArray Int32),
+  cfI32Count: Cell Int,
+  cfStrs: Cell (MutArray String),
+  cfStrCount: Cell Int,
+  cfBgColor: Cell Int,
+  cfSeq: Cell Int,
+}
+
+def gCapturedFrame: CapturedFrame = CapturedFrame {
+  cfOps: cell arrayNew(0, 0i32),
+  cfOpCount: cell 0,
+  cfF32s: cell arrayNew(0, 0.0f32),
+  cfF32Count: cell 0,
+  cfI32s: cell arrayNew(0, 0i32),
+  cfI32Count: cell 0,
+  cfStrs: cell arrayNew(0, ""),
+  cfStrCount: cell 0,
+  cfBgColor: cell 0x111114FF,
+  cfSeq: cell 0,
+}
+
+pub def appleCapturedFrameClear(): Void = {
+  gCapturedFrame.cfOpCount <- 0;
+  gCapturedFrame.cfF32Count <- 0;
+  gCapturedFrame.cfI32Count <- 0;
+  gCapturedFrame.cfStrCount <- 0
+}
+
+pub def appleCapturedFrameBumpSeq(): Void = {
+  gCapturedFrame.cfSeq <- @gCapturedFrame.cfSeq + 1
+}
+
+/// Test/host helper to populate the captured frame directly with safe Sidra arrays.
+pub def appleCaptureFrameDirect(
+  ops: MutArray Int32, opCount: Int,
+  f32s: MutArray Float32, f32Count: Int,
+  i32s: MutArray Int32, i32Count: Int,
+  strs: MutArray String, strCount: Int,
+  bgColor: Int
+): Void = {
+  let opsCopy = arrayNew(opCount, 0i32);
+  let i = cell 0;
+  while (@i < opCount) { arraySet(opsCopy, @i, arrayGet(ops, @i)); i <- @i + 1 };
+
+  let f32Copy = arrayNew(f32Count, 0.0f32);
+  i <- 0;
+  while (@i < f32Count) { arraySet(f32Copy, @i, arrayGet(f32s, @i)); i <- @i + 1 };
+
+  let i32Copy = arrayNew(i32Count, 0i32);
+  i <- 0;
+  while (@i < i32Count) { arraySet(i32Copy, @i, arrayGet(i32s, @i)); i <- @i + 1 };
+
+  let strCopy = arrayNew(strCount, "");
+  i <- 0;
+  while (@i < strCount) { arraySet(strCopy, @i, arrayGet(strs, @i)); i <- @i + 1 };
+
+  gCapturedFrame.cfOps <- opsCopy;
+  gCapturedFrame.cfOpCount <- opCount;
+  gCapturedFrame.cfF32s <- f32Copy;
+  gCapturedFrame.cfF32Count <- f32Count;
+  gCapturedFrame.cfI32s <- i32Copy;
+  gCapturedFrame.cfI32Count <- i32Count;
+  gCapturedFrame.cfStrs <- strCopy;
+  gCapturedFrame.cfStrCount <- strCount;
+  gCapturedFrame.cfBgColor <- bgColor;
+  gCapturedFrame.cfSeq <- @gCapturedFrame.cfSeq + 1
+}
+
+// ============================================================================
+// Renderer Data Structures
+// ============================================================================
+
+pub data ElasticState {
+  esActive: Bool,
+  esCount: Int,
+  esTailDy: Float,
+  esBands: MutArray Float32, // 2 * count floats: [cut0, dy0, cut1, dy1, ...]
+}
+
+def emptyElasticState(): ElasticState = ElasticState {
+  esActive: false,
+  esCount: 0,
+  esTailDy: 0.0,
+  esBands: arrayNew(0, 0.0f32),
+}
+
+def sampleElasticDy(el: ElasticState, cy: Float): Float =
+  if (!el.esActive) 0.0
+  else {
+    let i = cell 0;
+    let found = cell false;
+    let res = cell el.esTailDy;
+    while (@i < el.esCount && !@found) {
+      let cut = f32ToFloat(arrayGet(el.esBands, @i * 2));
+      if (cy < cut) {
+        res <- f32ToFloat(arrayGet(el.esBands, @i * 2 + 1));
+        found <- true
+      };
+      i <- @i + 1
+    };
+    @res
+  }
+
+data UniformsCpu {
+  uVpW: Float, uVpH: Float, uDpr: Float, uTextGamma: Float,
+  uScX: Float, uScY: Float, uScW: Float, uScH: Float,
+  uShX: Float, uShY: Float, uBgLum: Float, uScrollChild: Float,
+  uLx: Float, uLy: Float, uLs: Float, uLo: Float,
+  uLcx: Float, uLcy: Float, uLcw: Float, uLch: Float,
+  uElastic: Option ElasticState,
+}
+
+def writeUniforms(dst: local Ptr, u: UniformsCpu): Void = {
+  zeroBytes(dst, 0, kUniformsSize);
+  writeF32Le(dst, 0, floatToF32(u.uVpW));
+  writeF32Le(dst, 4, floatToF32(u.uVpH));
+  writeF32Le(dst, 8, floatToF32(u.uDpr));
+  writeF32Le(dst, 12, floatToF32(u.uTextGamma));
+  writeF32Le(dst, 16, floatToF32(u.uScX));
+  writeF32Le(dst, 20, floatToF32(u.uScY));
+  writeF32Le(dst, 24, floatToF32(u.uScW));
+  writeF32Le(dst, 28, floatToF32(u.uScH));
+  writeF32Le(dst, 32, floatToF32(u.uShX));
+  writeF32Le(dst, 36, floatToF32(u.uShY));
+  writeF32Le(dst, 40, floatToF32(u.uBgLum));
+  writeF32Le(dst, 44, floatToF32(u.uScrollChild));
+  writeF32Le(dst, 48, floatToF32(u.uLx));
+  writeF32Le(dst, 52, floatToF32(u.uLy));
+  writeF32Le(dst, 56, floatToF32(u.uLs));
+  writeF32Le(dst, 60, floatToF32(u.uLo));
+  writeF32Le(dst, 64, floatToF32(u.uLcx));
+  writeF32Le(dst, 68, floatToF32(u.uLcy));
+  writeF32Le(dst, 72, floatToF32(u.uLcw));
+  writeF32Le(dst, 76, floatToF32(u.uLch));
+  match u.uElastic {
+    Some(el) if (el.esActive) -> {
+      let n = if (el.esCount < 0) 0 else if (el.esCount > kMaxElasticBands) kMaxElasticBands else el.esCount;
+      writeI32Le(dst, 80, n);
+      writeF32Le(dst, 84, floatToF32(el.esTailDy));
+      let i = cell 0;
+      while (@i < n) {
+        let g = @i >>> 2;
+        let c = @i & 3;
+        let slotOff = (g * 4 + c) * 4;
+        writeF32Le(dst, 96 + slotOff, arrayGet(el.esBands, @i * 2));
+        writeF32Le(dst, 352 + slotOff, arrayGet(el.esBands, @i * 2 + 1));
+        i <- @i + 1
+      }
+    },
+    _ -> {
+      writeI32Le(dst, 80, -1);
+      writeF32Le(dst, 84, 0.0f32)
+    },
+  }
+}
+
+data UberBatch {
+  ubStart: Int,
+  ubCount: Cell Int,
+  ubImgIdx: Cell Int,
+  ubMinY: Cell Float,
+  ubMaxY: Cell Float,
+  ubMinClipX: Cell Float,
+  ubMinClipY: Cell Float,
+  ubMaxClipR: Cell Float,
+  ubMaxClipB: Cell Float,
+  ubOcX: Float,
+  ubOcY: Float,
+  ubOcW: Float,
+  ubOcH: Float,
+  ubHasThumb: Cell Bool,
+}
+
+pub data GlyphSlot {
+  gsKey: Int,
+  gsU0: Float, gsV0: Float, gsU1: Float, gsV1: Float,
+  gsMinXPx: Int, gsMaxYPx: Int, gsPxW: Int, gsPxH: Int,
+  gsPage: Int,
+  gsTinted: Bool,
+  gsEmpty: Bool,
+}
+
+data AtlasIconEntry {
+  aiU0: Float, aiV0: Float, aiU1: Float, aiV1: Float,
+  aiLogicalW: Float, aiLogicalH: Float,
+  aiPadLPx: Int, aiPage: Int,
+}
+
+data AtlasPage {
+  apTex: Cell (Option (Id MTLTexture)),
+  apUsed: Cell Bool,
+  apLastCmd: Cell (Option (Id MTLCommandBuffer)),
+  apGlyphs: Cell (Map Int GlyphSlot),
+  apIcons: Cell (Map String AtlasIconEntry),
+}
+
+def atlasPageNew(): AtlasPage = AtlasPage {
+  apTex: cell None,
+  apUsed: cell false,
+  apLastCmd: cell None,
+  apGlyphs: cell (mapWithCapacity(256)),
+  apIcons: cell (mapNew()),
+}
+
+data FontEntry {
+  feFont: Ptr,
+  feTm: CGAffineTransform,
+  feHasTm: Bool,
+  feSynthBold: Int,
+}
+
+pub data ImgEntry {
+  ieKey: String,
+  iePrevKey: Cell (Option String),
+  ieNextKey: Cell (Option String),
+  ieTex: Cell (Option (Id MTLTexture)),
+  ieWidth: Cell Float,
+  ieHeight: Cell Float,
+  ieLoading: Cell Bool,
+  ieByteCost: Cell Int,
+}
+
+data MetalFrameLayer {
+  flLayerId: Int, flFlags: Int,
+  flBx: Float, flBy: Float, flBw: Float, flBh: Float,
+  flTx: Float, flTy: Float, flSc: Float, flOp: Float,
+  flCx: Float, flCy: Float, flCw: Float, flCh: Float,
+  flScX: Float, flScY: Float, flScW: Float, flScH: Float,
+  flShX: Float, flShY: Float,
+}
+
+pub data MetalLayer {
+  mlLayerId: Int,
+  mlContentGen: Cell Int,
+  mlAtlasGen: Cell Int,
+  mlCount: Cell Int,
+  mlRingSlot: Cell Int,
+  mlLastFrame: Cell Int,
+  mlRingBufs: MutArray (Option (Id MTLBuffer)),
+  mlRingCaps: MutArray Int,
+  mlLastBuf: Cell (Option (Id MTLBuffer)),
+  mlBatches: Cell (Vec UberBatch),
+  mlImgTexs: Cell (Vec (Id MTLTexture)),
+  mlRawOps: Cell (MutArray Int32),
+  mlRawOpCount: Cell Int,
+  mlRawF32s: Cell (MutArray Float32),
+  mlRawF32Count: Cell Int,
+  mlRawI32s: Cell (MutArray Int32),
+  mlRawI32Count: Cell Int,
+  mlRawStrs: Cell (MutArray String),
+  mlRawStrCount: Cell Int,
+  mlCurOcX: Cell Float,
+  mlCurOcY: Cell Float,
+  mlCurOcW: Cell Float,
+  mlCurOcH: Cell Float,
+}
+
+def metalLayerNew(lid: Int): MetalLayer = MetalLayer {
+  mlLayerId: lid,
+  mlContentGen: cell -1,
+  mlAtlasGen: cell -1,
+  mlCount: cell 0,
+  mlRingSlot: cell 0,
+  mlLastFrame: cell 0,
+  mlRingBufs: arrayNew(kMaxInFlight, None),
+  mlRingCaps: arrayNew(kMaxInFlight, 0),
+  mlLastBuf: cell None,
+  mlBatches: cell (vecNew()),
+  mlImgTexs: cell (vecNew()),
+  mlRawOps: cell arrayNew(0, 0i32),
+  mlRawOpCount: cell 0,
+  mlRawF32s: cell arrayNew(0, 0.0f32),
+  mlRawF32Count: cell 0,
+  mlRawI32s: cell arrayNew(0, 0i32),
+  mlRawI32Count: cell 0,
+  mlRawStrs: cell arrayNew(0, ""),
+  mlRawStrCount: cell 0,
+  mlCurOcX: cell 0.0,
+  mlCurOcY: cell 0.0,
+  mlCurOcW: cell 0.0,
+  mlCurOcH: cell 0.0,
+}
+
+data ReplayState {
+  rsActive: Bool,
+  rsOverlay: Bool,
+  rsX: Float, rsY: Float, rsW: Float, rsH: Float,
+  rsDy: Float, rsThumb: Float,
+  rsElastic: ElasticState,
+}
+
+def emptyReplayState(): ReplayState = ReplayState {
+  rsActive: false, rsOverlay: false,
+  rsX: 0.0, rsY: 0.0, rsW: 0.0, rsH: 0.0,
+  rsDy: 0.0, rsThumb: 0.0,
+  rsElastic: emptyElasticState(),
+}
+
+pub data MetalRenderer {
+  mrDevice: Option (Id MTLDevice),
+  mrQueue: Option (Id MTLCommandQueue),
+  mrUberPipe: Option (Id MTLRenderPipelineState),
+  mrSampler: Option (Id MTLSamplerState),
+  mrDummyTex: Option (Id MTLTexture),
+  mrPages: MutArray AtlasPage,
+  mrActivePage: Cell Int,
+  mrShelfX: Cell Int,
+  mrShelfY: Cell Int,
+  mrShelfH: Cell Int,
+  mrAtlasGen: Cell Int,
+  mrAtlasEvictionGen: Cell Int,
+  mrFonts: Cell (Vec FontEntry),
+  mrLastFontId: Cell Int,
+  mrImgCache: Cell (Map String ImgEntry),
+  mrImgLruHead: Cell (Option String),
+  mrImgLruTail: Cell (Option String),
+  mrImgCacheBytes: Cell Int,
+  mrImgCacheBudgetBytes: Cell Int,
+  mrImgCacheMaxEntries: Cell Int,
+  mrLines: Cell (Map String (Id NSObject)),
+  mrCachedDpr: Cell Float,
+  mrInFlightSem: Option Ptr,
+  mrLayers: Cell (Map Int MetalLayer),
+  mrFrameLayers: Cell (Vec MetalFrameLayer),
+  mrFrameCounter: Cell Int,
+  mrLastW: Cell Float,
+  mrLastH: Cell Float,
+  mrLastDpr: Cell Float,
+  mrViewW: Cell Float,
+  mrViewH: Cell Float,
+  mrViewDpr: Cell Float,
+  mrLastBgColor: Cell Int,
+  mrUploadedFrameSeq: Cell Int,
+  mrReplay: Cell ReplayState,
+  mrLastCmd: Cell (Option (Id MTLCommandBuffer)),
+  mrInstBuf: Cell (Option ForeignPtr),
+  mrInstCap: Cell Int,
+  mrGlyphScratch: Cell (Option ForeignPtr),
+  mrGlyphScratchCap: Cell Int,
+}
+
+def gActiveMetalRenderer: Cell (Option MetalRenderer) = cell None
+
+pub def appleActiveMetalRenderer(): Option MetalRenderer = @gActiveMetalRenderer
+
+pub def setAppleActiveMetalRenderer(r: Option MetalRenderer): Void = {
+  gActiveMetalRenderer <- r;
+  match r {
+    Some(mr) -> setAppleInvalidateFontCachesHook(Some(() -> metalInvalidateFontCaches(mr))),
+    None -> setAppleInvalidateFontCachesHook(None),
+  }
+}
+
+// ============================================================================
+// Pure Helpers
+// ============================================================================
+
+def atlasPageMode(page: Int): Float =
+  if (page == 0) 1.0 else if (page == 1) 2.0 else 5.0
+
+pub def mtlTexBytes(tex: Id MTLTexture): Int = {
+  let w = mtlTextureWidth(tex);
+  let h = mtlTextureHeight(tex);
+  if (w <= 0 || h <= 0) 0 else w * h * 4
+}
+
+/// Synthesize weight when a bold/semibold run resolves to a single-weight Regular face.
+/// Returns 0 (none), 1 (semibold ~0.032em stroke), or 2 (bold ~0.040em stroke).
+pub def appleSynthBoldLevel(runFont: Ptr, effW: Int): Int =
+  if (!ptrIsNonNull(runFont) || effW < 600) 0
+  else {
+    let sym = ctFontGetSymbolicTraits(runFont);
+    // kCTFontTraitBold = 2, kCTFontTraitColorGlyphs = 1 << 13 (8192)
+    if ((sym & (2 | 8192)) != 0) 0
+    else {
+      let runWt = match (ctFontCopyTraits(runFont), appleConstPtr("kCTFontWeightTrait")) {
+        (Some(traitsDict), Some(kWt)) -> {
+          let wv = match cfDictGetValue(traitsDict, kWt) {
+            Some(numPtr) -> lmsgF64_0(numPtr, "doubleValue"),
+            None -> 0.0,
+          };
+          cfRelease(traitsDict);
+          wv
+        },
+        (Some(traitsDict), None) -> { cfRelease(traitsDict); 0.0 },
+        _ -> 0.0,
+      };
+      if (runWt >= 0.15) 0
+      else if (effW >= 700) 2 else 1
+    }
+  }
+
+def matchPromOwner(f: MetalFrameLayer, inOv: Bool, cx: Float, cy: Float, scR: Float, scB: Float): Bool = {
+  let fInOv = (f.flLayerId == 1) || (f.flLayerId >= 16 && (f.flFlags & 64) != 0);
+  if (f.flLayerId < 16 || fInOv != inOv || (f.flFlags & 128) == 0 || f.flOp <= 0.001) false
+  else if (f.flBw <= 0.0 || f.flBh <= 0.0) false
+  else {
+    let lx0 = f.flBx * f.flSc + f.flTx;
+    let ly0 = f.flBy * f.flSc + f.flTy;
+    let lx1 = (f.flBx + f.flBw) * f.flSc + f.flTx;
+    let ly1 = (f.flBy + f.flBh) * f.flSc + f.flTy;
+    lx0 <= cx + 0.5 && lx1 >= scR - 0.5 && ly0 <= cy + 0.5 && ly1 >= scB - 0.5
+  }
+}
+
+def sameIdObj(a: Id MTLTexture, b: Id MTLTexture): Bool =
+  withId(a, (pa: local Ptr) -> withId(b, (pb: local Ptr) -> toInt(pa) == toInt(pb)))
+
+// ============================================================================
+// Construction & Headless Creation (for Font/Unit Tests without Metal Device)
+// ============================================================================
+
+def createAtlasTexture(dev: Id MTLDevice): Option (Id MTLTexture) = {
+  let td = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+    mtlPixelFormatBGRA8Unorm(), kAtlasSize, kAtlasSize, false
+  );
+  mtlTextureDescriptorSetUsage(td, mtlTextureUsageShaderRead());
+  mtlDeviceNewTextureWithDescriptor(dev, td)
+}
+
+def makeBasePages(): MutArray AtlasPage = {
+  let arr = arrayNew(kAtlasPages, atlasPageNew());
+  let p = cell 1;
+  while (@p < kAtlasPages) {
+    arraySet(arr, @p, atlasPageNew());
+    p <- @p + 1
+  };
+  arr
+}
+
+/// Create a device-less renderer instance (for unit tests exercising font IDs / synthetic bold).
+pub def metalRendererNewHeadless(): MetalRenderer = MetalRenderer {
+  mrDevice: None,
+  mrQueue: None,
+  mrUberPipe: None,
+  mrSampler: None,
+  mrDummyTex: None,
+  mrPages: makeBasePages(),
+  mrActivePage: cell 0,
+  mrShelfX: cell 2,
+  mrShelfY: cell 2,
+  mrShelfH: cell 0,
+  mrAtlasGen: cell 1,
+  mrAtlasEvictionGen: cell 1,
+  mrFonts: cell (vecNew()),
+  mrLastFontId: cell 0,
+  mrImgCache: cell (mapWithCapacity(64)),
+  mrImgLruHead: cell None,
+  mrImgLruTail: cell None,
+  mrImgCacheBytes: cell 0,
+  mrImgCacheBudgetBytes: cell (defaultImgBudgetBytes()),
+  mrImgCacheMaxEntries: cell (defaultImgMaxEntries()),
+  mrLines: cell (mapWithCapacity(256)),
+  mrCachedDpr: cell 0.0,
+  mrInFlightSem: None,
+  mrLayers: cell (mapWithCapacity(16)),
+  mrFrameLayers: cell (vecNew()),
+  mrFrameCounter: cell 0,
+  mrLastW: cell 0.0,
+  mrLastH: cell 0.0,
+  mrLastDpr: cell 0.0,
+  mrViewW: cell 0.0,
+  mrViewH: cell 0.0,
+  mrViewDpr: cell 0.0,
+  mrLastBgColor: cell 0x111114FF,
+  mrUploadedFrameSeq: cell 0,
+  mrReplay: cell (emptyReplayState()),
+  mrLastCmd: cell None,
+  mrInstBuf: cell None,
+  mrInstCap: cell 0,
+  mrGlyphScratch: cell None,
+  mrGlyphScratchCap: cell 0,
+}
+
+/// Acquire the system default `id<MTLDevice>`.
+pub def metalDefaultDevice(): Option (Id MTLDevice) =
+  if (!isAppleHost()) None
+  else match mtlCreateSystemDefaultDevice() {
+    None -> None,
+    Some(p) -> Some(idAdopt(p)),
+  }
+
+/// Create and compile a full Metal renderer on `device`.
+pub def metalRendererNew(device: Id MTLDevice): Option MetalRenderer =
+  if (!isAppleHost()) None
+  else withAutoreleasePool(() -> {
+    match mtlDeviceNewCommandQueue(device) {
+      None -> None,
+      Some(queue) -> {
+        let srcNs = nsString(carafeMetalShaderSource());
+        match mtlDeviceNewLibraryWithSourceOptionsError(device, srcNs, None) {
+          Err(err) -> {
+            eprintLn("carafe: Metal shader compile failed: " + fromNSString(nsErrorLocalizedDescription(err)));
+            None
+          },
+          Ok(lib) -> {
+            let vsOpt = mtlLibraryNewFunctionWithName(lib, nsString("uber_vs"));
+            let fsOpt = mtlLibraryNewFunctionWithName(lib, nsString("uber_fs"));
+            let pDesc = mtlRenderPipelineDescriptorInit();
+            mtlRenderPipelineDescriptorSetVertexFunction(pDesc, vsOpt);
+            mtlRenderPipelineDescriptorSetFragmentFunction(pDesc, fsOpt);
+            let caArr = mtlRenderPipelineDescriptorColorAttachments(pDesc);
+            let ca0 = mtlRenderPipelineColorAttachmentDescriptorArrayObjectAtIndexedSubscript(caArr, 0);
+            mtlRenderPipelineColorAttachmentDescriptorSetPixelFormat(ca0, mtlPixelFormatBGRA8Unorm());
+            mtlRenderPipelineColorAttachmentDescriptorSetBlendingEnabled(ca0, true);
+            mtlRenderPipelineColorAttachmentDescriptorSetSourceRGBBlendFactor(ca0, mtlBlendFactorOne());
+            mtlRenderPipelineColorAttachmentDescriptorSetDestinationRGBBlendFactor(ca0, mtlBlendFactorOneMinusSourceAlpha());
+            mtlRenderPipelineColorAttachmentDescriptorSetSourceAlphaBlendFactor(ca0, mtlBlendFactorOne());
+            mtlRenderPipelineColorAttachmentDescriptorSetDestinationAlphaBlendFactor(ca0, mtlBlendFactorOneMinusSourceAlpha());
+            match mtlDeviceNewRenderPipelineStateWithDescriptorError(device, pDesc) {
+              Err(err) -> {
+                eprintLn("carafe: Metal pipeline create failed: " + fromNSString(nsErrorLocalizedDescription(err)));
+                None
+              },
+              Ok(pipe) -> {
+                let sDesc = mtlSamplerDescriptorInit();
+                mtlSamplerDescriptorSetMinFilter(sDesc, mtlSamplerMinMagFilterLinear());
+                mtlSamplerDescriptorSetMagFilter(sDesc, mtlSamplerMinMagFilterLinear());
+                let smpOpt = mtlDeviceNewSamplerStateWithDescriptor(device, sDesc);
+
+                let dDesc = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+                  mtlPixelFormatBGRA8Unorm(), 1, 1, false
+                );
+                mtlTextureDescriptorSetUsage(dDesc, mtlTextureUsageShaderRead());
+                let dummyOpt = mtlDeviceNewTextureWithDescriptor(device, dDesc);
+                match dummyOpt {
+                  Some(dt) -> withStack(4, (zp: local Ptr) -> {
+                    writeI32Le(zp, 0, 0);
+                    mtlTextureReplaceRegionMipmapLevelWithBytesBytesPerRow(dt, mtlRegion2D(0, 0, 1, 1), 0, zp, 4)
+                  }),
+                  None -> (),
+                };
+
+                let pages = makeBasePages();
+                let p0 = arrayGet(pages, 0);
+                p0.apTex <- createAtlasTexture(device);
+
+                let r = MetalRenderer {
+                  mrDevice: Some(device),
+                  mrQueue: Some(queue),
+                  mrUberPipe: Some(pipe),
+                  mrSampler: smpOpt,
+                  mrDummyTex: dummyOpt,
+                  mrPages: pages,
+                  mrActivePage: cell 0,
+                  mrShelfX: cell 2,
+                  mrShelfY: cell 2,
+                  mrShelfH: cell 0,
+                  mrAtlasGen: cell 1,
+                  mrAtlasEvictionGen: cell 1,
+                  mrFonts: cell (vecNew()),
+                  mrLastFontId: cell 0,
+                  mrImgCache: cell (mapWithCapacity(64)),
+                  mrImgLruHead: cell None,
+                  mrImgLruTail: cell None,
+                  mrImgCacheBytes: cell 0,
+                  mrImgCacheBudgetBytes: cell (defaultImgBudgetBytes()),
+                  mrImgCacheMaxEntries: cell (defaultImgMaxEntries()),
+                  mrLines: cell (mapWithCapacity(256)),
+                  mrCachedDpr: cell 0.0,
+                  mrInFlightSem: dispatchSemaphoreCreate(kMaxInFlight),
+                  mrLayers: cell (mapWithCapacity(16)),
+                  mrFrameLayers: cell (vecNew()),
+                  mrFrameCounter: cell 0,
+                  mrLastW: cell 0.0,
+                  mrLastH: cell 0.0,
+                  mrLastDpr: cell 0.0,
+                  mrViewW: cell 0.0,
+                  mrViewH: cell 0.0,
+                  mrViewDpr: cell 0.0,
+                  mrLastBgColor: cell 0x111114FF,
+                  mrUploadedFrameSeq: cell 0,
+                  mrReplay: cell (emptyReplayState()),
+                  mrLastCmd: cell None,
+                  mrInstBuf: cell (Some(foreignAlloc(512 * kUberInstSize))),
+                  mrInstCap: cell 512,
+                  mrGlyphScratch: cell None,
+                  mrGlyphScratchCap: cell 0,
+                };
+                metalResetAtlasWithDpr(r, 2.0);
+                setAppleActiveMetalRenderer(Some(r));
+                Some(r)
+              },
+            }
+          },
+        }
+      },
+    }
+  })
+
+// ============================================================================
+// Atlas Page Management & Font Cache Invalidation
+// ============================================================================
+
+def waitForPageIfInFlight(r: MetalRenderer, pageIdx: Int): Void =
+  if (pageIdx >= 0 && pageIdx < kAtlasPages) {
+    let pg = arrayGet(r.mrPages, pageIdx);
+    match @pg.apLastCmd {
+      None -> (),
+      Some(cmd) -> {
+        let st = match mtlCommandBufferStatus(cmd) { MTLCommandBufferStatus(v) -> v };
+        let completed = match mtlCommandBufferStatusCompleted() { MTLCommandBufferStatus(v) -> v };
+        if (st < completed) mtlCommandBufferWaitUntilCompleted(cmd);
+        pg.apLastCmd <- None
+      },
+    }
+  }
+
+pub def metalInvalidateAllLayers(r: MetalRenderer): Void = {
+  for pair in mapEntries(@r.mrLayers) {
+    match pair {
+      (_, ent) -> {
+        ent.mlContentGen <- -1;
+        ent.mlAtlasGen <- -1
+      },
+    }
+  }
+}
+
+pub def metalResetAtlasWithDpr(r: MetalRenderer, dpr: Float): Void = {
+  let p = cell 0;
+  while (@p < kAtlasPages) {
+    let pg = arrayGet(r.mrPages, @p);
+    if (@pg.apUsed) waitForPageIfInFlight(r, @p);
+    pg.apUsed <- false;
+    mapClear(@pg.apGlyphs);
+    mapClear(@pg.apIcons);
+    p <- @p + 1
+  };
+  r.mrActivePage <- 0;
+  r.mrShelfX <- 2;
+  r.mrShelfY <- 2;
+  r.mrShelfH <- 0;
+  r.mrCachedDpr <- dpr;
+  r.mrAtlasGen <- @r.mrAtlasGen + 1;
+  r.mrAtlasEvictionGen <- @r.mrAtlasEvictionGen + 1;
+  metalInvalidateAllLayers(r)
+}
+
+def rotateAtlasPage(r: MetalRenderer): Void = {
+  let nextPage = (@r.mrActivePage + 1) % kAtlasPages;
+  let pg = arrayGet(r.mrPages, nextPage);
+  let evicted = cell false;
+  match @pg.apTex {
+    None -> match r.mrDevice {
+      Some(dev) -> pg.apTex <- createAtlasTexture(dev),
+      None -> (),
+    },
+    Some(_) -> if (@pg.apUsed) {
+      waitForPageIfInFlight(r, nextPage);
+      evicted <- true
+    },
+  };
+  r.mrActivePage <- nextPage;
+  pg.apUsed <- false;
+  r.mrShelfX <- 2;
+  r.mrShelfY <- 2;
+  r.mrShelfH <- 0;
+  r.mrAtlasGen <- @r.mrAtlasGen + 1;
+  if (@evicted) r.mrAtlasEvictionGen <- @r.mrAtlasEvictionGen + 1;
+  mapClear(@pg.apGlyphs);
+  mapClear(@pg.apIcons)
+}
+
+def releaseAllFonts(r: MetalRenderer): Void = {
+  let fv = @r.mrFonts;
+  let n = vecLen(fv);
+  let i = cell 0;
+  while (@i < n) {
+    match vecGet(fv, @i) {
+      Some(fe) -> cfRelease(fe.feFont),
+      None -> (),
+    };
+    i <- @i + 1
+  };
+  vecClear(fv);
+  r.mrLastFontId <- 0
+}
+
+pub def metalInvalidateFontCaches(r: MetalRenderer): Void = {
+  mapClear(@r.mrLines);
+  releaseAllFonts(r);
+  let dpr = if (@r.mrCachedDpr > 0.0) @r.mrCachedDpr else 2.0;
+  metalResetAtlasWithDpr(r, dpr);
+  metalInvalidateAllLayers(r)
+}
+
+// ============================================================================
+// Image Decode & Byte-Budget + Entry-Count LRU Cache
+// ============================================================================
+
+pub def metalImgCacheBudgetBytes(r: MetalRenderer): Int = @r.mrImgCacheBudgetBytes
+pub def metalImgCacheMaxEntries(r: MetalRenderer): Int = @r.mrImgCacheMaxEntries
+pub def metalImgCacheBytes(r: MetalRenderer): Int = @r.mrImgCacheBytes
+pub def metalImgCacheCount(r: MetalRenderer): Int = mapLen(@r.mrImgCache)
+pub def metalImgCacheContains(r: MetalRenderer, key: String): Bool = mapContains(@r.mrImgCache, key)
+pub def metalImgCacheGet(r: MetalRenderer, key: String): Option ImgEntry = mapGet(@r.mrImgCache, key)
+pub def metalImgLruEmpty(r: MetalRenderer): Bool =
+  match (@r.mrImgLruHead, @r.mrImgLruTail) { (None, None) -> true, _ -> false }
+
+pub def metalSetImgCacheBudgetBytes(r: MetalRenderer, budget: Int): Void = {
+  r.mrImgCacheBudgetBytes <- budget;
+  evictImageCacheToBudget(r, budget, None)
+}
+
+pub def metalSetImgCacheMaxEntries(r: MetalRenderer, maxEntries: Int): Void = {
+  r.mrImgCacheMaxEntries <- maxEntries;
+  evictImageCacheToBudget(r, @r.mrImgCacheBudgetBytes, None)
+}
+
+pub def metalHasAnyAtlasTex(r: MetalRenderer): Bool = {
+  let found = cell false;
+  let p = cell 0;
+  while (@p < kAtlasPages) {
+    let pg = arrayGet(r.mrPages, @p);
+    match @pg.apTex { Some(_) -> found <- true, None -> () };
+    p <- @p + 1
+  };
+  @found
+}
+
+pub def metalGlyphScratchCap(r: MetalRenderer): Int = @r.mrGlyphScratchCap
+
+pub def metalDecodeImageBytes(r: MetalRenderer, rawBytes: String): Option (Id MTLTexture, Float, Float) =
+  match r.mrDevice {
+    None -> None,
+    Some(dev) -> {
+      let n = strLen(rawBytes);
+      if (n == 0) None
+      else if (isSvgData(rawBytes)) {
+        let dpr = if (@r.mrCachedDpr >= 1.0) @r.mrCachedDpr else 2.0;
+        match svgRasterizeBgra(rawBytes, dpr, 2048) {
+          None -> None,
+          Some(bm) -> if (bm.sbPixW <= 0 || bm.sbPixH <= 0) None else {
+            let td = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+              mtlPixelFormatBGRA8Unorm(), bm.sbPixW, bm.sbPixH, false
+            );
+            mtlTextureDescriptorSetUsage(td, mtlTextureUsageShaderRead());
+            match mtlDeviceNewTextureWithDescriptor(dev, td) {
+              None -> None,
+              Some(tex) -> {
+                withForeign(bm.sbPixels, (bp: local Ptr) ->
+                  mtlTextureReplaceRegionMipmapLevelWithBytesBytesPerRow(
+                    tex, mtlRegion2D(0, 0, bm.sbPixW, bm.sbPixH), 0, bp, bm.sbPixW * 4
+                  )
+                );
+                Some((tex, bm.sbLogicalW, bm.sbLogicalH))
+              },
+            }
+          },
+        }
+      } else {
+        match nsDataFromString(rawBytes) {
+          None -> None,
+          Some(nsData) -> metalDecodeImageNsData(r, nsData),
+        }
+      }
+    },
+  }
+
+pub def metalDecodeImageNsData(r: MetalRenderer, nsData: Id NSData): Option (Id MTLTexture, Float, Float) =
+  match r.mrDevice {
+    None -> None,
+    Some(dev) -> {
+      let len = withId(nsData, (dp: local Ptr) -> lmsgI64_0(dp, "length"));
+      if (len <= 0) None
+      else {
+        let asStr = withId(nsData, (dp: local Ptr) -> {
+          let bytesPtr = lmsg0(dp, "bytes");
+          if (ptrIsNonNull(bytesPtr)) {
+            let probeN = if (len < 1024) len else 1024;
+            sys.ffi.sliceToString(bytesPtr, probeN)
+          } else ""
+        });
+        if (isSvgData(asStr)) {
+          let fullStr = withId(nsData, (dp: local Ptr) -> {
+            let bytesPtr = lmsg0(dp, "bytes");
+            if (ptrIsNonNull(bytesPtr)) sys.ffi.sliceToString(bytesPtr, len) else ""
+          });
+          metalDecodeImageBytes(r, fullStr)
+        } else {
+          match withId(nsData, (dp: local Ptr) -> cgImageSourceCreateWithData(dp)) {
+            None -> None,
+            Some(src) -> {
+              let cgImgOpt = cgImageSourceCreateImageAtIndex(src, 0);
+              cfRelease(src);
+              match cgImgOpt {
+                None -> None,
+                Some(cgImg) -> {
+                  let w = cgImageGetWidth(cgImg);
+                  let h = cgImageGetHeight(cgImg);
+                  if (w <= 0 || h <= 0) {
+                    cgImageRelease(cgImg);
+                    None
+                  } else {
+                    let bpr = w * 4;
+                    let total = h * bpr;
+                    let buf = foreignAlloc(total);
+                    let texOpt = withForeign(buf, (bp: local Ptr) -> {
+                      zeroBytes(bp, 0, total);
+                      match carafeSrgbColorSpace() {
+                        None -> (),
+                        Some(cs) -> match cgBitmapContextCreate(bp, w, h, bpr, cs) {
+                          None -> (),
+                          Some(cg) -> {
+                            cgContextDrawImage(cg, cgRectMake(0.0, 0.0, intToFloat(w), intToFloat(h)), cgImg);
+                            cgContextRelease(cg)
+                          },
+                        },
+                      };
+                      let td = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+                        mtlPixelFormatBGRA8Unorm(), w, h, false
+                      );
+                      mtlTextureDescriptorSetUsage(td, mtlTextureUsageShaderRead());
+                      match mtlDeviceNewTextureWithDescriptor(dev, td) {
+                        None -> None,
+                        Some(tex) -> {
+                          mtlTextureReplaceRegionMipmapLevelWithBytesBytesPerRow(
+                            tex, mtlRegion2D(0, 0, w, h), 0, bp, bpr
+                          );
+                          Some(tex)
+                        },
+                      }
+                    });
+                    cgImageRelease(cgImg);
+                    match texOpt {
+                      Some(tex) -> Some((tex, intToFloat(w), intToFloat(h))),
+                      None -> None,
+                    }
+                  }
+                },
+              }
+            },
+          }
+        }
+      }
+    },
+  }
+
+def imgLruLinkHead(r: MetalRenderer, e: ImgEntry): Void = {
+  e.iePrevKey <- None;
+  e.ieNextKey <- @r.mrImgLruHead;
+  match @r.mrImgLruHead {
+    Some(hk) -> match mapGet(@r.mrImgCache, hk) {
+      Some(he) -> he.iePrevKey <- Some(e.ieKey),
+      None -> (),
+    },
+    None -> r.mrImgLruTail <- Some(e.ieKey),
+  };
+  r.mrImgLruHead <- Some(e.ieKey)
+}
+
+def imgLruUnlink(r: MetalRenderer, e: ImgEntry): Void = {
+  let prevK = @e.iePrevKey;
+  let nextK = @e.ieNextKey;
+  match prevK {
+    Some(pk) -> match mapGet(@r.mrImgCache, pk) {
+      Some(pe) -> pe.ieNextKey <- nextK,
+      None -> (),
+    },
+    None -> match @r.mrImgLruHead {
+      Some(hk) if (hk == e.ieKey) -> r.mrImgLruHead <- nextK,
+      _ -> (),
+    },
+  };
+  match nextK {
+    Some(nk) -> match mapGet(@r.mrImgCache, nk) {
+      Some(ne) -> ne.iePrevKey <- prevK,
+      None -> (),
+    },
+    None -> match @r.mrImgLruTail {
+      Some(tk) if (tk == e.ieKey) -> r.mrImgLruTail <- prevK,
+      _ -> (),
+    },
+  };
+  e.iePrevKey <- None;
+  e.ieNextKey <- None
+}
+
+def imgLruTouch(r: MetalRenderer, e: ImgEntry): Void = {
+  let alreadyHead = match @r.mrImgLruHead { Some(hk) -> hk == e.ieKey, None -> false };
+  if (!alreadyHead) {
+    imgLruUnlink(r, e);
+    imgLruLinkHead(r, e)
+  }
+}
+
+def imgCacheRemoveEntry(r: MetalRenderer, e: ImgEntry): Void = {
+  let cost = @e.ieByteCost;
+  if (@r.mrImgCacheBytes >= cost) r.mrImgCacheBytes <- @r.mrImgCacheBytes - cost
+  else r.mrImgCacheBytes <- 0;
+  e.ieByteCost <- 0;
+  imgLruUnlink(r, e);
+  let _ = mapRemove(@r.mrImgCache, e.ieKey);
+  ()
+}
+
+def evictImageCacheToBudget(r: MetalRenderer, budget: Int, keepKeyOpt: Option String): Void = {
+  let clearAll = budget == 0 && (match keepKeyOpt { None -> true, Some(_) -> false });
+  let isKeep = (k: String) -> match keepKeyOpt { Some(kk) -> kk == k, None -> false };
+
+  let curOpt: Cell (Option String) = cell @r.mrImgLruTail;
+  while (match @curOpt {
+    None -> false,
+    Some(_) -> clearAll || @r.mrImgCacheBytes > budget || mapLen(@r.mrImgCache) > @r.mrImgCacheMaxEntries,
+  }) {
+    match @curOpt {
+      None -> (),
+      Some(ck) -> match mapGet(@r.mrImgCache, ck) {
+        None -> curOpt <- None,
+        Some(ce) -> {
+          let prev = @ce.iePrevKey;
+          if (clearAll || (!isKeep(ck) && !@ce.ieLoading)) {
+            imgCacheRemoveEntry(r, ce)
+          };
+          curOpt <- prev
+        },
+      },
+    }
+  };
+  if (!clearAll && mapLen(@r.mrImgCache) > @r.mrImgCacheMaxEntries) {
+    curOpt <- @r.mrImgLruTail;
+    while (match @curOpt { None -> false, Some(_) -> mapLen(@r.mrImgCache) > @r.mrImgCacheMaxEntries }) {
+      match @curOpt {
+        None -> (),
+        Some(ck) -> match mapGet(@r.mrImgCache, ck) {
+          None -> curOpt <- None,
+          Some(ce) -> {
+            let prev = @ce.iePrevKey;
+            if (!isKeep(ck)) imgCacheRemoveEntry(r, ce);
+            curOpt <- prev
+          },
+        },
+      }
+    }
+  }
+}
+
+pub def metalImgCacheInsertOrGet(r: MetalRenderer, urlStr: String): (ImgEntry, Bool) =
+  match mapGet(@r.mrImgCache, urlStr) {
+    Some(e) -> { imgLruTouch(r, e); (e, false) },
+    None -> {
+      let e = ImgEntry {
+        ieKey: urlStr,
+        iePrevKey: cell None,
+        ieNextKey: cell None,
+        ieTex: cell None,
+        ieWidth: cell 0.0,
+        ieHeight: cell 0.0,
+        ieLoading: cell false,
+        ieByteCost: cell 0,
+      };
+      mapInsert(@r.mrImgCache, urlStr, e);
+      imgLruLinkHead(r, e);
+      (e, true)
+    },
+  }
+
+pub def metalImgCacheSetTexture(r: MetalRenderer, e: ImgEntry, texOpt: Option (Id MTLTexture), w: Float, h: Float): Void = {
+  match mapGet(@r.mrImgCache, e.ieKey) {
+    None -> (),
+    Some(_) -> {
+      let oldCost = @e.ieByteCost;
+      let newCost = match texOpt { Some(t) -> mtlTexBytes(t), None -> 0 };
+      if (@r.mrImgCacheBytes >= oldCost) r.mrImgCacheBytes <- @r.mrImgCacheBytes - oldCost
+      else r.mrImgCacheBytes <- 0;
+      e.ieTex <- texOpt;
+      e.ieWidth <- w;
+      e.ieHeight <- h;
+      e.ieLoading <- false;
+      e.ieByteCost <- newCost;
+      r.mrImgCacheBytes <- @r.mrImgCacheBytes + newCost;
+      imgLruTouch(r, e);
+      evictImageCacheToBudget(r, @r.mrImgCacheBudgetBytes, Some(e.ieKey))
+    },
+  }
+}
+
+pub def metalUploadImageUrl(r: MetalRenderer, urlStr: String, b64: String): Void =
+  if (strLen(urlStr) == 0) ()
+  else withAutoreleasePool(() -> {
+    let (e, _) = metalImgCacheInsertOrGet(r, urlStr);
+    if (strLen(b64) == 0) {
+      metalImgCacheSetTexture(r, e, None, 0.0, 0.0);
+      cbCarafeOnImageLoaded(urlStr, -1.0, -1.0);
+      appleScheduleRedraw()
+    } else {
+      let decoded = decodeBase64IgnoreUnknown(b64);
+      match metalDecodeImageBytes(r, decoded) {
+        Some((tex, w, h)) -> {
+          metalImgCacheSetTexture(r, e, Some(tex), w, h);
+          metalInvalidateAllLayers(r);
+          cbCarafeOnImageLoaded(urlStr, w, h);
+          appleScheduleRedraw()
+        },
+        None -> {
+          metalImgCacheSetTexture(r, e, None, 0.0, 0.0);
+          cbCarafeOnImageLoaded(urlStr, -1.0, -1.0);
+          appleScheduleRedraw()
+        },
+      }
+    }
+  })
+
+pub def appleHostUploadImage(urlStr: String, b64: String): Void =
+  if (strLen(urlStr) == 0 || !isAppleHost()) ()
+  else dispatchMainAsync(() ->
+    match @gActiveMetalRenderer {
+      Some(r) -> metalUploadImageUrl(r, urlStr, b64),
+      None -> (),
+    }
+  )
+
+pub def metalImageEntryForUrl(r: MetalRenderer, urlStr: String): Option ImgEntry =
+  if (strLen(urlStr) == 0) None
+  else {
+    let (e, created) = metalImgCacheInsertOrGet(r, urlStr);
+    if (!created) Some(e)
+    else {
+      e.ieLoading <- true;
+      if (!strStartsWith(urlStr, "data:") && cbCarafeOnImageRequest(urlStr)) {
+        evictImageCacheToBudget(r, @r.mrImgCacheBudgetBytes, Some(e.ieKey));
+        Some(e)
+      } else if (strStartsWith(urlStr, "data:")) {
+        let decOpt = match decodeDataUrl(urlStr) {
+          Some(raw) -> metalDecodeImageBytes(r, raw),
+          None -> None,
+        };
+        let (ok, w, h) = match decOpt {
+          Some((tex, ww, hh)) -> {
+            metalImgCacheSetTexture(r, e, Some(tex), ww, hh);
+            (ww > 0.0 && hh > 0.0, ww, hh)
+          },
+          None -> {
+            metalImgCacheSetTexture(r, e, None, 0.0, 0.0);
+            (false, -1.0, -1.0)
+          },
+        };
+        dispatchMainAsync(() -> {
+          cbCarafeOnImageLoaded(urlStr, if (ok) w else -1.0, if (ok) h else -1.0);
+          appleScheduleRedraw()
+        });
+        Some(e)
+      } else if (strStartsWith(urlStr, "/") || strStartsWith(urlStr, "file://")) {
+        let pathStr = if (strStartsWith(urlStr, "file://")) {
+          match nsurlURLWithString(nsString(urlStr)) {
+            Some(u) -> match nsurlPath(u) { Some(ps) -> fromNSString(ps), None -> urlStr },
+            None -> urlStr,
+          }
+        } else urlStr;
+        let nsPath = nsString(pathStr);
+        let dataOpt = withId(nsPath, (pp: local Ptr) -> c_msgDataWithFile(cls("NSData"), sel("dataWithContentsOfFile:"), pp));
+        let decOpt = match dataOpt {
+          Some(rawD) -> metalDecodeImageNsData(r, idRetain(rawD)),
+          None -> None,
+        };
+        let (ok, w, h) = match decOpt {
+          Some((tex, ww, hh)) -> {
+            metalImgCacheSetTexture(r, e, Some(tex), ww, hh);
+            (ww > 0.0 && hh > 0.0, ww, hh)
+          },
+          None -> {
+            metalImgCacheSetTexture(r, e, None, 0.0, 0.0);
+            (false, -1.0, -1.0)
+          },
+        };
+        dispatchMainAsync(() -> {
+          cbCarafeOnImageLoaded(urlStr, if (ok) w else -1.0, if (ok) h else -1.0);
+          appleScheduleRedraw()
+        });
+        Some(e)
+      } else {
+        match nsurlURLWithString(nsString(urlStr)) {
+          None -> {
+            metalImgCacheSetTexture(r, e, None, 0.0, 0.0);
+            Some(e)
+          },
+          Some(nsUrl) -> {
+            let sess = nsurlSessionSharedSession();
+            let blk = objcBlock3Ptr((dataPtr: Ptr, _respPtr: Ptr, errPtr: Ptr) -> {
+              let decOpt = if (!ptrIsNonNull(errPtr) && ptrIsNonNull(dataPtr)) {
+                metalDecodeImageNsData(r, idRetain(dataPtr))
+              } else None;
+              dispatchMainAsync(() -> {
+                match mapGet(@r.mrImgCache, urlStr) {
+                  None -> (),
+                  Some(_) -> match decOpt {
+                    Some((tex, w, h)) -> {
+                      metalImgCacheSetTexture(r, e, Some(tex), w, h);
+                      metalInvalidateAllLayers(r);
+                      cbCarafeOnImageLoaded(urlStr, w, h);
+                      appleScheduleRedraw()
+                    },
+                    None -> {
+                      metalImgCacheSetTexture(r, e, None, 0.0, 0.0);
+                      cbCarafeOnImageLoaded(urlStr, -1.0, -1.0);
+                      appleScheduleRedraw()
+                    },
+                  },
+                }
+              })
+            });
+            let taskOpt = withId(sess, (sp: local Ptr) -> withId(nsUrl, (up: local Ptr) ->
+              withForeign(blk, (bp: local Ptr) ->
+                c_msgDataTaskWithUrlBlk(sp, sel("dataTaskWithURL:completionHandler:"), up, bp)
+              )
+            ));
+            match taskOpt {
+              Some(tRaw) -> lmsgVoid0(tRaw, "resume"),
+              None -> (),
+            };
+            Some(e)
+          },
+        }
+      }
+    }
+  }
+
+pub def metalClearCachesForMemoryWarning(r: MetalRenderer): Void = {
+  match @r.mrLastCmd {
+    Some(cmd) -> {
+      let st = match mtlCommandBufferStatus(cmd) { MTLCommandBufferStatus(v) -> v };
+      let completed = match mtlCommandBufferStatusCompleted() { MTLCommandBufferStatus(v) -> v };
+      if (st < completed) mtlCommandBufferWaitUntilCompleted(cmd);
+      r.mrLastCmd <- None
+    },
+    None -> (),
+  };
+  let p = cell 0;
+  while (@p < kAtlasPages) {
+    waitForPageIfInFlight(r, @p);
+    p <- @p + 1
+  };
+
+  evictImageCacheToBudget(r, 0, None);
+  appleClearFontCachesInternal();
+  mapClear(@r.mrLines);
+  releaseAllFonts(r);
+
+  p <- 0;
+  while (@p < kAtlasPages) {
+    let pg = arrayGet(r.mrPages, @p);
+    pg.apUsed <- false;
+    mapClear(@pg.apGlyphs);
+    mapClear(@pg.apIcons);
+    pg.apTex <- None;
+    p <- @p + 1
+  };
+  r.mrActivePage <- 0;
+  r.mrShelfX <- 2;
+  r.mrShelfY <- 2;
+  r.mrShelfH <- 0;
+  r.mrAtlasGen <- @r.mrAtlasGen + 1;
+  r.mrAtlasEvictionGen <- @r.mrAtlasEvictionGen + 1;
+  r.mrGlyphScratch <- None;
+  r.mrGlyphScratchCap <- 0;
+
+  let activeIds: Map Int Bool = mapNew();
+  let flv = @r.mrFrameLayers;
+  let flN = vecLen(flv);
+  let i = cell 0;
+  while (@i < flN) {
+    match vecGet(flv, @i) { Some(fl) -> mapInsert(activeIds, fl.flLayerId, true), None -> () };
+    i <- @i + 1
+  };
+  let staleIds: Cell (List Int) = cell Nil;
+  for pair in mapEntries(@r.mrLayers) {
+    match pair {
+      (lid, ent) -> {
+        if (lid >= 16 && !mapContains(activeIds, lid)) {
+          staleIds <- Cons(lid, @staleIds)
+        } else {
+          vecClear(@ent.mlImgTexs);
+          let s = cell 0;
+          while (@s < kMaxInFlight) {
+            arraySet(ent.mlRingBufs, @s, None);
+            arraySet(ent.mlRingCaps, @s, 0);
+            s <- @s + 1
+          };
+          ent.mlLastBuf <- None;
+          vecClear(@ent.mlBatches);
+          ent.mlCount <- 0;
+          ent.mlContentGen <- -1;
+          ent.mlAtlasGen <- -1
+        }
+      },
+    }
+  };
+  for sid in @staleIds {
+    let _ = mapRemove(@r.mrLayers, sid);
+    ()
+  };
+  r.mrReplay <- emptyReplayState()
+}
+
+// ============================================================================
+// CoreText Font Table & Glyph / Icon Atlas Packing
+// ============================================================================
+
+pub def metalFontIdForFont(
+  r: MetalRenderer, runFont: Ptr, tm: CGAffineTransform, nonIdTm: Bool, synthBold: Int, dpr: Float
+): Int = {
+  let fv = @r.mrFonts;
+  let lastId = @r.mrLastFontId;
+  let fastHit = if (!nonIdTm && synthBold == 0 && lastId > 0) {
+    match vecGet(fv, lastId - 1) {
+      Some(fe) if (!fe.feHasTm && fe.feSynthBold == 0 && toInt(fe.feFont) == toInt(runFont)) -> lastId,
+      _ -> 0,
+    }
+  } else 0;
+  if (fastHit > 0) fastHit
+  else {
+    let n = vecLen(fv);
+    let i = cell 0;
+    let found = cell 0;
+    while (@i < n && @found == 0) {
+      match vecGet(fv, @i) {
+        Some(fe) -> {
+          if (fe.feHasTm == nonIdTm && fe.feSynthBold == synthBold
+            && (!nonIdTm || cgAffineEqual(fe.feTm, tm))
+            && (toInt(fe.feFont) == toInt(runFont) || cfEqual(fe.feFont, runFont))) {
+            let fid = @i + 1;
+            if (!nonIdTm && synthBold == 0) r.mrLastFontId <- fid;
+            found <- fid
+          }
+        },
+        None -> (),
+      };
+      i <- @i + 1
+    };
+    if (@found > 0) @found
+    else {
+      if (vecLen(fv) >= kMaxFonts) {
+        releaseAllFonts(r);
+        metalResetAtlasWithDpr(r, dpr)
+      };
+      let idx = vecLen(fv);
+      let retained = cfRetain(runFont);
+      vecPush(fv, FontEntry { feFont: retained, feTm: tm, feHasTm: nonIdTm, feSynthBold: synthBold });
+      let fid = idx + 1;
+      if (!nonIdTm && synthBold == 0) r.mrLastFontId <- fid;
+      fid
+    }
+  }
+}
+
+def acquireGlyphScratch(r: MetalRenderer, padW: Int, padH: Int): (ForeignPtr, Int) = {
+  let bpr = padW * 4;
+  let need = bpr * padH;
+  if (need <= 64 * 1024) {
+    if (@r.mrGlyphScratchCap < need) {
+      let cap = if (need < 16 * 1024) 16 * 1024 else need * 2;
+      let fp = foreignAlloc(cap);
+      r.mrGlyphScratch <- Some(fp);
+      r.mrGlyphScratchCap <- cap;
+      (fp, bpr)
+    } else match @r.mrGlyphScratch {
+      Some(fp) -> (fp, bpr),
+      None -> {
+        let cap = if (need < 16 * 1024) 16 * 1024 else need * 2;
+        let fp = foreignAlloc(cap);
+        r.mrGlyphScratch <- Some(fp);
+        r.mrGlyphScratchCap <- cap;
+        (fp, bpr)
+      },
+    }
+  } else (foreignAlloc(need), bpr)
+}
+
+pub def metalGlyphSlotForFont(
+  r: MetalRenderer, runFont: Ptr, fontId: Int, glyph: Int,
+  tm: CGAffineTransform, nonIdTm: Bool, isColor: Bool, synthBold: Int, dpr: Float
+): Option GlyphSlot = {
+  if (abs(dpr - @r.mrCachedDpr) > 0.01) metalResetAtlasWithDpr(r, dpr);
+  let key = (fontId << 16) | (glyph & 0xFFFF);
+  let act = @r.mrActivePage;
+  let existing: Cell (Option GlyphSlot) = cell None;
+  let p = cell 0;
+  while (@p < kAtlasPages && (match @existing { None -> true, Some(_) -> false })) {
+    let pg = arrayGet(r.mrPages, (act + @p) % kAtlasPages);
+    match mapGet(@pg.apGlyphs, key) {
+      Some(sl) -> existing <- Some(sl),
+      None -> (),
+    };
+    p <- @p + 1
+  };
+  match @existing {
+    Some(sl) -> Some(sl),
+    None -> {
+      let bb0 = ctFontGetBoundingRectForGlyph(runFont, glyph);
+      let bb = if (nonIdTm) cgRectApplyAffineTransform(bb0, tm) else bb0;
+      if (bb.size.width <= 0.001 || bb.size.height <= 0.001) {
+        let curPg0 = arrayGet(r.mrPages, @r.mrActivePage);
+        if (mapLen(@curPg0.apGlyphs) >= kGlyphPageMaxCount) rotateAtlasPage(r);
+        let ap = @r.mrActivePage;
+        let curPg = arrayGet(r.mrPages, ap);
+        let sl = GlyphSlot {
+          gsKey: key, gsU0: 0.0, gsV0: 0.0, gsU1: 0.0, gsV1: 0.0,
+          gsMinXPx: 0, gsMaxYPx: 0, gsPxW: 0, gsPxH: 0,
+          gsPage: ap, gsTinted: false, gsEmpty: true,
+        };
+        mapInsert(@curPg.apGlyphs, key, sl);
+        Some(sl)
+      } else {
+        let invDpr = if (dpr > 0.0) 1.0 / dpr else 1.0;
+        let fSz = ctFontGetSize(runFont);
+        let synthStroke = if (synthBold == 2) fSz * 0.040
+          else if (synthBold == 1) fSz * 0.032 else 0.0;
+        let padF = ceil((1.5 + synthStroke) * dpr);
+        let padPx = floatToInt(if (padF > 2.0) padF else 2.0);
+        let minXPx = floatToInt(floor(bb.origin.x * dpr)) - padPx;
+        let maxXPx = floatToInt(ceil((bb.origin.x + bb.size.width) * dpr)) + padPx;
+        let minYPx = floatToInt(floor(bb.origin.y * dpr)) - padPx;
+        let maxYPx = floatToInt(ceil((bb.origin.y + bb.size.height) * dpr)) + padPx;
+        let pxW = maxXPx - minXPx;
+        let pxH = maxYPx - minYPx;
+        if (pxW <= 0 || pxH <= 0 || pxW > kAtlasSize - 4 || pxH > kAtlasSize - 4) None
+        else {
+          let curPg0 = arrayGet(r.mrPages, @r.mrActivePage);
+          if (mapLen(@curPg0.apGlyphs) >= kGlyphPageMaxCount) rotateAtlasPage(r);
+          if (@r.mrShelfX + pxW + 2 >= kAtlasSize) {
+            r.mrShelfX <- 2;
+            r.mrShelfY <- @r.mrShelfY + @r.mrShelfH + 2;
+            r.mrShelfH <- 0
+          };
+          if (@r.mrShelfY + pxH + 2 >= kAtlasSize) rotateAtlasPage(r);
+
+          let padW = pxW + 2;
+          let padH = pxH + 2;
+          let (scratch, bpr) = acquireGlyphScratch(r, padW, padH);
+          let ap = @r.mrActivePage;
+          let pg = arrayGet(r.mrPages, ap);
+          let sx = @r.mrShelfX;
+          let sy = @r.mrShelfY;
+
+          withForeign(scratch, (buf: local Ptr) -> {
+            zeroBytes(buf, 0, bpr * padH);
+            match carafeSrgbColorSpace() {
+              None -> (),
+              Some(cs) -> match cgBitmapContextCreate(buf, padW, padH, bpr, cs) {
+                None -> (),
+                Some(cg) -> {
+                  cgContextSetAllowsAntialiasing(cg, true);
+                  cgContextSetShouldAntialias(cg, true);
+                  cgContextSetAllowsFontSmoothing(cg, false);
+                  cgContextSetShouldSmoothFonts(cg, false);
+                  cgContextClipToRect(cg, cgRectMake(1.0, 1.0, intToFloat(pxW), intToFloat(pxH)));
+                  cgContextTranslateCTM(cg, 1.0, 1.0);
+                  cgContextScaleCTM(cg, dpr, dpr);
+                  cgContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+                  if (synthStroke > 0.0) {
+                    cgContextSetRGBStrokeColor(cg, 1.0, 1.0, 1.0, 1.0);
+                    cgContextSetLineWidth(cg, synthStroke);
+                    cgContextSetLineJoin(cg, 1i32); // kCGLineJoinRound
+                    cgContextSetTextDrawingMode(cg, 2i32) // kCGTextFillStroke
+                  };
+                  let ox = intToFloat(-minXPx) * invDpr;
+                  let oy = intToFloat(-minYPx) * invDpr;
+                  if (nonIdTm) {
+                    cgContextTranslateCTM(cg, ox, oy);
+                    cgContextConcatCTM(cg, tm);
+                    ctFontDrawSingleGlyph(runFont, glyph, 0.0, 0.0, cg)
+                  } else {
+                    ctFontDrawSingleGlyph(runFont, glyph, ox, oy, cg)
+                  };
+                  cgContextRelease(cg);
+
+                  let texOpt = match @pg.apTex {
+                    Some(t) -> Some(t),
+                    None -> match r.mrDevice {
+                      Some(dev) -> {
+                        let nt = createAtlasTexture(dev);
+                        pg.apTex <- nt;
+                        nt
+                      },
+                      None -> None,
+                    },
+                  };
+                  match texOpt {
+                    Some(tex) -> {
+                      mtlTextureReplaceRegionMipmapLevelWithBytesBytesPerRow(
+                        tex, mtlRegion2D(sx - 1, sy - 1, padW, padH), 0, buf, bpr
+                      );
+                      pg.apUsed <- true
+                    },
+                    None -> (),
+                  }
+                },
+              },
+            }
+          });
+
+          let invAtlas = 1.0 / intToFloat(kAtlasSize);
+          let sl = GlyphSlot {
+            gsKey: key,
+            gsU0: intToFloat(sx) * invAtlas,
+            gsV0: intToFloat(sy) * invAtlas,
+            gsU1: intToFloat(sx + pxW) * invAtlas,
+            gsV1: intToFloat(sy + pxH) * invAtlas,
+            gsMinXPx: minXPx, gsMaxYPx: maxYPx, gsPxW: pxW, gsPxH: pxH,
+            gsPage: ap,
+            gsTinted: !isColor,
+            gsEmpty: false,
+          };
+          mapInsert(@pg.apGlyphs, key, sl);
+          r.mrShelfX <- sx + pxW + 2;
+          if (pxH > @r.mrShelfH) r.mrShelfH <- pxH;
+          Some(sl)
+        }
+      }
+    },
+  }
+}
+
+def atlasEntryForIconPath(
+  r: MetalRenderer, pathD: String, sz: Float, sw: Float, vb: Float, flags: Int, dpr: Float
+): Option AtlasIconEntry =
+  if (strLen(pathD) == 0 || sz <= 0.0) None
+  else {
+    if (abs(dpr - @r.mrCachedDpr) > 0.01) metalResetAtlasWithDpr(r, dpr);
+    let effVb = if (vb > 0.0) vb else 24.0;
+    let iconPxF = roundF(sz * dpr);
+    let iconPx = floatToInt(if (iconPxF > 1.0) iconPxF else 1.0);
+    let stKey = floatToInt(roundF((if (sw > 0.0) sw else 0.0) * 20.0));
+    let vbKey = floatToInt(roundF(effVb * 4.0));
+    let key = "I" + intToStr(iconPx) + ":" + intToStr(stKey) + ":" + intToStr(vbKey) + ":" + intToStr(flags) + ":" + pathD;
+    let act = @r.mrActivePage;
+    let existing: Cell (Option AtlasIconEntry) = cell None;
+    let p = cell 0;
+    while (@p < kAtlasPages && (match @existing { None -> true, Some(_) -> false })) {
+      let pg = arrayGet(r.mrPages, (act + @p) % kAtlasPages);
+      match mapGet(@pg.apIcons, key) {
+        Some(e) -> existing <- Some(e),
+        None -> (),
+      };
+      p <- @p + 1
+    };
+    match @existing {
+      Some(e) -> Some(e),
+      None -> {
+        let invDpr = if (dpr > 0.0) 1.0 / dpr else 1.0;
+        let halfSw = if (sw * 0.5 > 1.0) sw * 0.5 else 1.0;
+        let padF = ceil(halfSw * dpr);
+        let padPx = floatToInt(if (padF > 1.0) padF else 1.0);
+        let pxW = iconPx + padPx * 2;
+        let pxH = iconPx + padPx * 2;
+        if (pxW <= 0 || pxH <= 0 || pxW > kAtlasSize - 4 || pxH > kAtlasSize - 4) None
+        else {
+          if (@r.mrShelfX + pxW + 2 >= kAtlasSize) {
+            r.mrShelfX <- 2;
+            r.mrShelfY <- @r.mrShelfY + @r.mrShelfH + 2;
+            r.mrShelfH <- 0
+          };
+          if (@r.mrShelfY + pxH + 2 >= kAtlasSize) rotateAtlasPage(r);
+
+          let padW = pxW + 2;
+          let padH = pxH + 2;
+          let (scratch, bpr) = acquireGlyphScratch(r, padW, padH);
+          let ap = @r.mrActivePage;
+          let pg = arrayGet(r.mrPages, ap);
+          let sx = @r.mrShelfX;
+          let sy = @r.mrShelfY;
+
+          withForeign(scratch, (buf: local Ptr) -> {
+            zeroBytes(buf, 0, bpr * padH);
+            match carafeSrgbColorSpace() {
+              None -> (),
+              Some(cs) -> match cgBitmapContextCreate(buf, padW, padH, bpr, cs) {
+                None -> (),
+                Some(cg) -> {
+                  cgContextSetAllowsAntialiasing(cg, true);
+                  cgContextSetShouldAntialias(cg, true);
+                  cgContextClipToRect(cg, cgRectMake(1.0, 1.0, intToFloat(pxW), intToFloat(pxH)));
+                  let sc = intToFloat(iconPx) / effVb;
+                  cgContextTranslateCTM(cg, 1.0 + intToFloat(padPx), 1.0 + intToFloat(padPx) + intToFloat(iconPx));
+                  cgContextScaleCTM(cg, sc, -sc);
+                  cgContextSetRGBStrokeColor(cg, 1.0, 1.0, 1.0, 1.0);
+                  cgContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
+                  cgContextSetLineCap(cg, 1i32); // kCGLineCapRound
+                  cgContextSetLineJoin(cg, 1i32); // kCGLineJoinRound
+                  cgContextSetLineWidth(cg, if (sc > 0.0001) (sw * dpr) / sc else sw);
+                  match svgParsePathToCgPath(pathD) {
+                    None -> (),
+                    Some(path) -> {
+                      if (flags == 1 || flags == 2) {
+                        cgContextAddPath(cg, path);
+                        cgContextFillPath(cg)
+                      };
+                      if (flags != 1 && sw > 0.001) {
+                        cgContextAddPath(cg, path);
+                        cgContextStrokePath(cg)
+                      };
+                      cgPathRelease(path)
+                    },
+                  };
+                  cgContextRelease(cg);
+
+                  let texOpt = match @pg.apTex {
+                    Some(t) -> Some(t),
+                    None -> match r.mrDevice {
+                      Some(dev) -> {
+                        let nt = createAtlasTexture(dev);
+                        pg.apTex <- nt;
+                        nt
+                      },
+                      None -> None,
+                    },
+                  };
+                  match texOpt {
+                    Some(tex) -> {
+                      mtlTextureReplaceRegionMipmapLevelWithBytesBytesPerRow(
+                        tex, mtlRegion2D(sx - 1, sy - 1, padW, padH), 0, buf, bpr
+                      );
+                      pg.apUsed <- true
+                    },
+                    None -> (),
+                  }
+                },
+              },
+            }
+          });
+
+          let invAtlas = 1.0 / intToFloat(kAtlasSize);
+          let ent = AtlasIconEntry {
+            aiU0: intToFloat(sx) * invAtlas,
+            aiV0: intToFloat(sy) * invAtlas,
+            aiU1: intToFloat(sx + pxW) * invAtlas,
+            aiV1: intToFloat(sy + pxH) * invAtlas,
+            aiLogicalW: intToFloat(pxW) * invDpr,
+            aiLogicalH: intToFloat(pxH) * invDpr,
+            aiPadLPx: padPx,
+            aiPage: ap,
+          };
+          mapInsert(@pg.apIcons, key, ent);
+          r.mrShelfX <- sx + pxW + 2;
+          if (pxH > @r.mrShelfH) r.mrShelfH <- pxH;
+          Some(ent)
+        }
+      },
+    }
+  }
+
+// ============================================================================
+// Layer Lookup & Instance Buffer Packing
+// ============================================================================
+
+pub def metalLayerForId(r: MetalRenderer, lid: Int): MetalLayer =
+  match mapGet(@r.mrLayers, lid) {
+    Some(ent) -> ent,
+    None -> {
+      let ent = metalLayerNew(lid);
+      mapInsert(@r.mrLayers, lid, ent);
+      ent
+    },
+  }
+
+pub def metalHasLayerId(r: MetalRenderer, lid: Int): Bool = mapContains(@r.mrLayers, lid)
+
+def ensureInstCap(r: MetalRenderer, needCount: Int): ForeignPtr = {
+  let curCap = @r.mrInstCap;
+  match @r.mrInstBuf {
+    Some(fp) if (curCap >= needCount) -> fp,
+    oldOpt -> {
+      let nextCap = if (curCap > 0) curCap * 2 else 512;
+      let effCap = if (nextCap > needCount) nextCap else needCount;
+      let newFp = foreignAlloc(effCap * kUberInstSize);
+      match oldOpt {
+        Some(oldFp) if (curCap > 0) -> {
+          withForeign(newFp, (dst: local Ptr) -> withForeign(oldFp, (src: local Ptr) ->
+            copyBytes(dst, 0, src, 0, curCap * kUberInstSize)
+          ))
+        },
+        _ -> (),
+      };
+      r.mrInstBuf <- Some(newFp);
+      r.mrInstCap <- effCap;
+      newFp
+    },
+  }
+}
+
+def pushUberInst(
+  r: MetalRenderer, ent: MetalLayer,
+  instCount: Cell Int, curBatchImgIdx: Cell Int, imgIdx: Int,
+  bx: Float, by: Float, bw: Float, bh: Float,
+  f0: Float, f1: Float, f2: Float, f3: Float,
+  bc0: Float, bc1: Float, bc2: Float, bc3: Float,
+  bd0: Float, bd1: Float, bd2: Float, bd3: Float,
+  ex0: Float, ex1: Float,
+  cx: Float, cy: Float, cw: Float, ch: Float
+): Void = {
+  let idx = @instCount;
+  let fp = ensureInstCap(r, idx + 1);
+  let byteOff = idx * kUberInstSize;
+  withForeign(fp, (base: local Ptr) -> {
+    writeF32Le(base, byteOff + 0, floatToF32(bx));
+    writeF32Le(base, byteOff + 4, floatToF32(by));
+    writeF32Le(base, byteOff + 8, floatToF32(bw));
+    writeF32Le(base, byteOff + 12, floatToF32(bh));
+    writeF32Le(base, byteOff + 16, floatToF32(f0));
+    writeF32Le(base, byteOff + 20, floatToF32(f1));
+    writeF32Le(base, byteOff + 24, floatToF32(f2));
+    writeF32Le(base, byteOff + 28, floatToF32(f3));
+    writeF32Le(base, byteOff + 32, floatToF32(bc0));
+    writeF32Le(base, byteOff + 36, floatToF32(bc1));
+    writeF32Le(base, byteOff + 40, floatToF32(bc2));
+    writeF32Le(base, byteOff + 44, floatToF32(bc3));
+    writeF32Le(base, byteOff + 48, floatToF32(bd0));
+    writeF32Le(base, byteOff + 52, floatToF32(bd1));
+    writeF32Le(base, byteOff + 56, floatToF32(bd2));
+    writeF32Le(base, byteOff + 60, floatToF32(bd3));
+    writeF32Le(base, byteOff + 64, floatToF32(ex0));
+    writeF32Le(base, byteOff + 68, floatToF32(ex1));
+    writeF32Le(base, byteOff + 72, 0.0f32);
+    writeF32Le(base, byteOff + 76, 0.0f32);
+    writeF32Le(base, byteOff + 80, floatToF32(cx));
+    writeF32Le(base, byteOff + 84, floatToF32(cy));
+    writeF32Le(base, byteOff + 88, floatToF32(cw));
+    writeF32Le(base, byteOff + 92, floatToF32(ch))
+  });
+
+  let ocX = @ent.mlCurOcX;
+  let ocY = @ent.mlCurOcY;
+  let ocW = @ent.mlCurOcW;
+  let ocH = @ent.mlCurOcH;
+  let cr = cx + cw;
+  let cb = cy + ch;
+  let isThumb = ex1 < -0.5 && ex1 > -1.5;
+  let batches = @ent.mlBatches;
+  let bLen = vecLen(batches);
+  let prevOpt = if (bLen > 0) vecGet(batches, bLen - 1) else None;
+  let needNew = match prevOpt {
+    None -> true,
+    Some(prev) -> {
+      let ocChanged = prev.ubOcX != ocX || prev.ubOcY != ocY || prev.ubOcW != ocW || prev.ubOcH != ocH;
+      ocChanged || (imgIdx >= 0 && @curBatchImgIdx >= 0 && imgIdx != @curBatchImgIdx)
+    },
+  };
+  if (needNew) {
+    vecPush(batches, UberBatch {
+      ubStart: idx,
+      ubCount: cell 1,
+      ubImgIdx: cell imgIdx,
+      ubMinY: cell by,
+      ubMaxY: cell (by + bh),
+      ubMinClipX: cell cx,
+      ubMinClipY: cell cy,
+      ubMaxClipR: cell cr,
+      ubMaxClipB: cell cb,
+      ubOcX: ocX, ubOcY: ocY, ubOcW: ocW, ubOcH: ocH,
+      ubHasThumb: cell isThumb,
+    });
+    curBatchImgIdx <- imgIdx
+  } else match prevOpt {
+    Some(prev) -> {
+      if (imgIdx >= 0 && @curBatchImgIdx < 0) {
+        prev.ubImgIdx <- imgIdx;
+        curBatchImgIdx <- imgIdx
+      };
+      if (by < @prev.ubMinY) prev.ubMinY <- by;
+      if (by + bh > @prev.ubMaxY) prev.ubMaxY <- by + bh;
+      if (cx < @prev.ubMinClipX) prev.ubMinClipX <- cx;
+      if (cy < @prev.ubMinClipY) prev.ubMinClipY <- cy;
+      if (cr > @prev.ubMaxClipR) prev.ubMaxClipR <- cr;
+      if (cb > @prev.ubMaxClipB) prev.ubMaxClipB <- cb;
+      if (isThumb) prev.ubHasThumb <- true;
+      prev.ubCount <- @prev.ubCount + 1
+    },
+    None -> (),
+  };
+  instCount <- idx + 1
+}
+
+def emitShapedLine(
+  r: MetalRenderer, fullStr: String, fid: Int, sz: Float, wt: Int,
+  cr: Float, cg: Float, cb: Float, ca: Float,
+  tx: Float, ty: Float, tScale: Float, ls: Float,
+  dpr: Float, invDpr: Float,
+  cx: Float, cy: Float, cw: Float, ch: Float,
+  ent: MetalLayer, instCount: Cell Int, curBatchImgIdx: Cell Int
+): Void =
+  if (strLen(fullStr) == 0) ()
+  else match appleCtFontId(fid, sz, wt) {
+    None -> (),
+    Some(primaryFontId) -> {
+      let slotIdx = appleFontSlotIndex(fid);
+      let slot = appleEffectiveFontSlot(slotIdx);
+      let effW0 = if (wt >= 600 && slot.fscBoldWeight > 0) slot.fscBoldWeight else wt + slot.fscWeightOffset;
+      let effW = if (effW0 < 100) 100 else if (effW0 > 900) 900 else effW0;
+      let metricFontId =
+        if (slotIdx == 2 || slotIdx == 3) match appleCtFontId(0, sz, wt) { Some(f) -> f, None -> primaryFontId }
+        else if (slotIdx == 6 || slotIdx == 7) match appleCtFontId(16, sz, wt) { Some(f) -> f, None -> primaryFontId }
+        else primaryFontId;
+      let (fontAsc, fontDesc, capH) = withId(metricFontId, (mf: local Ptr) -> {
+        let mfRaw = match ptrFromInt(toInt(mf)) { Some(p) -> p, None -> objcClass("NSObject") };
+        (ctFontGetAscent(mfRaw), ctFontGetDescent(mfRaw), ctFontGetCapHeight(mfRaw))
+      });
+      let nominalH = sz * 1.44 + 2.0;
+      let baselineOff = if (capH > sz * 0.25 && capH < sz * 1.1) {
+        nominalH * 0.5 + capH * 0.5
+      } else {
+        (nominalH - (fontAsc + fontDesc)) * 0.5 + fontAsc
+      };
+      let wNorm = if (wt >= 700) 700 else if (wt >= 600) 600 else if (wt >= 500) 500 else 400;
+      let lsKey = floatToInt(roundF(ls * 100.0));
+      let cacheable = strLen(fullStr) <= 96;
+      let lineKey = if (cacheable) {
+        let pfAddr = withId(primaryFontId, (pf: local Ptr) -> toInt(pf));
+        intToStr(pfAddr) + ":" + intToStr(fid & 8) + ":" + intToStr(lsKey) + ":" + fullStr
+      } else "";
+
+      let lineIdOpt: Option (Id NSObject) =
+        if (cacheable) match mapGet(@r.mrLines, lineKey) {
+          Some(cached) -> Some(cached),
+          None -> match appleCreateCtLineTracked(fullStr, primaryFontId, fid, sz, wNorm, ls) {
+            None -> None,
+            Some(lnRaw) -> {
+              let lnId: Id NSObject = idAdopt(lnRaw);
+              if (mapLen(@r.mrLines) >= kCtLineCacheLimit) mapClear(@r.mrLines);
+              mapInsert(@r.mrLines, lineKey, lnId);
+              Some(lnId)
+            },
+          },
+        } else match appleCreateCtLineTracked(fullStr, primaryFontId, fid, sz, wNorm, ls) {
+          None -> None,
+          Some(lnRaw) -> Some(idAdopt(lnRaw)),
+        };
+
+      match (lineIdOpt, appleConstPtr("kCTFontAttributeName")) {
+        (Some(lnId), kFontAttrOpt) -> {
+          let pfAddr = withId(primaryFontId, (pf: local Ptr) -> toInt(pf));
+          let primaryFontRawOpt = ptrFromInt(pfAddr);
+          let lnAddr = withId(lnId, (lp: local Ptr) -> toInt(lp));
+          match ptrFromInt(lnAddr) {
+            None -> (),
+            Some(lnPtr) -> match ctLineGetGlyphRuns(lnPtr) {
+              None -> (),
+              Some(runs) -> {
+                let runCount = cfArrayGetCount(runs);
+                let ri = cell 0;
+                while (@ri < runCount) {
+                  match cfArrayGetValueAtIndex(runs, @ri) {
+                    None -> (),
+                    Some(run) -> {
+                      let gc = ctRunGetGlyphCount(run);
+                      if (gc > 0) {
+                        let runFontOpt = match (ctRunGetAttributes(run), kFontAttrOpt) {
+                          (Some(ra), Some(kF)) -> match cfDictGetValue(ra, kF) {
+                            Some(rf) -> Some(rf),
+                            None -> primaryFontRawOpt,
+                          },
+                          _ -> primaryFontRawOpt,
+                        };
+                        match runFontOpt {
+                          None -> (),
+                          Some(runFont) -> {
+                            let tm = ctRunGetTextMatrix(run);
+                            let nonIdTm = !cgAffineIsIdentity(tm);
+                            let isColor = (ctFontGetSymbolicTraits(runFont) & 8192) != 0;
+                            let synthBold = if (isColor) 0 else appleSynthBoldLevel(runFont, effW);
+                            let fontId = metalFontIdForFont(r, runFont, tm, nonIdTm, synthBold, dpr);
+
+                            let gBytes = gc * 2;
+                            let pBytes = gc * 16;
+                            let glyphsDirect = ctRunGetGlyphsPtr(run);
+                            let posDirect = ctRunGetPositionsPtr(run);
+                            let gBufOpt = match glyphsDirect {
+                              Some(_) -> None,
+                              None -> {
+                                let fp = foreignAlloc(gBytes);
+                                withForeign(fp, (gp: local Ptr) -> ctRunGetGlyphs(run, 0, gc, gp));
+                                Some(fp)
+                              },
+                            };
+                            let pBufOpt = match posDirect {
+                              Some(_) -> None,
+                              None -> {
+                                let fp = foreignAlloc(pBytes);
+                                withForeign(fp, (pp: local Ptr) -> ctRunGetPositions(run, 0, gc, pp));
+                                Some(fp)
+                              },
+                            };
+
+                            let giIdx = cell 0;
+                            while (@giIdx < gc) {
+                              let gCode = match (glyphsDirect, gBufOpt) {
+                                (Some(gp), _) -> readU16Le(gp, @giIdx * 2),
+                                (_, Some(gfp)) -> withForeign(gfp, (gp: local Ptr) -> readU16Le(gp, @giIdx * 2)),
+                                _ -> 0,
+                              };
+                              let (px, py) = match (posDirect, pBufOpt) {
+                                (Some(pp), _) -> (readF64Le(pp, @giIdx * 16), readF64Le(pp, @giIdx * 16 + 8)),
+                                (_, Some(pfp)) -> withForeign(pfp, (pp: local Ptr) ->
+                                  (readF64Le(pp, @giIdx * 16), readF64Le(pp, @giIdx * 16 + 8))
+                                ),
+                                _ -> (0.0, 0.0),
+                              };
+                              match metalGlyphSlotForFont(r, runFont, fontId, gCode, tm, nonIdTm, isColor, synthBold, dpr) {
+                                Some(sl) if (!sl.gsEmpty) -> {
+                                  let drawX = tx + px * tScale;
+                                  let drawBaseY = ty + (baselineOff - py) * tScale;
+                                  let (bx, by, bw, bh) = if (tScale == 1.0) {
+                                    (
+                                      (roundF(drawX * dpr) + intToFloat(sl.gsMinXPx)) * invDpr,
+                                      (roundF(drawBaseY * dpr) - intToFloat(sl.gsMaxYPx)) * invDpr,
+                                      intToFloat(sl.gsPxW) * invDpr,
+                                      intToFloat(sl.gsPxH) * invDpr,
+                                    )
+                                  } else {
+                                    (
+                                      drawX + intToFloat(sl.gsMinXPx) * invDpr * tScale,
+                                      drawBaseY - intToFloat(sl.gsMaxYPx) * invDpr * tScale,
+                                      intToFloat(sl.gsPxW) * invDpr * tScale,
+                                      intToFloat(sl.gsPxH) * invDpr * tScale,
+                                    )
+                                  };
+                                  let tintR = if (sl.gsTinted) cr else 1.0;
+                                  let tintG = if (sl.gsTinted) cg else 1.0;
+                                  let tintB = if (sl.gsTinted) cb else 1.0;
+                                  let tintFlag = if (sl.gsTinted) 1.0 else 0.0;
+                                  pushUberInst(
+                                    r, ent, instCount, curBatchImgIdx, -1,
+                                    bx, by, bw, bh,
+                                    sl.gsU0, sl.gsV0, sl.gsU1, sl.gsV1,
+                                    tintR, tintG, tintB, ca,
+                                    tintFlag, 1.0, 0.0, 0.0,
+                                    0.0, atlasPageMode(sl.gsPage),
+                                    cx, cy, cw, ch
+                                  )
+                                },
+                                _ -> (),
+                              };
+                              giIdx <- @giIdx + 1
+                            }
+                          },
+                        }
+                      }
+                    },
+                  };
+                  ri <- @ri + 1
+                }
+              },
+            },
+          }
+        },
+        _ -> (),
+      }
+    },
+  }
+
+def packOps(
+  r: MetalRenderer,
+  ops: MutArray Int32, startOi: Int, endOi: Int,
+  f32s: MutArray Float32, f32Count: Int, startFi: Int,
+  i32s: MutArray Int32, i32Count: Int, startIi: Int,
+  strs: MutArray String, strCount: Int,
+  dpr: Float, ent: MetalLayer
+): (Int, Int, Int) = {
+  let fi = cell startFi;
+  let ii = cell startIi;
+  let instCount = cell 0;
+  let curBatchImgIdx = cell -1;
+  vecClear(@ent.mlBatches);
+  vecClear(@ent.mlImgTexs);
+  ent.mlCurOcX <- 0.0;
+  ent.mlCurOcY <- 0.0;
+  ent.mlCurOcW <- 0.0;
+  ent.mlCurOcH <- 0.0;
+  let invDpr = if (dpr > 0.0) 1.0 / dpr else 1.0;
+  let rf = (idx: Int) -> f32ToFloat(arrayGet(f32s, idx));
+  let ri = (idx: Int) -> i32ToInt(arrayGet(i32s, idx));
+
+  let oi = cell startOi;
+  while (@oi < endOi) {
+    let op = i32ToInt(arrayGet(ops, @oi));
+    if (op == 1 && @fi + 22 <= f32Count) {
+      let f = @fi;
+      let qf = rf(f + 17);
+      let mode = if (qf == -3.0) -3.0 else if (qf < -1.5) -2.0 else if (qf < -0.5) -1.0 else 0.0;
+      pushUberInst(
+        r, ent, instCount, curBatchImgIdx, -1,
+        rf(f + 0), rf(f + 1), rf(f + 2), rf(f + 3),
+        rf(f + 4), rf(f + 5), rf(f + 6), rf(f + 7),
+        rf(f + 8), rf(f + 9), rf(f + 10), rf(f + 11),
+        rf(f + 12), rf(f + 13), rf(f + 14), rf(f + 15),
+        rf(f + 16), mode,
+        rf(f + 18), rf(f + 19), rf(f + 20), rf(f + 21)
+      );
+      fi <- f + 22
+    } else if (op == 2 && @fi + 13 <= f32Count && @ii + 3 <= i32Count) {
+      let f = @fi;
+      let i = @ii;
+      let tx = rf(f + 0);
+      let ty = rf(f + 1);
+      let ts0 = rf(f + 2);
+      let tScale = if (ts0 > 0.001) ts0 else 1.0;
+      let sz = rf(f + 3);
+      let cr = rf(f + 4); let cg = rf(f + 5); let cb = rf(f + 6); let ca = rf(f + 7);
+      let cx = rf(f + 8); let cy = rf(f + 9); let cw = rf(f + 10); let ch = rf(f + 11);
+      let ls = rf(f + 12);
+      let sid = ri(i + 0); let fid = ri(i + 1); let wt = ri(i + 2);
+      fi <- f + 13;
+      ii <- i + 3;
+      if (sid >= 0 && sid < strCount && ca > 0.001) {
+        let fullStr = arrayGet(strs, sid);
+        if (strLen(fullStr) > 0) {
+          emitShapedLine(
+            r, fullStr, fid, sz, wt, cr, cg, cb, ca,
+            tx, ty, tScale, ls, dpr, invDpr, cx, cy, cw, ch,
+            ent, instCount, curBatchImgIdx
+          )
+        }
+      }
+    } else if (op == 3 && @fi + 13 <= f32Count) {
+      let f = @fi;
+      let x1 = rf(f + 0); let y1 = rf(f + 1);
+      let x2 = rf(f + 2); let y2 = rf(f + 3);
+      let th = rf(f + 4);
+      let dxL = abs(x2 - x1);
+      let dyL = abs(y2 - y1);
+      let minX = if (x1 < x2) x1 else x2;
+      let minY = if (y1 < y2) y1 else y2;
+      if (dxL >= 0.01 && dyL >= 0.01) {
+        let lp = th * 0.5 + 1.5;
+        let bx = minX - lp;
+        let by = minY - lp;
+        pushUberInst(
+          r, ent, instCount, curBatchImgIdx, -1,
+          bx, by, dxL + lp * 2.0, dyL + lp * 2.0,
+          rf(f + 5), rf(f + 6), rf(f + 7), rf(f + 8),
+          0.0, 0.0, 0.0, 0.0,
+          x1 - bx, y1 - by, x2 - bx, y2 - by,
+          th * 0.5, 4.0,
+          rf(f + 9), rf(f + 10), rf(f + 11), rf(f + 12)
+        )
+      } else {
+        let bx = if (dxL < 0.01) x1 - th * 0.5 else minX;
+        let by = if (dyL < 0.01) y1 - th * 0.5 else minY;
+        let bw = if (dxL > th) dxL else th;
+        let bh = if (dyL > th) dyL else th;
+        pushUberInst(
+          r, ent, instCount, curBatchImgIdx, -1,
+          bx, by, bw, bh,
+          rf(f + 5), rf(f + 6), rf(f + 7), rf(f + 8),
+          0.0, 0.0, 0.0, 0.0,
+          0.0, 0.0, 0.0, 0.0,
+          0.0, 0.0,
+          rf(f + 9), rf(f + 10), rf(f + 11), rf(f + 12)
+        )
+      };
+      fi <- f + 13
+    } else if (op == 4 && @fi + 14 <= f32Count && @ii + 1 <= i32Count) {
+      let f = @fi;
+      let uid = ri(@ii);
+      let rad = rf(f + 8);
+      let alpha = rf(f + 9);
+      if (uid >= 0 && uid < strCount && alpha > 0.001) {
+        match metalImageEntryForUrl(r, arrayGet(strs, uid)) {
+          Some(ie) -> match @ie.ieTex {
+            Some(tex) if (@ie.ieWidth > 0.0 && @ie.ieHeight > 0.0) -> {
+              let imgTexs = @ent.mlImgTexs;
+              let imgIdx = cell -1;
+              let ti = cell 0;
+              let tN = vecLen(imgTexs);
+              while (@ti < tN && @imgIdx < 0) {
+                match vecGet(imgTexs, @ti) {
+                  Some(existingTex) if (sameIdObj(existingTex, tex)) -> imgIdx <- @ti,
+                  _ -> (),
+                };
+                ti <- @ti + 1
+              };
+              if (@imgIdx < 0) {
+                imgIdx <- tN;
+                vecPush(imgTexs, tex)
+              };
+              pushUberInst(
+                r, ent, instCount, curBatchImgIdx, @imgIdx,
+                rf(f + 0), rf(f + 1), rf(f + 2), rf(f + 3),
+                rf(f + 4), rf(f + 5), rf(f + 6), rf(f + 7),
+                0.0, 0.0, 0.0, alpha,
+                0.0, 0.0, 0.0, 0.0,
+                rad, 3.0,
+                rf(f + 10), rf(f + 11), rf(f + 12), rf(f + 13)
+              )
+            },
+            _ -> (),
+          },
+          None -> (),
+        }
+      };
+      fi <- f + 14;
+      ii <- @ii + 1
+    } else if (op == 7 && @fi + 13 <= f32Count && @ii + 2 <= i32Count) {
+      let f = @fi;
+      let i = @ii;
+      let ix = rf(f + 0); let iy = rf(f + 1);
+      let sz = rf(f + 2); let sw = rf(f + 3);
+      let cr = rf(f + 4); let cg = rf(f + 5); let cb = rf(f + 6); let ca = rf(f + 7);
+      let vb = rf(f + 8);
+      let cx = rf(f + 9); let cy = rf(f + 10); let cw = rf(f + 11); let ch = rf(f + 12);
+      let sid = ri(i + 0); let flags = ri(i + 1);
+      fi <- f + 13;
+      ii <- i + 2;
+      if (sid >= 0 && sid < strCount && ca > 0.001 && sz > 0.0) {
+        match atlasEntryForIconPath(r, arrayGet(strs, sid), sz, sw, vb, flags, dpr) {
+          Some(ae) -> pushUberInst(
+            r, ent, instCount, curBatchImgIdx, -1,
+            (roundF(ix * dpr) - intToFloat(ae.aiPadLPx)) * invDpr,
+            (roundF(iy * dpr) - intToFloat(ae.aiPadLPx)) * invDpr,
+            ae.aiLogicalW, ae.aiLogicalH,
+            ae.aiU0, ae.aiV0, ae.aiU1, ae.aiV1,
+            cr, cg, cb, ca,
+            1.0, 0.0, 0.0, 0.0,
+            0.0, atlasPageMode(ae.aiPage),
+            cx, cy, cw, ch
+          ),
+          None -> (),
+        }
+      }
+    } else if (op == 8 && @fi + 4 <= f32Count) {
+      let f = @fi;
+      ent.mlCurOcX <- rf(f + 0);
+      ent.mlCurOcY <- rf(f + 1);
+      ent.mlCurOcW <- rf(f + 2);
+      ent.mlCurOcH <- rf(f + 3);
+      fi <- f + 4
+    };
+    oi <- @oi + 1
+  };
+  ent.mlCount <- @instCount;
+  (@instCount, @fi, @ii)
+}
+
+def uploadLayer(r: MetalRenderer, ent: MetalLayer, contentGen: Int): Void = {
+  let cnt = @ent.mlCount;
+  if (cnt <= 0) {
+    ent.mlLastBuf <- None;
+    ent.mlContentGen <- contentGen;
+    ent.mlAtlasGen <- @r.mrAtlasEvictionGen
+  } else match r.mrDevice {
+    None -> (),
+    Some(dev) -> {
+      let slot = @ent.mlRingSlot;
+      ent.mlRingSlot <- (slot + 1) % kMaxInFlight;
+      let needBytes = cnt * kUberInstSize;
+      let curCap = arrayGet(ent.mlRingCaps, slot);
+      let bufOpt = match arrayGet(ent.mlRingBufs, slot) {
+        Some(b) if (curCap >= needBytes) -> Some(b),
+        _ -> {
+          let allocBytes = if (needBytes < 16384) 16384 else needBytes * 2;
+          let nb = mtlDeviceNewBufferWithLengthOptions(dev, allocBytes, mtlResourceStorageModeShared());
+          arraySet(ent.mlRingBufs, slot, nb);
+          arraySet(ent.mlRingCaps, slot, match nb { Some(_) -> allocBytes, None -> 0 });
+          nb
+        },
+      };
+      match (bufOpt, @r.mrInstBuf) {
+        (Some(buf), Some(instFp)) -> {
+          let dst = mtlBufferContents(buf);
+          if (ptrIsNonNull(dst)) {
+            withForeign(instFp, (src: local Ptr) -> copyBytes(dst, 0, src, 0, needBytes))
+          }
+        },
+        _ -> (),
+      };
+      ent.mlLastBuf <- bufOpt;
+      ent.mlContentGen <- contentGen;
+      ent.mlAtlasGen <- @r.mrAtlasEvictionGen
+    },
+  }
+}
+
+def saveRawLayer(
+  ent: MetalLayer,
+  ops: MutArray Int32, oi: Int, opN: Int,
+  f32s: MutArray Float32, fi: Int, f32N: Int,
+  i32s: MutArray Int32, ii: Int, i32N: Int,
+  strs: MutArray String, strCount: Int
+): Void = {
+  ent.mlRawOpCount <- opN;
+  ent.mlRawF32Count <- f32N;
+  ent.mlRawI32Count <- i32N;
+  if (opN <= 0) {
+    ent.mlRawOps <- arrayNew(0, 0i32);
+    ent.mlRawF32s <- arrayNew(0, 0.0f32);
+    ent.mlRawI32s <- arrayNew(0, 0i32);
+    ent.mlRawStrs <- arrayNew(0, "");
+    ent.mlRawStrCount <- 0
+  } else {
+    let ro = arrayNew(opN, 0i32);
+    let k = cell 0;
+    while (@k < opN) { arraySet(ro, @k, arrayGet(ops, oi + @k)); k <- @k + 1 };
+
+    let rf = arrayNew(f32N, 0.0f32);
+    k <- 0;
+    while (@k < f32N) { arraySet(rf, @k, arrayGet(f32s, fi + @k)); k <- @k + 1 };
+
+    let ri = arrayNew(i32N, 0i32);
+    k <- 0;
+    while (@k < i32N) { arraySet(ri, @k, arrayGet(i32s, ii + @k)); k <- @k + 1 };
+
+    let localStrVec: Vec String = vecNew();
+    if (i32N > 0 && strCount > 0) {
+      let sidMap: Map Int Int = mapNew();
+      let li = cell 0;
+      k <- 0;
+      while (@k < opN) {
+        let op = i32ToInt(arrayGet(ro, @k));
+        let stride = if (op == 2) 3 else if (op == 4) 1 else if (op == 7) 2 else 0;
+        if (stride > 0 && @li + stride <= i32N) {
+          let gSid = i32ToInt(arrayGet(ri, @li));
+          if (gSid >= 0 && gSid < strCount) {
+            let lSid = match mapGet(sidMap, gSid) {
+              Some(m) -> m,
+              None -> {
+                let nid = vecLen(localStrVec);
+                vecPush(localStrVec, arrayGet(strs, gSid));
+                mapInsert(sidMap, gSid, nid);
+                nid
+              },
+            };
+            arraySet(ri, @li, intToI32(lSid))
+          };
+          li <- @li + stride
+        };
+        k <- @k + 1
+      }
+    };
+    let lsCount = vecLen(localStrVec);
+    let rs = arrayNew(lsCount, "");
+    k <- 0;
+    while (@k < lsCount) {
+      match vecGet(localStrVec, @k) { Some(s) -> arraySet(rs, @k, s), None -> () };
+      k <- @k + 1
+    };
+    ent.mlRawOps <- ro;
+    ent.mlRawF32s <- rf;
+    ent.mlRawI32s <- ri;
+    ent.mlRawStrs <- rs;
+    ent.mlRawStrCount <- lsCount
+  }
+}
+
+def repackLayerRaw(r: MetalRenderer, ent: MetalLayer, dpr: Float): Void = {
+  let opN = @ent.mlRawOpCount;
+  if (opN <= 0) {
+    ent.mlAtlasGen <- @r.mrAtlasEvictionGen
+  } else {
+    let preEv = @r.mrAtlasEvictionGen;
+    let _ = packOps(
+      r, @ent.mlRawOps, 0, opN,
+      @ent.mlRawF32s, @ent.mlRawF32Count, 0,
+      @ent.mlRawI32s, @ent.mlRawI32Count, 0,
+      @ent.mlRawStrs, @ent.mlRawStrCount,
+      dpr, ent
+    );
+    if (@r.mrAtlasEvictionGen != preEv) {
+      let _ = packOps(
+        r, @ent.mlRawOps, 0, opN,
+        @ent.mlRawF32s, @ent.mlRawF32Count, 0,
+        @ent.mlRawI32s, @ent.mlRawI32Count, 0,
+        @ent.mlRawStrs, @ent.mlRawStrCount,
+        dpr, ent
+      );
+      ()
+    };
+    uploadLayer(r, ent, @ent.mlContentGen)
+  }
+}
+
+// ============================================================================
+// Command Encoding & Frame Submission
+// ============================================================================
+
+def encodeLayer(
+  r: MetalRenderer, enc: Id MTLRenderCommandEncoder, ent: MetalLayer,
+  boundImg: Cell (Option (Id MTLTexture)), baseUni: UniformsCpu,
+  scX: Float, scY: Float, scW: Float, scH: Float, shiftY: Float
+): Void = {
+  let batches = @ent.mlBatches;
+  let bCount = vecLen(batches);
+  match @ent.mlLastBuf {
+    None -> (),
+    Some(lastBuf) if (bCount > 0) -> {
+      let cullScroll = scW > 0.0 && scH > 0.0;
+      let scR = scX + scW;
+      let scB = scY + scH;
+      let isElastic = match baseUni.uElastic { Some(el) -> el.esActive, None -> false };
+      let cullPad = if (isElastic) 200.0 else 2.0;
+      let uniOverridden = cell false;
+
+      mtlRenderCommandEncoderSetVertexBufferOffsetAtIndex(enc, Some(lastBuf), 0, 1);
+
+      let imgTexs = @ent.mlImgTexs;
+      let imgCount = vecLen(imgTexs);
+      let bi = cell 0;
+      while (@bi < bCount) {
+        match vecGet(batches, @bi) {
+          None -> (),
+          Some(b) -> {
+            let cnt = @b.ubCount;
+            if (cnt > 0) {
+              let hasOc = b.ubOcW > 0.0 && b.ubOcH > 0.0;
+              let matchesSc = cullScroll && hasOc
+                && abs(b.ubOcX - scX) <= 0.5 && abs(b.ubOcY - scY) <= 0.5
+                && abs(b.ubOcW - scW) <= 0.5 && abs(b.ubOcH - scH) <= 0.5;
+              let skip = cullScroll && !@b.ubHasThumb
+                && (matchesSc || (@b.ubMinClipX >= scX - 0.5 && @b.ubMinClipY >= scY - 0.5
+                  && @b.ubMaxClipR <= scR + 0.5 && @b.ubMaxClipB <= scB + 0.5))
+                && (@b.ubMaxY + shiftY < scY - cullPad || @b.ubMinY + shiftY > scB + cullPad);
+              if (!skip) {
+                let ocOut = hasOc && (@b.ubMinClipY < b.ubOcY - 0.5 || @b.ubMaxClipB > b.ubOcY + b.ubOcH + 0.5);
+                let drawOk = cell true;
+                if (ocOut) {
+                  if (matchesSc) {
+                    let u2 = UniformsCpu {
+                      uVpW: baseUni.uVpW, uVpH: baseUni.uVpH, uDpr: baseUni.uDpr, uTextGamma: baseUni.uTextGamma,
+                      uScX: baseUni.uScX, uScY: baseUni.uScY, uScW: baseUni.uScW, uScH: baseUni.uScH,
+                      uShX: baseUni.uShX, uShY: baseUni.uShY, uBgLum: baseUni.uBgLum, uScrollChild: 1.0,
+                      uLx: baseUni.uLx, uLy: baseUni.uLy, uLs: baseUni.uLs, uLo: baseUni.uLo,
+                      uLcx: baseUni.uLcx, uLcy: baseUni.uLcy, uLcw: baseUni.uLcw, uLch: baseUni.uLch,
+                      uElastic: baseUni.uElastic,
+                    };
+                    withStack(kUniformsSize, (ub: local Ptr) -> {
+                      writeUniforms(ub, u2);
+                      mtlRenderCommandEncoderSetVertexBytesLengthAtIndex(enc, ub, kUniformsSize, 0)
+                    });
+                    uniOverridden <- true
+                  } else {
+                    let ox0_0 = b.ubOcX * baseUni.uLs + baseUni.uLx;
+                    let oy0_0 = b.ubOcY * baseUni.uLs + baseUni.uLy;
+                    let ox1_0 = ox0_0 + b.ubOcW * baseUni.uLs;
+                    let oy1_0 = oy0_0 + b.ubOcH * baseUni.uLs;
+                    let (ox0, oy0, ox1, oy1) = if (baseUni.uLcw > 0.0 && baseUni.uLch > 0.0) {
+                      (
+                        if (baseUni.uLcx > ox0_0) baseUni.uLcx else ox0_0,
+                        if (baseUni.uLcy > oy0_0) baseUni.uLcy else oy0_0,
+                        if (baseUni.uLcx + baseUni.uLcw < ox1_0) baseUni.uLcx + baseUni.uLcw else ox1_0,
+                        if (baseUni.uLcy + baseUni.uLch < oy1_0) baseUni.uLcy + baseUni.uLch else oy1_0,
+                      )
+                    } else (ox0_0, oy0_0, ox1_0, oy1_0);
+                    if (ox1 <= ox0 || oy1 <= oy0) {
+                      drawOk <- false
+                    } else {
+                      let u2 = UniformsCpu {
+                        uVpW: baseUni.uVpW, uVpH: baseUni.uVpH, uDpr: baseUni.uDpr, uTextGamma: baseUni.uTextGamma,
+                        uScX: baseUni.uScX, uScY: baseUni.uScY, uScW: baseUni.uScW, uScH: baseUni.uScH,
+                        uShX: baseUni.uShX, uShY: baseUni.uShY, uBgLum: baseUni.uBgLum, uScrollChild: baseUni.uScrollChild,
+                        uLx: baseUni.uLx, uLy: baseUni.uLy, uLs: baseUni.uLs, uLo: baseUni.uLo,
+                        uLcx: ox0, uLcy: oy0, uLcw: ox1 - ox0, uLch: oy1 - oy0,
+                        uElastic: baseUni.uElastic,
+                      };
+                      withStack(kUniformsSize, (ub: local Ptr) -> {
+                        writeUniforms(ub, u2);
+                        mtlRenderCommandEncoderSetVertexBytesLengthAtIndex(enc, ub, kUniformsSize, 0)
+                      });
+                      uniOverridden <- true
+                    }
+                  }
+                } else if (@uniOverridden) {
+                  withStack(kUniformsSize, (ub: local Ptr) -> {
+                    writeUniforms(ub, baseUni);
+                    mtlRenderCommandEncoderSetVertexBytesLengthAtIndex(enc, ub, kUniformsSize, 0)
+                  });
+                  uniOverridden <- false
+                };
+
+                if (@drawOk) {
+                  let imgIdx = @b.ubImgIdx;
+                  let wantImgOpt = if (imgIdx >= 0 && imgIdx < imgCount) vecGet(imgTexs, imgIdx) else r.mrDummyTex;
+                  let needBind = match (wantImgOpt, @boundImg) {
+                    (Some(wt), Some(bt)) -> !sameIdObj(wt, bt),
+                    (Some(_), None) -> true,
+                    (None, Some(_)) -> true,
+                    (None, None) -> false,
+                  };
+                  if (needBind) {
+                    mtlRenderCommandEncoderSetFragmentTextureAtIndex(enc, wantImgOpt, 2);
+                    boundImg <- wantImgOpt
+                  };
+                  mtlRenderCommandEncoderSetVertexBufferOffsetAtIndexInst(enc, b.ubStart * kUberInstSize, 1);
+                  mtlRenderCommandEncoderDrawPrimitivesVertexStartVertexCountInstanceCount(
+                    enc, mtlPrimitiveTypeTriangleStrip(), 0, 4, cnt
+                  )
+                }
+              }
+            }
+          },
+        };
+        bi <- @bi + 1
+      };
+      if (@uniOverridden) {
+        withStack(kUniformsSize, (ub: local Ptr) -> {
+          writeUniforms(ub, baseUni);
+          mtlRenderCommandEncoderSetVertexBytesLengthAtIndex(enc, ub, kUniformsSize, 0)
+        })
+      }
+    },
+    _ -> (),
+  }
+}
+
+def submitTarget(
+  r: MetalRenderer,
+  target: Id MTLTexture, drawableOpt: Option (Id CAMetalDrawable),
+  bgColor: Int, w: Float, h: Float, dpr: Float,
+  compScroll: Bool, cx: Float, cy: Float, cw: Float, ch: Float,
+  dy: Float, ty: Float, inOv: Bool,
+  elasticOpt: Option ElasticState, syncTx: Bool
+): Void =
+  match (r.mrQueue, r.mrUberPipe) {
+    (Some(queue), Some(pipe)) -> {
+      let pass = mtlRenderPassDescriptorRenderPassDescriptor();
+      let caArr = mtlRenderPassDescriptorColorAttachments(pass);
+      let ca0 = mtlRenderPassColorAttachmentDescriptorArrayObjectAtIndexedSubscript(caArr, 0);
+      let bgR = intToFloat((bgColor >>> 24) & 0xFF) / 255.0;
+      let bgG = intToFloat((bgColor >>> 16) & 0xFF) / 255.0;
+      let bgB = intToFloat((bgColor >>> 8) & 0xFF) / 255.0;
+      let bgA = intToFloat(bgColor & 0xFF) / 255.0;
+      withId(ca0, (ap: local Ptr) -> {
+        withId(target, (tp: local Ptr) -> c_msgAttSetTex(ap, sel("setTexture:"), tp));
+        let loadClear = match mtlLoadActionClear() { MTLLoadAction(v) -> v };
+        let storeStore = match mtlStoreActionStore() { MTLStoreAction(v) -> v };
+        c_msgAttSetLoad(ap, sel("setLoadAction:"), loadClear);
+        c_msgAttSetStore(ap, sel("setStoreAction:"), storeStore)
+      });
+      mtlRenderPassColorAttachmentDescriptorSetClearColor(ca0, MTLClearColor {
+        red: bgR, green: bgG, blue: bgB, alpha: bgA,
+      });
+
+      match mtlCommandQueueCommandBuffer(queue) {
+        None -> match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreSignal(sem), None -> () },
+        Some(cmd) -> match mtlCommandBufferRenderCommandEncoderWithDescriptor(cmd, pass) {
+          None -> match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreSignal(sem), None -> () },
+          Some(enc) -> {
+            mtlRenderCommandEncoderSetRenderPipelineState(enc, pipe);
+            mtlRenderCommandEncoderSetFragmentSamplerStateAtIndex(enc, r.mrSampler, 0);
+            let p0Tex = match @(arrayGet(r.mrPages, 0).apTex) { Some(t) -> Some(t), None -> r.mrDummyTex };
+            let p1Tex = match @(arrayGet(r.mrPages, 1).apTex) { Some(t) -> Some(t), None -> r.mrDummyTex };
+            let p2Tex = match @(arrayGet(r.mrPages, 2).apTex) { Some(t) -> Some(t), None -> r.mrDummyTex };
+            mtlRenderCommandEncoderSetFragmentTextureAtIndex(enc, p0Tex, 0);
+            mtlRenderCommandEncoderSetFragmentTextureAtIndex(enc, p1Tex, 1);
+            mtlRenderCommandEncoderSetFragmentTextureAtIndex(enc, r.mrDummyTex, 2);
+            mtlRenderCommandEncoderSetFragmentTextureAtIndex(enc, p2Tex, 3);
+
+            let bgLum = bgR * 0.299 + bgG * 0.587 + bgB * 0.114;
+            let uniFrag = UniformsCpu {
+              uVpW: w, uVpH: h, uDpr: dpr, uTextGamma: 1.0,
+              uScX: 0.0, uScY: 0.0, uScW: 0.0, uScH: 0.0,
+              uShX: 0.0, uShY: 0.0, uBgLum: bgLum, uScrollChild: 0.0,
+              uLx: 0.0, uLy: 0.0, uLs: 1.0, uLo: 1.0,
+              uLcx: 0.0, uLcy: 0.0, uLcw: 0.0, uLch: 0.0,
+              uElastic: None,
+            };
+            withStack(kUniformsSize, (ub: local Ptr) -> {
+              writeUniforms(ub, uniFrag);
+              mtlRenderCommandEncoderSetFragmentBytesLengthAtIndex(enc, ub, kUniformsSize, 0)
+            });
+
+            let boundImg: Cell (Option (Id MTLTexture)) = cell r.mrDummyTex;
+            let invDpr = if (dpr > 0.0) 1.0 / dpr else 1.0;
+            let isCompSlide = compScroll && inOv && cw < -0.5;
+            let scR = cx + cw;
+            let scB = cy + ch;
+            let flv = @r.mrFrameLayers;
+            let flN = vecLen(flv);
+            let hasPromOwner = cell false;
+            if (compScroll && !isCompSlide) {
+              let j = cell 0;
+              while (@j < flN && !@hasPromOwner) {
+                match vecGet(flv, @j) {
+                  Some(fl) if (matchPromOwner(fl, inOv, cx, cy, scR, scB)) -> hasPromOwner <- true,
+                  _ -> (),
+                };
+                j <- @j + 1
+              }
+            };
+
+            let i = cell 0;
+            while (@i < flN) {
+              match vecGet(flv, @i) {
+                None -> (),
+                Some(fl) -> match mapGet(@r.mrLayers, fl.flLayerId) {
+                  Some(ent) if (fl.flOp > 0.001 && @ent.mlCount > 0 && (match @ent.mlLastBuf { Some(_) -> true, None -> false })) -> {
+                    let isOvSlide0 = (fl.flLayerId == 1 || fl.flLayerId >= 16 || fl.flLayerId == 2) && (fl.flFlags & 8) != 0;
+                    let scX = cell (if (isOvSlide0) 0.0 else fl.flScX);
+                    let scY = cell (if (isOvSlide0) 0.0 else fl.flScY);
+                    let scW = cell (if (isOvSlide0) -1.0 else fl.flScW);
+                    let scH = cell (if (isOvSlide0) h else fl.flScH);
+                    let shX = cell fl.flShX;
+                    let shY = cell fl.flShY;
+                    let hasSc = cell (((fl.flFlags & 2) != 0) || isOvSlide0);
+                    let layerElastic: Cell (Option ElasticState) = cell None;
+
+                    if (compScroll) {
+                      let layerInOv = (fl.flLayerId == 1) || ((fl.flLayerId >= 16 || fl.flLayerId == 2) && (fl.flFlags & 64) != 0);
+                      if (layerInOv == inOv) {
+                        hasSc <- false; scX <- 0.0; scY <- 0.0; scW <- 0.0; scH <- 0.0; shX <- 0.0; shY <- 0.0;
+                        if (isCompSlide && (fl.flLayerId == 1 || fl.flLayerId >= 16 || fl.flLayerId == 2)) {
+                          hasSc <- true; scW <- -1.0; scH <- h; shX <- dy; shY <- ty
+                        } else if (!isCompSlide && !@hasPromOwner && (fl.flLayerId == 0 || fl.flLayerId == 1)) {
+                          hasSc <- true; scX <- cx; scY <- cy; scW <- cw; scH <- ch; shX <- dy; shY <- ty;
+                          layerElastic <- elasticOpt
+                        } else if (!isCompSlide && @hasPromOwner && matchPromOwner(fl, inOv, cx, cy, scR, scB)) {
+                          hasSc <- true; scX <- cx; scY <- cy; scW <- cw; scH <- ch; shX <- dy; shY <- ty;
+                          layerElastic <- elasticOpt
+                        } else if (!isCompSlide && (fl.flLayerId >= 16 || fl.flLayerId == 2) && (fl.flFlags & 32) != 0
+                          && fl.flCx >= cx - 0.5 && fl.flCy >= cy - 0.5
+                          && fl.flCx + fl.flCw <= scR + 0.5 && fl.flCy + fl.flCh <= scB + 0.5) {
+                          let eDy = match elasticOpt {
+                            Some(el) if (el.esActive) -> sampleElasticDy(el, (fl.flBy + fl.flBh * 0.5) * fl.flSc + fl.flTy + dy),
+                            _ -> 0.0,
+                          };
+                          hasSc <- true; scX <- cx; scY <- cy; scW <- cw; scH <- ch; shX <- dy + eDy; shY <- ty
+                        }
+                      }
+                    };
+
+                    let snapShX = if (@hasSc) roundF(@shX * dpr) * invDpr else 0.0;
+                    let snapShY = if (@hasSc && @scW >= 0.0 && @shY > -9000.0) roundF(@shY * dpr) * invDpr else @shY;
+                    let lcw = if ((fl.flLayerId >= 16 || fl.flLayerId == 2) && fl.flCw > 0.0) fl.flCw else 0.0;
+                    let snapTx = if (fl.flSc == 1.0) roundF(fl.flTx * dpr) * invDpr else fl.flTx;
+                    let snapTy = if (fl.flSc == 1.0) roundF(fl.flTy * dpr) * invDpr else fl.flTy;
+                    let effElastic = if (@hasSc && @scW > 0.0) @layerElastic else None;
+                    let uni = UniformsCpu {
+                      uVpW: w, uVpH: h, uDpr: dpr, uTextGamma: 1.0,
+                      uScX: if (@hasSc) @scX else 0.0,
+                      uScY: if (@hasSc) @scY else 0.0,
+                      uScW: if (@hasSc) @scW else 0.0,
+                      uScH: if (@hasSc) @scH else 0.0,
+                      uShX: snapShX,
+                      uShY: if (@hasSc) snapShY else 0.0,
+                      uBgLum: bgLum,
+                      uScrollChild: if ((fl.flFlags & 32) != 0) 1.0 else 0.0,
+                      uLx: snapTx, uLy: snapTy, uLs: fl.flSc, uLo: fl.flOp,
+                      uLcx: if (lcw > 0.0) fl.flCx else 0.0,
+                      uLcy: if (lcw > 0.0) fl.flCy else 0.0,
+                      uLcw: lcw,
+                      uLch: if (lcw > 0.0) fl.flCh else 0.0,
+                      uElastic: effElastic,
+                    };
+                    withStack(kUniformsSize, (ub: local Ptr) -> {
+                      writeUniforms(ub, uni);
+                      mtlRenderCommandEncoderSetVertexBytesLengthAtIndex(enc, ub, kUniformsSize, 0)
+                    });
+                    let cullSc = @hasSc && @scW > 0.0;
+                    encodeLayer(
+                      r, enc, ent, boundImg, uni,
+                      if (cullSc) @scX else 0.0,
+                      if (cullSc) @scY else 0.0,
+                      if (cullSc) @scW else 0.0,
+                      if (cullSc) @scH else 0.0,
+                      if (cullSc) snapShX else 0.0
+                    )
+                  },
+                  _ -> (),
+                },
+              };
+              i <- @i + 1
+            };
+            mtlCommandEncoderEndEncoding(asMTLCommandEncoder(enc));
+
+            if (!isIosHost()) {
+              match drawableOpt {
+                None -> {
+                  let sm = match mtlResourceStorageMode(asMTLResource(target)) { MTLStorageMode(v) -> v };
+                  let managed = match mtlStorageModeManaged() { MTLStorageMode(v) -> v };
+                  if (sm == managed) {
+                    match mtlCommandBufferBlitCommandEncoder(cmd) {
+                      Some(blit) -> {
+                        mtlBlitCommandEncoderSynchronizeResource(blit, asMTLResource(target));
+                        mtlCommandEncoderEndEncoding(asMTLCommandEncoder(blit))
+                      },
+                      None -> (),
+                    }
+                  }
+                },
+                Some(_) -> (),
+              }
+            };
+
+            match r.mrInFlightSem {
+              Some(sem) -> {
+                let compBlk = objcBlock1Ptr((_cb: Ptr) -> dispatchSemaphoreSignal(sem));
+                withId(cmd, (cp: local Ptr) -> withForeign(compBlk, (bp: local Ptr) ->
+                  c_msgCmdAddComp(cp, sel("addCompletedHandler:"), bp)
+                ))
+              },
+              None -> (),
+            };
+
+            let p = cell 0;
+            while (@p < kAtlasPages) {
+              let pg = arrayGet(r.mrPages, @p);
+              if (@pg.apUsed) pg.apLastCmd <- Some(cmd);
+              p <- @p + 1
+            };
+
+            match drawableOpt {
+              Some(dr) -> {
+                if (syncTx) {
+                  r.mrLastCmd <- Some(cmd);
+                  mtlCommandBufferCommit(cmd);
+                  mtlCommandBufferWaitUntilScheduled(cmd);
+                  mtlDrawablePresent(asMTLDrawable(dr))
+                } else {
+                  mtlCommandBufferPresentDrawable(cmd, asMTLDrawable(dr));
+                  r.mrLastCmd <- Some(cmd);
+                  mtlCommandBufferCommit(cmd)
+                }
+              },
+              None -> {
+                r.mrLastCmd <- None;
+                mtlCommandBufferCommit(cmd);
+                mtlCommandBufferWaitUntilCompleted(cmd)
+              },
+            }
+          },
+        },
+      }
+    },
+    _ -> match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreSignal(sem), None -> () },
+  }
+
+// ============================================================================
+// Public Frame Upload, Render & Compositor Scroll Entry Points
+// ============================================================================
+
+pub def metalCanCompScroll(r: MetalRenderer, inOverlay: Bool): Bool =
+  if (@r.mrUploadedFrameSeq != @gCapturedFrame.cfSeq && @gCapturedFrame.cfOpCount > 0 && @r.mrLastW > 0.0) true
+  else {
+    let baseHit = match mapGet(@r.mrLayers, if (inOverlay) 1 else 0) {
+      Some(ent) -> @ent.mlCount > 0 && vecLen(@ent.mlBatches) > 0 && (match @ent.mlLastBuf { Some(_) -> true, None -> false }),
+      None -> false,
+    };
+    if (baseHit) true
+    else {
+      let flv = @r.mrFrameLayers;
+      let flN = vecLen(flv);
+      let found = cell false;
+      let i = cell 0;
+      while (@i < flN && !@found) {
+        match vecGet(flv, @i) {
+          Some(fl) -> {
+            let layerInOv = (fl.flLayerId == 1) || (fl.flLayerId >= 16 && (fl.flFlags & 64) != 0);
+            if (fl.flLayerId >= 16 && layerInOv == inOverlay && ((fl.flFlags & 128) != 0 || (inOverlay && (fl.flFlags & 8) != 0))) {
+              match mapGet(@r.mrLayers, fl.flLayerId) {
+                Some(pe) if (@pe.mlCount > 0 && vecLen(@pe.mlBatches) > 0 && (match @pe.mlLastBuf { Some(_) -> true, None -> false })) ->
+                  found <- true,
+                _ -> (),
+              }
+            }
+          },
+          None -> (),
+        };
+        i <- @i + 1
+      };
+      @found
+    }
+  }
+
+def uploadCapturedFrame(r: MetalRenderer, w: Float, h: Float, dpr: Float): Void = {
+  r.mrFrameCounter <- @r.mrFrameCounter + 1;
+  vecClear(@r.mrFrameLayers);
+  let sameVp = abs(w - @r.mrLastW) < 0.01 && abs(h - @r.mrLastH) < 0.01 && abs(dpr - @r.mrLastDpr) < 0.01;
+  let ops = @gCapturedFrame.cfOps;
+  let opCount = @gCapturedFrame.cfOpCount;
+  let f32s = @gCapturedFrame.cfF32s;
+  let f32Count = @gCapturedFrame.cfF32Count;
+  let i32s = @gCapturedFrame.cfI32s;
+  let i32Count = @gCapturedFrame.cfI32Count;
+  let strs = @gCapturedFrame.cfStrs;
+  let strCount = @gCapturedFrame.cfStrCount;
+
+  if (opCount > 0 && i32ToInt(arrayGet(ops, 0)) == 6) {
+    let oi = cell 0;
+    let fi = cell 0;
+    let ii = cell 0;
+    let rf = (idx: Int) -> f32ToFloat(arrayGet(f32s, idx));
+    let ri = (idx: Int) -> i32ToInt(arrayGet(i32s, idx));
+
+    while (@oi < opCount && i32ToInt(arrayGet(ops, @oi)) == 6 && @fi + 20 <= f32Count && @ii + 6 <= i32Count) {
+      let f = @fi;
+      let i = @ii;
+      let fl = MetalFrameLayer {
+        flLayerId: ri(i + 0), flFlags: ri(i + 5),
+        flBx: rf(f + 0), flBy: rf(f + 1), flBw: rf(f + 2), flBh: rf(f + 3),
+        flTx: rf(f + 4), flTy: rf(f + 5), flSc: rf(f + 6), flOp: rf(f + 7),
+        flCx: rf(f + 10), flCy: rf(f + 11), flCw: rf(f + 12), flCh: rf(f + 13),
+        flScX: rf(f + 14), flScY: rf(f + 15), flScW: rf(f + 16), flScH: rf(f + 17),
+        flShX: rf(f + 18), flShY: rf(f + 19),
+      };
+      let contentGen = ri(i + 1);
+      let pOpN = ri(i + 2);
+      let pF32N = ri(i + 3);
+      let pI32N = ri(i + 4);
+      oi <- @oi + 1;
+      fi <- f + 20;
+      ii <- i + 6;
+      let ent = metalLayerForId(r, fl.flLayerId);
+      ent.mlLastFrame <- @r.mrFrameCounter;
+      let isCached = (fl.flFlags & 1) != 0;
+      if (isCached || (sameVp && @ent.mlContentGen == contentGen && @ent.mlAtlasGen == @r.mrAtlasEvictionGen)) {
+        if (@ent.mlAtlasGen != @r.mrAtlasEvictionGen) {
+          if (@ent.mlContentGen < 0) ent.mlContentGen <- contentGen;
+          repackLayerRaw(r, ent, dpr)
+        };
+        if (!isCached) {
+          oi <- @oi + pOpN;
+          fi <- @fi + pF32N;
+          ii <- @ii + pI32N
+        }
+      } else {
+        let endOi = if (@oi + pOpN < opCount) @oi + pOpN else opCount;
+        let endFi = if (@fi + pF32N < f32Count) @fi + pF32N else f32Count;
+        let endIi = if (@ii + pI32N < i32Count) @ii + pI32N else i32Count;
+        saveRawLayer(ent, ops, @oi, endOi - @oi, f32s, @fi, endFi - @fi, i32s, @ii, endIi - @ii, strs, strCount);
+        let preEv = @r.mrAtlasEvictionGen;
+        let _ = packOps(r, ops, @oi, endOi, f32s, f32Count, @fi, i32s, i32Count, @ii, strs, strCount, dpr, ent);
+        if (@r.mrAtlasEvictionGen != preEv) {
+          let _ = packOps(r, ops, @oi, endOi, f32s, f32Count, @fi, i32s, i32Count, @ii, strs, strCount, dpr, ent);
+          ()
+        };
+        uploadLayer(r, ent, contentGen);
+        oi <- endOi;
+        fi <- endFi;
+        ii <- endIi
+      };
+      vecPush(@r.mrFrameLayers, fl)
+    };
+
+    let pass = cell 0;
+    let doneRepack = cell false;
+    while (@pass < 2 && !@doneRepack) {
+      let repacked = cell false;
+      let flv = @r.mrFrameLayers;
+      let flN = vecLen(flv);
+      let idx = cell 0;
+      while (@idx < flN) {
+        match vecGet(flv, @idx) {
+          Some(fl) -> match mapGet(@r.mrLayers, fl.flLayerId) {
+            Some(ent) if (@ent.mlAtlasGen != @r.mrAtlasEvictionGen) -> {
+              repackLayerRaw(r, ent, dpr);
+              repacked <- true
+            },
+            _ -> (),
+          },
+          None -> (),
+        };
+        idx <- @idx + 1
+      };
+      if (!@repacked) doneRepack <- true;
+      pass <- @pass + 1
+    };
+
+    if ((@r.mrFrameCounter & 63) == 0) {
+      let stale: Cell (List Int) = cell Nil;
+      for pair in mapEntries(@r.mrLayers) {
+        match pair {
+          (lid, ent) if (lid >= 16 && @r.mrFrameCounter - @ent.mlLastFrame > 60) ->
+            stale <- Cons(lid, @stale),
+          _ -> (),
+        }
+      };
+      for sid in @stale {
+        let _ = mapRemove(@r.mrLayers, sid);
+        ()
+      }
+    }
+  };
+  r.mrLastBgColor <- @gCapturedFrame.cfBgColor;
+  r.mrLastW <- w;
+  r.mrLastH <- h;
+  r.mrLastDpr <- dpr;
+  r.mrUploadedFrameSeq <- @gCapturedFrame.cfSeq;
+  r.mrReplay <- emptyReplayState()
+}
+
+pub def metalSetViewport(r: MetalRenderer, w: Float, h: Float, dpr: Float): Void = {
+  r.mrViewW <- w;
+  r.mrViewH <- h;
+  r.mrViewDpr <- dpr
+}
+
+pub def metalMatchesViewport(r: MetalRenderer, w: Float, h: Float, dpr: Float): Bool =
+  abs(@r.mrLastW - w) < 0.01 && abs(@r.mrLastH - h) < 0.01 && abs(@r.mrLastDpr - dpr) < 0.01
+
+pub def metalIngestCapturedFrame(r: MetalRenderer): Void = {
+  let w = if (@r.mrViewW > 0.0) @r.mrViewW else @r.mrLastW;
+  let h = if (@r.mrViewH > 0.0) @r.mrViewH else @r.mrLastH;
+  let dpr = if (@r.mrViewDpr > 0.0) @r.mrViewDpr else @r.mrLastDpr;
+  let hasPipe = match r.mrUberPipe { Some(_) -> true, None -> false };
+  if (!hasPipe || w <= 0.0 || h <= 0.0 || dpr <= 0.0 || @gCapturedFrame.cfOpCount <= 0) ()
+  else if (@r.mrUploadedFrameSeq == @gCapturedFrame.cfSeq
+    && abs(@r.mrLastW - w) < 0.01 && abs(@r.mrLastH - h) < 0.01 && abs(@r.mrLastDpr - dpr) < 0.01) ()
+  else withAutoreleasePool(() -> {
+    match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreWaitForever(sem), None -> () };
+    if (@r.mrUploadedFrameSeq != @gCapturedFrame.cfSeq
+      || abs(@r.mrLastW - w) >= 0.01 || abs(@r.mrLastH - h) >= 0.01 || abs(@r.mrLastDpr - dpr) >= 0.01) {
+      uploadCapturedFrame(r, w, h, dpr)
+    };
+    match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreSignal(sem), None -> () }
+  })
+}
+
+pub def metalRenderIntoTexture(
+  r: MetalRenderer, target: Id MTLTexture, drawableOpt: Option (Id CAMetalDrawable),
+  w: Float, h: Float, dpr: Float, syncTx: Bool
+): Void =
+  match r.mrUberPipe {
+    None -> (),
+    Some(_) -> {
+      r.mrViewW <- w;
+      r.mrViewH <- h;
+      r.mrViewDpr <- dpr;
+      withAutoreleasePool(() -> {
+        match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreWaitForever(sem), None -> () };
+        if (@r.mrUploadedFrameSeq != @gCapturedFrame.cfSeq || @r.mrLastW != w || @r.mrLastH != h || @r.mrLastDpr != dpr) {
+          uploadCapturedFrame(r, w, h, dpr)
+        };
+        let rep = @r.mrReplay;
+        submitTarget(
+          r, target, drawableOpt, @r.mrLastBgColor, w, h, dpr,
+          rep.rsActive, rep.rsX, rep.rsY, rep.rsW, rep.rsH, rep.rsDy, rep.rsThumb, rep.rsOverlay,
+          if (rep.rsActive && rep.rsElastic.esActive) Some(rep.rsElastic) else None,
+          syncTx
+        )
+      })
+    },
+  }
+
+pub def metalRenderCompScrollIntoTexture(
+  r: MetalRenderer, target: Id MTLTexture, drawableOpt: Option (Id CAMetalDrawable),
+  cx: Float, cy: Float, cw: Float, ch: Float, dy: Float, ty: Float, inOv: Bool
+): Bool =
+  match r.mrUberPipe {
+    None -> false,
+    Some(_) -> if (!metalCanCompScroll(r, inOv)) false else withAutoreleasePool(() -> {
+      match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreWaitForever(sem), None -> () };
+      if (@r.mrUploadedFrameSeq != @gCapturedFrame.cfSeq && @gCapturedFrame.cfOpCount > 0 && @r.mrLastW > 0.0) {
+        uploadCapturedFrame(r, @r.mrLastW, @r.mrLastH, @r.mrLastDpr)
+      };
+      if (!metalCanCompScroll(r, inOv)) {
+        match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreSignal(sem), None -> () };
+        false
+      } else {
+        r.mrReplay <- ReplayState {
+          rsActive: true, rsOverlay: inOv,
+          rsX: cx, rsY: cy, rsW: cw, rsH: ch, rsDy: dy, rsThumb: ty,
+          rsElastic: emptyElasticState(),
+        };
+        submitTarget(
+          r, target, drawableOpt, @r.mrLastBgColor, @r.mrLastW, @r.mrLastH, @r.mrLastDpr,
+          true, cx, cy, cw, ch, dy, ty, inOv, None, false
+        );
+        true
+      }
+    }),
+  }
+
+pub def metalRenderCompElasticScrollIntoTexture(
+  r: MetalRenderer, target: Id MTLTexture, drawableOpt: Option (Id CAMetalDrawable),
+  cx: Float, cy: Float, cw: Float, ch: Float, dy: Float, ty: Float, inOv: Bool,
+  bands: MutArray Float32, bandCount: Int, tailDy: Float
+): Bool =
+  match r.mrUberPipe {
+    None -> false,
+    Some(_) -> if (bandCount < 0 || !metalCanCompScroll(r, inOv)) false else withAutoreleasePool(() -> {
+      let effCount = if (bandCount > kMaxElasticBands) kMaxElasticBands else bandCount;
+      match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreWaitForever(sem), None -> () };
+      if (@r.mrUploadedFrameSeq != @gCapturedFrame.cfSeq && @gCapturedFrame.cfOpCount > 0 && @r.mrLastW > 0.0) {
+        uploadCapturedFrame(r, @r.mrLastW, @r.mrLastH, @r.mrLastDpr)
+      };
+      if (!metalCanCompScroll(r, inOv)) {
+        match r.mrInFlightSem { Some(sem) -> dispatchSemaphoreSignal(sem), None -> () };
+        false
+      } else {
+        let copyN = effCount * 2;
+        let bCopy = arrayNew(copyN, 0.0f32);
+        let i = cell 0;
+        while (@i < copyN) { arraySet(bCopy, @i, arrayGet(bands, @i)); i <- @i + 1 };
+        let el = ElasticState {
+          esActive: true, esCount: effCount, esTailDy: tailDy, esBands: bCopy,
+        };
+        r.mrReplay <- ReplayState {
+          rsActive: true, rsOverlay: inOv,
+          rsX: cx, rsY: cy, rsW: cw, rsH: ch, rsDy: dy, rsThumb: ty,
+          rsElastic: el,
+        };
+        submitTarget(
+          r, target, drawableOpt, @r.mrLastBgColor, @r.mrLastW, @r.mrLastH, @r.mrLastDpr,
+          true, cx, cy, cw, ch, dy, ty, inOv, Some(el), false
+        );
+        true
+      }
+    }),
+  }
+
+/// Host hook called by `carafe.host.present`: snapshots the Sidra DisplayList safely,
+/// synchronously ingests into retained Metal layers, and schedules a redraw.
+pub def appleHostPresent(
+  ops: MutArray Int32, opCount: Int,
+  f32s: MutArray Float32, f32Count: Int,
+  i32s: MutArray Int32, i32Count: Int,
+  strs: MutArray String, strCount: Int,
+  bgColor: Int
+): Void = {
+  appleCaptureFrameDirect(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor);
+  match @gActiveMetalRenderer {
+    Some(r) -> metalIngestCapturedFrame(r),
+    None -> (),
+  };
+  appleScheduleRedraw()
+}
+
+/// Sync `CAMetalLayer` contentsScale/drawableSize and request the next drawable.
+pub def appleMetalNextDrawable(ml: Id CAMetalLayer, w: Float, h: Float, dpr: Float, lastDpr: Cell Float): Option (Id CAMetalDrawable) = {
+  let pw0 = roundF(w * dpr);
+  let ph0 = roundF(h * dpr);
+  let pw = if (pw0 > 1.0) pw0 else 1.0;
+  let ph = if (ph0 > 1.0) ph0 else 1.0;
+  if (abs(caLayerContentsScale(ml) - dpr) > 0.001) caLayerSetContentsScale(ml, dpr);
+  let cur = caMetalLayerDrawableSize(ml);
+  if (cur.width != pw || cur.height != ph) {
+    caMetalLayerSetDrawableSize(ml, CGSize { width: pw, height: ph })
+  };
+  lastDpr <- dpr;
+  caMetalLayerNextDrawable(ml)
+}
+
+pub def appleCapturedOpCount(): Int = @gCapturedFrame.cfOpCount
+
+pub def appleMetalPixelSize(w: Float, h: Float, dpr: Float): (Int, Int) = {
+  let pw0 = roundF(w * dpr);
+  let ph0 = roundF(h * dpr);
+  (floatToInt(if (pw0 > 1.0) pw0 else 1.0), floatToInt(if (ph0 > 1.0) ph0 else 1.0))
+}
+
+pub def appleUpdateDisplayLinkRate(linkRaw: local Ptr, lastPacedHz: Cell Float): Void =
+  if (!ptrIsNonNull(linkRaw)) ()
+  else {
+    let stepMs = cbCarafeAnimStepMs();
+    let wantHz = if (stepMs >= 25.0) {
+      let hz0 = 1000.0 / stepMs;
+      if (hz0 < 10.0) 10.0 else if (hz0 > 60.0) 60.0 else hz0
+    } else 0.0;
+    if (abs(wantHz - @lastPacedHz) > 0.5) {
+      lastPacedHz <- wantHz;
+      let rng = if (wantHz > 0.0) {
+        let f = floatToF32(wantHz);
+        CAFrameRateRange { minimum: f, maximum: f, preferred: f }
+      } else {
+        CAFrameRateRange { minimum: 80.0f32, maximum: 120.0f32, preferred: 120.0f32 }
+      };
+      c_msgSetFrameRateRange(linkRaw, sel("setPreferredFrameRateRange:"), rng)
+    }
+  }
+
+pub def appleMetalPresentScroll(
+  r: MetalRenderer, ml: Id CAMetalLayer, w: Float, h: Float, dpr: Float,
+  lastDpr: Cell Float, presentedFlag: Cell Bool,
+  cx: Float, cy: Float, cw: Float, ch: Float, dy: Float, ty: Float, inOv: Bool
+): Bool =
+  if (w <= 0.0 || h <= 0.0 || !metalCanCompScroll(r, inOv)) false
+  else if (!isIosHost() && caMetalLayerPresentsWithTransaction(ml)) false
+  else if (!metalMatchesViewport(r, w, h, dpr)) false
+  else {
+    let (wantW, wantH) = appleMetalPixelSize(w, h, dpr);
+    match appleMetalNextDrawable(ml, w, h, dpr, lastDpr) {
+      None -> false,
+      Some(dr) -> {
+        let tex = caMetalDrawableTexture(dr);
+        if (mtlTextureWidth(tex) != wantW || mtlTextureHeight(tex) != wantH) false
+        else if (metalRenderCompScrollIntoTexture(r, tex, Some(dr), cx, cy, cw, ch, dy, ty, inOv)) {
+          presentedFlag <- true;
+          true
+        } else false
+      },
+    }
+  }
+
+pub def appleMetalPresentElasticScroll(
+  r: MetalRenderer, ml: Id CAMetalLayer, w: Float, h: Float, dpr: Float,
+  lastDpr: Cell Float, presentedFlag: Cell Bool,
+  cx: Float, cy: Float, cw: Float, ch: Float, dy: Float, ty: Float, inOv: Bool,
+  bands: MutArray Float32, bandCount: Int, tailDy: Float
+): Bool =
+  if (w <= 0.0 || h <= 0.0 || !metalCanCompScroll(r, inOv)) false
+  else if (!isIosHost() && caMetalLayerPresentsWithTransaction(ml)) false
+  else if (!metalMatchesViewport(r, w, h, dpr)) false
+  else {
+    let (wantW, wantH) = appleMetalPixelSize(w, h, dpr);
+    match appleMetalNextDrawable(ml, w, h, dpr, lastDpr) {
+      None -> false,
+      Some(dr) -> {
+        let tex = caMetalDrawableTexture(dr);
+        if (mtlTextureWidth(tex) != wantW || mtlTextureHeight(tex) != wantH) false
+        else if (metalRenderCompElasticScrollIntoTexture(r, tex, Some(dr), cx, cy, cw, ch, dy, ty, inOv, bands, bandCount, tailDy)) {
+          presentedFlag <- true;
+          true
+        } else false
+      },
+    }
+  }
+
+/// Offscreen Retina Metal PNG screenshot exporter (`--shot out.png`).
+pub def appleRenderOffscreenPng(outPath: String, w: Float, h: Float, dpr: Float): Int =
+  match metalDefaultDevice() {
+    None -> { eprintLn("carafe: no Metal device available"); 1 },
+    Some(dev) -> match metalRendererNew(dev) {
+      None -> 1,
+      Some(renderer) -> {
+        let pxW = floatToInt(ceil(w * dpr));
+        let pxH = floatToInt(ceil(h * dpr));
+        let td = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+          mtlPixelFormatBGRA8Unorm(), pxW, pxH, false
+        );
+        let usage = match (mtlTextureUsageRenderTarget(), mtlTextureUsageShaderRead()) {
+          (MTLTextureUsage(a), MTLTextureUsage(b)) -> MTLTextureUsage(a | b),
+        };
+        mtlTextureDescriptorSetUsage(td, usage);
+        mtlTextureDescriptorSetStorageMode(td, mtlStorageModeManaged());
+        match mtlDeviceNewTextureWithDescriptor(dev, td) {
+          None -> 1,
+          Some(tex) -> {
+            metalRenderIntoTexture(renderer, tex, None, w, h, dpr, false);
+            let bpr = pxW * 4;
+            let pixels = foreignAlloc(bpr * pxH);
+            let ok = withForeign(pixels, (buf: local Ptr) -> {
+              mtlTextureGetBytesBytesPerRowFromRegionMipmapLevel(tex, buf, bpr, mtlRegion2D(0, 0, pxW, pxH), 0);
+              match cgImageCreateFromBgra(buf, pxW, pxH, bpr) {
+                None -> false,
+                Some(img) -> {
+                  let url = nsurlFileURLWithPath(nsString(outPath));
+                  let wrote = cgImageWritePngToUrl(img, unsafeCastId(url));
+                  cgImageRelease(img);
+                  wrote
+                },
+              }
+            });
+            if (ok) 0 else 1
+          },
+        }
+      },
+    },
+  }

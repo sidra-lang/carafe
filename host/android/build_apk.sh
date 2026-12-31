@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build a Carafe Android ARM64 APK directly via Android CLI tools (zero Gradle bloat).
 # Usage:
-#   host/android/build_apk.sh [--app-dir DIR] [--out-apk PATH] [--lib-name NAME]
+#   host/android/build_apk.sh [--app-dir DIR] [--entry FILE] [--out-apk PATH] [--lib-name NAME]
 #       [--manifest PATH] [--res-dir DIR] [--runtime PATH] [--api LEVEL]
 #       [--extra-c FILE ...] [--extra-cflag FLAG ...] [--extra-ldflag FLAG ...]
 #       [--extra-java-dir DIR ...] [--extra-export SYM ...]
@@ -13,6 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CARAFE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 APP_DIR="$CARAFE_ROOT/examples/showcase"
+ENTRY_FILE=""
 OUT_APK="$CARAFE_ROOT/build/carafe-showcase-arm64.apk"
 LIB_NAME="carafe_app"
 MANIFEST="$SCRIPT_DIR/AndroidManifest.xml"
@@ -33,6 +34,7 @@ EXTRA_EXPORTS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --app-dir)        APP_DIR="$2"; shift 2 ;;
+        --entry)          ENTRY_FILE="$2"; shift 2 ;;
         --out-apk)        OUT_APK="$2"; shift 2 ;;
         --lib-name)       LIB_NAME="$2"; shift 2 ;;
         --manifest)       MANIFEST="$2"; shift 2 ;;
@@ -156,8 +158,13 @@ done
 
 (
     cd "$APP_DIR"
-    "$SIDRA_BIN" build --target native --no-main --boot-sym __sidra_carafe_boot \
-        "${EXPORT_ARGS[@]}" -e -o "$BUILD_DIR/app.ll"
+    if [ -n "$ENTRY_FILE" ]; then
+        "$SIDRA_BIN" build "$ENTRY_FILE" --target native --no-main --boot-sym __sidra_carafe_boot \
+            "${EXPORT_ARGS[@]}" -e -o "$BUILD_DIR/app.ll"
+    else
+        "$SIDRA_BIN" build --target native --no-main --boot-sym __sidra_carafe_boot \
+            "${EXPORT_ARGS[@]}" -e -o "$BUILD_DIR/app.ll"
+    fi
 )
 
 # Step 2: Cross-compile Sidra IR + Carafe Android GLES3/JNI host into lib<LIB_NAME>.so

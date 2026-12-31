@@ -63,8 +63,6 @@
 
 extern "C" {
 
-extern void  __sidra_carafe_boot(void);
-
 extern void    carafe_init(double w, double h, void *fv);
 extern uint8_t carafe_step_frame(double w, double h, void *fv);
 extern void    carafe_pointer_move(double x, double y, void *fv);
@@ -116,6 +114,28 @@ extern double      carafe_ime_caret_rect(int32_t u16Pos, int32_t field, void *fv
 extern int32_t     carafe_ime_pos_at_point(double x, double y, void *fv);
 extern int32_t     carafe_ime_move_vertical(int32_t u16Pos, int32_t lines, void *fv);
 
+void        carafe_def_init(double w, double h, void *fv) { (void)w;(void)h;(void)fv; }
+uint8_t     carafe_def_step_frame(double w, double h, void *fv) { (void)w;(void)h;(void)fv; return 0; }
+void        carafe_def_pointer_move(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_pointer_drag(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_pointer_down(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_pointer_up(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_touch_start(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_touch_move(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_touch_end(double x, double y, void *fv) { (void)x;(void)y;(void)fv; }
+void        carafe_def_scroll_wheel(double x, double y, double dx, double dy, void *fv) { (void)x;(void)y;(void)dx;(void)dy;(void)fv; }
+void        carafe_def_key_down(const char *k, uint8_t s, uint8_t c, void *fv) { (void)k;(void)s;(void)c;(void)fv; }
+void        carafe_def_text_input(const char *t, void *fv) { (void)t;(void)fv; }
+void        carafe_def_ime_preedit(const char *p, void *fv) { (void)p;(void)fv; }
+void        carafe_def_ime_commit(const char *t, void *fv) { (void)t;(void)fv; }
+void        carafe_def_blur(void *fv) { (void)fv; }
+void        carafe_def_on_http_response(int32_t id, int32_t st, const char *b, void *fv) { (void)id;(void)st;(void)b;(void)fv; }
+void        carafe_def_on_sse_event(int32_t id, const char *e, const char *p, void *fv) { (void)id;(void)e;(void)p;(void)fv; }
+void        carafe_def_on_sse_error(int32_t id, const char *e, void *fv) { (void)id;(void)e;(void)fv; }
+void        carafe_def_on_timer(int32_t id, void *fv) { (void)id;(void)fv; }
+void        carafe_def_on_clipboard(const char *t, void *fv) { (void)t;(void)fv; }
+void        carafe_def_on_image_loaded(const char *u, double w, double h, void *fv) { (void)u;(void)w;(void)h;(void)fv; }
+
 void        carafe_def_touch_cancel(void *fv) { (void)fv; }
 void        carafe_def_pinch_touch(int32_t p, double x1, double y1, double x2, double y2, void *fv) { (void)p;(void)x1;(void)y1;(void)x2;(void)y2;(void)fv; }
 void        carafe_def_pinch_zoom(int32_t p, double x, double y, double s, void *fv) { (void)p;(void)x;(void)y;(void)s;(void)fv; }
@@ -145,6 +165,27 @@ int32_t     carafe_def_ime_move_vertical(int32_t p, int32_t l, void *fv) { (void
 
 } // extern "C"
 
+#pragma comment(linker, "/alternatename:carafe_init=carafe_def_init")
+#pragma comment(linker, "/alternatename:carafe_step_frame=carafe_def_step_frame")
+#pragma comment(linker, "/alternatename:carafe_pointer_move=carafe_def_pointer_move")
+#pragma comment(linker, "/alternatename:carafe_pointer_drag=carafe_def_pointer_drag")
+#pragma comment(linker, "/alternatename:carafe_pointer_down=carafe_def_pointer_down")
+#pragma comment(linker, "/alternatename:carafe_pointer_up=carafe_def_pointer_up")
+#pragma comment(linker, "/alternatename:carafe_touch_start=carafe_def_touch_start")
+#pragma comment(linker, "/alternatename:carafe_touch_move=carafe_def_touch_move")
+#pragma comment(linker, "/alternatename:carafe_touch_end=carafe_def_touch_end")
+#pragma comment(linker, "/alternatename:carafe_scroll_wheel=carafe_def_scroll_wheel")
+#pragma comment(linker, "/alternatename:carafe_key_down=carafe_def_key_down")
+#pragma comment(linker, "/alternatename:carafe_text_input=carafe_def_text_input")
+#pragma comment(linker, "/alternatename:carafe_ime_preedit=carafe_def_ime_preedit")
+#pragma comment(linker, "/alternatename:carafe_ime_commit=carafe_def_ime_commit")
+#pragma comment(linker, "/alternatename:carafe_blur=carafe_def_blur")
+#pragma comment(linker, "/alternatename:carafe_on_http_response=carafe_def_on_http_response")
+#pragma comment(linker, "/alternatename:carafe_on_sse_event=carafe_def_on_sse_event")
+#pragma comment(linker, "/alternatename:carafe_on_sse_error=carafe_def_on_sse_error")
+#pragma comment(linker, "/alternatename:carafe_on_timer=carafe_def_on_timer")
+#pragma comment(linker, "/alternatename:carafe_on_clipboard=carafe_def_on_clipboard")
+#pragma comment(linker, "/alternatename:carafe_on_image_loaded=carafe_def_on_image_loaded")
 #pragma comment(linker, "/alternatename:carafe_touch_cancel=carafe_def_touch_cancel")
 #pragma comment(linker, "/alternatename:carafe_pinch_touch=carafe_def_pinch_touch")
 #pragma comment(linker, "/alternatename:carafe_pinch_zoom=carafe_def_pinch_zoom")
@@ -3435,10 +3476,25 @@ static LRESULT CALLBACK carafe_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 // Main Entry Point (Interactive Win32 + D3D11 Window OR `--smoke` / `--shot`)
 // ============================================================================
 
-int main(int argc, char **argv) {
+extern "C" __declspec(dllexport) int carafe_win_main(void) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    __sidra_carafe_boot();
+
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    char **argv = (char **)calloc((size_t)(wargc > 0 ? wargc : 1), sizeof(char *));
+    int argc = 0;
+    if (wargv && argv) {
+        for (int i = 0; i < wargc; i++) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
+            argv[i] = (char *)malloc((size_t)(n > 0 ? n : 1));
+            if (argv[i]) {
+                if (n > 0) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, argv[i], n, NULL, NULL);
+                else argv[i][0] = '\0';
+            }
+        }
+        argc = wargc;
+    }
 
     const char *shotPath = NULL;
     int smokeMode = 0;

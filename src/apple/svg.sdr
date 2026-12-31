@@ -1,0 +1,2244 @@
+/// Pure-Sidra Apple SVG 1.1 Rasterizer & RFC 2397 `data:` URL Decoder (`carafe.apple.svg`).
+///
+/// Full zero-Objective-C-source migration of `host/apple/carafe_apple_svg.h`:
+/// - RFC 2397 `data:` URL decoding (`;base64,` and percent-encoded UTF-8)
+/// - SVG signature sniffing (BOM, XML PI, comments, DOCTYPE, `<svg`)
+/// - Streaming XML/SVG DOM & `<style>` CSS parser
+/// - All 148 CSS named colors, hex/rgb/rgba/currentColor/url(#id)
+/// - Full SVG 1.1 path parser including exact W3C F.6 elliptical arcs
+/// - CoreGraphics + CoreText BGRA8 premultiplied rasterizer
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecPop, vecGet, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapEntries}
+use std.str.{strTrim, strStartsWith, strEndsWith, strContains, strSplitChar, strIndexOfByte, parseFloat, parseInt}
+use std.math.{abs, ceil, floor, sqrt, sin, cos, acos}
+use sys.ffi.{
+  foreignAlloc, withForeign, withStack, withBytes,
+  writeF64Le, zeroBytes, byteAt,
+}
+use objc.{Id, NSObject, nsString, withId, withAutoreleasePool}
+use carafe.sdk_apple.types.{CGPoint, CGSize, CGRect}
+use carafe.apple.ffi.{
+  asciiLower, ptrIsNonNull, appleConstPtr, cfRelease, cfRetain,
+  CGAffineTransform, cgAffineIdentity, cgAffineTranslation, cgAffineScale, cgAffineRotation,
+  cgRectMake, carafeSrgbColorSpace, cgBitmapContextCreate,
+  cgContextRelease, cgContextSaveGState, cgContextRestoreGState,
+  cgContextSetAllowsAntialiasing, cgContextSetShouldAntialias, cgContextSetInterpolationQuality,
+  cgContextSetFillColorSpace, cgContextSetStrokeColorSpace, cgContextSetAlpha,
+  cgContextBeginTransparencyLayer, cgContextEndTransparencyLayer,
+  cgContextTranslateCTM, cgContextScaleCTM, cgContextRotateCTM, cgContextConcatCTM,
+  cgContextAddPath, cgContextClip, cgContextEOClip, cgContextFillPath, cgContextEOFillPath,
+  cgContextStrokePath, cgContextSetFillColor, cgContextSetStrokeColor,
+  cgContextSetLineWidth, cgContextSetLineCap, cgContextSetLineJoin, cgContextSetMiterLimit,
+  cgContextSetLineDash, cgContextClearLineDash, cgContextSetTextPosition,
+  cgColorCreateRgba, cgColorRelease, cgGradientCreate, cgGradientRelease,
+  cgContextDrawLinearGradient, cgContextDrawRadialGradient,
+  cgPathCreateMutable, cgPathRelease, cgPathIsEmpty, cgPathGetBoundingBox,
+  cgPathMoveToPoint, cgPathAddLineToPoint, cgPathAddCurveToPoint, cgPathAddQuadCurveToPoint,
+  cgPathCloseSubpath, cgPathAddRect, cgPathAddEllipseInRect, cgPathAddPath,
+  ctFontCreateWithName, ctFontCreateUISystem, ctFontCreateCopyWithSymbolicTraits,
+  ctLineCreateWithAttributedString, ctLineGetTypographicBounds, ctLineDraw,
+  nsMutDictNew, nsMutDictSetRawKeyRawVal, nsAttrStringNew,
+}
+
+def kPi: Float = 3.14159265358979323846
+def tan(x: Float): Float = sin(x) / cos(x)
+
+def minF(a: Float, b: Float): Float = if (a < b) a else b
+def maxF(a: Float, b: Float): Float = if (a > b) a else b
+def clampF(lo: Float, hi: Float, v: Float): Float = if (v < lo) lo else if (v > hi) hi else v
+
+// ============================================================================
+// Public Output Type
+// ============================================================================
+
+pub data SvgBitmap {
+  sbPixels: ForeignPtr,
+  sbPixW: Int,
+  sbPixH: Int,
+  sbLogicalW: Float,
+  sbLogicalH: Float,
+}
+
+// ============================================================================
+// RFC 2397 `data:` URL Decoder (base64 + percent-encoded UTF-8)
+// ============================================================================
+
+def hexVal(c: Int): Int =
+  if (c >= 48 && c <= 57) c - 48
+  else if (c >= 97 && c <= 102) c - 97 + 10
+  else if (c >= 65 && c <= 70) c - 65 + 10
+  else -1
+
+def b64Val(c: Int): Int =
+  if (c >= 65 && c <= 90) c - 65
+  else if (c >= 97 && c <= 122) c - 97 + 26
+  else if (c >= 48 && c <= 57) c - 48 + 52
+  else if (c == 43) 62
+  else if (c == 47) 63
+  else -1
+
+/// Pure-Sidra Base64 decoder matching `NSDataBase64DecodingIgnoreUnknownCharacters`.
+pub def decodeBase64IgnoreUnknown(src: String): String = {
+  let n = strLen(src);
+  let out = bytesWithCap((n * 3) / 4 + 4);
+  let acc = cell 0;
+  let bits = cell 0;
+  let i = cell 0;
+  while (@i < n) {
+    let c = strByteAt(src, @i);
+    if (c == 61) {
+      // '=' padding stops decoding
+      i <- n
+    } else {
+      let v = b64Val(c);
+      if (v >= 0) {
+        acc <- (@acc << 6) | v;
+        bits <- @bits + 6;
+        if (@bits >= 8) {
+          bits <- @bits - 8;
+          bytesPushByte(out, (@acc >>> @bits) & 255)
+        }
+      };
+      i <- @i + 1
+    }
+  };
+  bytesToString(out)
+}
+
+pub def percentDecodeUtf8(payload: String): String = {
+  let n = strLen(payload);
+  let out = bytesWithCap(n);
+  let i = cell 0;
+  while (@i < n) {
+    let b = strByteAt(payload, @i);
+    if (b == 37 && @i + 2 < n) {
+      let hi = hexVal(strByteAt(payload, @i + 1));
+      let lo = hexVal(strByteAt(payload, @i + 2));
+      if (hi >= 0 && lo >= 0) {
+        bytesPushByte(out, (hi << 4) | lo);
+        i <- @i + 3
+      } else {
+        bytesPushByte(out, b);
+        i <- @i + 1
+      }
+    } else {
+      bytesPushByte(out, b);
+      i <- @i + 1
+    }
+  };
+  bytesToString(out)
+}
+
+/// Decode an RFC 2397 `data:` URL (`;base64,` or percent-encoded UTF-8) into raw bytes.
+pub def decodeDataUrl(urlStr: String): Option String =
+  if (!strStartsWith(urlStr, "data:")) None
+  else match strIndexOfByte(urlStr, 44, 5) {
+    None -> None,
+    Some(comma) -> {
+      let meta = asciiLower(strSlice(urlStr, 5, comma));
+      let payload = strSlice(urlStr, comma + 1, strLen(urlStr));
+      let isBase64 = strEndsWith(meta, ";base64") || meta == "base64" || strContains(meta, ";base64;");
+      if (isBase64) Some(decodeBase64IgnoreUnknown(payload))
+      else Some(percentDecodeUtf8(payload))
+    },
+  }
+
+// ============================================================================
+// SVG Signature Sniffing
+// ============================================================================
+
+def matchesAsciiCi(s: String, pos: Int, targetLower: String): Bool = {
+  let tn = strLen(targetLower);
+  if (pos + tn > strLen(s)) false
+  else {
+    let ok = cell true;
+    let i = cell 0;
+    while (@ok && @i < tn) {
+      let b0 = strByteAt(s, pos + @i);
+      let b = if (b0 >= 65 && b0 <= 90) b0 + 32 else b0;
+      if (b != strByteAt(targetLower, @i)) ok <- false;
+      i <- @i + 1
+    };
+    @ok
+  }
+}
+
+/// Sniff whether raw bytes begin with an SVG document (handling BOM, XML PIs, comments, and DOCTYPE).
+pub def isSvgData(raw: String): Bool = {
+  let n = strLen(raw);
+  if (n < 4) false
+  else {
+    let lim = if (n < 4096) n else 4096;
+    let i = cell 0;
+    if (n >= 3 && strByteAt(raw, 0) == 239 && strByteAt(raw, 1) == 187 && strByteAt(raw, 2) == 191) {
+      i <- 3
+    };
+    let guard = cell 0;
+    let done = cell false;
+    let result = cell false;
+    while (!@done && @guard < 16 && @i < lim) {
+      guard <- @guard + 1;
+      while (@i < lim && { let b = strByteAt(raw, @i); b == 32 || b == 9 || b == 13 || b == 10 }) {
+        i <- @i + 1
+      };
+      if (@i + 4 <= lim && strByteAt(raw, @i) == 60) {
+        let b1 = strByteAt(raw, @i + 1);
+        if (b1 == 63) {
+          // <?...?>
+          let j = cell (@i + 2);
+          while (@j + 1 < lim && !(strByteAt(raw, @j) == 63 && strByteAt(raw, @j + 1) == 62)) {
+            j <- @j + 1
+          };
+          if (@j + 1 >= lim) done <- true else i <- @j + 2
+        } else if (b1 == 33 && strByteAt(raw, @i + 2) == 45 && strByteAt(raw, @i + 3) == 45) {
+          // <!--...-->
+          let j = cell (@i + 4);
+          while (@j + 2 < lim && !(strByteAt(raw, @j) == 45 && strByteAt(raw, @j + 1) == 45 && strByteAt(raw, @j + 2) == 62)) {
+            j <- @j + 1
+          };
+          if (@j + 2 >= lim) done <- true else i <- @j + 3
+        } else if (@i + 9 <= lim && b1 == 33 && matchesAsciiCi(raw, @i + 2, "doctype")) {
+          let j = cell (@i + 9);
+          while (@j < lim && strByteAt(raw, @j) != 62) { j <- @j + 1 };
+          if (@j >= lim) done <- true else i <- @j + 1
+        } else if (matchesAsciiCi(raw, @i, "<svg")) {
+          if (@i + 4 == n) {
+            result <- true
+          } else {
+            let nx = strByteAt(raw, @i + 4);
+            result <- (nx == 32 || nx == 9 || nx == 13 || nx == 10 || nx == 62 || nx == 47 || nx == 58)
+          };
+          done <- true
+        } else {
+          done <- true
+        }
+      } else {
+        done <- true
+      }
+    };
+    @result
+  }
+}
+
+// ============================================================================
+// Pure-Sidra XML/SVG DOM & CSS Stylesheet Parser
+// ============================================================================
+
+data SvgNode {
+  snTag: String,
+  snAttrs: Map String String,
+  snChildren: Vec SvgNode,
+  snText: Cell String,
+}
+
+data SvgCssRule {
+  scrSelector: String,
+  scrProps: Map String String,
+}
+
+data SvgDoc {
+  sdRoot: Option SvgNode,
+  sdIdMap: Map String SvgNode,
+  sdCssRules: Vec SvgCssRule,
+}
+
+def stripXmlNs(name: String): String = {
+  let n = strLen(name);
+  let lastColon = cell (-1);
+  let i = cell 0;
+  while (@i < n) {
+    if (strByteAt(name, @i) == 58) lastColon <- @i;
+    i <- @i + 1
+  };
+  let localPart = if (@lastColon >= 0) strSlice(name, @lastColon + 1, n) else name;
+  asciiLower(localPart)
+}
+
+def pushUtf8Scalar(buf: Bytes, cp: Int): Void =
+  if (cp <= 0) ()
+  else if (cp < 128) bytesPushByte(buf, cp)
+  else if (cp < 2048) {
+    bytesPushByte(buf, 192 | (cp >>> 6));
+    bytesPushByte(buf, 128 | (cp & 63))
+  } else if (cp < 65536) {
+    bytesPushByte(buf, 224 | (cp >>> 12));
+    bytesPushByte(buf, 128 | ((cp >>> 6) & 63));
+    bytesPushByte(buf, 128 | (cp & 63))
+  } else if (cp <= 1114111) {
+    bytesPushByte(buf, 240 | (cp >>> 18));
+    bytesPushByte(buf, 128 | ((cp >>> 12) & 63));
+    bytesPushByte(buf, 128 | ((cp >>> 6) & 63));
+    bytesPushByte(buf, 128 | (cp & 63))
+  }
+
+def decodeXmlEntities(s: String): String =
+  if (!strContains(s, "&")) s
+  else {
+    let n = strLen(s);
+    let out = bytesWithCap(n);
+    let i = cell 0;
+    while (@i < n) {
+      let b = strByteAt(s, @i);
+      if (b == 38) {
+        match strIndexOfByte(s, 59, @i + 1) {
+          Some(semi) if (semi - @i <= 12) -> {
+            let ent = strSlice(s, @i + 1, semi);
+            if (ent == "amp") { bytesPushByte(out, 38); i <- semi + 1 }
+            else if (ent == "lt") { bytesPushByte(out, 60); i <- semi + 1 }
+            else if (ent == "gt") { bytesPushByte(out, 62); i <- semi + 1 }
+            else if (ent == "quot") { bytesPushByte(out, 34); i <- semi + 1 }
+            else if (ent == "apos") { bytesPushByte(out, 39); i <- semi + 1 }
+            else if (strStartsWith(ent, "#x") || strStartsWith(ent, "#X")) {
+              let hex = strSlice(ent, 2, strLen(ent));
+              let cp = cell 0;
+              let ok = cell (strLen(hex) > 0);
+              let k = cell 0;
+              while (@ok && @k < strLen(hex)) {
+                let hv = hexVal(strByteAt(hex, @k));
+                if (hv < 0) ok <- false else cp <- (@cp << 4) | hv;
+                k <- @k + 1
+              };
+              if (@ok) { pushUtf8Scalar(out, @cp); i <- semi + 1 }
+              else { bytesPushByte(out, b); i <- @i + 1 }
+            } else if (strStartsWith(ent, "#")) {
+              match parseInt(strSlice(ent, 1, strLen(ent))) {
+                Ok(cp) -> { pushUtf8Scalar(out, cp); i <- semi + 1 },
+                Err(_) -> { bytesPushByte(out, b); i <- @i + 1 },
+              }
+            } else {
+              bytesPushByte(out, b);
+              i <- @i + 1
+            }
+          },
+          _ -> { bytesPushByte(out, b); i <- @i + 1 },
+        }
+      } else {
+        bytesPushByte(out, b);
+        i <- @i + 1
+      }
+    };
+    bytesToString(out)
+  }
+
+def parseStyleDecls(css: String, out: Map String String): Void =
+  if (strLen(css) == 0) ()
+  else {
+    let parts = strSplitChar(css, ';');
+    let cur = cell parts;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+      match @cur {
+        Cons(part, rest) -> {
+          cur <- rest;
+          match strIndexOfByte(part, 58, 0) {
+            Some(col) -> {
+              let k = asciiLower(strTrim(strSlice(part, 0, col)));
+              let v0 = strTrim(strSlice(part, col + 1, strLen(part)));
+              let v = if (strEndsWith(asciiLower(v0), "!important")) strTrim(strSlice(v0, 0, strLen(v0) - 10)) else v0;
+              if (strLen(k) > 0 && strLen(v) > 0) mapInsert(out, k, v)
+            },
+            None -> (),
+          }
+        },
+        Nil -> (),
+      }
+    }
+  }
+
+def parseStylesheet(css: String, rules: Vec SvgCssRule): Void =
+  if (strLen(css) == 0) ()
+  else {
+    // Strip /* ... */ comments
+    let n = strLen(css);
+    let cleanBuf = bytesWithCap(n);
+    let i = cell 0;
+    while (@i < n) {
+      if (@i + 1 < n && strByteAt(css, @i) == 47 && strByteAt(css, @i + 1) == 42) {
+        i <- @i + 2;
+        while (@i + 1 < n && !(strByteAt(css, @i) == 42 && strByteAt(css, @i + 1) == 47)) {
+          i <- @i + 1
+        };
+        i <- if (@i + 2 <= n) @i + 2 else n
+      } else {
+        bytesPushByte(cleanBuf, strByteAt(css, @i));
+        i <- @i + 1
+      }
+    };
+    let clean = bytesToString(cleanBuf);
+    let len = strLen(clean);
+    let pos = cell 0;
+    let go = cell true;
+    while (@go && @pos < len) {
+      match strIndexOfByte(clean, 123, @pos) {
+        None -> go <- false,
+        Some(ob) -> match strIndexOfByte(clean, 125, ob + 1) {
+          None -> go <- false,
+          Some(cb) -> {
+            let selStr = strTrim(strSlice(clean, @pos, ob));
+            let bodyStr = strSlice(clean, ob + 1, cb);
+            pos <- cb + 1;
+            if (strLen(selStr) > 0 && !strStartsWith(selStr, "@")) {
+              let props: Map String String = mapNew();
+              parseStyleDecls(bodyStr, props);
+              if (vecLen(mapEntries(props)) > 0) {
+                let sels = strSplitChar(selStr, ',');
+                let sc = cell sels;
+                while (match @sc { Nil -> false, Cons(_, _) -> true }) {
+                  match @sc {
+                    Cons(rawSel, rest) -> {
+                      sc <- rest;
+                      let s = strTrim(rawSel);
+                      if (strLen(s) > 0) vecPush(rules, SvgCssRule { scrSelector: s, scrProps: props })
+                    },
+                    Nil -> (),
+                  }
+                }
+              }
+            }
+          },
+        },
+      }
+    }
+  }
+
+def isXmlWs(b: Int): Bool = b == 32 || b == 9 || b == 10 || b == 13
+def isXmlNameChar(b: Int): Bool =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+  || b == 95 || b == 45 || b == 58 || b == 46
+
+def parseSvgXml(xml: String): SvgDoc = {
+  let n = strLen(xml);
+  let pos = cell 0;
+  if (n >= 3 && strByteAt(xml, 0) == 239 && strByteAt(xml, 1) == 187 && strByteAt(xml, 2) == 191) {
+    pos <- 3
+  };
+  let rootOpt: Cell (Option SvgNode) = cell None;
+  let stack: Vec SvgNode = vecNew();
+  let idMap: Map String SvgNode = mapNew();
+  let cssRules: Vec SvgCssRule = vecNew();
+  let skipDepth = cell 0;
+
+  let popStack = () -> {
+    let sl = vecLen(stack);
+    if (sl > 0) {
+      let lastOpt = vecGet(stack, sl - 1);
+      // Shrink vec by copying? No, use std.vec.vecPop!
+      let _ = vecPop(stack);
+      match lastOpt {
+        Some(doneNode) -> if (doneNode.snTag == "style" && strLen(@doneNode.snText) > 0) {
+          parseStylesheet(@doneNode.snText, cssRules)
+        },
+        None -> (),
+      }
+    }
+  };
+
+  while (@pos < n) {
+    let b = strByteAt(xml, @pos);
+    if (b == 60) {
+      // Tag or special construct
+      if (@pos + 1 >= n) {
+        pos <- n
+      } else {
+        let b1 = strByteAt(xml, @pos + 1);
+        if (b1 == 63) {
+          // <?...?>
+          let j = cell (@pos + 2);
+          while (@j + 1 < n && !(strByteAt(xml, @j) == 63 && strByteAt(xml, @j + 1) == 62)) { j <- @j + 1 };
+          pos <- if (@j + 1 < n) @j + 2 else n
+        } else if (b1 == 33) {
+          if (@pos + 3 < n && strByteAt(xml, @pos + 2) == 45 && strByteAt(xml, @pos + 3) == 45) {
+            // <!--...-->
+            let j = cell (@pos + 4);
+            while (@j + 2 < n && !(strByteAt(xml, @j) == 45 && strByteAt(xml, @j + 1) == 45 && strByteAt(xml, @j + 2) == 62)) { j <- @j + 1 };
+            pos <- if (@j + 2 < n) @j + 3 else n
+          } else if (@pos + 8 < n && strSlice(xml, @pos, @pos + 9) == "<![CDATA[") {
+            let start = @pos + 9;
+            let j = cell start;
+            while (@j + 2 < n && !(strByteAt(xml, @j) == 93 && strByteAt(xml, @j + 1) == 93 && strByteAt(xml, @j + 2) == 62)) { j <- @j + 1 };
+            let txt = strSlice(xml, start, @j);
+            pos <- if (@j + 2 < n) @j + 3 else n;
+            if (@skipDepth == 0 && vecLen(stack) > 0 && strLen(txt) > 0) {
+              match vecGet(stack, vecLen(stack) - 1) {
+                Some(top) -> top.snText <- @(top.snText) + txt,
+                None -> (),
+              }
+            }
+          } else {
+            // <!DOCTYPE ...> or other declaration
+            let j = cell (@pos + 2);
+            while (@j < n && strByteAt(xml, @j) != 62) { j <- @j + 1 };
+            pos <- if (@j < n) @j + 1 else n
+          }
+        } else if (b1 == 47) {
+          // </tag>
+          let j = cell (@pos + 2);
+          while (@j < n && strByteAt(xml, @j) != 62) { j <- @j + 1 };
+          pos <- if (@j < n) @j + 1 else n;
+          if (@skipDepth > 0) skipDepth <- @skipDepth - 1
+          else popStack()
+        } else {
+          // <tag attr="val" ... [/]>
+          pos <- @pos + 1;
+          let nameStart = @pos;
+          while (@pos < n && isXmlNameChar(strByteAt(xml, @pos))) { pos <- @pos + 1 };
+          let rawTag = strSlice(xml, nameStart, @pos);
+          let tag = stripXmlNs(rawTag);
+          let attrs: Map String String = mapNew();
+          let selfClose = cell false;
+          let tagDone = cell false;
+          while (!@tagDone && @pos < n) {
+            while (@pos < n && isXmlWs(strByteAt(xml, @pos))) { pos <- @pos + 1 };
+            if (@pos >= n) { tagDone <- true }
+            else {
+              let c = strByteAt(xml, @pos);
+              if (c == 62) { pos <- @pos + 1; tagDone <- true }
+              else if (c == 47) {
+                selfClose <- true;
+                pos <- @pos + 1;
+                if (@pos < n && strByteAt(xml, @pos) == 62) pos <- @pos + 1;
+                tagDone <- true
+              } else if (isXmlNameChar(c)) {
+                let aStart = @pos;
+                while (@pos < n && isXmlNameChar(strByteAt(xml, @pos))) { pos <- @pos + 1 };
+                let aName = stripXmlNs(strSlice(xml, aStart, @pos));
+                while (@pos < n && isXmlWs(strByteAt(xml, @pos))) { pos <- @pos + 1 };
+                if (@pos < n && strByteAt(xml, @pos) == 61) {
+                  pos <- @pos + 1;
+                  while (@pos < n && isXmlWs(strByteAt(xml, @pos))) { pos <- @pos + 1 };
+                  if (@pos < n && (strByteAt(xml, @pos) == 34 || strByteAt(xml, @pos) == 39)) {
+                    let quote = strByteAt(xml, @pos);
+                    pos <- @pos + 1;
+                    let vStart = @pos;
+                    while (@pos < n && strByteAt(xml, @pos) != quote) { pos <- @pos + 1 };
+                    let aVal = decodeXmlEntities(strSlice(xml, vStart, @pos));
+                    if (@pos < n && strByteAt(xml, @pos) == quote) pos <- @pos + 1;
+                    if (strLen(aName) > 0) mapInsert(attrs, aName, aVal)
+                  } else {
+                    let vStart = @pos;
+                    while (@pos < n && !isXmlWs(strByteAt(xml, @pos)) && strByteAt(xml, @pos) != 62 && strByteAt(xml, @pos) != 47) {
+                      pos <- @pos + 1
+                    };
+                    let aVal = decodeXmlEntities(strSlice(xml, vStart, @pos));
+                    if (strLen(aName) > 0) mapInsert(attrs, aName, aVal)
+                  }
+                }
+              } else {
+                pos <- @pos + 1
+              }
+            }
+          };
+
+          if (@skipDepth > 0) {
+            if (!@selfClose) skipDepth <- @skipDepth + 1
+          } else if (tag == "script" || tag == "title" || tag == "desc" || tag == "metadata") {
+            if (!@selfClose) skipDepth <- 1
+          } else if (strLen(tag) > 0) {
+            let node = SvgNode {
+              snTag: tag,
+              snAttrs: attrs,
+              snChildren: vecNew(),
+              snText: cell "",
+            };
+            match mapGet(attrs, "id") {
+              Some(nid) if (strLen(nid) > 0) -> mapInsert(idMap, nid, node),
+              _ -> (),
+            };
+            let sl = vecLen(stack);
+            if (sl > 0) {
+              match vecGet(stack, sl - 1) {
+                Some(parent) -> vecPush(parent.snChildren, node),
+                None -> (),
+              }
+            } else {
+              match @rootOpt {
+                None -> rootOpt <- Some(node),
+                Some(_) -> (),
+              }
+            };
+            if (!@selfClose) vecPush(stack, node)
+          }
+        }
+      }
+    } else {
+      // Text content
+      let tStart = @pos;
+      while (@pos < n && strByteAt(xml, @pos) != 60) { pos <- @pos + 1 };
+      if (@skipDepth == 0 && vecLen(stack) > 0) {
+        let rawTxt = decodeXmlEntities(strSlice(xml, tStart, @pos));
+        if (strLen(rawTxt) > 0) {
+          match vecGet(stack, vecLen(stack) - 1) {
+            Some(top) -> top.snText <- @(top.snText) + rawTxt,
+            None -> (),
+          }
+        }
+      }
+    }
+  };
+  SvgDoc { sdRoot: @rootOpt, sdIdMap: idMap, sdCssRules: cssRules }
+}
+
+// ============================================================================
+// Paint, Color & Style Inheritance
+// ============================================================================
+
+data SvgPaint {
+  SpNone,
+  SpColor { r: Float, g: Float, b: Float, a: Float },
+  SpCurrentColor,
+  SpUrl(String),
+}
+
+data SvgStyle {
+  stFill: SvgPaint,
+  stStroke: SvgPaint,
+  stFillOpacity: Float,
+  stStrokeOpacity: Float,
+  stStrokeWidth: Float,
+  stFillRuleEvenOdd: Bool,
+  stLineCap: Int32,
+  stLineJoin: Int32,
+  stMiterLimit: Float,
+  stDash: Vec Float,
+  stDashOffset: Float,
+  stColorR: Float,
+  stColorG: Float,
+  stColorB: Float,
+  stColorA: Float,
+  stFontSize: Float,
+  stFontFamily: Int,
+  stFontWeight: Int,
+  stFontItalic: Bool,
+  stTextAnchor: Int,
+  stDominantBaseline: Int,
+}
+
+def defaultSvgStyle(): SvgStyle = SvgStyle {
+  stFill: SpColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+  stStroke: SpNone,
+  stFillOpacity: 1.0,
+  stStrokeOpacity: 1.0,
+  stStrokeWidth: 1.0,
+  stFillRuleEvenOdd: false,
+  stLineCap: 0i32, // kCGLineCapButt
+  stLineJoin: 0i32, // kCGLineJoinMiter
+  stMiterLimit: 4.0,
+  stDash: vecNew(),
+  stDashOffset: 0.0,
+  stColorR: 0.0,
+  stColorG: 0.0,
+  stColorB: 0.0,
+  stColorA: 1.0,
+  stFontSize: 16.0,
+  stFontFamily: 0,
+  stFontWeight: 400,
+  stFontItalic: false,
+  stTextAnchor: 0,
+  stDominantBaseline: 0,
+}
+
+def buildNamedColorMap(): Map String Int = {
+  let m: Map String Int = mapNew();
+  mapInsert(m, "aliceblue", 0xF0F8FF); mapInsert(m, "antiquewhite", 0xFAEBD7); mapInsert(m, "aqua", 0x00FFFF);
+  mapInsert(m, "aquamarine", 0x7FFFD4); mapInsert(m, "azure", 0xF0FFFF); mapInsert(m, "beige", 0xF5F5DC);
+  mapInsert(m, "bisque", 0xFFE4C4); mapInsert(m, "black", 0x000000); mapInsert(m, "blue", 0x0000FF);
+  mapInsert(m, "blueviolet", 0x8A2BE2); mapInsert(m, "brown", 0xA52A2A); mapInsert(m, "burlywood", 0xDEB887);
+  mapInsert(m, "cadetblue", 0x5F9EA0); mapInsert(m, "chartreuse", 0x7FFF00); mapInsert(m, "chocolate", 0xD2691E);
+  mapInsert(m, "coral", 0xFF7F50); mapInsert(m, "cornflowerblue", 0x6495ED); mapInsert(m, "crimson", 0xDC143C);
+  mapInsert(m, "cyan", 0x00FFFF); mapInsert(m, "darkblue", 0x00008B); mapInsert(m, "darkcyan", 0x008B8B);
+  mapInsert(m, "darkgoldenrod", 0xB8860B); mapInsert(m, "darkgray", 0xA9A9A9); mapInsert(m, "darkgreen", 0x006400);
+  mapInsert(m, "darkgrey", 0xA9A9A9); mapInsert(m, "darkkhaki", 0xBDB76B); mapInsert(m, "darkmagenta", 0x8B008B);
+  mapInsert(m, "darkolivegreen", 0x556B2F); mapInsert(m, "darkorange", 0xFF8C00); mapInsert(m, "darkorchid", 0x9932CC);
+  mapInsert(m, "darkred", 0x8B0000); mapInsert(m, "darksalmon", 0xE9967A); mapInsert(m, "darkseagreen", 0x8FBC8F);
+  mapInsert(m, "darkslateblue", 0x483D8B); mapInsert(m, "darkslategray", 0x2F4F4F); mapInsert(m, "darkslategrey", 0x2F4F4F);
+  mapInsert(m, "darkturquoise", 0x00CED1); mapInsert(m, "darkviolet", 0x9400D3); mapInsert(m, "deeppink", 0xFF1493);
+  mapInsert(m, "deepskyblue", 0x00BFFF); mapInsert(m, "dimgray", 0x696969); mapInsert(m, "dimgrey", 0x696969);
+  mapInsert(m, "dodgerblue", 0x1E90FF); mapInsert(m, "firebrick", 0xB22222); mapInsert(m, "floralwhite", 0xFFFAF0);
+  mapInsert(m, "forestgreen", 0x228B22); mapInsert(m, "fuchsia", 0xFF00FF); mapInsert(m, "gainsboro", 0xDCDCDC);
+  mapInsert(m, "ghostwhite", 0xF8F8FF); mapInsert(m, "gold", 0xFFD700); mapInsert(m, "goldenrod", 0xDAA520);
+  mapInsert(m, "gray", 0x808080); mapInsert(m, "green", 0x008000); mapInsert(m, "greenyellow", 0xADFF2F);
+  mapInsert(m, "grey", 0x808080); mapInsert(m, "honeydew", 0xF0FFF0); mapInsert(m, "hotpink", 0xFF69B4);
+  mapInsert(m, "indianred", 0xCD5C5C); mapInsert(m, "indigo", 0x4B0082); mapInsert(m, "ivory", 0xFFFFF0);
+  mapInsert(m, "khaki", 0xF0E68C); mapInsert(m, "lavender", 0xE6E6FA); mapInsert(m, "lawngreen", 0x7CFC00);
+  mapInsert(m, "lemonchiffon", 0xFFFACD); mapInsert(m, "lightblue", 0xADD8E6); mapInsert(m, "lightcoral", 0xF08080);
+  mapInsert(m, "lightcyan", 0xE0FFFF); mapInsert(m, "lightgray", 0xD3D3D3); mapInsert(m, "lightgreen", 0x90EE90);
+  mapInsert(m, "lightgrey", 0xD3D3D3); mapInsert(m, "lightpink", 0xFFB6C1); mapInsert(m, "lightsalmon", 0xFFA07A);
+  mapInsert(m, "lightseagreen", 0x20B2AA); mapInsert(m, "lightskyblue", 0x87CEFA); mapInsert(m, "lightslategray", 0x778899);
+  mapInsert(m, "lightsteelblue", 0xB0C4DE); mapInsert(m, "lightyellow", 0xFFFFE0); mapInsert(m, "lime", 0x00FF00);
+  mapInsert(m, "limegreen", 0x32CD32); mapInsert(m, "linen", 0xFAF0E6); mapInsert(m, "magenta", 0xFF00FF);
+  mapInsert(m, "maroon", 0x800000); mapInsert(m, "mediumaquamarine", 0x66CDAA); mapInsert(m, "mediumblue", 0x0000CD);
+  mapInsert(m, "mediumorchid", 0xBA55D3); mapInsert(m, "mediumpurple", 0x9370DB); mapInsert(m, "mediumseagreen", 0x3CB371);
+  mapInsert(m, "mediumslateblue", 0x7B68EE); mapInsert(m, "mediumspringgreen", 0x00FA9A); mapInsert(m, "mediumturquoise", 0x48D1CC);
+  mapInsert(m, "mediumvioletred", 0xC71585); mapInsert(m, "midnightblue", 0x191970); mapInsert(m, "mintcream", 0xF5FFFA);
+  mapInsert(m, "mistyrose", 0xFFE4E1); mapInsert(m, "moccasin", 0xFFE4B5); mapInsert(m, "navy", 0x000080);
+  mapInsert(m, "oldlace", 0xFDF5E6); mapInsert(m, "olive", 0x808000); mapInsert(m, "olivedrab", 0x6B8E23);
+  mapInsert(m, "orange", 0xFFA500); mapInsert(m, "orangered", 0xFF4500); mapInsert(m, "orchid", 0xDA70D6);
+  mapInsert(m, "palegoldenrod", 0xEEE8AA); mapInsert(m, "palegreen", 0x98FB98); mapInsert(m, "paleturquoise", 0xAFEEEE);
+  mapInsert(m, "palevioletred", 0xDB7093); mapInsert(m, "papayawhip", 0xFFEFD5); mapInsert(m, "peachpuff", 0xFFDAB9);
+  mapInsert(m, "peru", 0xCD853F); mapInsert(m, "pink", 0xFFC0CB); mapInsert(m, "plum", 0xDDA0DD);
+  mapInsert(m, "powderblue", 0xB0E0E6); mapInsert(m, "purple", 0x800080); mapInsert(m, "rebeccapurple", 0x663399);
+  mapInsert(m, "red", 0xFF0000); mapInsert(m, "rosybrown", 0xBC8F8F); mapInsert(m, "royalblue", 0x4169E1);
+  mapInsert(m, "saddlebrown", 0x8B4513); mapInsert(m, "salmon", 0xFA8072); mapInsert(m, "sandybrown", 0xF4A460);
+  mapInsert(m, "seagreen", 0x2E8B57); mapInsert(m, "seashell", 0xFFF5EE); mapInsert(m, "sienna", 0xA0522D);
+  mapInsert(m, "silver", 0xC0C0C0); mapInsert(m, "skyblue", 0x87CEEB); mapInsert(m, "slateblue", 0x6A5ACD);
+  mapInsert(m, "slategray", 0x708090); mapInsert(m, "slategrey", 0x708090); mapInsert(m, "snow", 0xFFFAFA);
+  mapInsert(m, "springgreen", 0x00FF7F); mapInsert(m, "steelblue", 0x4682B4); mapInsert(m, "tan", 0xD2B48C);
+  mapInsert(m, "teal", 0x008080); mapInsert(m, "thistle", 0xD8BFD8); mapInsert(m, "tomato", 0xFF6347);
+  mapInsert(m, "turquoise", 0x40E0D0); mapInsert(m, "violet", 0xEE82EE); mapInsert(m, "wheat", 0xF5DEB3);
+  mapInsert(m, "white", 0xFFFFFF); mapInsert(m, "whitesmoke", 0xF5F5F5); mapInsert(m, "yellow", 0xFFFF00);
+  mapInsert(m, "yellowgreen", 0x9ACD32);
+  m
+}
+
+def gNamedColors: Map String Int = buildNamedColorMap()
+
+// ============================================================================
+// Floating-Point Scanner & Length/Paint Parsing
+// ============================================================================
+
+def skipNumSep(s: String, pos: Cell Int): Void = {
+  let n = strLen(s);
+  while (@pos < n && { let b = strByteAt(s, @pos); b == 32 || b == 9 || b == 13 || b == 10 || b == 44 }) {
+    pos <- @pos + 1
+  }
+}
+
+def readSvgNum(s: String, pos: Cell Int): Option Float = {
+  skipNumSep(s, pos);
+  let n = strLen(s);
+  if (@pos >= n) None
+  else {
+    let start = @pos;
+    let i = cell start;
+    let b0 = strByteAt(s, @i);
+    if (b0 == 43 || b0 == 45) i <- @i + 1;
+    let hasDigits = cell false;
+    while (@i < n && { let d = strByteAt(s, @i); d >= 48 && d <= 57 }) {
+      hasDigits <- true;
+      i <- @i + 1
+    };
+    if (@i < n && strByteAt(s, @i) == 46) {
+      i <- @i + 1;
+      while (@i < n && { let d = strByteAt(s, @i); d >= 48 && d <= 57 }) {
+        hasDigits <- true;
+        i <- @i + 1
+      }
+    };
+    if (!@hasDigits) None
+    else {
+      if (@i < n && { let e = strByteAt(s, @i); e == 101 || e == 69 }) {
+        let expStart = @i;
+        i <- @i + 1;
+        if (@i < n && { let sg = strByteAt(s, @i); sg == 43 || sg == 45 }) i <- @i + 1;
+        let hasExp = cell false;
+        while (@i < n && { let d = strByteAt(s, @i); d >= 48 && d <= 57 }) {
+          hasExp <- true;
+          i <- @i + 1
+        };
+        if (!@hasExp) i <- expStart
+      };
+      let tok = strSlice(s, start, @i);
+      match parseFloat(tok) {
+        Ok(v) -> { pos <- @i; Some(v) },
+        Err(_) -> None,
+      }
+    }
+  }
+}
+
+def readSvgFlag(s: String, pos: Cell Int): Option Int = {
+  skipNumSep(s, pos);
+  let n = strLen(s);
+  if (@pos < n) {
+    let b = strByteAt(s, @pos);
+    if (b == 48) { pos <- @pos + 1; Some(0) }
+    else if (b == 49) { pos <- @pos + 1; Some(1) }
+    else None
+  } else None
+}
+
+def parseSvgFloatDefault(s: String, fallback: Float): Float = {
+  let pos = cell 0;
+  match readSvgNum(s, pos) {
+    Some(v) -> v,
+    None -> fallback,
+  }
+}
+
+def parseSvgLength(sOpt: Option String, refLen: Float, fallback: Float): (Float, Bool) =
+  match sOpt {
+    None -> (fallback, false),
+    Some(s) -> if (strLen(s) == 0) (fallback, false) else {
+      let pos = cell 0;
+      match readSvgNum(s, pos) {
+        None -> (fallback, false),
+        Some(v0) -> {
+          let n = strLen(s);
+          while (@pos < n && { let b = strByteAt(s, @pos); b == 32 || b == 9 }) { pos <- @pos + 1 };
+          let unit = asciiLower(strSlice(s, @pos, n));
+          if (strStartsWith(unit, "%")) {
+            if (refLen > 0.0) (v0 * 0.01 * refLen, true) else (fallback, false)
+          } else {
+            let v =
+              if (strStartsWith(unit, "pt")) v0 * (96.0 / 72.0)
+              else if (strStartsWith(unit, "em") || strStartsWith(unit, "rem") || strStartsWith(unit, "pc")) v0 * 16.0
+              else if (strStartsWith(unit, "in")) v0 * 96.0
+              else if (strStartsWith(unit, "cm")) v0 * (96.0 / 2.54)
+              else if (strStartsWith(unit, "mm")) v0 * (96.0 / 25.4)
+              else v0;
+            (v, true)
+          }
+        },
+      }
+    },
+  }
+
+def trimQuotesAndWs(s: String): String = {
+  let n = strLen(s);
+  let lo = cell 0;
+  let hi = cell n;
+  while (@lo < @hi && { let b = strByteAt(s, @lo); b == 32 || b == 9 || b == 34 || b == 39 }) { lo <- @lo + 1 };
+  while (@hi > @lo && { let b = strByteAt(s, @hi - 1); b == 32 || b == 9 || b == 34 || b == 39 }) { hi <- @hi - 1 };
+  strSlice(s, @lo, @hi)
+}
+
+def parseSvgPaint(raw: String): Option SvgPaint = {
+  let s = strTrim(raw);
+  if (strLen(s) == 0) None
+  else {
+    let low = asciiLower(s);
+    if (low == "inherit") None
+    else if (low == "none") Some(SpNone)
+    else if (low == "transparent") Some(SpColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    else if (low == "currentcolor") Some(SpCurrentColor)
+    else if (strStartsWith(low, "url(")) {
+      match strIndexOfByte(s, 35, 4) {
+        Some(hash) -> match strIndexOfByte(s, 41, hash + 1) {
+          Some(close) if (close > hash + 1) -> Some(SpUrl(trimQuotesAndWs(strSlice(s, hash + 1, close)))),
+          _ -> None,
+        },
+        None -> None,
+      }
+    } else if (strByteAt(low, 0) == 35) {
+      let hl = strLen(low) - 1;
+      if (hl == 3 || hl == 4) {
+        let r0 = hexVal(strByteAt(low, 1));
+        let g0 = hexVal(strByteAt(low, 2));
+        let b0 = hexVal(strByteAt(low, 3));
+        let a0 = if (hl == 4) hexVal(strByteAt(low, 4)) else 15;
+        if (r0 < 0 || g0 < 0 || b0 < 0 || a0 < 0) None
+        else Some(SpColor {
+          r: intToFloat(r0 * 17) / 255.0,
+          g: intToFloat(g0 * 17) / 255.0,
+          b: intToFloat(b0 * 17) / 255.0,
+          a: intToFloat(a0 * 17) / 255.0,
+        })
+      } else if (hl == 6 || hl == 8) {
+        let ok = cell true;
+        let v: Vec Int = vecNew();
+        let k = cell 0;
+        while (@ok && @k < hl) {
+          let hv = hexVal(strByteAt(low, 1 + @k));
+          if (hv < 0) ok <- false else vecPush(v, hv);
+          k <- @k + 1
+        };
+        if (!@ok) None
+        else {
+          let r = (vecGetOr(v, 0, 0) << 4) | vecGetOr(v, 1, 0);
+          let g = (vecGetOr(v, 2, 0) << 4) | vecGetOr(v, 3, 0);
+          let b = (vecGetOr(v, 4, 0) << 4) | vecGetOr(v, 5, 0);
+          let a = if (hl == 8) (vecGetOr(v, 6, 0) << 4) | vecGetOr(v, 7, 0) else 255;
+          Some(SpColor {
+            r: intToFloat(r) / 255.0,
+            g: intToFloat(g) / 255.0,
+            b: intToFloat(b) / 255.0,
+            a: intToFloat(a) / 255.0,
+          })
+        }
+      } else None
+    } else if (strStartsWith(low, "rgb(") || strStartsWith(low, "rgba(")) {
+      match strIndexOfByte(low, 40, 0) {
+        None -> None,
+        Some(lp) -> {
+          let pos = cell (lp + 1);
+          let n = strLen(low);
+          let vals: Vec Float = vecNew();
+          let isPct: Vec Bool = vecNew();
+          let go = cell true;
+          while (@go && @pos < n && vecLen(vals) < 4) {
+            while (@pos < n && { let c = strByteAt(low, @pos); c == 32 || c == 9 || c == 44 || c == 47 }) { pos <- @pos + 1 };
+            if (@pos >= n || strByteAt(low, @pos) == 41) { go <- false }
+            else match readSvgNum(low, pos) {
+              None -> go <- false,
+              Some(v) -> {
+                vecPush(vals, v);
+                if (@pos < n && strByteAt(low, @pos) == 37) {
+                  vecPush(isPct, true);
+                  pos <- @pos + 1
+                } else {
+                  vecPush(isPct, false)
+                }
+              },
+            }
+          };
+          let cnt = vecLen(vals);
+          if (cnt < 3) None
+          else {
+            let v0 = vecGetOr(vals, 0, 0.0);
+            let v1 = vecGetOr(vals, 1, 0.0);
+            let v2 = vecGetOr(vals, 2, 0.0);
+            let v3 = if (cnt >= 4) vecGetOr(vals, 3, 1.0) else 1.0;
+            let p0 = vecGetOr(isPct, 0, false);
+            let p1 = vecGetOr(isPct, 1, false);
+            let p2 = vecGetOr(isPct, 2, false);
+            let p3 = if (cnt >= 4) vecGetOr(isPct, 3, false) else false;
+            Some(SpColor {
+              r: clampF(0.0, 1.0, if (p0) v0 / 100.0 else v0 / 255.0),
+              g: clampF(0.0, 1.0, if (p1) v1 / 100.0 else v1 / 255.0),
+              b: clampF(0.0, 1.0, if (p2) v2 / 100.0 else v2 / 255.0),
+              a: clampF(0.0, 1.0, if (p3) v3 / 100.0 else v3),
+            })
+          }
+        },
+      }
+    } else match mapGet(gNamedColors, low) {
+      Some(rgb) -> Some(SpColor {
+        r: intToFloat((rgb >>> 16) & 255) / 255.0,
+        g: intToFloat((rgb >>> 8) & 255) / 255.0,
+        b: intToFloat(rgb & 255) / 255.0,
+        a: 1.0,
+      }),
+      None -> None,
+    }
+  }
+}
+
+// ============================================================================
+// Transform Parser
+// ============================================================================
+
+def isAlphaByte(b: Int): Bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+def applySvgTransform(cg: Ptr, tfStr: String): Void = {
+  let n = strLen(tfStr);
+  let pos = cell 0;
+  let go = cell true;
+  while (@go && @pos < n) {
+    skipNumSep(tfStr, pos);
+    if (@pos >= n) { go <- false }
+    else {
+      let nameStart = @pos;
+      while (@pos < n && isAlphaByte(strByteAt(tfStr, @pos))) { pos <- @pos + 1 };
+      let fnName = asciiLower(strSlice(tfStr, nameStart, @pos));
+      while (@pos < n && { let b = strByteAt(tfStr, @pos); b == 32 || b == 9 }) { pos <- @pos + 1 };
+      if (@pos >= n || strByteAt(tfStr, @pos) != 40) {
+        go <- false
+      } else {
+        pos <- @pos + 1;
+        let args: Vec Float = vecNew();
+        let argGo = cell true;
+        while (@argGo && @pos < n && vecLen(args) < 6) {
+          skipNumSep(tfStr, pos);
+          if (@pos >= n || strByteAt(tfStr, @pos) == 41) argGo <- false
+          else match readSvgNum(tfStr, pos) {
+            Some(v) -> vecPush(args, v),
+            None -> argGo <- false,
+          }
+        };
+        while (@pos < n && strByteAt(tfStr, @pos) != 41) { pos <- @pos + 1 };
+        if (@pos < n && strByteAt(tfStr, @pos) == 41) pos <- @pos + 1;
+
+        let argc = vecLen(args);
+        let a0 = vecGetOr(args, 0, 0.0);
+        let a1 = vecGetOr(args, 1, 0.0);
+        let a2 = vecGetOr(args, 2, 0.0);
+        if (fnName == "translate" && argc >= 1) {
+          cgContextConcatCTM(cg, cgAffineTranslation(a0, if (argc >= 2) a1 else 0.0))
+        } else if (fnName == "scale" && argc >= 1) {
+          cgContextConcatCTM(cg, cgAffineScale(a0, if (argc >= 2) a1 else a0))
+        } else if (fnName == "rotate" && argc >= 1) {
+          let rad = a0 * kPi / 180.0;
+          if (argc >= 3) {
+            cgContextTranslateCTM(cg, a1, a2);
+            cgContextRotateCTM(cg, rad);
+            cgContextTranslateCTM(cg, 0.0 - a1, 0.0 - a2)
+          } else {
+            cgContextConcatCTM(cg, cgAffineRotation(rad))
+          }
+        } else if (fnName == "skewx" && argc >= 1) {
+          cgContextConcatCTM(cg, CGAffineTransform { a: 1.0, b: 0.0, c: tan(a0 * kPi / 180.0), d: 1.0, tx: 0.0, ty: 0.0 })
+        } else if (fnName == "skewy" && argc >= 1) {
+          cgContextConcatCTM(cg, CGAffineTransform { a: 1.0, b: tan(a0 * kPi / 180.0), c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 })
+        } else if (fnName == "matrix" && argc >= 6) {
+          cgContextConcatCTM(cg, CGAffineTransform {
+            a: a0, b: a1, c: a2,
+            d: vecGetOr(args, 3, 1.0),
+            tx: vecGetOr(args, 4, 0.0),
+            ty: vecGetOr(args, 5, 0.0),
+          })
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Complete SVG 1.1 Path Parser (including exact W3C F.6 Elliptical Arcs)
+// ============================================================================
+
+def svgVecAngle(ux: Float, uy: Float, vx: Float, vy: Float): Float = {
+  let dot = ux * vx + uy * vy;
+  let ln = sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+  if (ln < 0.000000000001) 0.0
+  else {
+    let c = clampF(-1.0, 1.0, dot / ln);
+    let ang = acos(c);
+    if (ux * vy - uy * vx < 0.0) 0.0 - ang else ang
+  }
+}
+
+def svgAddArc(
+  path: Ptr,
+  x1: Float, y1: Float,
+  rxIn: Float, ryIn: Float,
+  xAxisRotDeg: Float,
+  largeArc: Int, sweep: Int,
+  x2: Float, y2: Float
+): Void =
+  if (abs(x1 - x2) < 0.000000001 && abs(y1 - y2) < 0.000000001) ()
+  else {
+    let rx0 = abs(rxIn);
+    let ry0 = abs(ryIn);
+    if (rx0 < 0.000001 || ry0 < 0.000001) {
+      cgPathAddLineToPoint(path, x2, y2)
+    } else {
+      let phi = xAxisRotDeg * kPi / 180.0;
+      let cosPhi = cos(phi);
+      let sinPhi = sin(phi);
+      let dx2 = (x1 - x2) * 0.5;
+      let dy2 = (y1 - y2) * 0.5;
+      let x1p = cosPhi * dx2 + sinPhi * dy2;
+      let y1p = (0.0 - sinPhi) * dx2 + cosPhi * dy2;
+
+      let rx = cell rx0;
+      let ry = cell ry0;
+      let rx2 = cell (@rx * @rx);
+      let ry2 = cell (@ry * @ry);
+      let x1p2 = x1p * x1p;
+      let y1p2 = y1p * y1p;
+      let lam = x1p2 / @rx2 + y1p2 / @ry2;
+      if (lam > 1.0) {
+        let s = sqrt(lam);
+        rx <- @rx * s;
+        ry <- @ry * s;
+        rx2 <- @rx * @rx;
+        ry2 <- @ry * @ry
+      };
+
+      let num = maxF(0.0, @rx2 * @ry2 - @rx2 * y1p2 - @ry2 * x1p2);
+      let den = @rx2 * y1p2 + @ry2 * x1p2;
+      let coef0 = if (den > 0.000000000001) sqrt(num / den) else 0.0;
+      let coef = if (largeArc == sweep) 0.0 - coef0 else coef0;
+      let cxp = coef * (@rx * y1p / @ry);
+      let cyp = (0.0 - coef) * (@ry * x1p / @rx);
+
+      let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5;
+      let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5;
+
+      let ux = (x1p - cxp) / @rx;
+      let uy = (y1p - cyp) / @ry;
+      let vx = (0.0 - x1p - cxp) / @rx;
+      let vy = (0.0 - y1p - cyp) / @ry;
+      let theta1 = svgVecAngle(1.0, 0.0, ux, uy);
+      let dTheta0 = svgVecAngle(ux, uy, vx, vy);
+      let dTheta =
+        if (sweep == 0 && dTheta0 > 0.0) dTheta0 - 2.0 * kPi
+        else if (sweep != 0 && dTheta0 < 0.0) dTheta0 + 2.0 * kPi
+        else dTheta0;
+
+      let segs0 = floatToInt(ceil(abs(dTheta) / (kPi * 0.5)));
+      let segs = if (segs0 < 1) 1 else segs0;
+      let delta = dTheta / intToFloat(segs);
+      let alpha = (4.0 / 3.0) * tan(delta * 0.25);
+
+      let i = cell 0;
+      while (@i < segs) {
+        let t1 = theta1 + intToFloat(@i) * delta;
+        let t2 = t1 + delta;
+        let ct1 = cos(t1); let st1 = sin(t1);
+        let ct2 = cos(t2); let st2 = sin(t2);
+        let c1u = ct1 - alpha * st1; let s1u = st1 + alpha * ct1;
+        let c2u = ct2 + alpha * st2; let s2u = st2 - alpha * ct2;
+        let cp1x = cx + cosPhi * @rx * c1u - sinPhi * @ry * s1u;
+        let cp1y = cy + sinPhi * @rx * c1u + cosPhi * @ry * s1u;
+        let cp2x = cx + cosPhi * @rx * c2u - sinPhi * @ry * s2u;
+        let cp2y = cy + sinPhi * @rx * c2u + cosPhi * @ry * s2u;
+        let epx = if (@i == segs - 1) x2 else cx + cosPhi * @rx * ct2 - sinPhi * @ry * st2;
+        let epy = if (@i == segs - 1) y2 else cy + sinPhi * @rx * ct2 + cosPhi * @ry * st2;
+        cgPathAddCurveToPoint(path, cp1x, cp1y, cp2x, cp2y, epx, epy);
+        i <- @i + 1
+      }
+    }
+  }
+
+/// Parse an SVG 1.1 `d="..."` path string into a newly-created `CGMutablePathRef` (caller releases via `cgPathRelease`).
+pub def svgParsePathToCgPath(dStr: String): Option Ptr =
+  match cgPathCreateMutable() {
+    None -> None,
+    Some(path) -> {
+      let n = strLen(dStr);
+      let pos = cell 0;
+      let cx = cell 0.0; let cy = cell 0.0;
+      let sx = cell 0.0; let sy = cell 0.0;
+      let lastCtrlX = cell 0.0; let lastCtrlY = cell 0.0;
+      let cmd = cell 0;
+      let prevCmd = cell 0;
+      let go = cell true;
+      while (@go && @pos < n) {
+        skipNumSep(dStr, pos);
+        if (@pos >= n) { go <- false }
+        else {
+          let b = strByteAt(dStr, @pos);
+          if (isAlphaByte(b)) {
+            cmd <- b;
+            pos <- @pos + 1
+          } else if (@cmd == 0) {
+            go <- false
+          };
+          if (@go) {
+            let c = @cmd;
+            let rel = c >= 97 && c <= 122;
+            let uc = if (rel) c - 32 else c;
+            if (uc == 90) { // Z
+              cgPathCloseSubpath(path);
+              cx <- @sx; cy <- @sy;
+              prevCmd <- 90;
+              cmd <- 0
+            } else if (uc == 77) { // M
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(x0), Some(y0)) -> {
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathMoveToPoint(path, x, y);
+                  cx <- x; sx <- x; cy <- y; sy <- y;
+                  prevCmd <- 77;
+                  cmd <- if (rel) 108 else 76 // l / L
+                },
+                _ -> go <- false,
+              }
+            } else if (uc == 76) { // L
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(x0), Some(y0)) -> {
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathAddLineToPoint(path, x, y);
+                  cx <- x; cy <- y; prevCmd <- 76
+                },
+                _ -> go <- false,
+              }
+            } else if (uc == 72) { // H
+              match readSvgNum(dStr, pos) {
+                Some(x0) -> {
+                  let x = if (rel) x0 + @cx else x0;
+                  cgPathAddLineToPoint(path, x, @cy);
+                  cx <- x; prevCmd <- 72
+                },
+                None -> go <- false,
+              }
+            } else if (uc == 86) { // V
+              match readSvgNum(dStr, pos) {
+                Some(y0) -> {
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathAddLineToPoint(path, @cx, y);
+                  cy <- y; prevCmd <- 86
+                },
+                None -> go <- false,
+              }
+            } else if (uc == 67) { // C
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos),
+                readSvgNum(dStr, pos), readSvgNum(dStr, pos),
+                readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(x10), Some(y10), Some(x20), Some(y20), Some(x0), Some(y0)) -> {
+                  let x1 = if (rel) x10 + @cx else x10;
+                  let y1 = if (rel) y10 + @cy else y10;
+                  let x2 = if (rel) x20 + @cx else x20;
+                  let y2 = if (rel) y20 + @cy else y20;
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathAddCurveToPoint(path, x1, y1, x2, y2, x, y);
+                  lastCtrlX <- x2; lastCtrlY <- y2; cx <- x; cy <- y; prevCmd <- 67
+                },
+                _ -> go <- false,
+              }
+            } else if (uc == 83) { // S
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos),
+                readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(x20), Some(y20), Some(x0), Some(y0)) -> {
+                  let x1 = if (@prevCmd == 67 || @prevCmd == 83) 2.0 * @cx - @lastCtrlX else @cx;
+                  let y1 = if (@prevCmd == 67 || @prevCmd == 83) 2.0 * @cy - @lastCtrlY else @cy;
+                  let x2 = if (rel) x20 + @cx else x20;
+                  let y2 = if (rel) y20 + @cy else y20;
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathAddCurveToPoint(path, x1, y1, x2, y2, x, y);
+                  lastCtrlX <- x2; lastCtrlY <- y2; cx <- x; cy <- y; prevCmd <- 83
+                },
+                _ -> go <- false,
+              }
+            } else if (uc == 81) { // Q
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos),
+                readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(x10), Some(y10), Some(x0), Some(y0)) -> {
+                  let x1 = if (rel) x10 + @cx else x10;
+                  let y1 = if (rel) y10 + @cy else y10;
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathAddQuadCurveToPoint(path, x1, y1, x, y);
+                  lastCtrlX <- x1; lastCtrlY <- y1; cx <- x; cy <- y; prevCmd <- 81
+                },
+                _ -> go <- false,
+              }
+            } else if (uc == 84) { // T
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(x0), Some(y0)) -> {
+                  let x1 = if (@prevCmd == 81 || @prevCmd == 84) 2.0 * @cx - @lastCtrlX else @cx;
+                  let y1 = if (@prevCmd == 81 || @prevCmd == 84) 2.0 * @cy - @lastCtrlY else @cy;
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  cgPathAddQuadCurveToPoint(path, x1, y1, x, y);
+                  lastCtrlX <- x1; lastCtrlY <- y1; cx <- x; cy <- y; prevCmd <- 84
+                },
+                _ -> go <- false,
+              }
+            } else if (uc == 65) { // A
+              match (readSvgNum(dStr, pos), readSvgNum(dStr, pos), readSvgNum(dStr, pos),
+                readSvgFlag(dStr, pos), readSvgFlag(dStr, pos),
+                readSvgNum(dStr, pos), readSvgNum(dStr, pos)) {
+                (Some(rx), Some(ry), Some(rot), Some(la), Some(sw), Some(x0), Some(y0)) -> {
+                  let x = if (rel) x0 + @cx else x0;
+                  let y = if (rel) y0 + @cy else y0;
+                  svgAddArc(path, @cx, @cy, rx, ry, rot, la, sw, x, y);
+                  cx <- x; cy <- y; prevCmd <- 65
+                },
+                _ -> go <- false,
+              }
+            } else {
+              go <- false
+            }
+          }
+        }
+      };
+      Some(path)
+    },
+  }
+
+def svgRoundedRectPath(x: Float, y: Float, w: Float, h: Float, rxIn: Float, ryIn: Float): Option Ptr =
+  match cgPathCreateMutable() {
+    None -> None,
+    Some(path) -> {
+      if (w > 0.0 && h > 0.0) {
+        let rx = maxF(0.0, minF(rxIn, w * 0.5));
+        let ry = maxF(0.0, minF(ryIn, h * 0.5));
+        if (rx < 0.000001 || ry < 0.000001) {
+          cgPathAddRect(path, cgRectMake(x, y, w, h))
+        } else {
+          let k = 0.5522847498307936;
+          let kx = rx * (1.0 - k);
+          let ky = ry * (1.0 - k);
+          cgPathMoveToPoint(path, x + rx, y);
+          cgPathAddLineToPoint(path, x + w - rx, y);
+          cgPathAddCurveToPoint(path, x + w - kx, y, x + w, y + ky, x + w, y + ry);
+          cgPathAddLineToPoint(path, x + w, y + h - ry);
+          cgPathAddCurveToPoint(path, x + w, y + h - ky, x + w - kx, y + h, x + w - rx, y + h);
+          cgPathAddLineToPoint(path, x + rx, y + h);
+          cgPathAddCurveToPoint(path, x + kx, y + h, x, y + h - ky, x, y + h - ry);
+          cgPathAddLineToPoint(path, x, y + ry);
+          cgPathAddCurveToPoint(path, x, y + ky, x + kx, y, x + rx, y);
+          cgPathCloseSubpath(path)
+        }
+      };
+      Some(path)
+    },
+  }
+
+def svgShapePath(node: SvgNode, vbW: Float, vbH: Float): Option Ptr = {
+  let tag = node.snTag;
+  let a = node.snAttrs;
+  if (tag == "path") {
+    match mapGet(a, "d") { Some(d) -> svgParsePathToCgPath(d), None -> cgPathCreateMutable() }
+  } else if (tag == "rect") {
+    let (x, _) = parseSvgLength(mapGet(a, "x"), vbW, 0.0);
+    let (y, _) = parseSvgLength(mapGet(a, "y"), vbH, 0.0);
+    let (w, _) = parseSvgLength(mapGet(a, "width"), vbW, 0.0);
+    let (h, _) = parseSvgLength(mapGet(a, "height"), vbH, 0.0);
+    let (rx0, hasRx) = parseSvgLength(mapGet(a, "rx"), vbW, 0.0);
+    let (ry0, hasRy) = parseSvgLength(mapGet(a, "ry"), vbH, 0.0);
+    let rx = if (hasRy && !hasRx) ry0 else rx0;
+    let ry = if (hasRx && !hasRy) rx0 else ry0;
+    svgRoundedRectPath(x, y, w, h, rx, ry)
+  } else if (tag == "circle") {
+    let (cx, _) = parseSvgLength(mapGet(a, "cx"), vbW, 0.0);
+    let (cy, _) = parseSvgLength(mapGet(a, "cy"), vbH, 0.0);
+    let (r, _) = parseSvgLength(mapGet(a, "r"), sqrt((vbW * vbW + vbH * vbH) * 0.5), 0.0);
+    match cgPathCreateMutable() {
+      None -> None,
+      Some(path) -> {
+        if (r > 0.0) cgPathAddEllipseInRect(path, cgRectMake(cx - r, cy - r, r * 2.0, r * 2.0));
+        Some(path)
+      },
+    }
+  } else if (tag == "ellipse") {
+    let (cx, _) = parseSvgLength(mapGet(a, "cx"), vbW, 0.0);
+    let (cy, _) = parseSvgLength(mapGet(a, "cy"), vbH, 0.0);
+    let (rx, _) = parseSvgLength(mapGet(a, "rx"), vbW, 0.0);
+    let (ry, _) = parseSvgLength(mapGet(a, "ry"), vbH, 0.0);
+    match cgPathCreateMutable() {
+      None -> None,
+      Some(path) -> {
+        if (rx > 0.0 && ry > 0.0) cgPathAddEllipseInRect(path, cgRectMake(cx - rx, cy - ry, rx * 2.0, ry * 2.0));
+        Some(path)
+      },
+    }
+  } else if (tag == "line") {
+    let (x1, _) = parseSvgLength(mapGet(a, "x1"), vbW, 0.0);
+    let (y1, _) = parseSvgLength(mapGet(a, "y1"), vbH, 0.0);
+    let (x2, _) = parseSvgLength(mapGet(a, "x2"), vbW, 0.0);
+    let (y2, _) = parseSvgLength(mapGet(a, "y2"), vbH, 0.0);
+    match cgPathCreateMutable() {
+      None -> None,
+      Some(path) -> {
+        cgPathMoveToPoint(path, x1, y1);
+        cgPathAddLineToPoint(path, x2, y2);
+        Some(path)
+      },
+    }
+  } else if (tag == "polyline" || tag == "polygon") {
+    match cgPathCreateMutable() {
+      None -> None,
+      Some(path) -> {
+        match mapGet(a, "points") {
+          Some(pts) if (strLen(pts) > 0) -> {
+            let pos = cell 0;
+            let first = cell true;
+            let go = cell true;
+            while (@go) {
+              match (readSvgNum(pts, pos), readSvgNum(pts, pos)) {
+                (Some(x), Some(y)) -> {
+                  if (@first) { cgPathMoveToPoint(path, x, y); first <- false }
+                  else cgPathAddLineToPoint(path, x, y)
+                },
+                _ -> go <- false,
+              }
+            };
+            if (!@first && tag == "polygon") cgPathCloseSubpath(path)
+          },
+          _ -> (),
+        };
+        Some(path)
+      },
+    }
+  } else None
+}
+
+// ============================================================================
+// Style Resolution, Gradients, CoreText `<text>`, and Recursive Renderer
+// ============================================================================
+
+data SvgRenderCtx {
+  srcCg: Ptr,
+  srcCs: Ptr,
+  srcIdMap: Map String SvgNode,
+  srcCssRules: Vec SvgCssRule,
+  srcVbW: Float,
+  srcVbH: Float,
+}
+
+def applySvgProp(
+  st: Cell SvgStyle, k: String, v: String,
+  elemOpacity: Cell Float, hidden: Cell Bool, clipIdOut: Cell String
+): Void =
+  if (strLen(k) == 0 || strLen(v) == 0) ()
+  else {
+    let low = asciiLower(strTrim(v));
+    if (low == "inherit") ()
+    else {
+      let cur = @st;
+      if (k == "display") {
+        if (low == "none") hidden <- true
+      } else if (k == "visibility") {
+        if (low == "hidden" || low == "collapse") hidden <- true
+      } else if (k == "opacity") {
+        elemOpacity <- clampF(0.0, 1.0, parseSvgFloatDefault(low, 1.0))
+      } else if (k == "color") {
+        match parseSvgPaint(v) {
+          Some(SpColor { r, g, b, a }) -> st <- SvgStyle {
+            stFill: cur.stFill, stStroke: cur.stStroke,
+            stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+            stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+            stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+            stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+            stColorR: r, stColorG: g, stColorB: b, stColorA: a,
+            stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+            stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+            stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+          },
+          _ -> (),
+        }
+      } else if (k == "fill") {
+        match parseSvgPaint(v) {
+          Some(fp) -> st <- SvgStyle {
+            stFill: fp, stStroke: cur.stStroke,
+            stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+            stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+            stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+            stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+            stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+            stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+            stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+            stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+          },
+          None -> (),
+        }
+      } else if (k == "fill-opacity") {
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: clampF(0.0, 1.0, parseSvgFloatDefault(low, 1.0)), stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "fill-rule") {
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: low == "evenodd",
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "stroke") {
+        match parseSvgPaint(v) {
+          Some(sp) -> st <- SvgStyle {
+            stFill: cur.stFill, stStroke: sp,
+            stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+            stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+            stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+            stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+            stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+            stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+            stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+            stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+          },
+          None -> (),
+        }
+      } else if (k == "stroke-opacity") {
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: clampF(0.0, 1.0, parseSvgFloatDefault(low, 1.0)),
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "stroke-width") {
+        let (sw, ok) = parseSvgLength(Some(v), 0.0, 1.0);
+        if (ok && sw >= 0.0) {
+          st <- SvgStyle {
+            stFill: cur.stFill, stStroke: cur.stStroke,
+            stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+            stStrokeWidth: sw, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+            stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+            stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+            stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+            stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+            stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+            stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+          }
+        }
+      } else if (k == "stroke-linecap") {
+        let lc = if (low == "round") 1i32 else if (low == "square") 2i32 else 0i32;
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: lc, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "stroke-linejoin") {
+        let lj = if (low == "round") 1i32 else if (low == "bevel") 2i32 else 0i32;
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: lj, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "stroke-miterlimit") {
+        let ml = parseSvgFloatDefault(low, 4.0);
+        if (ml >= 1.0) {
+          st <- SvgStyle {
+            stFill: cur.stFill, stStroke: cur.stStroke,
+            stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+            stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+            stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: ml,
+            stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+            stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+            stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+            stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+            stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+          }
+        }
+      } else if (k == "stroke-dasharray") {
+        let dash: Vec Float = vecNew();
+        if (low != "none") {
+          let pos = cell 0;
+          let go = cell true;
+          while (@go && vecLen(dash) < 16) {
+            match readSvgNum(low, pos) {
+              Some(dv) -> if (dv >= 0.0) vecPush(dash, dv),
+              None -> go <- false,
+            }
+          }
+        };
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: dash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "stroke-dashoffset") {
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: parseSvgFloatDefault(low, 0.0),
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "font-size") {
+        let (fs, ok) = parseSvgLength(Some(v), cur.stFontSize, cur.stFontSize);
+        if (ok && fs > 0.0) {
+          st <- SvgStyle {
+            stFill: cur.stFill, stStroke: cur.stStroke,
+            stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+            stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+            stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+            stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+            stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+            stFontSize: fs, stFontFamily: cur.stFontFamily,
+            stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+            stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+          }
+        }
+      } else if (k == "font-family") {
+        let fam =
+          if (strContains(low, "mono") || strContains(low, "menlo") || strContains(low, "consolas") || strContains(low, "courier")) 1
+          else if ((strContains(low, "serif") && !strContains(low, "sans-serif")) || strContains(low, "georgia") || strContains(low, "times")) 2
+          else 0;
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: fam,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "font-weight") {
+        let wt =
+          if (low == "bold" || low == "bolder") 700
+          else if (low == "normal") 400
+          else match parseInt(low) { Ok(w) if (w > 0) -> w, _ -> cur.stFontWeight };
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: wt, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "font-style") {
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: low == "italic" || low == "oblique",
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "text-anchor") {
+        let ta = if (low == "middle") 1 else if (low == "end") 2 else 0;
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: ta, stDominantBaseline: cur.stDominantBaseline,
+        }
+      } else if (k == "dominant-baseline") {
+        let db = if (low == "central" || low == "middle") 1 else if (low == "hanging" || low == "text-before-edge") 2 else 0;
+        st <- SvgStyle {
+          stFill: cur.stFill, stStroke: cur.stStroke,
+          stFillOpacity: cur.stFillOpacity, stStrokeOpacity: cur.stStrokeOpacity,
+          stStrokeWidth: cur.stStrokeWidth, stFillRuleEvenOdd: cur.stFillRuleEvenOdd,
+          stLineCap: cur.stLineCap, stLineJoin: cur.stLineJoin, stMiterLimit: cur.stMiterLimit,
+          stDash: cur.stDash, stDashOffset: cur.stDashOffset,
+          stColorR: cur.stColorR, stColorG: cur.stColorG, stColorB: cur.stColorB, stColorA: cur.stColorA,
+          stFontSize: cur.stFontSize, stFontFamily: cur.stFontFamily,
+          stFontWeight: cur.stFontWeight, stFontItalic: cur.stFontItalic,
+          stTextAnchor: cur.stTextAnchor, stDominantBaseline: db,
+        }
+      } else if (k == "clip-path") {
+        match parseSvgPaint(v) {
+          Some(SpUrl(cid)) if (strLen(cid) > 0) -> clipIdOut <- cid,
+          _ -> (),
+        }
+      }
+    }
+  }
+
+def classListContains(clsAttr: String, want: String): Bool = {
+  let n = strLen(clsAttr);
+  let i = cell 0;
+  let found = cell false;
+  while (!@found && @i < n) {
+    while (@i < n && isXmlWs(strByteAt(clsAttr, @i))) { i <- @i + 1 };
+    let start = @i;
+    while (@i < n && !isXmlWs(strByteAt(clsAttr, @i))) { i <- @i + 1 };
+    if (@i > start && strSlice(clsAttr, start, @i) == want) found <- true
+  };
+  @found
+}
+
+def resolveSvgStyle(
+  node: SvgNode, ctx: SvgRenderCtx,
+  st: Cell SvgStyle, elemOpacity: Cell Float, hidden: Cell Bool, clipIdOut: Cell String
+): Void = {
+  elemOpacity <- 1.0;
+  hidden <- false;
+  clipIdOut <- "";
+
+  // 1. <style> rules
+  let nRules = vecLen(ctx.srcCssRules);
+  if (nRules > 0) {
+    let nodeId = match mapGet(node.snAttrs, "id") { Some(s) -> s, None -> "" };
+    let clsAttr = match mapGet(node.snAttrs, "class") { Some(s) -> s, None -> "" };
+    let ri = cell 0;
+    while (@ri < nRules) {
+      match vecGet(ctx.srcCssRules, @ri) {
+        Some(rule) -> {
+          let sel = rule.scrSelector;
+          let matched =
+            if (strStartsWith(sel, "#")) strLen(nodeId) > 0 && strSlice(sel, 1, strLen(sel)) == nodeId
+            else if (strStartsWith(sel, ".")) strLen(clsAttr) > 0 && classListContains(clsAttr, strSlice(sel, 1, strLen(sel)))
+            else asciiLower(sel) == node.snTag;
+          if (matched) {
+            let entries = mapEntries(rule.scrProps);
+            let ei = cell 0;
+            while (@ei < vecLen(entries)) {
+              match vecGet(entries, @ei) {
+                Some((pk, pv)) -> applySvgProp(st, pk, pv, elemOpacity, hidden, clipIdOut),
+                None -> (),
+              };
+              ei <- @ei + 1
+            }
+          }
+        },
+        None -> (),
+      };
+      ri <- @ri + 1
+    }
+  };
+
+  // 2. Presentation attributes
+  let attrEntries = mapEntries(node.snAttrs);
+  let ai = cell 0;
+  while (@ai < vecLen(attrEntries)) {
+    match vecGet(attrEntries, @ai) {
+      Some((k, v)) if (k != "style") -> applySvgProp(st, k, v, elemOpacity, hidden, clipIdOut),
+      _ -> (),
+    };
+    ai <- @ai + 1
+  };
+
+  // 3. Inline style="..."
+  match mapGet(node.snAttrs, "style") {
+    Some(inlineStyle) if (strLen(inlineStyle) > 0) -> {
+      let decls: Map String String = mapNew();
+      parseStyleDecls(inlineStyle, decls);
+      let dEntries = mapEntries(decls);
+      let di = cell 0;
+      while (@di < vecLen(dEntries)) {
+        match vecGet(dEntries, @di) {
+          Some((pk, pv)) -> applySvgProp(st, pk, pv, elemOpacity, hidden, clipIdOut),
+          None -> (),
+        };
+        di <- @di + 1
+      }
+    },
+    _ -> (),
+  }
+}
+
+def drawSvgGradient(ctx: SvgRenderCtx, gradNode: SvgNode, bbox: CGRect, opacity: Float): Void = {
+  let locs: Vec Float = vecNew();
+  let comps: Vec Float = vecNew();
+  let ci = cell 0;
+  while (@ci < vecLen(gradNode.snChildren)) {
+    match vecGet(gradNode.snChildren, @ci) {
+      Some(ch) if (ch.snTag == "stop") -> {
+        let off = match mapGet(ch.snAttrs, "offset") {
+          Some(os) if (strLen(os) > 0) -> {
+            let p = cell 0;
+            let v0 = match readSvgNum(os, p) { Some(v) -> v, None -> 0.0 };
+            let v1 = if (@p < strLen(os) && strByteAt(os, @p) == 37) v0 * 0.01 else v0;
+            clampF(0.0, 1.0, v1)
+          },
+          _ -> 0.0,
+        };
+        let sProps: Map String String = mapNew();
+        let ce = mapEntries(ch.snAttrs);
+        let k = cell 0;
+        while (@k < vecLen(ce)) {
+          match vecGet(ce, @k) { Some((ak, av)) -> mapInsert(sProps, ak, av), None -> () };
+          k <- @k + 1
+        };
+        match mapGet(ch.snAttrs, "style") {
+          Some(stStr) if (strLen(stStr) > 0) -> parseStyleDecls(stStr, sProps),
+          _ -> (),
+        };
+        let (sr, sg, sb, sa) = match mapGet(sProps, "stop-color") {
+          Some(scStr) -> match parseSvgPaint(scStr) {
+            Some(SpColor { r, g, b, a }) -> (r, g, b, a),
+            _ -> (0.0, 0.0, 0.0, 1.0),
+          },
+          None -> (0.0, 0.0, 0.0, 1.0),
+        };
+        let stopOp = match mapGet(sProps, "stop-opacity") {
+          Some(opStr) -> clampF(0.0, 1.0, parseSvgFloatDefault(opStr, 1.0)),
+          None -> 1.0,
+        };
+        vecPush(locs, off);
+        vecPush(comps, sr); vecPush(comps, sg); vecPush(comps, sb);
+        vecPush(comps, sa * stopOp * opacity)
+      },
+      _ -> (),
+    };
+    ci <- @ci + 1
+  };
+  let nStops = vecLen(locs);
+  if (nStops > 0) {
+    withBytes(nStops * 32, (cBuf: local Ptr) -> withBytes(nStops * 8, (lBuf: local Ptr) -> {
+      let i = cell 0;
+      while (@i < nStops) {
+        writeF64Le(lBuf, @i * 8, vecGetOr(locs, @i, 0.0));
+        writeF64Le(cBuf, (@i * 4 + 0) * 8, vecGetOr(comps, @i * 4 + 0, 0.0));
+        writeF64Le(cBuf, (@i * 4 + 1) * 8, vecGetOr(comps, @i * 4 + 1, 0.0));
+        writeF64Le(cBuf, (@i * 4 + 2) * 8, vecGetOr(comps, @i * 4 + 2, 0.0));
+        writeF64Le(cBuf, (@i * 4 + 3) * 8, vecGetOr(comps, @i * 4 + 3, 1.0));
+        i <- @i + 1
+      };
+      match cgGradientCreate(ctx.srcCs, cBuf, lBuf, nStops) {
+        None -> (),
+        Some(grad) -> {
+          let userSpace = match mapGet(gradNode.snAttrs, "gradientunits") {
+            Some(gu) -> asciiLower(gu) == "userspaceonuse",
+            None -> false,
+          };
+          let ox = if (userSpace) 0.0 else bbox.origin.x;
+          let oy = if (userSpace) 0.0 else bbox.origin.y;
+          let bw = if (userSpace) ctx.srcVbW else bbox.size.width;
+          let bh = if (userSpace) ctx.srcVbH else bbox.size.height;
+          cgContextSaveGState(ctx.srcCg);
+          match mapGet(gradNode.snAttrs, "gradienttransform") {
+            Some(gt) if (strLen(gt) > 0) -> applySvgTransform(ctx.srcCg, gt),
+            _ -> (),
+          };
+          // kCGGradientDrawsBeforeStartLocation (1) | kCGGradientDrawsAfterEndLocation (2) = 3
+          if (gradNode.snTag == "lineargradient") {
+            let (x1Off, _) = parseSvgLength(Some(match mapGet(gradNode.snAttrs, "x1") { Some(v) -> v, None -> "0%" }), bw, 0.0);
+            let (y1Off, _) = parseSvgLength(Some(match mapGet(gradNode.snAttrs, "y1") { Some(v) -> v, None -> "0%" }), bh, 0.0);
+            let (x2Off, _) = parseSvgLength(Some(match mapGet(gradNode.snAttrs, "x2") { Some(v) -> v, None -> "100%" }), bw, bw);
+            let (y2Off, _) = parseSvgLength(Some(match mapGet(gradNode.snAttrs, "y2") { Some(v) -> v, None -> "0%" }), bh, 0.0);
+            cgContextDrawLinearGradient(
+              ctx.srcCg, grad,
+              CGPoint { x: ox + x1Off, y: oy + y1Off },
+              CGPoint { x: ox + x2Off, y: oy + y2Off },
+              3i32
+            )
+          } else if (gradNode.snTag == "radialgradient") {
+            let cxStr = match mapGet(gradNode.snAttrs, "cx") { Some(v) -> v, None -> "50%" };
+            let cyStr = match mapGet(gradNode.snAttrs, "cy") { Some(v) -> v, None -> "50%" };
+            let fxStr = match mapGet(gradNode.snAttrs, "fx") { Some(v) -> v, None -> cxStr };
+            let fyStr = match mapGet(gradNode.snAttrs, "fy") { Some(v) -> v, None -> cyStr };
+            let rStr = match mapGet(gradNode.snAttrs, "r") { Some(v) -> v, None -> "50%" };
+            let (cxOff, _) = parseSvgLength(Some(cxStr), bw, bw * 0.5);
+            let (cyOff, _) = parseSvgLength(Some(cyStr), bh, bh * 0.5);
+            let (fxOff, _) = parseSvgLength(Some(fxStr), bw, bw * 0.5);
+            let (fyOff, _) = parseSvgLength(Some(fyStr), bh, bh * 0.5);
+            let (rad, _) = parseSvgLength(Some(rStr), maxF(bw, bh), maxF(bw, bh) * 0.5);
+            cgContextDrawRadialGradient(
+              ctx.srcCg, grad,
+              CGPoint { x: ox + fxOff, y: oy + fyOff }, 0.0,
+              CGPoint { x: ox + cxOff, y: oy + cyOff }, rad,
+              3i32
+            )
+          };
+          cgContextRestoreGState(ctx.srcCg);
+          cgGradientRelease(grad)
+        },
+      }
+    }))
+  }
+}
+
+def createSvgCtFont(st: SvgStyle): Option Ptr = {
+  let sz = if (st.stFontSize > 0.5) st.stFontSize else 12.0;
+  let baseOpt =
+    if (st.stFontFamily == 1) ctFontCreateWithName("Menlo", sz)
+    else if (st.stFontFamily == 2) ctFontCreateWithName("Georgia", sz)
+    else ctFontCreateUISystem(sz);
+  let base = match baseOpt {
+    Some(f) -> Some(f),
+    None -> ctFontCreateWithName("Helvetica", sz),
+  };
+  match base {
+    None -> None,
+    Some(bf) -> {
+      // kCTFontTraitItalic = 1, kCTFontTraitBold = 2
+      let want = (if (st.stFontWeight >= 600) 2 else 0) | (if (st.stFontItalic) 1 else 0);
+      if (want != 0) {
+        let w32 = intToI32(want);
+        match ctFontCreateCopyWithSymbolicTraits(bf, sz, w32, w32) {
+          Some(styled) -> { cfRelease(bf); Some(styled) },
+          None -> Some(bf),
+        }
+      } else Some(bf)
+    },
+  }
+}
+
+def collectSvgText(node: SvgNode, buf: Bytes): Void = {
+  let t = @(node.snText);
+  if (strLen(t) > 0) bytesPushStr(buf, t);
+  let i = cell 0;
+  while (@i < vecLen(node.snChildren)) {
+    match vecGet(node.snChildren, @i) {
+      Some(ch) if (ch.snTag == "tspan") -> collectSvgText(ch, buf),
+      _ -> (),
+    };
+    i <- @i + 1
+  }
+}
+
+def collapseSvgTextWs(s: String): String = {
+  let n = strLen(s);
+  let b = bytesWithCap(n);
+  let i = cell 0;
+  while (@i < n) {
+    let c = strByteAt(s, @i);
+    bytesPushByte(b, if (c == 10 || c == 9) 32 else c);
+    i <- @i + 1
+  };
+  bytesToString(b)
+}
+
+def drawSvgTextNode(ctx: SvgRenderCtx, node: SvgNode, st: SvgStyle): Void = {
+  let buf = bytesWithCap(64);
+  collectSvgText(node, buf);
+  let trimmed = collapseSvgTextWs(bytesToString(buf));
+  if (strLen(trimmed) == 0) ()
+  else {
+    let (hasFill, r, g, b, a) = match st.stFill {
+      SpNone -> (false, 0.0, 0.0, 0.0, 0.0),
+      SpUrl(_) -> (false, 0.0, 0.0, 0.0, 0.0),
+      SpCurrentColor -> (true, st.stColorR, st.stColorG, st.stColorB, st.stColorA * st.stFillOpacity),
+      SpColor { r, g, b, a } -> (true, r, g, b, a * st.stFillOpacity),
+    };
+    if (!hasFill || a <= 0.001) ()
+    else match (createSvgCtFont(st), cgColorCreateRgba(ctx.srcCs, r, g, b, a),
+      appleConstPtr("kCTFontAttributeName"), appleConstPtr("kCTForegroundColorAttributeName")) {
+      (Some(font), Some(cgCol), Some(kFont), Some(kColor)) -> {
+        let attrs = nsMutDictNew();
+        nsMutDictSetRawKeyRawVal(attrs, kFont, font);
+        nsMutDictSetRawKeyRawVal(attrs, kColor, cgCol);
+        let lineOpt = match nsAttrStringNew(trimmed, attrs) {
+          Some(asId) -> withId(asId, (ap: local Ptr) -> ctLineCreateWithAttributedString(ap)),
+          None -> None,
+        };
+        cgColorRelease(cgCol);
+        cfRelease(font);
+        match lineOpt {
+          None -> (),
+          Some(line) -> {
+            let (lineW, ascent, descent, _) = ctLineGetTypographicBounds(line);
+            let (x0, _) = parseSvgLength(mapGet(node.snAttrs, "x"), ctx.srcVbW, 0.0);
+            let (dx0, _) = parseSvgLength(mapGet(node.snAttrs, "dx"), ctx.srcVbW, 0.0);
+            let (y0, _) = parseSvgLength(mapGet(node.snAttrs, "y"), ctx.srcVbH, 0.0);
+            let (dy0, _) = parseSvgLength(mapGet(node.snAttrs, "dy"), ctx.srcVbH, 0.0);
+            let x = x0 + dx0 - (if (st.stTextAnchor == 1) lineW * 0.5 else if (st.stTextAnchor == 2) lineW else 0.0);
+            let y = y0 + dy0 + (if (st.stDominantBaseline == 1) (ascent - descent) * 0.5 else if (st.stDominantBaseline == 2) ascent else 0.0);
+            cgContextSaveGState(ctx.srcCg);
+            cgContextTranslateCTM(ctx.srcCg, x, y);
+            cgContextScaleCTM(ctx.srcCg, 1.0, -1.0);
+            cgContextSetTextPosition(ctx.srcCg, 0.0, 0.0);
+            ctLineDraw(line, ctx.srcCg);
+            cgContextRestoreGState(ctx.srcCg);
+            cfRelease(line)
+          },
+        }
+      },
+      (fontOpt, colOpt, _, _) -> {
+        match colOpt { Some(c) -> cgColorRelease(c), None -> () };
+        match fontOpt { Some(f) -> cfRelease(f), None -> () }
+      },
+    }
+  }
+}
+
+def renderSvgNode(ctx: SvgRenderCtx, node: SvgNode, parentStyle: SvgStyle, depth: Int): Void =
+  if (depth > 32) ()
+  else {
+    let tag = node.snTag;
+    if (tag == "defs" || tag == "style" || tag == "clippath" || tag == "lineargradient"
+      || tag == "radialgradient" || tag == "mask" || tag == "filter" || tag == "symbol") ()
+    else {
+      let stCell = cell parentStyle;
+      let elemOpacity = cell 1.0;
+      let hidden = cell false;
+      let clipId = cell "";
+      resolveSvgStyle(node, ctx, stCell, elemOpacity, hidden, clipId);
+      let st = @stCell;
+      if (@hidden || @elemOpacity <= 0.001) ()
+      else {
+        cgContextSaveGState(ctx.srcCg);
+        let usedLayer = cell false;
+        if (@elemOpacity < 0.999) {
+          cgContextSetAlpha(ctx.srcCg, @elemOpacity);
+          if (tag == "g" || tag == "svg" || tag == "use") {
+            cgContextBeginTransparencyLayer(ctx.srcCg);
+            usedLayer <- true
+          }
+        };
+        match mapGet(node.snAttrs, "transform") {
+          Some(tf) if (strLen(tf) > 0) -> applySvgTransform(ctx.srcCg, tf),
+          _ -> (),
+        };
+        if (strLen(@clipId) > 0) {
+          match mapGet(ctx.srcIdMap, @clipId) {
+            Some(clipNode) if (clipNode.snTag == "clippath") ->
+              match cgPathCreateMutable() {
+                Some(clipPath) -> {
+                  let ci = cell 0;
+                  while (@ci < vecLen(clipNode.snChildren)) {
+                    match vecGet(clipNode.snChildren, @ci) {
+                      Some(cc) -> match svgShapePath(cc, ctx.srcVbW, ctx.srcVbH) {
+                        Some(sp) -> { cgPathAddPath(clipPath, sp); cgPathRelease(sp) },
+                        None -> (),
+                      },
+                      None -> (),
+                    };
+                    ci <- @ci + 1
+                  };
+                  if (!cgPathIsEmpty(clipPath)) {
+                    cgContextAddPath(ctx.srcCg, clipPath);
+                    cgContextClip(ctx.srcCg)
+                  };
+                  cgPathRelease(clipPath)
+                },
+                None -> (),
+              },
+            _ -> (),
+          }
+        };
+
+        if (tag == "g" || tag == "svg" || tag == "a") {
+          if (tag == "svg" && depth > 0) {
+            let (nx, _) = parseSvgLength(mapGet(node.snAttrs, "x"), ctx.srcVbW, 0.0);
+            let (ny, _) = parseSvgLength(mapGet(node.snAttrs, "y"), ctx.srcVbH, 0.0);
+            if (nx != 0.0 || ny != 0.0) cgContextTranslateCTM(ctx.srcCg, nx, ny)
+          };
+          let ci = cell 0;
+          while (@ci < vecLen(node.snChildren)) {
+            match vecGet(node.snChildren, @ci) {
+              Some(ch) -> renderSvgNode(ctx, ch, st, depth + 1),
+              None -> (),
+            };
+            ci <- @ci + 1
+          }
+        } else if (tag == "use") {
+          match mapGet(node.snAttrs, "href") {
+            Some(href) if (strLen(href) > 1 && strStartsWith(href, "#")) ->
+              match mapGet(ctx.srcIdMap, strSlice(href, 1, strLen(href))) {
+                Some(target) -> {
+                  let (ux, _) = parseSvgLength(mapGet(node.snAttrs, "x"), ctx.srcVbW, 0.0);
+                  let (uy, _) = parseSvgLength(mapGet(node.snAttrs, "y"), ctx.srcVbH, 0.0);
+                  if (ux != 0.0 || uy != 0.0) cgContextTranslateCTM(ctx.srcCg, ux, uy);
+                  if (target.snTag == "symbol") {
+                    let si = cell 0;
+                    while (@si < vecLen(target.snChildren)) {
+                      match vecGet(target.snChildren, @si) {
+                        Some(sc) -> renderSvgNode(ctx, sc, st, depth + 1),
+                        None -> (),
+                      };
+                      si <- @si + 1
+                    }
+                  } else {
+                    renderSvgNode(ctx, target, st, depth + 1)
+                  }
+                },
+                None -> (),
+              },
+            _ -> (),
+          }
+        } else if (tag == "text") {
+          drawSvgTextNode(ctx, node, st)
+        } else {
+          match svgShapePath(node, ctx.srcVbW, ctx.srcVbH) {
+            None -> (),
+            Some(path) -> {
+              if (!cgPathIsEmpty(path)) {
+                // Fill
+                match st.stFill {
+                  SpColor { r, g, b, a } -> {
+                    let effA = a * st.stFillOpacity;
+                    if (effA > 0.001) {
+                      cgContextSetFillColor(ctx.srcCg, r, g, b, effA);
+                      cgContextAddPath(ctx.srcCg, path);
+                      if (st.stFillRuleEvenOdd) cgContextEOFillPath(ctx.srcCg) else cgContextFillPath(ctx.srcCg)
+                    }
+                  },
+                  SpCurrentColor -> {
+                    let effA = st.stColorA * st.stFillOpacity;
+                    if (effA > 0.001) {
+                      cgContextSetFillColor(ctx.srcCg, st.stColorR, st.stColorG, st.stColorB, effA);
+                      cgContextAddPath(ctx.srcCg, path);
+                      if (st.stFillRuleEvenOdd) cgContextEOFillPath(ctx.srcCg) else cgContextFillPath(ctx.srcCg)
+                    }
+                  },
+                  SpUrl(gid) if (strLen(gid) > 0) -> match mapGet(ctx.srcIdMap, gid) {
+                    Some(gn) -> {
+                      let bbox = cgPathGetBoundingBox(path);
+                      cgContextSaveGState(ctx.srcCg);
+                      cgContextAddPath(ctx.srcCg, path);
+                      if (st.stFillRuleEvenOdd) cgContextEOClip(ctx.srcCg) else cgContextClip(ctx.srcCg);
+                      drawSvgGradient(ctx, gn, bbox, st.stFillOpacity);
+                      cgContextRestoreGState(ctx.srcCg)
+                    },
+                    None -> (),
+                  },
+                  _ -> (),
+                };
+                // Stroke
+                if (st.stStrokeWidth > 0.001) {
+                  let (hasStroke, sr, sg, sb, sa) = match st.stStroke {
+                    SpColor { r, g, b, a } -> (true, r, g, b, a * st.stStrokeOpacity),
+                    SpCurrentColor -> (true, st.stColorR, st.stColorG, st.stColorB, st.stColorA * st.stStrokeOpacity),
+                    _ -> (false, 0.0, 0.0, 0.0, 0.0),
+                  };
+                  if (hasStroke && sa > 0.001) {
+                    cgContextSetStrokeColor(ctx.srcCg, sr, sg, sb, sa);
+                    cgContextSetLineWidth(ctx.srcCg, st.stStrokeWidth);
+                    cgContextSetLineCap(ctx.srcCg, st.stLineCap);
+                    cgContextSetLineJoin(ctx.srcCg, st.stLineJoin);
+                    cgContextSetMiterLimit(ctx.srcCg, st.stMiterLimit);
+                    let dc = vecLen(st.stDash);
+                    if (dc > 0) {
+                      withBytes(dc * 8, (dBuf: local Ptr) -> {
+                        let di = cell 0;
+                        while (@di < dc) {
+                          writeF64Le(dBuf, @di * 8, vecGetOr(st.stDash, @di, 0.0));
+                          di <- @di + 1
+                        };
+                        cgContextSetLineDash(ctx.srcCg, st.stDashOffset, dBuf, dc)
+                      })
+                    } else {
+                      cgContextClearLineDash(ctx.srcCg)
+                    };
+                    cgContextAddPath(ctx.srcCg, path);
+                    cgContextStrokePath(ctx.srcCg)
+                  }
+                }
+              };
+              cgPathRelease(path)
+            },
+          }
+        };
+
+        if (@usedLayer) cgContextEndTransparencyLayer(ctx.srcCg);
+        cgContextRestoreGState(ctx.srcCg)
+      }
+    }
+  }
+
+// ============================================================================
+// Public Entrypoint: Rasterize SVG Bytes into Premultiplied BGRA8 Buffer
+// ============================================================================
+
+/// Rasterize an SVG 1.1 document into a GC-managed premultiplied BGRA8 `ForeignPtr` bitmap.
+pub def svgRasterizeBgra(svgBytes: String, dpr: Float, maxPixDim: Int): Option SvgBitmap =
+  if (strLen(svgBytes) == 0) None
+  else match carafeSrgbColorSpace() {
+    None -> None,
+    Some(cs) -> withAutoreleasePool(() -> {
+      let doc = parseSvgXml(svgBytes);
+      match doc.sdRoot {
+        None -> None,
+        Some(root) if (root.snTag != "svg") -> None,
+        Some(root) -> {
+          let hasVb = cell false;
+          let vbX = cell 0.0; let vbY = cell 0.0; let vbW = cell 0.0; let vbH = cell 0.0;
+          match mapGet(root.snAttrs, "viewbox") {
+            Some(vbStr) if (strLen(vbStr) > 0) -> {
+              let p = cell 0;
+              match (readSvgNum(vbStr, p), readSvgNum(vbStr, p), readSvgNum(vbStr, p), readSvgNum(vbStr, p)) {
+                (Some(x), Some(y), Some(w), Some(h)) if (w > 0.0 && h > 0.0) -> {
+                  vbX <- x; vbY <- y; vbW <- w; vbH <- h; hasVb <- true
+                },
+                _ -> (),
+              }
+            },
+            _ -> (),
+          };
+          let (attrW, rawHasW) = parseSvgLength(mapGet(root.snAttrs, "width"), 0.0, 0.0);
+          let (attrH, rawHasH) = parseSvgLength(mapGet(root.snAttrs, "height"), 0.0, 0.0);
+          let hasW = rawHasW && attrW > 0.0;
+          let hasH = rawHasH && attrH > 0.0;
+
+          let (svgW0, svgH0) =
+            if (hasW && hasH) (attrW, attrH)
+            else if (hasW && @hasVb) (attrW, attrW * @vbH / @vbW)
+            else if (hasH && @hasVb) (attrH * @vbW / @vbH, attrH)
+            else if (@hasVb) (@vbW, @vbH)
+            else if (hasW) (attrW, attrW)
+            else if (hasH) (attrH, attrH)
+            else (300.0, 150.0);
+
+          let svgW = clampF(1.0, 4096.0, svgW0);
+          let svgH = clampF(1.0, 4096.0, svgH0);
+          if (!@hasVb) { vbX <- 0.0; vbY <- 0.0; vbW <- svgW; vbH <- svgH };
+
+          let scale = if (dpr >= 2.0) minF(dpr, 3.0) else 2.0;
+          let pixWf0 = ceil(svgW * scale);
+          let pixHf0 = ceil(svgH * scale);
+          let cap = intToFloat(if (maxPixDim > 0) maxPixDim else 2048);
+          let (pixWf, pixHf) =
+            if (pixWf0 > cap || pixHf0 > cap) {
+              let k = cap / maxF(pixWf0, pixHf0);
+              (maxF(1.0, floor(pixWf0 * k)), maxF(1.0, floor(pixHf0 * k)))
+            } else (pixWf0, pixHf0);
+          let pixW = floatToInt(pixWf);
+          let pixH = floatToInt(pixHf);
+          if (pixW <= 0 || pixH <= 0) None
+          else {
+            let bpr = pixW * 4;
+            let totalBytes = pixH * bpr;
+            let pixels = foreignAlloc(totalBytes);
+            let ok = withForeign(pixels, (buf: local Ptr) -> {
+              zeroBytes(buf, 0, totalBytes);
+              match cgBitmapContextCreate(buf, pixW, pixH, bpr, cs) {
+                None -> false,
+                Some(cg) -> {
+                  cgContextSetAllowsAntialiasing(cg, true);
+                  cgContextSetShouldAntialias(cg, true);
+                  cgContextSetInterpolationQuality(cg, 3i32); // kCGInterpolationHigh
+                  cgContextSetFillColorSpace(cg, cs);
+                  cgContextSetStrokeColorSpace(cg, cs);
+
+                  // Map SVG Y-down (0..svgW, 0..svgH) to CGBitmapContext top-down memory rows
+                  cgContextTranslateCTM(cg, 0.0, intToFloat(pixH));
+                  cgContextScaleCTM(cg, intToFloat(pixW) / svgW, (0.0 - intToFloat(pixH)) / svgH);
+
+                  if (@hasVb && @vbW > 0.0 && @vbH > 0.0) {
+                    let par = asciiLower(strTrim(match mapGet(root.snAttrs, "preserveaspectratio") {
+                      Some(s) -> s,
+                      None -> "xMidYMid meet",
+                    }));
+                    if (par == "none") {
+                      cgContextScaleCTM(cg, svgW / @vbW, svgH / @vbH);
+                      cgContextTranslateCTM(cg, 0.0 - @vbX, 0.0 - @vbY)
+                    } else {
+                      let sx = svgW / @vbW;
+                      let sy = svgH / @vbH;
+                      let s = if (strContains(par, "slice")) maxF(sx, sy) else minF(sx, sy);
+                      let tx =
+                        if (strContains(par, "xmin")) 0.0
+                        else if (strContains(par, "xmax")) svgW - @vbW * s
+                        else (svgW - @vbW * s) * 0.5;
+                      let ty =
+                        if (strContains(par, "ymin")) 0.0
+                        else if (strContains(par, "ymax")) svgH - @vbH * s
+                        else (svgH - @vbH * s) * 0.5;
+                      cgContextTranslateCTM(cg, tx, ty);
+                      cgContextScaleCTM(cg, s, s);
+                      cgContextTranslateCTM(cg, 0.0 - @vbX, 0.0 - @vbY)
+                    }
+                  };
+
+                  let rctx = SvgRenderCtx {
+                    srcCg: cg,
+                    srcCs: cs,
+                    srcIdMap: doc.sdIdMap,
+                    srcCssRules: doc.sdCssRules,
+                    srcVbW: @vbW,
+                    srcVbH: @vbH,
+                  };
+                  renderSvgNode(rctx, root, defaultSvgStyle(), 0);
+                  cgContextRelease(cg);
+                  true
+                },
+              }
+            });
+            if (ok) Some(SvgBitmap {
+              sbPixels: pixels,
+              sbPixW: pixW,
+              sbPixH: pixH,
+              sbLogicalW: svgW,
+              sbLogicalH: svgH,
+            }) else None
+          }
+        },
+      }
+    }),
+  }
