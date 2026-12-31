@@ -1,0 +1,516 @@
+/// Pure-Sidra port of `tests/macos_ime_test.m` (macOS AppKit NSTextInputClient IME positioning,
+/// trackpad scrollWheel phases, CADisplayLink 4-VSync idle coast, modifiers, and idempotent NSMenu).
+/// Gracefully passes as no-op on non-macOS hosts (`linux` / `windows` CI).
+
+use std.option.{Option, Some, None}
+use std.math.{abs}
+use sys.ffi.{toInt, ptrFromInt, fnPtrTyped}
+use objc.{
+  Id, NSObject, Sel, Class, StateKey,
+  sel, cls, nsString, fromNSStringPtr,
+  idAdopt, idRetain, withId, withAutoreleasePool,
+  objcClass, objcSel, msgSend0,
+  classBuilderNew, classBuilderRegister, stateSet, stateGet,
+}
+use carafe.sdk_apple.types.{CGPoint, CGSize, CGRect}
+use carafe.apple.ffi.{
+  CAFrameRateRange, isMacHost, ptrIsNonNull, cbAddMethod,
+  lmsg0, lmsg1LPtr, lmsgVoid0, lmsgVoid1LPtr, lmsgI64_0, lmsgF64_0,
+}
+use carafe.apple.callbacks.{
+  setAppleImePreeditHook, setAppleImeCommitHook, setAppleImeInfoHook,
+  setAppleImeCaretRectHook, setAppleScrollWheelPhaseHook,
+}
+use carafe.apple.macos.{
+  macosFocusIme, macosBlurIme, macosModifiers, macosAddMenuItem,
+  macosTestCreateView, macosTestConfigureView, macosTestRedrawCalls,
+  macosTestViewFirstRect, macosTestViewSelectedRange, macosTestViewMarkedRange,
+  macosTestViewHasMarkedText, macosTestViewSetMarkedText, macosTestViewInsertText,
+  macosTestViewSyncImeCoords, macosTestViewWakeDisplayLink,
+  macosTestViewSetMockDisplayLink, macosTestViewTickDisplayLink, macosTestViewDispatchScroll,
+}
+
+extern "objc_msgSend" def c_mtWinInit(o: local Ptr, s: Sel, r: CGRect, mask: Int, backing: Int, deferFlag: Bool): Option Ptr
+extern "objc_msgSend" def c_mtRect0(o: local Ptr, s: Sel): CGRect
+extern "objc_msgSend" def c_mtConvertRect(o: local Ptr, s: Sel, r: CGRect, v: Option Ptr): CGRect
+extern "objc_msgSend" def c_mtSetOrigin(o: local Ptr, s: Sel, pt: CGPoint): Void
+extern "objc_msgSend" def c_mtBool0(o: local Ptr, s: Sel): Bool
+extern "objc_msgSend" def c_mtVoidBool(o: local Ptr, s: Sel, b: Bool): Void
+extern "objc_msgSend" def c_mtMenuInitTitle(o: local Ptr, s: Sel, t: local Ptr): Option Ptr
+extern "objc_msgSend" def c_mtMenuItemInit(o: local Ptr, s: Sel, t: local Ptr, a: Option Sel, ke: local Ptr): Option Ptr
+extern "objc_msgSend" def c_mtItemAtIdx(o: local Ptr, s: Sel, idx: Int): Option Ptr
+extern "objc_msgSend" def c_mtItemWithTitle(o: local Ptr, s: Sel, t: local Ptr): Option Ptr
+
+// ============================================================================
+// Mock ObjC Classes for Headless AppKit Testing
+// ============================================================================
+
+data MockWinState { mwScale: Cell Float }
+data MockScrollState {
+  msPrecise: Cell Bool,
+  msDx: Cell Float,
+  msDy: Cell Float,
+  msPhase: Cell Int,
+  msMPhase: Cell Int,
+  msLocX: Cell Float,
+  msLocY: Cell Float,
+}
+data MockDlState {
+  mdPaused: Cell Bool,
+  mdTs: Cell Float,
+  mdTargetTs: Cell Float,
+}
+
+def gMockWinKey: Cell (Option (StateKey MockWinState)) = cell None
+def gMockScrollKey: Cell (Option (StateKey MockScrollState)) = cell None
+def gMockDlKey: Cell (Option (StateKey MockDlState)) = cell None
+
+def impMockWinScale(selfPtr: Ptr, _c: Ptr): Float =
+  match @gMockWinKey {
+    Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.mwScale, None -> 1.0 },
+    None -> 1.0,
+  }
+
+def impMockScrollPrecise(selfPtr: Ptr, _c: Ptr): Bool =
+  match @gMockScrollKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.msPrecise, None -> false }, None -> false }
+def impMockScrollDx(selfPtr: Ptr, _c: Ptr): Float =
+  match @gMockScrollKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.msDx, None -> 0.0 }, None -> 0.0 }
+def impMockScrollDy(selfPtr: Ptr, _c: Ptr): Float =
+  match @gMockScrollKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.msDy, None -> 0.0 }, None -> 0.0 }
+def impMockScrollPhase(selfPtr: Ptr, _c: Ptr): Int =
+  match @gMockScrollKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.msPhase, None -> 0 }, None -> 0 }
+def impMockScrollMPhase(selfPtr: Ptr, _c: Ptr): Int =
+  match @gMockScrollKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.msMPhase, None -> 0 }, None -> 0 }
+def impMockScrollLoc(selfPtr: Ptr, _c: Ptr): CGPoint =
+  match @gMockScrollKey {
+    Some(k) -> match stateGet(selfPtr, k) {
+      Some(st) -> CGPoint { x: @st.msLocX, y: @st.msLocY },
+      None -> CGPoint { x: 0.0, y: 0.0 },
+    },
+    None -> CGPoint { x: 0.0, y: 0.0 },
+  }
+
+def impMockDlIsPaused(selfPtr: Ptr, _c: Ptr): Bool =
+  match @gMockDlKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.mdPaused, None -> false }, None -> false }
+def impMockDlSetPaused(selfPtr: Ptr, _c: Ptr, b: Bool): Void =
+  match @gMockDlKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> st.mdPaused <- b, None -> () }, None -> () }
+def impMockDlTs(selfPtr: Ptr, _c: Ptr): Float =
+  match @gMockDlKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.mdTs, None -> 0.0 }, None -> 0.0 }
+def impMockDlTargetTs(selfPtr: Ptr, _c: Ptr): Float =
+  match @gMockDlKey { Some(k) -> match stateGet(selfPtr, k) { Some(st) -> @st.mdTargetTs, None -> 0.0 }, None -> 0.0 }
+def impMockDlSetRange(_s: Ptr, _c: Ptr, _r: CAFrameRateRange): Void = ()
+def impMockDlInvalidate(_s: Ptr, _c: Ptr): Void = ()
+
+def ensureMockClasses(): Void = {
+  match @gMockWinKey {
+    Some(_) -> (),
+    None -> match classBuilderNew("NSWindow", "CarafeTestMockWindow") {
+      Some(b) -> {
+        let _ = cbAddMethod(b, "backingScaleFactor", fnPtrTyped(impMockWinScale), "d@:");
+        gMockWinKey <- Some(classBuilderRegister(b))
+      },
+      None -> (),
+    },
+  };
+  match @gMockScrollKey {
+    Some(_) -> (),
+    None -> match classBuilderNew("NSObject", "CarafeTestMockScrollEvent") {
+      Some(b) -> {
+        let _ = cbAddMethod(b, "hasPreciseScrollingDeltas", fnPtrTyped(impMockScrollPrecise), "B@:");
+        let _ = cbAddMethod(b, "scrollingDeltaX", fnPtrTyped(impMockScrollDx), "d@:");
+        let _ = cbAddMethod(b, "scrollingDeltaY", fnPtrTyped(impMockScrollDy), "d@:");
+        let _ = cbAddMethod(b, "phase", fnPtrTyped(impMockScrollPhase), "Q@:");
+        let _ = cbAddMethod(b, "momentumPhase", fnPtrTyped(impMockScrollMPhase), "Q@:");
+        let _ = cbAddMethod(b, "locationInWindow", fnPtrTyped(impMockScrollLoc), "{CGPoint=dd}@:");
+        gMockScrollKey <- Some(classBuilderRegister(b))
+      },
+      None -> (),
+    },
+  };
+  match @gMockDlKey {
+    Some(_) -> (),
+    None -> match classBuilderNew("NSObject", "CarafeTestMockDisplayLink") {
+      Some(b) -> {
+        let _ = cbAddMethod(b, "isPaused", fnPtrTyped(impMockDlIsPaused), "B@:");
+        let _ = cbAddMethod(b, "setPaused:", fnPtrTyped(impMockDlSetPaused), "v@:B");
+        let _ = cbAddMethod(b, "timestamp", fnPtrTyped(impMockDlTs), "d@:");
+        let _ = cbAddMethod(b, "targetTimestamp", fnPtrTyped(impMockDlTargetTs), "d@:");
+        let _ = cbAddMethod(b, "setPreferredFrameRateRange:", fnPtrTyped(impMockDlSetRange), "v@:{CAFrameRateRange=fff}");
+        let _ = cbAddMethod(b, "invalidate", fnPtrTyped(impMockDlInvalidate), "v@:");
+        gMockDlKey <- Some(classBuilderRegister(b))
+      },
+      None -> (),
+    },
+  }
+}
+
+def approx(a: Float, b: Float): Bool = abs(a - b) < 0.01
+
+def expectedScreenRect(win: Id NSObject, view: Id NSObject, localFlipped: CGRect): CGRect =
+  withId(win, (wp: local Ptr) -> withId(view, (vp: local Ptr) -> {
+    let winFrame = c_mtRect0(wp, sel("frame"));
+    let bounds = c_mtRect0(vp, sel("bounds"));
+    let viewInWin = c_mtConvertRect(vp, sel("convertRect:toView:"), bounds, None);
+    let winY = viewInWin.origin.y + (bounds.size.height - (localFlipped.origin.y + localFlipped.size.height));
+    let winX = viewInWin.origin.x + localFlipped.origin.x;
+    CGRect {
+      origin: CGPoint { x: winFrame.origin.x + winX, y: winFrame.origin.y + winY },
+      size: CGSize { width: localFlipped.size.width, height: localFlipped.size.height },
+    }
+  }))
+
+def assertRectEq(got: CGRect, exp: CGRect): Void = {
+  assert(approx(got.origin.x, exp.origin.x));
+  assert(approx(got.origin.y, exp.origin.y));
+  assert(approx(got.size.width, exp.size.width));
+  assert(approx(got.size.height, exp.size.height))
+}
+
+def main(): Void = {
+  if (!isMacHost()) {
+    printLn("  [SKIP] Non-macOS host: skipped macOS AppKit IME/DisplayLink/NSMenu tests")
+  } else {
+    withAutoreleasePool(() -> {
+      let app = msgSend0(objcClass("NSApplication"), objcSel("sharedApplication"));
+      assert(ptrIsNonNull(app));
+      ensureMockClasses();
+
+      // Mock IME state
+      let bridgeEnabled = cell true;
+      let focused = cell true;
+      let selStart = cell 12;
+      let selEnd = cell 12;
+      let cursor = cell 12;
+      let imeGen = cell 1;
+      let originX = cell 56.0;
+      let originY = cell 512.0;
+      let scrollY = cell 0.0;
+      let charAdv = cell 10.0;
+      let lineH = cell 20.0;
+      let lineWrapChars = cell 0;
+      let lastPreedit = cell "";
+      let lastCommit = cell "";
+      let invCount = cell 0;
+
+      // Wheel state
+      let wheelCalls = cell 0;
+      let wheelEndCalls = cell 0;
+      let wheelPhaseCalls = cell 0;
+      let wheelLastPhase = cell -1;
+      let wheelLastMPhase = cell -1;
+      let wheelPhaseDy = cell 0.0;
+
+      setAppleImePreeditHook(Some((pre: String) -> {
+        lastPreedit <- pre;
+        imeGen <- @imeGen + 1
+      }));
+      setAppleImeCommitHook(Some((txt: String) -> {
+        lastCommit <- txt;
+        lastPreedit <- "";
+        let u16 = objc.utf16Length(txt);
+        cursor <- @cursor + u16;
+        selStart <- @cursor;
+        selEnd <- @cursor;
+        imeGen <- @imeGen + 1
+      }));
+      setAppleImeInfoHook(Some((field: Int) ->
+        if (!@bridgeEnabled) -999999
+        else if (field == 0) (if (@focused) 1 else 0)
+        else if (field == 2) @selStart
+        else if (field == 3) @selEnd
+        else if (field == 5) @selStart
+        else if (field == 6) @cursor
+        else if (field == 8) @imeGen
+        else 0
+      ));
+      setAppleImeCaretRectHook(Some((u16Pos: Int, field: Int) ->
+        if (!@bridgeEnabled || !@focused || u16Pos < 0) -1.0
+        else {
+          let row = if (@lineWrapChars > 0) u16Pos / @lineWrapChars else 0;
+          let col = if (@lineWrapChars > 0) u16Pos % @lineWrapChars else u16Pos;
+          let x = @originX + intToFloat(col) * @charAdv;
+          let y = @originY - @scrollY + intToFloat(row) * @lineH;
+          if (field == 0) x else if (field == 1) y else if (field == 2) @lineH else -1.0
+        }
+      ));
+      setAppleScrollWheelPhaseHook(Some((_x: Float, _y: Float, dx: Float, dy: Float, phase: Int, mPhase: Int) -> {
+        wheelPhaseCalls <- @wheelPhaseCalls + 1;
+        wheelPhaseDy <- dy;
+        wheelLastPhase <- phase;
+        wheelLastMPhase <- mPhase;
+        if (abs(dx) >= 0.000001 || abs(dy) >= 0.000001) wheelCalls <- @wheelCalls + 1;
+        if (phase == 5 || phase == 6 || mPhase == 5 || mPhase == 6) wheelEndCalls <- @wheelEndCalls + 1
+      }));
+
+      let viewW = 800.0;
+      let viewH = 600.0;
+      let initContent = CGRect { origin: CGPoint { x: 240.0, y: 180.0 }, size: CGSize { width: viewW, height: viewH } };
+      let winAlloc = msgSend0(objcClass("CarafeTestMockWindow"), objcSel("alloc"));
+      let winOpt = c_mtWinInit(winAlloc, sel("initWithContentRect:styleMask:backing:defer:"), initContent, 1 | 2 | 8, 2, false);
+      assert(match winOpt { Some(_) -> true, None -> false });
+      let win: Id NSObject = match winOpt { Some(p) -> idAdopt(p), None -> idRetain(objcClass("NSObject")) };
+      let winSt = MockWinState { mwScale: cell 2.0 };
+      match @gMockWinKey {
+        Some(k) -> withId(win, (wp: local Ptr) -> match ptrFromInt(toInt(wp)) {
+          Some(p) -> { let _ = stateSet(p, k, winSt); () },
+          None -> (),
+        }),
+        None -> (),
+      };
+
+      let viewOpt = macosTestCreateView(viewW, viewH);
+      assert(match viewOpt { Some(_) -> true, None -> false });
+      let view = match viewOpt { Some(v) -> v, None -> idRetain(objcClass("NSObject")) };
+      macosTestConfigureView(view, Some(() -> { invCount <- @invCount + 1 }), true);
+      withId(win, (wp: local Ptr) -> withId(view, (vp: local Ptr) -> lmsgVoid1LPtr(wp, "setContentView:", vp)));
+
+      // Verify isFlipped == YES & titled window has titlebar height > 0
+      assert(withId(view, (vp: local Ptr) -> c_mtBool0(vp, sel("isFlipped"))));
+      let titlebarH = withId(win, (wp: local Ptr) -> {
+        let wf = c_mtRect0(wp, sel("frame"));
+        let cl = c_mtRect0(wp, sel("contentLayoutRect"));
+        wf.size.height - cl.size.height
+      });
+      assert(titlebarH > 0.0);
+
+      // 1. Focus composer box at bottom of window (40, 500, 720, 80) while caret is at u16=12.
+      macosFocusIme(7, "hello world!", 40.0, 500.0, 720.0, 80.0, "enter");
+      let (sLoc, sLen) = macosTestViewSelectedRange(view);
+      assert(sLoc == 12 && sLen == 0);
+      let (mLoc0, _) = macosTestViewMarkedRange(view);
+      assert(mLoc0 < 0 || mLoc0 > 1000000000); // NSNotFound
+
+      // 2. firstRectForCharacterRange returns caret rect (flipped Y, non-zero window, logical pt at 2x DPR)
+      let (got, aLoc, aLen) = macosTestViewFirstRect(view, 12, 0);
+      assert(aLoc == 12 && aLen == 0);
+      let expCaret = expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 176.0, y: 512.0 }, size: CGSize { width: 1.0, height: 20.0 } });
+      assertRectEq(got, expCaret);
+
+      // 3. setMarkedText tracks markedOrigin/markedSelectedRange and live preedit span
+      let invBefore = @invCount;
+      macosTestViewSetMarkedText(view, "nihao", 5, 0);
+      assert(@lastPreedit == "nihao");
+      assert(@invCount > invBefore);
+      let (mkLoc, mkLen) = macosTestViewMarkedRange(view);
+      assert(mkLoc == 12 && mkLen == 5);
+      let (msLoc, msLen) = macosTestViewSelectedRange(view);
+      assert(msLoc == 17 && msLen == 0);
+      let (gotMk, mkALoc, mkALen) = macosTestViewFirstRect(view, mkLoc, mkLen);
+      assert(mkALoc == 12 && mkALen == 5);
+      assertRectEq(gotMk, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 176.0, y: 512.0 }, size: CGSize { width: 50.0, height: 20.0 } }));
+      let (gotNf, nfLoc, nfLen) = macosTestViewFirstRect(view, 9223372036854775807, 0);
+      assert(nfLoc == 17 && nfLen == 0);
+      assertRectEq(gotNf, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 226.0, y: 512.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+
+      // 4. insertText commits, clears marked state, and advances caret
+      let invBefore2 = @invCount;
+      macosTestViewInsertText(view, "你好");
+      assert(!macosTestViewHasMarkedText(view));
+      assert(@lastCommit == "你好");
+      let (cLoc, cLen) = macosTestViewSelectedRange(view);
+      assert(cLoc == 14 && cLen == 0);
+      assert(@invCount > invBefore2);
+      let (gotPost, _, _) = macosTestViewFirstRect(view, 14, 0);
+      assertRectEq(gotPost, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 196.0, y: 512.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+
+      // 5. Multiline wrap + scroll offset
+      lineWrapChars <- 10;
+      scrollY <- 20.0;
+      let (gotScr, _, _) = macosTestViewFirstRect(view, 14, 0);
+      assertRectEq(gotScr, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 96.0, y: 512.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+      let (gotWrap, _, _) = macosTestViewFirstRect(view, 8, 6);
+      assertRectEq(gotWrap, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 136.0, y: 492.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+
+      // 6. Clamping when caret scrolls outside view bounds
+      scrollY <- 800.0;
+      let (gotTop, _, _) = macosTestViewFirstRect(view, 14, 0);
+      assertRectEq(gotTop, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 96.0, y: 0.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+      scrollY <- -400.0;
+      let (gotBot, _, _) = macosTestViewFirstRect(view, 14, 0);
+      assertRectEq(gotBot, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 96.0, y: viewH - 20.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+      scrollY <- 0.0;
+
+      // 7. Window move updates screen coords and invalidates character coordinates
+      let invBefore3 = @invCount;
+      withId(win, (wp: local Ptr) -> c_mtSetOrigin(wp, sel("setFrameOrigin:"), CGPoint { x: 400.0, y: 300.0 }));
+      withId(view, (vp: local Ptr) -> lmsgVoid1LPtr(vp, "windowDidMove:", vp));
+      assert(@invCount > invBefore3);
+      let (gotMoved, _, _) = macosTestViewFirstRect(view, 14, 0);
+      assertRectEq(gotMoved, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 96.0, y: 532.0 }, size: CGSize { width: 1.0, height: 20.0 } }));
+
+      // 8. DPR invariance (2x -> 1x)
+      winSt.mwScale <- 1.0;
+      let (got1x, _, _) = macosTestViewFirstRect(view, 14, 0);
+      assertRectEq(got1x, gotMoved);
+
+      // 9. syncImeCoordsIfNeeded invalidates on caret/gen change
+      macosTestViewSyncImeCoords(view);
+      let invBefore4 = @invCount;
+      cursor <- 18;
+      imeGen <- @imeGen + 1;
+      macosTestViewSyncImeCoords(view);
+      assert(@invCount > invBefore4);
+
+      // 10. Switching input clears marked state; fallback to g_ime_rect when bridge unavailable
+      macosTestViewSetMarkedText(view, "abc", 3, 0);
+      assert(macosTestViewHasMarkedText(view));
+      macosFocusIme(99, "", 10.0, 20.0, 200.0, 36.0, "search");
+      assert(!macosTestViewHasMarkedText(view));
+      bridgeEnabled <- false;
+      let (gotFb, _, _) = macosTestViewFirstRect(view, 0, 0);
+      assertRectEq(gotFb, expectedScreenRect(win, view, CGRect { origin: CGPoint { x: 10.0, y: 20.0 }, size: CGSize { width: 200.0, height: 36.0 } }));
+      macosBlurIme();
+
+      // 11. Trackpad scrollWheel phase + momentumPhase forwarding
+      let evRaw = msgSend0(msgSend0(objcClass("CarafeTestMockScrollEvent"), objcSel("alloc")), objcSel("init"));
+      let evObj: Id NSObject = idAdopt(evRaw);
+      let evSt = MockScrollState {
+        msPrecise: cell true, msDx: cell 0.0, msDy: cell 0.0,
+        msPhase: cell 0, msMPhase: cell 0, msLocX: cell 120.0, msLocY: cell 200.0,
+      };
+      match @gMockScrollKey {
+        Some(k) -> withId(evObj, (ep: local Ptr) -> match ptrFromInt(toInt(ep)) {
+          Some(p) -> { let _ = stateSet(p, k, evSt); () },
+          None -> (),
+        }),
+        None -> (),
+      };
+
+      evSt.msPhase <- 32; evSt.msMPhase <- 0; evSt.msDx <- 0.0; evSt.msDy <- 0.0; // MayBegin
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 1 && @wheelLastPhase == 1 && @wheelLastMPhase == 0 && @wheelCalls == 0);
+
+      evSt.msPhase <- 1; // Began
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 2 && @wheelLastPhase == 2 && @wheelLastMPhase == 0);
+
+      evSt.msPhase <- 2; // Stationary
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 3 && @wheelLastPhase == 4 && @wheelLastMPhase == 0 && @wheelEndCalls == 0);
+
+      evSt.msPhase <- 4; evSt.msDy <- -14.0; // Changed
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 4 && @wheelLastPhase == 3 && @wheelLastMPhase == 0 && approx(@wheelPhaseDy, 14.0));
+
+      evSt.msPhase <- 8; evSt.msDx <- 0.0; evSt.msDy <- 0.0; // Ended
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 5 && @wheelLastPhase == 5 && @wheelLastMPhase == 0 && @wheelEndCalls == 1);
+
+      evSt.msPhase <- 0; evSt.msMPhase <- 1; evSt.msDy <- -18.0; // Momentum Began
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 6 && @wheelLastPhase == 0 && @wheelLastMPhase == 2 && approx(@wheelPhaseDy, 18.0));
+
+      evSt.msMPhase <- 8; evSt.msDy <- 0.0; // Momentum Ended
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 7 && @wheelLastPhase == 0 && @wheelLastMPhase == 5 && @wheelEndCalls == 2);
+
+      evSt.msMPhase <- 16; // Momentum Cancelled
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 8 && @wheelLastPhase == 0 && @wheelLastMPhase == 6 && @wheelEndCalls == 3);
+
+      // Discrete mouse wheel
+      evSt.msPrecise <- false; evSt.msPhase <- 0; evSt.msMPhase <- 0; evSt.msDy <- -2.0;
+      macosTestViewDispatchScroll(view, evObj);
+      assert(@wheelPhaseCalls == 9 && @wheelLastPhase == 0 && @wheelLastMPhase == 0 && approx(@wheelPhaseDy, 28.0));
+
+      // 12. CADisplayLink 4-VSync idle coast
+      let dlViewOpt = macosTestCreateView(viewW, viewH);
+      assert(match dlViewOpt { Some(_) -> true, None -> false });
+      let dlView = match dlViewOpt { Some(v) -> v, None -> idRetain(objcClass("NSObject")) };
+      macosTestConfigureView(dlView, None, true);
+      let dlRaw = msgSend0(msgSend0(objcClass("CarafeTestMockDisplayLink"), objcSel("alloc")), objcSel("init"));
+      let mockDl: Id NSObject = idAdopt(dlRaw);
+      let dlSt = MockDlState { mdPaused: cell false, mdTs: cell 100.0, mdTargetTs: cell (100.0 + 1.0 / 120.0) };
+      match @gMockDlKey {
+        Some(k) -> withId(mockDl, (dp: local Ptr) -> match ptrFromInt(toInt(dp)) {
+          Some(p) -> { let _ = stateSet(p, k, dlSt); () },
+          None -> (),
+        }),
+        None -> (),
+      };
+      macosTestViewSetMockDisplayLink(dlView, Some(mockDl));
+      macosTestViewWakeDisplayLink(dlView);
+      macosTestViewTickDisplayLink(dlView, mockDl); // draws frame; must NOT pause immediately
+      assert(macosTestRedrawCalls(dlView) == 1 && !@dlSt.mdPaused);
+      macosTestViewTickDisplayLink(dlView, mockDl); // idle tick 1
+      assert(macosTestRedrawCalls(dlView) == 1 && !@dlSt.mdPaused);
+      macosTestViewTickDisplayLink(dlView, mockDl); // idle tick 2
+      assert(macosTestRedrawCalls(dlView) == 1 && !@dlSt.mdPaused);
+      macosTestViewTickDisplayLink(dlView, mockDl); // idle tick 3
+      assert(macosTestRedrawCalls(dlView) == 1 && !@dlSt.mdPaused);
+      macosTestViewTickDisplayLink(dlView, mockDl); // idle tick 4 -> pauses
+      assert(macosTestRedrawCalls(dlView) == 1 && @dlSt.mdPaused);
+      // Waking again resets idle coast cleanly
+      dlSt.mdPaused <- false;
+      macosTestViewWakeDisplayLink(dlView);
+      macosTestViewTickDisplayLink(dlView, mockDl);
+      assert(macosTestRedrawCalls(dlView) == 2 && !@dlSt.mdPaused);
+
+      // 13. Live keyboard modifier query returns canonical 4-bit mask (0..15)
+      let liveMods = macosModifiers();
+      assert(liveMods >= 0 && liveMods <= 15);
+
+      // 14. Native menu registration is strictly idempotent (zero duplicate items/separators)
+      let emptyNs = nsString("");
+      let winTitleNs = nsString("Window");
+      let mainMenuOpt = withId(emptyNs, (tp: local Ptr) ->
+        c_mtMenuInitTitle(msgSend0(objcClass("NSMenu"), objcSel("alloc")), sel("initWithTitle:"), tp)
+      );
+      assert(match mainMenuOpt { Some(_) -> true, None -> false });
+      let mainMenu: Id NSObject = match mainMenuOpt { Some(p) -> idAdopt(p), None -> idRetain(objcClass("NSObject")) };
+      let winItemOpt = withId(winTitleNs, (tp: local Ptr) -> withId(emptyNs, (kp: local Ptr) ->
+        c_mtMenuItemInit(msgSend0(objcClass("NSMenuItem"), objcSel("alloc")), sel("initWithTitle:action:keyEquivalent:"), tp, None, kp)
+      ));
+      let winSubOpt = withId(winTitleNs, (tp: local Ptr) ->
+        c_mtMenuInitTitle(msgSend0(objcClass("NSMenu"), objcSel("alloc")), sel("initWithTitle:"), tp)
+      );
+      match (winItemOpt, winSubOpt) {
+        (Some(wi), Some(ws)) -> {
+          let wiId: Id NSObject = idAdopt(wi);
+          let wsId: Id NSObject = idAdopt(ws);
+          withId(wiId, (wip: local Ptr) -> withId(wsId, (wsp: local Ptr) -> lmsgVoid1LPtr(wip, "setSubmenu:", wsp)));
+          withId(mainMenu, (mmp: local Ptr) -> withId(wiId, (wip: local Ptr) -> lmsgVoid1LPtr(mmp, "addItem:", wip)))
+        },
+        _ -> assert(false),
+      };
+      withId(mainMenu, (mmp: local Ptr) -> lmsgVoid1LPtr(app, "setMainMenu:", mmp));
+
+      let pass = cell 0;
+      while (@pass < 2) {
+        let baseId = @pass * 100;
+        macosAddMenuItem("View", "Command Palette…", "P", 12, baseId + 1);
+        macosAddMenuItem("View", "Live Filter Lens…", "F", 12, baseId + 2);
+        macosAddMenuItem("View", "-", "", 0, baseId + 3);
+        macosAddMenuItem("View", "Toggle Sidebar", "b", 4, baseId + 4);
+        macosAddMenuItem("View", "-", "", 0, baseId + 5);
+        macosAddMenuItem("View", "Toggle Light / Dark Theme", "T", 12, baseId + 6);
+        pass <- @pass + 1
+      };
+      let viewTitleNs = nsString("View");
+      let viewTopOpt = withId(mainMenu, (mmp: local Ptr) -> withId(viewTitleNs, (vp: local Ptr) ->
+        c_mtItemWithTitle(mmp, sel("itemWithTitle:"), vp)
+      ));
+      assert(match viewTopOpt { Some(_) -> true, None -> false });
+      match viewTopOpt {
+        Some(vt) -> {
+          let sub = lmsg0(vt, "submenu");
+          assert(ptrIsNonNull(sub));
+          assert(lmsgI64_0(sub, "numberOfItems") == 6);
+          match c_mtItemAtIdx(sub, sel("itemAtIndex:"), 0) { Some(i0) -> assert(lmsgI64_0(i0, "tag") == 101), None -> assert(false) };
+          match c_mtItemAtIdx(sub, sel("itemAtIndex:"), 2) { Some(i2) -> assert(c_mtBool0(i2, sel("isSeparatorItem"))), None -> assert(false) };
+          match c_mtItemAtIdx(sub, sel("itemAtIndex:"), 3) { Some(i3) -> assert(lmsgI64_0(i3, "tag") == 104), None -> assert(false) };
+          match c_mtItemAtIdx(sub, sel("itemAtIndex:"), 4) { Some(i4) -> assert(c_mtBool0(i4, sel("isSeparatorItem"))), None -> assert(false) };
+          match c_mtItemAtIdx(sub, sel("itemAtIndex:"), 5) { Some(i5) -> assert(lmsgI64_0(i5, "tag") == 106), None -> assert(false) }
+        },
+        None -> assert(false),
+      };
+
+      setAppleImePreeditHook(None);
+      setAppleImeCommitHook(None);
+      setAppleImeInfoHook(None);
+      setAppleImeCaretRectHook(None);
+      setAppleScrollWheelPhaseHook(None);
+      printLn("ALL macOS IME/Trackpad/DisplayLink/NSMenu tests PASSED")
+    })
+  }
+}

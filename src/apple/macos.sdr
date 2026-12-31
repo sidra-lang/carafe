@@ -1,0 +1,2912 @@
+/// Pure-Sidra macOS AppKit Shell (`carafe.apple.macos`).
+///
+/// Full zero-Objective-C-source migration of `host/apple/carafe_macos.m`:
+/// - `NSApplication`, transparent-titlebar `NSWindow` + unified `NSToolbar`, `NSMenu` bar
+/// - `CarafeMetalView` (`NSView` subclass via `ClassBuilder` adopting `NSTextInputClient`,
+///   `NSWindowDelegate`, `NSDraggingDestination`)
+/// - `CADisplayLink` ProMotion pacing (80–120Hz + adaptive idle coast + `CATransaction` resize sync)
+/// - Trackpad phased `scrollWheel:` / `magnifyWithEvent:`, mouse drag / titlebar hit-test / cursors
+/// - `NSTextInputClient` CJK IME (`firstRectForCharacterRange:actualRange:` with `NSRangePointer`)
+/// - `NSPasteboard` text/HTML/image(PNG/JPEG/GIF/WebP/TIFF->PNG)/Finder file URLs + `NSOpenPanel`/`NSSavePanel`
+/// - `--smoke` and Retina Metal `--shot out.png` CLI modes, owning `main()` directly from Sidra.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecSet, vecClear}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapClear}
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut, mvarRead}
+use std.math.{abs, floor, ceil}
+use std.str.{strTrim, strSplitChar, strStartsWith, strEndsWith, intToStr, parseFloat}
+use sys.env.{args}
+use sys.time.{monotonicNanos}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+use sys.ffi.{
+  withStack, withForeign, ptrFromInt, toInt, fnPtrTyped,
+}
+use objc.{
+  Id, Ref, Sel, Class, NSObject, NSString, NSData, StateKey,
+  sel, cls, nsString, fromNSString, fromNSStringPtr, unsafeCastId, utf16Length,
+  idAdopt, idRetain, withId, withAutoreleasePool, withObjcSuper,
+  objcClass, objcSel, objcRetainRaw, objcReleaseRaw,
+  classBuilderNew, classBuilderAddMethod, classBuilderAddProtocol, classBuilderRegister,
+  stateSet, stateGet,
+  objcBlock0, objcBlock1Ptr, objcBlock1I64,
+  dispatchIsMainThread, dispatchMainAsync, dispatchGlobalAsync, QosUserInitiated,
+  msgSend0, msgSend1Ptr, msgSendVoid0, msgSendVoid1Ptr, msgSendI64_0,
+}
+use carafe.color.{colorRaw}
+use carafe.paint.{FrameBuffers}
+use carafe.async.{AsyncHost}
+use carafe.app.{HostBridge, setNativeInputEditMenu}
+use carafe.host.{NativeHostHooks, registerNativeHostHooks}
+use carafe.sdk_apple.types.{
+  CGPoint, CGSize, CGRect, NSRange,
+  MTLPixelFormat, mtlPixelFormatBGRA8Unorm,
+}
+use carafe.sdk_apple.classes.{
+  CAMetalLayer, CAMetalDrawable, MTLTexture,
+  asNSObject,
+}
+use carafe.sdk_apple.foundation.{
+  nsurlURLWithString, nsurlFileURLWithPath, nsurlPath, nsurlIsFileURL,
+  nsurlLastPathComponent, nsurlPathExtension, nsurlURLByResolvingSymlinksInPath,
+  nsurlStartAccessingSecurityScopedResource, nsurlStopAccessingSecurityScopedResource,
+  nsFileManagerDefaultManager, nsuuidUUID, nsuuidUUIDString,
+  nsRunLoopMainRunLoop, nsOperationQueueMainQueue,
+  nsArrayCount, nsArrayObjectAtIndex,
+}
+use carafe.sdk_apple.metal.{
+  caLayerLayer, caLayerContentsScale, caLayerSetContentsScale,
+  caLayerSetOpaque, caLayerSetContentsGravity, caLayerSetBackgroundColor,
+  caMetalLayerSetDevice, caMetalLayerSetPixelFormat,
+  caMetalLayerDrawableSize, caMetalLayerSetDrawableSize,
+  caMetalLayerPresentsWithTransaction, caMetalLayerSetPresentsWithTransaction,
+  caMetalDrawableTexture, mtlTextureWidth, mtlTextureHeight,
+}
+use carafe.apple.ffi.{
+  CAFrameRateRange, isMacHost, ptrIsNonNull, asciiLower, appleConstPtr,
+  cfRelease, carafeSrgbColorSpace, cgColorCreateRgba, cgColorRelease,
+  cgEventSourceFlagsStateCombined, caCurrentMediaTime,
+  convertTiffNsDataToPng, formatTimestampedPasteName, nsRangeWriteOut,
+  lmsg0, lmsg1Ptr, lmsg1LPtr, lmsgVoid0, lmsgVoid1LPtr, lmsgI64_0, lmsgF64_0,
+  isKindOfClassRaw, nsNumberInt, nsMutDictNew, nsMutDictSetRawKeyValId, nsMutArrayNew, nsMutArrayAddId,
+  nsDataFromString, cbAddMethod,
+}
+use carafe.apple.callbacks.{
+  appleScheduleRedraw, setAppleScheduleRedrawHook,
+  cbCarafeInit, cbCarafeStepFrame,
+  cbCarafePointerMove, cbCarafePointerDrag, cbCarafePointerDown, cbCarafePointerUp,
+  cbCarafeScrollWheelPhase, cbCarafePinchZoom,
+  cbCarafeKeyDown, cbCarafeImePreedit, cbCarafeImeCommit,
+  cbCarafeImeInfo, cbCarafeImeCaretRect,
+  cbCarafeSetWindowChrome, cbCarafeWindowHitTest,
+  cbCarafeOnLifecycle, cbCarafeOnFilePicked, cbCarafeOnFileHandle,
+  cbCarafeOnPathDialog, cbCarafeOnOpenFilePath, cbCarafeOnMenuAction,
+  cbCarafeFilePasteInfo, cbCarafeOnFilePasted, cbCarafeOnClipboard,
+}
+use carafe.apple.async_host.{
+  appleSystemLocale, appleMeasureText, appleConfigureFontSlot, appleInvalidateFonts,
+  appleRegisterFileHandlePath, appleFilePath, appleFileClose, appleCopyForPick,
+  appleHttpSend, appleHttpSendBytes, appleHttpSendFileSlice, appleHttpAbort,
+  appleSseOpen, appleSseClose, appleTimerStart, appleTimerStop,
+}
+use carafe.apple.metal_renderer.{
+  MetalRenderer, metalDefaultDevice, metalRendererNew,
+  metalSetViewport, metalRenderIntoTexture,
+  appleHostPresent, appleHostUploadImage, appleMetalNextDrawable,
+  appleMetalPixelSize, appleUpdateDisplayLinkRate,
+  appleMetalPresentScroll, appleMetalPresentElasticScroll,
+  appleCapturedOpCount, appleRenderOffscreenPng,
+}
+
+// ============================================================================
+// Extra ObjC `objc_msgSend` / `objc_msgSendSuper` Signatures for AppKit
+// ============================================================================
+
+extern "objc_msgSend" def c_msgBool0(o: local Ptr, s: Sel): Bool
+extern "objc_msgSend" def c_msgVoidBool(o: local Ptr, s: Sel, v: Bool): Void
+extern "objc_msgSend" def c_msgVoidF64(o: local Ptr, s: Sel, v: Float): Void
+extern "objc_msgSend" def c_msgVoidI64(o: local Ptr, s: Sel, v: Int): Void
+extern "objc_msgSend" def c_msgVoid2Ptr(o: local Ptr, s: Sel, a0: local Ptr, a1: local Ptr): Void
+extern "objc_msgSend" def c_msgVoidPtrOpt(o: local Ptr, s: Sel, a0: Option Ptr): Void
+extern "objc_msgSend" def c_msgVoidPtrI64(o: local Ptr, s: Sel, a0: local Ptr, a1: Int): Void
+extern "objc_msgSend" def c_msgPtrPtrOpt(o: local Ptr, s: Sel, a0: local Ptr, a1: Option Ptr): Option Ptr
+extern "objc_msgSend" def c_msgPtr2LPtr(o: local Ptr, s: Sel, a0: local Ptr, a1: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgPtrCls1LPtr(c: Class, s: Sel, a0: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgPtrCls1Ptr(c: Class, s: Sel, a0: Ptr): Option Ptr
+extern "objc_msgSend" def c_msgPtrCls0(c: Class, s: Sel): Option Ptr
+extern "objc_msgSend" def c_msgVoidClsBool(c: Class, s: Sel, v: Bool): Void
+extern "objc_msgSend" def c_msgVoidCls0(c: Class, s: Sel): Void
+extern "objc_msgSend" def c_msgRect0(o: local Ptr, s: Sel): CGRect
+extern "objc_msgSend" def c_msgPt0(o: local Ptr, s: Sel): CGPoint
+extern "objc_msgSend" def c_msgRect1RectOptPtr(o: local Ptr, s: Sel, r: CGRect, v: Option Ptr): CGRect
+extern "objc_msgSend" def c_msgRect1Rect(o: local Ptr, s: Sel, r: CGRect): CGRect
+extern "objc_msgSend" def c_msgPt1PtOptPtr(o: local Ptr, s: Sel, p: CGPoint, v: Option Ptr): CGPoint
+extern "objc_msgSend" def c_msgInitFrame(o: local Ptr, s: Sel, r: CGRect): Option Ptr
+extern "objc_msgSend" def c_msgInitWin(o: local Ptr, s: Sel, r: CGRect, mask: Int, backing: Int, defer_: Bool): Option Ptr
+extern "objc_msgSend" def c_msgInitTrack(o: local Ptr, s: Sel, r: CGRect, opts: Int, owner: local Ptr, info: Option Ptr): Option Ptr
+extern "objc_msgSend" def c_msgInitMenuItem(o: local Ptr, s: Sel, t: local Ptr, act: Option Ptr, ke: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgAddMenuItem(o: local Ptr, s: Sel, t: local Ptr, act: Option Ptr, ke: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgDisplayLink(o: local Ptr, s: Sel, target: local Ptr, act: Sel): Option Ptr
+extern "objc_msgSend" def c_msgSetFrameRate(o: local Ptr, s: Sel, rng: CAFrameRateRange): Void
+extern "objc_msgSend" def c_msgRunLoopAdd(o: local Ptr, s: Sel, rl: local Ptr, mode: Ptr): Void
+extern "objc_msgSend" def c_msgColorSrgb(c: Class, s: Sel, r: Float, g: Float, b: Float, a: Float): Option Ptr
+extern "objc_msgSend" def c_msgSetStrType(o: local Ptr, s: Sel, str: local Ptr, typ: local Ptr): Bool
+extern "objc_msgSend" def c_msgDataForType(o: local Ptr, s: Sel, typ: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgReadObjs(o: local Ptr, s: Sel, clss: local Ptr, opts: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgCanReadObjs(o: local Ptr, s: Sel, clss: local Ptr, opts: local Ptr): Bool
+extern "objc_msgSend" def c_msgWriteFileAtom(o: local Ptr, s: Sel, path: local Ptr, atom: Bool): Bool
+extern "objc_msgSend" def c_msgB64Enc(o: local Ptr, s: Sel, opts: Int): Option Ptr
+extern "objc_msgSend" def c_msgAttrsErr(o: local Ptr, s: Sel, p: local Ptr, err: Option Ptr): Option Ptr
+extern "objc_msgSend" def c_msgAddObsBlk(o: local Ptr, s: Sel, nm: Ptr, obj: local Ptr, q: local Ptr, blk: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgStdWinBtn(o: local Ptr, s: Sel, btnId: Int): Option Ptr
+extern "objc_msgSend" def c_msgItemAtIdx(o: local Ptr, s: Sel, idx: Int): Option Ptr
+extern "objc_msgSend" def c_msgKeyCode(o: local Ptr, s: Sel): Int
+extern "objc_msgSend" def c_msgVoid1PtrOpt(o: local Ptr, s: Sel, a0: Option Ptr): Void
+extern "objc_msgSend" def c_msgOpenUrl(o: local Ptr, s: Sel, u: local Ptr): Bool
+extern "objc_msgSend" def c_msgPathForRes(o: local Ptr, s: Sel, name: local Ptr, ext: Option Ptr): Option Ptr
+extern "objc_msgSend" def c_msgFirstRect(o: local Ptr, s: Sel, rng: NSRange, outPtr: local Ptr): CGRect
+extern "objc_msgSend" def c_msgRange0(o: local Ptr, s: Sel): NSRange
+extern "objc_msgSend" def c_msgSetMarked(o: local Ptr, s: Sel, str: local Ptr, selR: NSRange, repR: NSRange): Void
+extern "objc_msgSend" def c_msgInsertText(o: local Ptr, s: Sel, str: local Ptr, repR: NSRange): Void
+
+extern "objc_msgSendSuper" def c_superVoid0(sup: local Ptr, s: Sel): Void
+extern "objc_msgSendSuper" def c_superVoid1Ptr(sup: local Ptr, s: Sel, a0: Option Ptr): Void
+extern "objc_msgSendSuper" def c_superVoidSize(sup: local Ptr, s: Sel, sz: CGSize): Void
+extern "objc_msgSendSuper" def c_superInit0(sup: local Ptr, s: Sel): Option Ptr
+extern "objc_msgSendSuper" def c_superInitFrame(sup: local Ptr, s: Sel, r: CGRect): Option Ptr
+
+extern ptr def c_nsTempDirMac(fp: Ptr): Option Ptr
+
+def kNsNotFound: Int = 0x7FFFFFFFFFFFFFFF
+
+// ============================================================================
+// Global Active State & Menu Queues
+// ============================================================================
+
+data PendingMenuItem {
+  pmMenu: String,
+  pmItem: String,
+  pmKey: String,
+  pmMods: Int,
+  pmId: Int,
+}
+
+data MacosViewState {
+  mvSelfAddr: Int,
+  mvMetalLayer: Cell (Option (Id CAMetalLayer)),
+  mvRenderer: Cell (Option MetalRenderer),
+  mvDisplayLink: Cell (Option (Id NSObject)),
+  mvNeedsFrame: Cell Bool,
+  mvForceNextFrame: Cell Bool,
+  mvPresentedScrollThisStep: Cell Bool,
+  mvIdleDisplayTicks: Cell Int,
+  mvMarkedText: Cell String,
+  mvMarkedSelLoc: Cell Int,
+  mvMarkedSelLen: Cell Int,
+  mvMarkedOrigin: Cell Int,
+  mvLastImeStateGen: Cell Int,
+  mvLastImeScreenRect: Cell CGRect,
+  mvHandlingKey: Cell Bool,
+  mvLastDpr: Cell Float,
+  mvPresentedW: Cell Float,
+  mvPresentedH: Cell Float,
+  mvPresentedDpr: Cell Float,
+  mvResizeTxGen: Cell Int,
+  mvLastPacedHz: Cell Float,
+  mvLastResizeDrawTime: Cell Float,
+  mvChromeSynced: Cell Bool,
+  mvLastChromeFs: Cell Bool,
+  mvLastChromeZoomed: Cell Bool,
+  mvLastChromeInsetTop: Cell Float,
+  mvLastChromeInsetLeft: Cell Float,
+  // Optional test hooks for deterministic IME / DisplayLink unit tests
+  mvTestInvalidateHook: Cell (Option (() -> Void)),
+  mvTestSuppressMetalDraw: Cell Bool,
+  mvTestRedrawCalls: Cell Int,
+}
+
+data AppDelegateState {
+  adPendingOpenPaths: Cell (Vec String),
+  adReady: Cell Bool,
+}
+
+def gViewClassKey: Cell (Option (StateKey MacosViewState)) = cell None
+def gAppDelClassKey: Cell (Option (StateKey AppDelegateState)) = cell None
+def gActiveViewPtr: Cell Int = cell 0
+def gActiveViewState: Cell (Option MacosViewState) = cell None
+def gActiveWindow: Cell (Option (Id NSObject)) = cell None
+def gAppDelegate: Cell (Option (Id NSObject)) = cell None
+def gAppDelegateState: Cell (Option AppDelegateState) = cell None
+
+def gPendingMenuItems: Cell (Vec PendingMenuItem) = cell (vecNew())
+def gMenuLastWasUpdate: Cell (Map String Bool) = cell (mapNew())
+def gPendingLastWasUpdate: Cell (Map String Bool) = cell (mapNew())
+
+def gImeRect: Cell CGRect = cell (CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } })
+def gImeInputId: Cell Int = cell -1
+def gImeActive: Cell Bool = cell false
+def gCursorKind: Cell Int = cell 0
+def gRedrawPending: MVar Bool = mvarNew(false)
+def gCustomWinControlsCached: Cell Int = cell -1
+
+def activeViewPtrOpt(): Option Ptr =
+  if (@gActiveViewPtr == 0) None else ptrFromInt(@gActiveViewPtr)
+
+def macosSharedApp(): Option Ptr = c_msgPtrCls0(cls("NSApplication"), sel("sharedApplication"))
+
+// ============================================================================
+// IME Coordinate & Clamping Helpers
+// ============================================================================
+
+def imeBridgeAvailable(): Bool = cbCarafeImeInfo(0) != -999999
+def imeIsFocused(): Bool = imeBridgeAvailable() && cbCarafeImeInfo(0) == 1
+
+pub def macosClampRectToBounds(r: CGRect, bounds: CGRect): CGRect =
+  if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) r
+  else {
+    let w = if (r.size.width > 0.0) (if (r.size.width < bounds.size.width) r.size.width else bounds.size.width) else 1.0;
+    let h = if (r.size.height > 0.0) (if (r.size.height < bounds.size.height) r.size.height else bounds.size.height) else 1.0;
+    let minX = bounds.origin.x;
+    let maxX0 = bounds.origin.x + bounds.size.width - w;
+    let maxX = if (maxX0 > minX) maxX0 else minX;
+    let minY = bounds.origin.y;
+    let maxY0 = bounds.origin.y + bounds.size.height - h;
+    let maxY = if (maxY0 > minY) maxY0 else minY;
+    let x0 = if (r.origin.x > minX) r.origin.x else minX;
+    let x = if (x0 < maxX) x0 else maxX;
+    let y0 = if (r.origin.y > minY) r.origin.y else minY;
+    let y = if (y0 < maxY) y0 else maxY;
+    CGRect { origin: CGPoint { x: x, y: y }, size: CGSize { width: w, height: h } }
+  }
+
+pub def macosImeLocalRect(
+  rangeLoc: Int, rangeLen: Int, fallbackU16: Int,
+  fallbackBox: CGRect, viewBounds: CGRect, hasCaretBridge: Bool
+): (CGRect, Int, Int) = {
+  let startU16 = if (rangeLoc == kNsNotFound) fallbackU16 else rangeLoc;
+  let lenU16 = if (rangeLoc == kNsNotFound) 0 else rangeLen;
+  if (hasCaretBridge) {
+    let sx = cbCarafeImeCaretRect(startU16, 0);
+    let sy = cbCarafeImeCaretRect(startU16, 1);
+    let sh = cbCarafeImeCaretRect(startU16, 2);
+    if (sh > 0.0) {
+      let sw = if (lenU16 > 0) {
+        let ex = cbCarafeImeCaretRect(startU16 + lenU16, 0);
+        let ey = cbCarafeImeCaretRect(startU16 + lenU16, 1);
+        let eh = cbCarafeImeCaretRect(startU16 + lenU16, 2);
+        if (eh > 0.0 && abs(ey - sy) < 1.0 && ex >= sx) {
+          if (ex - sx > 1.0) ex - sx else 1.0
+        } else 1.0
+      } else 1.0;
+      (macosClampRectToBounds(CGRect { origin: CGPoint { x: sx, y: sy }, size: CGSize { width: sw, height: sh } }, viewBounds), startU16, lenU16)
+    } else (macosClampRectToBounds(fallbackBox, viewBounds), startU16, lenU16)
+  } else (macosClampRectToBounds(fallbackBox, viewBounds), startU16, lenU16)
+}
+
+// ============================================================================
+// System Queries, Window Chrome, Appearance & Cursor
+// ============================================================================
+
+pub def macosReducedMotion(): Bool =
+  if (!isMacHost()) false
+  else match c_msgPtrCls0(cls("NSWorkspace"), sel("sharedWorkspace")) {
+    Some(ws) -> c_msgBool0(ws, sel("accessibilityDisplayShouldReduceMotion")),
+    None -> false,
+  }
+
+pub def macosDarkMode(): Bool =
+  if (!isMacHost()) false
+  else withAutoreleasePool(() ->
+    match macosSharedApp() {
+      None -> false,
+      Some(app) -> {
+        let eff = lmsg0(app, "effectiveAppearance");
+        if (!ptrIsNonNull(eff)) false
+        else match (appleConstPtr("NSAppearanceNameAqua"), appleConstPtr("NSAppearanceNameDarkAqua")) {
+          (Some(aqua), Some(darkAqua)) -> {
+            let arr = nsMutArrayNew();
+            let aId: Id NSObject = idRetain(aqua);
+            let dId: Id NSObject = idRetain(darkAqua);
+            nsMutArrayAddId(arr, aId);
+            nsMutArrayAddId(arr, dId);
+            let bestRaw = withId(arr, (ap: local Ptr) -> lmsg1LPtr(eff, "bestMatchFromAppearancesWithNames:", ap));
+            if (!ptrIsNonNull(bestRaw)) false
+            else fromNSStringPtr(Some(bestRaw)) == fromNSStringPtr(Some(darkAqua))
+          },
+          _ -> false,
+        }
+      },
+    }
+  )
+
+pub def macosModifiers(): Int =
+  if (!isMacHost()) 0
+  else {
+    let f = cgEventSourceFlagsStateCombined();
+    let m0 = if ((f & 0x00080000) != 0) 1 else 0; // kCGEventFlagMaskAlternate
+    let m1 = if ((f & 0x00040000) != 0) m0 | 2 else m0; // kCGEventFlagMaskControl
+    let m2 = if ((f & 0x00100000) != 0) m1 | 4 else m1; // kCGEventFlagMaskCommand
+    if ((f & 0x00020000) != 0) m2 | 8 else m2 // kCGEventFlagMaskShift
+  }
+
+def usesCustomWindowControls(): Bool = {
+  if (@gCustomWinControlsCached < 0) {
+    let v = match c_msgPtrCls0(cls("NSBundle"), sel("mainBundle")) {
+      None -> 0,
+      Some(mb) -> {
+        let key = nsString("CarafeCustomWindowControls");
+        let val = withId(key, (kp: local Ptr) -> lmsg1LPtr(mb, "objectForInfoDictionaryKey:", kp));
+        if (ptrIsNonNull(val) && c_msgBool0(val, sel("boolValue"))) 1 else 0
+      },
+    };
+    gCustomWinControlsCached <- v
+  };
+  @gCustomWinControlsCached == 1
+}
+
+def applyCustomWindowControls(winPtr: Ptr): Void =
+  if (ptrIsNonNull(winPtr) && usesCustomWindowControls()) {
+    for btnId in [0, 1, 2] {
+      match c_msgStdWinBtn(winPtr, sel("standardWindowButton:"), btnId) {
+        Some(btn) -> {
+          c_msgVoidBool(btn, sel("setHidden:"), true);
+          c_msgVoidF64(btn, sel("setAlphaValue:"), 0.0)
+        },
+        None -> (),
+      }
+    }
+  }
+
+def macosApplyWindowAppearance(dark: Bool, bgRgba: Int): Void = {
+  let winOpt = match @gActiveWindow {
+    Some(w) -> Some(w),
+    None -> match activeViewPtrOpt() {
+      Some(vp) -> {
+        let wRaw = lmsg0(vp, "window");
+        if (ptrIsNonNull(wRaw)) Some(idRetain(wRaw)) else None
+      },
+      None -> None,
+    },
+  };
+  let appNameSym = if (dark) "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua";
+  match (winOpt, appleConstPtr(appNameSym)) {
+    (Some(win), Some(nmPtr)) -> match c_msgPtrCls1Ptr(cls("NSAppearance"), sel("appearanceNamed:"), nmPtr) {
+      Some(appRaw) -> withId(win, (wp: local Ptr) -> {
+        let cur = lmsg0(wp, "appearance");
+        if (!ptrIsNonNull(cur) || toInt(cur) != toInt(appRaw)) {
+          c_msgVoidPtrOpt(wp, sel("setAppearance:"), Some(appRaw))
+        }
+      }),
+      None -> (),
+    },
+    _ -> (),
+  };
+  let r = intToFloat((bgRgba >>> 24) & 0xFF) / 255.0;
+  let g = intToFloat((bgRgba >>> 16) & 0xFF) / 255.0;
+  let b = intToFloat((bgRgba >>> 8) & 0xFF) / 255.0;
+  let a0 = intToFloat(bgRgba & 0xFF) / 255.0;
+  let a = if (a0 < 0.01) 1.0 else a0;
+  match winOpt {
+    Some(win) -> match c_msgColorSrgb(cls("NSColor"), sel("colorWithSRGBRed:green:blue:alpha:"), r, g, b, a) {
+      Some(colRaw) -> withId(win, (wp: local Ptr) -> c_msgVoidPtrOpt(wp, sel("setBackgroundColor:"), Some(colRaw))),
+      None -> (),
+    },
+    None -> (),
+  };
+  match @gActiveViewState {
+    Some(st) -> match (@st.mvMetalLayer, carafeSrgbColorSpace()) {
+      (Some(ml), Some(cs)) -> match cgColorCreateRgba(cs, r, g, b, a) {
+        Some(cg) -> {
+          caLayerSetBackgroundColor(ml, Some(cg));
+          cgColorRelease(cg)
+        },
+        None -> (),
+      },
+      _ -> (),
+    },
+    None -> (),
+  }
+}
+
+pub def macosWindowAction(action: Int): Void =
+  dispatchMainAsync(() -> {
+    let winPtrOpt = match @gActiveWindow {
+      Some(w) -> withId(w, (wp: local Ptr) -> ptrFromInt(toInt(wp))),
+      None -> match activeViewPtrOpt() {
+        Some(vp) -> {
+          let wRaw = lmsg0(vp, "window");
+          if (ptrIsNonNull(wRaw)) Some(wRaw) else None
+        },
+        None -> None,
+      },
+    };
+    match winPtrOpt {
+      None -> (),
+      Some(wp) -> {
+        if (action == 0) c_msgVoidPtrOpt(wp, sel("miniaturize:"), None)
+        else if (action == 1) c_msgVoidPtrOpt(wp, sel("performZoom:"), None)
+        else if (action == 2) c_msgVoidPtrOpt(wp, sel("performClose:"), None)
+        else if (action == 3) c_msgVoidPtrOpt(wp, sel("toggleFullScreen:"), None)
+      },
+    }
+  })
+
+pub def macosSetWindowAppearance(dark: Bool, bgRgba: Int): Void =
+  if (dispatchIsMainThread()) macosApplyWindowAppearance(dark, bgRgba)
+  else dispatchMainAsync(() -> macosApplyWindowAppearance(dark, bgRgba))
+
+def setCursorKindNow(kind: Int): Void = {
+  let selNm =
+    if (kind == 1) "pointingHandCursor"
+    else if (kind == 2) "IBeamCursor"
+    else if (kind == 3) "operationNotAllowedCursor"
+    else if (kind == 4) "resizeLeftRightCursor"
+    else "arrowCursor";
+  match c_msgPtrCls0(cls("NSCursor"), sel(selNm)) {
+    Some(cur) -> lmsgVoid0(cur, "set"),
+    None -> (),
+  }
+}
+
+pub def macosSetCursor(cursor: String): Void = {
+  let kind =
+    if (cursor == "pointer") 1
+    else if (cursor == "text") 2
+    else if (cursor == "not-allowed") 3
+    else if (cursor == "col-resize") 4
+    else 0;
+  gCursorKind <- kind;
+  if (@gActiveViewPtr != 0) {
+    if (dispatchIsMainThread()) setCursorKindNow(kind)
+    else dispatchMainAsync(() -> setCursorKindNow(@gCursorKind))
+  }
+}
+
+// ============================================================================
+// Redraw Scheduling & View Helpers
+// ============================================================================
+
+def viewClearMarkedState(st: MacosViewState): Void = {
+  st.mvMarkedText <- "";
+  st.mvMarkedSelLoc <- 0;
+  st.mvMarkedSelLen <- 0;
+  st.mvMarkedOrigin <- kNsNotFound
+}
+
+def viewInvalidateImeCoords(viewPtr: Ptr, st: MacosViewState): Void =
+  if (!dispatchIsMainThread()) {
+    let addr = toInt(viewPtr);
+    dispatchMainAsync(() -> match ptrFromInt(addr) {
+      Some(vp) -> viewInvalidateImeCoords(vp, st),
+      None -> (),
+    })
+  } else {
+    match @st.mvTestInvalidateHook {
+      Some(f) -> f(),
+      None -> {
+        let winRaw = lmsg0(viewPtr, "window");
+        if (ptrIsNonNull(winRaw)) {
+          let ctxRaw = lmsg0(viewPtr, "inputContext");
+          if (ptrIsNonNull(ctxRaw)) lmsgVoid0(ctxRaw, "invalidateCharacterCoordinates")
+        }
+      },
+    }
+  }
+
+def viewWakeDisplayLink(viewPtr: Ptr, st: MacosViewState): Void = {
+  st.mvNeedsFrame <- true;
+  st.mvIdleDisplayTicks <- 0;
+  match @st.mvDisplayLink {
+    Some(dl) -> withId(dl, (dlp: local Ptr) -> {
+      appleUpdateDisplayLinkRate(dlp, st.mvLastPacedHz);
+      if (c_msgBool0(dlp, sel("isPaused"))) c_msgVoidBool(dlp, sel("setPaused:"), false)
+    }),
+    None -> {
+      let already = mvarTake(gRedrawPending);
+      if (!already) {
+        mvarPut(gRedrawPending, true);
+        let addr = toInt(viewPtr);
+        dispatchMainAsync(() -> {
+          let _ = mvarTake(gRedrawPending);
+          mvarPut(gRedrawPending, false);
+          match ptrFromInt(addr) {
+            Some(vp) -> viewRedrawIfDirty(vp, st, false, false),
+            None -> (),
+          }
+        })
+      } else {
+        mvarPut(gRedrawPending, true)
+      }
+    },
+  }
+}
+
+pub def macosScheduleRedraw(): Void =
+  match (activeViewPtrOpt(), @gActiveViewState) {
+    (Some(vp), Some(st)) ->
+      if (dispatchIsMainThread()) viewWakeDisplayLink(vp, st)
+      else {
+        let already = mvarTake(gRedrawPending);
+        if (!already) {
+          mvarPut(gRedrawPending, true);
+          dispatchMainAsync(() -> {
+            let _ = mvarTake(gRedrawPending);
+            mvarPut(gRedrawPending, false);
+            match (activeViewPtrOpt(), @gActiveViewState) {
+              (Some(vp2), Some(st2)) -> viewWakeDisplayLink(vp2, st2),
+              _ -> (),
+            }
+          })
+        } else {
+          mvarPut(gRedrawPending, true)
+        }
+      },
+    _ -> (),
+  }
+
+pub def macosFocusIme(inputId: Int, _text: String, x: Float, y: Float, w: Float, h: Float, _hint: String): Void = {
+  gImeRect <- CGRect { origin: CGPoint { x: x, y: y }, size: CGSize { width: w, height: h } };
+  let switched = inputId != @gImeInputId;
+  gImeInputId <- inputId;
+  gImeActive <- true;
+  match (activeViewPtrOpt(), @gActiveViewState) {
+    (Some(vp), Some(st)) -> {
+      if (switched) viewClearMarkedState(st);
+      viewInvalidateImeCoords(vp, st)
+    },
+    _ -> (),
+  }
+}
+
+pub def macosBlurIme(): Void = {
+  gImeActive <- false;
+  gImeInputId <- -1;
+  match (activeViewPtrOpt(), @gActiveViewState) {
+    (Some(vp), Some(st)) -> {
+      viewClearMarkedState(st);
+      viewInvalidateImeCoords(vp, st)
+    },
+    _ -> (),
+  }
+}
+
+// ============================================================================
+// Pasteboard (Text / HTML / Image / Finder Files) & File/Path Dialogs
+// ============================================================================
+
+def utTypeForExt(ext: String): Option (Id NSObject) =
+  if (strLen(ext) == 0) None
+  else {
+    let ns = nsString(ext);
+    match withId(ns, (ep: local Ptr) -> c_msgPtrCls1LPtr(cls("UTType"), sel("typeWithFilenameExtension:"), ep)) {
+      Some(p) -> Some(idRetain(p)),
+      None -> None,
+    }
+  }
+
+def utTypeForMime(mime: String): Option (Id NSObject) =
+  if (strLen(mime) == 0) None
+  else {
+    let ns = nsString(mime);
+    match withId(ns, (mp: local Ptr) -> c_msgPtrCls1LPtr(cls("UTType"), sel("typeWithMIMEType:"), mp)) {
+      Some(p) -> Some(idRetain(p)),
+      None -> None,
+    }
+  }
+
+def utTypeForId(uti: String): Option (Id NSObject) = {
+  let ns = nsString(uti);
+  match withId(ns, (up: local Ptr) -> c_msgPtrCls1LPtr(cls("UTType"), sel("typeWithIdentifier:"), up)) {
+    Some(p) -> Some(idRetain(p)),
+    None -> None,
+  }
+}
+
+def mimeForExtension(ext: String): String =
+  match utTypeForExt(ext) {
+    None -> "application/octet-stream",
+    Some(ut) -> {
+      let mRaw = withId(ut, (up: local Ptr) -> lmsg0(up, "preferredMIMEType"));
+      let s = fromNSStringPtr(if (ptrIsNonNull(mRaw)) Some(mRaw) else None);
+      if (strLen(s) > 0) s else "application/octet-stream"
+    },
+  }
+
+def deliverPasteResult(
+  nid: Int, name: String, mime: String, sz: Int,
+  hid: Int, fallbackData: Option (Id NSData), err: String
+): Void = {
+  let effMime = if (strLen(mime) > 0) mime else "application/octet-stream";
+  if (cbCarafeOnFileHandle("paste", nid, hid, name, effMime, sz, err)) {
+    appleScheduleRedraw()
+  } else {
+    if (hid > 0) appleFileClose(hid);
+    if (strLen(err) > 0) {
+      cbCarafeOnFilePasted(nid, name, effMime, sz, "", err)
+    } else match fallbackData {
+      Some(fd) if (withId(fd, (dp: local Ptr) -> lmsgI64_0(dp, "length")) > 0) -> {
+        let b64RawOpt = withId(fd, (dp: local Ptr) -> c_msgB64Enc(dp, sel("base64EncodedStringWithOptions:"), 0));
+        let b64 = fromNSStringPtr(b64RawOpt);
+        cbCarafeOnFilePasted(nid, name, effMime, sz, b64, "")
+      },
+      _ -> cbCarafeOnFilePasted(nid, name, effMime, sz, "", if (hid > 0) "file handles unsupported" else "read failed"),
+    };
+    appleScheduleRedraw()
+  }
+}
+
+def macosTempDir(): String =
+  match carafe.apple.ffi.resolveSym("NSTemporaryDirectory") {
+    None -> "/tmp/",
+    Some(fp) -> {
+      let s = fromNSStringPtr(c_nsTempDirMac(fp));
+      if (strLen(s) > 0) s else "/tmp/"
+    },
+  }
+
+def joinPath(dir: String, name: String): String =
+  if (strEndsWith(dir, "/")) dir + name else dir + "/" + name
+
+def pbReadFileUrls(pbRaw: Ptr): List (Id NSObject) =
+  match appleConstPtr("NSPasteboardURLReadingFileURLsOnlyKey") {
+    None -> Nil,
+    Some(kOnly) -> {
+      let clss = nsMutArrayNew();
+      let urlClsId: Id NSObject = idRetain(objcClass("NSURL"));
+      nsMutArrayAddId(clss, urlClsId);
+      let opts = nsMutDictNew();
+      nsMutDictSetRawKeyValId(opts, kOnly, nsNumberInt(1));
+      let rawOpt = withId(clss, (cp: local Ptr) -> withId(opts, (op: local Ptr) ->
+        c_msgReadObjs(pbRaw, sel("readObjectsForClasses:options:"), cp, op)
+      ));
+      match rawOpt {
+        None -> Nil,
+        Some(arrRaw) -> {
+          let arr: Id NSObject = idRetain(arrRaw);
+          let n = withId(arr, (ap: local Ptr) -> lmsgI64_0(ap, "count"));
+          let acc: Cell (List (Id NSObject)) = cell Nil;
+          let i = cell (n - 1);
+          while (@i >= 0) {
+            match withId(arr, (ap: local Ptr) -> c_msgItemAtIdx(ap, sel("objectAtIndex:"), @i)) {
+              Some(obj) if (isKindOfClassRaw(obj, "NSURL")) -> {
+                let uId: Id carafe.sdk_apple.classes.NSURL = idRetain(obj);
+                if (nsurlIsFileURL(uId)) {
+                  let pStr = match nsurlPath(uId) { Some(ps) -> fromNSString(ps), None -> "" };
+                  if (strLen(pStr) > 0) acc <- Cons(unsafeCastId(uId), @acc)
+                }
+              },
+              _ -> (),
+            };
+            i <- @i - 1
+          };
+          @acc
+        },
+      }
+    },
+  }
+
+def pbDataForTypeStr(pbRaw: Ptr, typeStr: String): Option (Id NSData) = {
+  let ns = nsString(typeStr);
+  match withId(ns, (tp: local Ptr) -> c_msgDataForType(pbRaw, sel("dataForType:"), tp)) {
+    Some(dRaw) -> {
+      let d: Id NSData = idRetain(dRaw);
+      if (withId(d, (dp: local Ptr) -> lmsgI64_0(dp, "length")) > 0) Some(d) else None
+    },
+    None -> None,
+  }
+}
+
+def pbDataForConstType(pbRaw: Ptr, symName: String): Option (Id NSData) =
+  match appleConstPtr(symName) {
+    None -> None,
+    Some(tp) -> match c_msgDataForType(pbRaw, sel("dataForType:"), tp) {
+      Some(dRaw) -> {
+        let d: Id NSData = idRetain(dRaw);
+        if (withId(d, (dp: local Ptr) -> lmsgI64_0(dp, "length")) > 0) Some(d) else None
+      },
+      None -> None,
+    },
+  }
+
+/// Inspect `pbRaw` (`NSPasteboard *`) for Finder file URLs or clipboard images when `onFilePaste` is active.
+pub def macosTryDeliverPasteboardFiles(pbRaw: Ptr): Bool =
+  if (!ptrIsNonNull(pbRaw) || cbCarafeFilePasteInfo(0) <= 0) false
+  else withAutoreleasePool(() -> {
+    let nid = cbCarafeFilePasteInfo(1);
+    let maxB0 = cbCarafeFilePasteInfo(2);
+    let maxBytes = if (maxB0 > 0) maxB0 else 72 * 1024 * 1024;
+
+    // 1. Prefer Finder / file URLs
+    let fileUrls = pbReadFileUrls(pbRaw);
+    match fileUrls {
+      Cons(_, _) -> {
+        dispatchGlobalAsync(QosUserInitiated, () -> withAutoreleasePool(() -> {
+          let fm = nsFileManagerDefaultManager();
+          for uObj in fileUrls {
+            let url: Id carafe.sdk_apple.classes.NSURL = unsafeCastId(uObj);
+            let scoped = nsurlStartAccessingSecurityScopedResource(url);
+            let resolved = match nsurlURLByResolvingSymlinksInPath(url) { Some(r) -> r, None -> url };
+            let resPath = match nsurlPath(resolved) { Some(ps) -> fromNSString(ps), None -> "" };
+            let uName = match nsurlLastPathComponent(url) { Some(s) -> fromNSString(s), None -> "" };
+            let rName = match nsurlLastPathComponent(resolved) { Some(s) -> fromNSString(s), None -> "" };
+            let name = if (strLen(uName) > 0) uName else if (strLen(rName) > 0) rName else "pasted-file";
+
+            let isDir = match (appleConstPtr("NSFileType"), appleConstPtr("NSFileTypeDirectory")) {
+              (Some(kFt), Some(kDir)) -> {
+                let nsP = nsString(resPath);
+                match withId(fm, (fp: local Ptr) -> withId(nsP, (pp: local Ptr) -> c_msgAttrsErr(fp, sel("attributesOfItemAtPath:error:"), pp, None))) {
+                  Some(attrs) -> {
+                    let ftRaw = lmsg1Ptr(attrs, "objectForKey:", kFt);
+                    ptrIsNonNull(ftRaw) && fromNSStringPtr(Some(ftRaw)) == fromNSStringPtr(Some(kDir))
+                  },
+                  None -> false,
+                }
+              },
+              _ -> false,
+            };
+            if (isDir) {
+              if (scoped) nsurlStopAccessingSecurityScopedResource(url);
+              dispatchMainAsync(() -> deliverPasteResult(nid, name, "inode/directory", 0, 0, None, "directories are not supported"))
+            } else {
+              let copied = appleCopyForPick(resPath, maxBytes);
+              if (scoped) nsurlStopAccessingSecurityScopedResource(url);
+              let uExt = match nsurlPathExtension(url) { Some(s) -> fromNSString(s), None -> "" };
+              let rExt = match nsurlPathExtension(resolved) { Some(s) -> fromNSString(s), None -> "" };
+              let ext = if (strLen(uExt) > 0) uExt else rExt;
+              let mime = mimeForExtension(ext);
+              dispatchMainAsync(() -> match copied {
+                Some((tmpPath, sz)) -> {
+                  let hid = appleRegisterFileHandlePath(tmpPath);
+                  let err = if (hid > 0) "" else "read failed";
+                  deliverPasteResult(nid, name, mime, sz, hid, None, err)
+                },
+                None -> {
+                  // Check whether failure was due to size limit
+                  let rawSz = match appleConstPtr("NSFileSize") {
+                    Some(kSz) -> {
+                      let nsP = nsString(resPath);
+                      match withId(fm, (fp: local Ptr) -> withId(nsP, (pp: local Ptr) -> c_msgAttrsErr(fp, sel("attributesOfItemAtPath:error:"), pp, None))) {
+                        Some(attrs) -> {
+                          let v = lmsg1Ptr(attrs, "objectForKey:", kSz);
+                          if (ptrIsNonNull(v)) lmsgI64_0(v, "longLongValue") else 0
+                        },
+                        None -> 0,
+                      }
+                    },
+                    None -> 0,
+                  };
+                  let err = if (rawSz > maxBytes) "file exceeds size limit" else "read failed";
+                  deliverPasteResult(nid, name, mime, rawSz, 0, None, err)
+                },
+              })
+            }
+          }
+        }));
+        true
+      },
+      Nil -> {
+        // 2. Clipboard image payloads (PNG -> JPEG -> GIF -> WebP -> TIFF->PNG)
+        let imgChoice: Option (Id NSData, String, String) =
+          match pbDataForConstType(pbRaw, "NSPasteboardTypePNG") {
+            Some(d) -> Some((d, "png", "image/png")),
+            None -> match pbDataForTypeStr(pbRaw, "public.jpeg") {
+              Some(d) -> Some((d, "jpg", "image/jpeg")),
+              None -> match pbDataForTypeStr(pbRaw, "com.compuserve.gif") {
+                Some(d) -> Some((d, "gif", "image/gif")),
+                None -> match pbDataForTypeStr(pbRaw, "org.webmproject.webp") {
+                  Some(d) -> Some((d, "webp", "image/webp")),
+                  None -> match pbDataForConstType(pbRaw, "NSPasteboardTypeTIFF") {
+                    Some(td) -> match convertTiffNsDataToPng(td) {
+                      Some(pd) -> Some((pd, "png", "image/png")),
+                      None -> None,
+                    },
+                    None -> None,
+                  },
+                },
+              },
+            },
+          };
+        match imgChoice {
+          None -> false,
+          Some((imgData, ext, mime)) -> {
+            let name = formatTimestampedPasteName(ext);
+            let fsize = withId(imgData, (dp: local Ptr) -> lmsgI64_0(dp, "length"));
+            let sz = if (fsize > 0x7FFFFFFF) 0x7FFFFFFF else fsize;
+            if (fsize > maxBytes) {
+              dispatchMainAsync(() -> deliverPasteResult(nid, name, mime, sz, 0, None, "file exceeds size limit"));
+              true
+            } else {
+              dispatchGlobalAsync(QosUserInitiated, () -> withAutoreleasePool(() -> {
+                let uuid = fromNSString(nsuuidUUIDString(nsuuidUUID()));
+                let tmpPath = joinPath(macosTempDir(), "carafe_paste_" + uuid + "." + ext);
+                let nsPath = nsString(tmpPath);
+                let wrote = withId(imgData, (dp: local Ptr) -> withId(nsPath, (pp: local Ptr) ->
+                  c_msgWriteFileAtom(dp, sel("writeToFile:atomically:"), pp, true)
+                ));
+                dispatchMainAsync(() -> {
+                  let hid = if (wrote) appleRegisterFileHandlePath(tmpPath) else 0;
+                  let err = if (hid > 0) "" else "write failed";
+                  deliverPasteResult(nid, name, mime, sz, hid, Some(imgData), err)
+                })
+              }));
+              true
+            }
+          },
+        }
+      },
+    }
+  })
+
+pub def macosClipboardWriteRich(plain: String, html: String): Void =
+  withAutoreleasePool(() ->
+    match c_msgPtrCls0(cls("NSPasteboard"), sel("generalPasteboard")) {
+      None -> (),
+      Some(pb) -> {
+        let _ = lmsgI64_0(pb, "clearContents");
+        if (strLen(html) > 0) {
+          match appleConstPtr("NSPasteboardTypeHTML") {
+            Some(kHtml) -> {
+              let nsH = nsString(html);
+              let _ = withId(nsH, (hp: local Ptr) -> c_msgSetStrType(pb, sel("setString:forType:"), hp, kHtml));
+              ()
+            },
+            None -> (),
+          }
+        };
+        match appleConstPtr("NSPasteboardTypeString") {
+          Some(kStr) -> {
+            let nsP = nsString(plain);
+            let _ = withId(nsP, (pp: local Ptr) -> c_msgSetStrType(pb, sel("setString:forType:"), pp, kStr));
+            ()
+          },
+          None -> (),
+        }
+      },
+    }
+  )
+
+pub def macosClipboardRead(): Void =
+  withAutoreleasePool(() ->
+    match c_msgPtrCls0(cls("NSPasteboard"), sel("generalPasteboard")) {
+      None -> (),
+      Some(pb) -> {
+        if (macosTryDeliverPasteboardFiles(pb)) {
+          cbCarafeOnClipboard("");
+          appleScheduleRedraw()
+        } else {
+          let txt = match appleConstPtr("NSPasteboardTypeString") {
+            Some(kStr) -> fromNSStringPtr(c_msgDataForType(pb, sel("stringForType:"), kStr)),
+            None -> "",
+          };
+          cbCarafeOnClipboard(txt);
+          appleScheduleRedraw()
+        }
+      },
+    }
+  )
+
+pub def macosOpenUrl(urlStr: String): Void =
+  if (strLen(urlStr) == 0) ()
+  else withAutoreleasePool(() ->
+    match (nsurlURLWithString(nsString(urlStr)), c_msgPtrCls0(cls("NSWorkspace"), sel("sharedWorkspace"))) {
+      (Some(u), Some(ws)) -> {
+        let _ = withId(u, (up: local Ptr) -> c_msgOpenUrl(ws, sel("openURL:"), up));
+        ()
+      },
+      _ -> (),
+    }
+  )
+
+pub def macosPickFiles(reqId: Int, accept: String, multiple: Bool, maxBytes: Int): Void =
+  dispatchMainAsync(() -> withAutoreleasePool(() ->
+    match c_msgPtrCls0(cls("NSOpenPanel"), sel("openPanel")) {
+      None -> (),
+      Some(panelRaw) -> {
+        let panel: Id NSObject = idRetain(panelRaw);
+        withId(panel, (pp: local Ptr) -> {
+          c_msgVoidBool(pp, sel("setCanChooseDirectories:"), false);
+          c_msgVoidBool(pp, sel("setAllowsMultipleSelection:"), multiple)
+        });
+        let allowed = nsMutArrayNew();
+        let anyAll = cell false;
+        for item in strSplitChar(accept, ',') {
+          if (!@anyAll) {
+            let t = asciiLower(strTrim(item));
+            if (strLen(t) == 0 || t == "*/*" || t == "public.item") {
+              anyAll <- true
+            } else {
+              let utOpt =
+                if (strStartsWith(t, ".")) utTypeForExt(strSlice(t, 1, strLen(t)))
+                else if (t == "image/*") utTypeForId("public.image")
+                else if (t == "video/*") utTypeForId("public.movie")
+                else if (t == "audio/*") utTypeForId("public.audio")
+                else utTypeForMime(t);
+              match utOpt { Some(u) -> nsMutArrayAddId(allowed, u), None -> () }
+            }
+          }
+        };
+        if (!@anyAll && withId(allowed, (ap: local Ptr) -> lmsgI64_0(ap, "count")) > 0) {
+          withId(panel, (pp: local Ptr) -> withId(allowed, (ap: local Ptr) ->
+            c_msgVoidPtrOpt(pp, sel("setAllowedContentTypes:"), ptrFromInt(toInt(ap)))
+          ))
+        };
+        let blk = objcBlock1I64((result: Int) -> {
+          if (result != 1) { // NSModalResponseOK == 1
+            if (!cbCarafeOnFileHandle("pick", reqId, 0, "", "", 0, "cancelled")) {
+              cbCarafeOnFilePicked(reqId, "", "", 0, "", "cancelled")
+            };
+            appleScheduleRedraw()
+          } else {
+            let urlsRaw = withId(panel, (pp: local Ptr) -> lmsg0(pp, "URLs"));
+            if (ptrIsNonNull(urlsRaw)) {
+              let urlsArr: Id NSObject = idRetain(urlsRaw);
+              dispatchGlobalAsync(QosUserInitiated, () -> withAutoreleasePool(() -> {
+                let cnt = withId(urlsArr, (ap: local Ptr) -> lmsgI64_0(ap, "count"));
+                let i = cell 0;
+                while (@i < cnt) {
+                  match withId(urlsArr, (ap: local Ptr) -> c_msgItemAtIdx(ap, sel("objectAtIndex:"), @i)) {
+                    Some(uRaw) -> {
+                      let u: Id carafe.sdk_apple.classes.NSURL = idRetain(uRaw);
+                      let scoped = nsurlStartAccessingSecurityScopedResource(u);
+                      let pStr = match nsurlPath(u) { Some(ps) -> fromNSString(ps), None -> "" };
+                      let copied = appleCopyForPick(pStr, maxBytes);
+                      if (scoped) nsurlStopAccessingSecurityScopedResource(u);
+                      let ext = match nsurlPathExtension(u) { Some(s) -> fromNSString(s), None -> "" };
+                      let name = match nsurlLastPathComponent(u) { Some(s) -> fromNSString(s), None -> "file" };
+                      let mime = mimeForExtension(ext);
+                      dispatchMainAsync(() -> {
+                        let (hid, sz, err) = match copied {
+                          Some((tmpPath, s)) -> {
+                            let h = appleRegisterFileHandlePath(tmpPath);
+                            (h, s, if (h > 0) "" else "read failed")
+                          },
+                          None -> (0, 0, "read failed"),
+                        };
+                        if (!cbCarafeOnFileHandle("pick", reqId, hid, name, mime, sz, err)) {
+                          if (hid > 0) appleFileClose(hid);
+                          cbCarafeOnFilePicked(reqId, name, mime, sz, "", if (hid > 0) "file handles unsupported" else err)
+                        };
+                        appleScheduleRedraw()
+                      })
+                    },
+                    None -> (),
+                  };
+                  i <- @i + 1
+                }
+              }))
+            }
+          }
+        });
+        withId(panel, (pp: local Ptr) -> withForeign(blk, (bp: local Ptr) ->
+          lmsgVoid1LPtr(pp, "beginWithCompletionHandler:", bp)
+        ))
+      },
+    }
+  ))
+
+pub def macosOpenPathDialog(reqId: Int, title: String, flags: Int): Void = {
+  let multiple = (flags & 1) != 0;
+  let dirsOnly = (flags & 2) != 0;
+  dispatchMainAsync(() -> withAutoreleasePool(() ->
+    match c_msgPtrCls0(cls("NSOpenPanel"), sel("openPanel")) {
+      None -> (),
+      Some(panelRaw) -> {
+        let panel: Id NSObject = idRetain(panelRaw);
+        withId(panel, (pp: local Ptr) -> {
+          c_msgVoidBool(pp, sel("setCanChooseFiles:"), !dirsOnly);
+          c_msgVoidBool(pp, sel("setCanChooseDirectories:"), dirsOnly);
+          c_msgVoidBool(pp, sel("setAllowsMultipleSelection:"), if (dirsOnly) false else multiple);
+          c_msgVoidBool(pp, sel("setResolvesAliases:"), true);
+          if (strLen(title) > 0) {
+            let tNs = nsString(title);
+            withId(tNs, (tp: local Ptr) -> lmsgVoid1LPtr(pp, "setTitle:", tp))
+          }
+        });
+        match macosSharedApp() { Some(app) -> c_msgVoidBool(app, sel("activateIgnoringOtherApps:"), true), None -> () };
+        let blk = objcBlock1I64((result: Int) -> {
+          let urlsRaw = withId(panel, (pp: local Ptr) -> lmsg0(pp, "URLs"));
+          let cnt = if (result == 1 && ptrIsNonNull(urlsRaw)) lmsgI64_0(urlsRaw, "count") else 0;
+          if (cnt <= 0) {
+            cbCarafeOnPathDialog(reqId, "", 1, "cancelled")
+          } else {
+            let i = cell 0;
+            while (@i < cnt) {
+              match c_msgItemAtIdx(urlsRaw, sel("objectAtIndex:"), @i) {
+                Some(uRaw) -> {
+                  let u: Id carafe.sdk_apple.classes.NSURL = idRetain(uRaw);
+                  let pStr = match nsurlPath(u) { Some(ps) -> fromNSString(ps), None -> "" };
+                  let isLast = if (@i + 1 == cnt) 1 else 0;
+                  cbCarafeOnPathDialog(reqId, pStr, isLast, "")
+                },
+                None -> (),
+              };
+              i <- @i + 1
+            }
+          };
+          appleScheduleRedraw()
+        });
+        withId(panel, (pp: local Ptr) -> withForeign(blk, (bp: local Ptr) ->
+          lmsgVoid1LPtr(pp, "beginWithCompletionHandler:", bp)
+        ))
+      },
+    }
+  ))
+}
+
+pub def macosSavePathDialog(reqId: Int, title: String, suggestedName: String): Void =
+  dispatchMainAsync(() -> withAutoreleasePool(() ->
+    match c_msgPtrCls0(cls("NSSavePanel"), sel("savePanel")) {
+      None -> (),
+      Some(panelRaw) -> {
+        let panel: Id NSObject = idRetain(panelRaw);
+        withId(panel, (pp: local Ptr) -> {
+          c_msgVoidBool(pp, sel("setCanCreateDirectories:"), true);
+          if (strLen(title) > 0) {
+            let tNs = nsString(title);
+            withId(tNs, (tp: local Ptr) -> lmsgVoid1LPtr(pp, "setTitle:", tp))
+          };
+          if (strLen(suggestedName) > 0) {
+            let nNs = nsString(suggestedName);
+            withId(nNs, (np: local Ptr) -> lmsgVoid1LPtr(pp, "setNameFieldStringValue:", np))
+          }
+        });
+        match macosSharedApp() { Some(app) -> c_msgVoidBool(app, sel("activateIgnoringOtherApps:"), true), None -> () };
+        let blk = objcBlock1I64((result: Int) -> {
+          let urlRaw = if (result == 1) withId(panel, (pp: local Ptr) -> lmsg0(pp, "URL")) else objcClass("__NonExistent__");
+          let pStr = if (result == 1 && ptrIsNonNull(urlRaw)) {
+            let u: Id carafe.sdk_apple.classes.NSURL = idRetain(urlRaw);
+            match nsurlPath(u) { Some(ps) -> fromNSString(ps), None -> "" }
+          } else "";
+          if (strLen(pStr) > 0) cbCarafeOnPathDialog(reqId, pStr, 1, "")
+          else cbCarafeOnPathDialog(reqId, "", 1, "cancelled");
+          appleScheduleRedraw()
+        });
+        withId(panel, (pp: local Ptr) -> withForeign(blk, (bp: local Ptr) ->
+          lmsgVoid1LPtr(pp, "beginWithCompletionHandler:", bp)
+        ))
+      },
+    }
+  ))
+
+// ============================================================================
+// Main Menu & Custom Menu Items
+// ============================================================================
+
+def modMaskToNs(modMask: Int): Int = {
+  let f0 = if ((modMask & 1) != 0) (1 << 19) else 0; // Option
+  let f1 = if ((modMask & 2) != 0) f0 | (1 << 18) else f0; // Control
+  let f2 = if ((modMask & 4) != 0) f1 | (1 << 20) else f1; // Command
+  if ((modMask & 8) != 0) f2 | (1 << 17) else f2 // Shift
+}
+
+def makeNsMenu(title: String): Id NSObject = {
+  let allocRaw = msgSend0(objcClass("NSMenu"), objcSel("alloc"));
+  let ns = nsString(title);
+  let raw = withId(ns, (tp: local Ptr) -> lmsg1LPtr(allocRaw, "initWithTitle:", tp));
+  idAdopt(raw)
+}
+
+def makeNsMenuItem(title: String, actOpt: Option Ptr, keyEquiv: String): Id NSObject = {
+  let allocRaw = msgSend0(objcClass("NSMenuItem"), objcSel("alloc"));
+  let tNs = nsString(title);
+  let kNs = nsString(keyEquiv);
+  match withId(tNs, (tp: local Ptr) -> withId(kNs, (kp: local Ptr) ->
+    c_msgInitMenuItem(allocRaw, sel("initWithTitle:action:keyEquivalent:"), tp, actOpt, kp)
+  )) {
+    Some(r) -> idAdopt(r),
+    None -> idAdopt(msgSend0(allocRaw, objcSel("init"))),
+  }
+}
+
+def menuAddItem(menu: Id NSObject, title: String, actSel: String, keyEquiv: String, targetOpt: Option (Id NSObject), modMaskNs: Int): Void = {
+  let tNs = nsString(title);
+  let kNs = nsString(keyEquiv);
+  let actOpt = if (strLen(actSel) > 0) Some(objcSel(actSel)) else None;
+  match withId(menu, (mp: local Ptr) -> withId(tNs, (tp: local Ptr) -> withId(kNs, (kp: local Ptr) ->
+    c_msgAddMenuItem(mp, sel("addItemWithTitle:action:keyEquivalent:"), tp, actOpt, kp)
+  ))) {
+    None -> (),
+    Some(miRaw) -> {
+      match targetOpt {
+        Some(tgt) -> withId(tgt, (tp: local Ptr) -> c_msgVoidPtrOpt(miRaw, sel("setTarget:"), ptrFromInt(toInt(tp)))),
+        None -> (),
+      };
+      if (modMaskNs != 0) c_msgVoidI64(miRaw, sel("setKeyEquivalentModifierMask:"), modMaskNs)
+    },
+  }
+}
+
+def menuAddSeparator(menu: Id NSObject): Void =
+  match c_msgPtrCls0(cls("NSMenuItem"), sel("separatorItem")) {
+    Some(sep) -> withId(menu, (mp: local Ptr) -> c_msgVoidPtrOpt(mp, sel("addItem:"), Some(sep))),
+    None -> (),
+  }
+
+def insertMenuItemNow(menuTitle: String, itemTitle: String, keyEquiv: String, modMask: Int, actionId: Int): Void =
+  match macosSharedApp() {
+    None -> (),
+    Some(app) -> {
+      let mainMenu = lmsg0(app, "mainMenu");
+      if (!ptrIsNonNull(mainMenu) || strLen(menuTitle) == 0 || strLen(itemTitle) == 0) ()
+      else {
+        let numTop = lmsgI64_0(mainMenu, "numberOfItems");
+        let targetSub: Cell (Option Ptr) = cell None;
+        let winIdx = cell -1;
+        let i = cell 0;
+        while (@i < numTop && (match @targetSub { None -> true, Some(_) -> false })) {
+          match c_msgItemAtIdx(mainMenu, sel("itemAtIndex:"), @i) {
+            Some(top) -> {
+              let tRaw = lmsg0(top, "title");
+              let tStr = fromNSStringPtr(if (ptrIsNonNull(tRaw)) Some(tRaw) else None);
+              let sub = lmsg0(top, "submenu");
+              if (tStr == menuTitle && ptrIsNonNull(sub)) targetSub <- Some(sub)
+              else if (tStr == "Window") winIdx <- @i
+            },
+            None -> (),
+          };
+          i <- @i + 1
+        };
+        let subPtr = match @targetSub {
+          Some(s) -> s,
+          None -> {
+            let topItem = makeNsMenuItem(menuTitle, None, "");
+            let newSub = makeNsMenu(menuTitle);
+            withId(topItem, (tp: local Ptr) -> withId(newSub, (sp: local Ptr) -> lmsgVoid1LPtr(tp, "setSubmenu:", sp)));
+            if (@winIdx >= 0) {
+              withId(topItem, (tp: local Ptr) -> c_msgVoidPtrI64(mainMenu, sel("insertItem:atIndex:"), tp, @winIdx))
+            } else {
+              withId(topItem, (tp: local Ptr) -> lmsgVoid1LPtr(mainMenu, "addItem:", tp))
+            };
+            let sAddr = withId(newSub, (sp: local Ptr) -> toInt(sp));
+            match ptrFromInt(sAddr) { Some(p) -> p, None -> mainMenu }
+          },
+        };
+
+        if (itemTitle == "-") {
+          let lastWasUpd = match mapGet(@gMenuLastWasUpdate, menuTitle) { Some(b) -> b, None -> false };
+          let subN = lmsgI64_0(subPtr, "numberOfItems");
+          if (!lastWasUpd && subN > 0) {
+            let lastSep = match c_msgItemAtIdx(subPtr, sel("itemAtIndex:"), subN - 1) {
+              Some(li) -> c_msgBool0(li, sel("isSeparatorItem")),
+              None -> true,
+            };
+            if (!lastSep) {
+              match c_msgPtrCls0(cls("NSMenuItem"), sel("separatorItem")) {
+                Some(sep) -> c_msgVoidPtrOpt(subPtr, sel("addItem:"), Some(sep)),
+                None -> (),
+              };
+              mapInsert(@gMenuLastWasUpdate, menuTitle, false)
+            }
+          }
+        } else {
+          let customSel = objcSel("carafeCustomMenuAction:");
+          let subN = lmsgI64_0(subPtr, "numberOfItems");
+          let updated = cell false;
+          let j = cell 0;
+          while (@j < subN && !@updated) {
+            match c_msgItemAtIdx(subPtr, sel("itemAtIndex:"), @j) {
+              Some(ex) if (!c_msgBool0(ex, sel("isSeparatorItem"))) -> {
+                let exAct = lmsg0(ex, "action");
+                let exTitle = fromNSStringPtr({ let r = lmsg0(ex, "title"); if (ptrIsNonNull(r)) Some(r) else None });
+                if (ptrIsNonNull(exAct) && toInt(exAct) == toInt(customSel) && exTitle == itemTitle) {
+                  c_msgVoidI64(ex, sel("setTag:"), actionId);
+                  match @gAppDelegate {
+                    Some(del) -> withId(del, (dp: local Ptr) -> lmsgVoid1LPtr(ex, "setTarget:", dp)),
+                    None -> (),
+                  };
+                  let keNs = nsString(keyEquiv);
+                  withId(keNs, (kp: local Ptr) -> lmsgVoid1LPtr(ex, "setKeyEquivalent:", kp));
+                  c_msgVoidI64(ex, sel("setKeyEquivalentModifierMask:"), if (strLen(keyEquiv) > 0 && modMask != 0) modMaskToNs(modMask) else 0);
+                  mapInsert(@gMenuLastWasUpdate, menuTitle, true);
+                  updated <- true
+                }
+              },
+              _ -> (),
+            };
+            j <- @j + 1
+          };
+          if (!@updated) {
+            let itNs = nsString(itemTitle);
+            let keNs = nsString(keyEquiv);
+            match withId(itNs, (ip: local Ptr) -> withId(keNs, (kp: local Ptr) ->
+              c_msgAddMenuItem(subPtr, sel("addItemWithTitle:action:keyEquivalent:"), ip, Some(customSel), kp)
+            )) {
+              Some(mi) -> {
+                c_msgVoidI64(mi, sel("setTag:"), actionId);
+                match @gAppDelegate {
+                  Some(del) -> withId(del, (dp: local Ptr) -> lmsgVoid1LPtr(mi, "setTarget:", dp)),
+                  None -> (),
+                };
+                if (strLen(keyEquiv) > 0 && modMask != 0) {
+                  c_msgVoidI64(mi, sel("setKeyEquivalentModifierMask:"), modMaskToNs(modMask))
+                };
+                mapInsert(@gMenuLastWasUpdate, menuTitle, false)
+              },
+              None -> (),
+            }
+          }
+        }
+      }
+    },
+  }
+
+pub def macosAddMenuItem(menuTitle: String, itemTitle: String, keyEquiv: String, modMask: Int, actionId: Int): Void =
+  if (strLen(menuTitle) == 0 || strLen(itemTitle) == 0) ()
+  else {
+    let hasMainMenu = match macosSharedApp() {
+      Some(app) -> ptrIsNonNull(lmsg0(app, "mainMenu")),
+      None -> false,
+    };
+    if (hasMainMenu) {
+      if (dispatchIsMainThread()) insertMenuItemNow(menuTitle, itemTitle, keyEquiv, modMask, actionId)
+      else dispatchMainAsync(() -> insertMenuItemNow(menuTitle, itemTitle, keyEquiv, modMask, actionId))
+    } else {
+      let pv = @gPendingMenuItems;
+      if (itemTitle == "-") {
+        let lastUpd = match mapGet(@gPendingLastWasUpdate, menuTitle) { Some(b) -> b, None -> false };
+        if (!lastUpd) {
+          let lastForMenu = cell "";
+          let i = cell 0;
+          let n = vecLen(pv);
+          while (@i < n) {
+            match vecGet(pv, @i) { Some(d) if (d.pmMenu == menuTitle) -> lastForMenu <- d.pmItem, _ -> () };
+            i <- @i + 1
+          };
+          if (strLen(@lastForMenu) > 0 && @lastForMenu != "-") {
+            vecPush(pv, PendingMenuItem { pmMenu: menuTitle, pmItem: itemTitle, pmKey: keyEquiv, pmMods: modMask, pmId: actionId });
+            mapInsert(@gPendingLastWasUpdate, menuTitle, false)
+          }
+        }
+      } else {
+        let entry = PendingMenuItem { pmMenu: menuTitle, pmItem: itemTitle, pmKey: keyEquiv, pmMods: modMask, pmId: actionId };
+        let replaced = cell false;
+        let i = cell 0;
+        let n = vecLen(pv);
+        while (@i < n && !@replaced) {
+          match vecGet(pv, @i) {
+            Some(d) if (d.pmMenu == menuTitle && d.pmItem == itemTitle) -> {
+              vecSet(pv, @i, entry);
+              mapInsert(@gPendingLastWasUpdate, menuTitle, true);
+              replaced <- true
+            },
+            _ -> (),
+          };
+          i <- @i + 1
+        };
+        if (!@replaced) {
+          vecPush(pv, entry);
+          mapInsert(@gPendingLastWasUpdate, menuTitle, false)
+        }
+      }
+    }
+  }
+
+pub def macosPendingMenuCount(): Int = vecLen(@gPendingMenuItems)
+
+def setupMainMenu(delegate: Id NSObject, appName: String): Void = {
+  let mainMenu = makeNsMenu("");
+  let cmdMask = 1 << 20;
+  let cmdShift = (1 << 20) | (1 << 17);
+  let optCmd = (1 << 19) | (1 << 20);
+  let ctrlCmd = (1 << 18) | (1 << 20);
+
+  // App Menu
+  let appItem = makeNsMenuItem(appName, None, "");
+  let appMenu = makeNsMenu(appName);
+  menuAddItem(appMenu, "About " + appName, "orderFrontStandardAboutPanel:", "", None, 0);
+  menuAddSeparator(appMenu);
+  menuAddItem(appMenu, "Settings…", "carafeMenuSettings:", ",", Some(delegate), 0);
+  menuAddSeparator(appMenu);
+  menuAddItem(appMenu, "Hide " + appName, "hide:", "h", None, 0);
+  menuAddItem(appMenu, "Hide Others", "hideOtherApplications:", "h", None, optCmd);
+  menuAddItem(appMenu, "Show All", "unhideAllApplications:", "", None, 0);
+  menuAddSeparator(appMenu);
+  menuAddItem(appMenu, "Quit " + appName, "terminate:", "q", None, 0);
+  withId(appItem, (ip: local Ptr) -> withId(appMenu, (mp: local Ptr) -> lmsgVoid1LPtr(ip, "setSubmenu:", mp)));
+  withId(mainMenu, (mm: local Ptr) -> withId(appItem, (ip: local Ptr) -> lmsgVoid1LPtr(mm, "addItem:", ip)));
+
+  // File Menu
+  let fileItem = makeNsMenuItem("File", None, "");
+  let fileMenu = makeNsMenu("File");
+  menuAddItem(fileMenu, "New Tab", "carafeMenuNew:", "n", Some(delegate), 0);
+  menuAddItem(fileMenu, "Open…", "carafeMenuOpen:", "o", Some(delegate), 0);
+  menuAddItem(fileMenu, "Open Folder…", "carafeMenuOpenFolder:", "O", Some(delegate), cmdShift);
+  menuAddSeparator(fileMenu);
+  menuAddItem(fileMenu, "Save", "carafeMenuSave:", "s", Some(delegate), 0);
+  menuAddItem(fileMenu, "Save As…", "carafeMenuSaveAs:", "S", Some(delegate), cmdShift);
+  menuAddSeparator(fileMenu);
+  menuAddItem(fileMenu, "Close Tab", "carafeMenuClose:", "w", Some(delegate), 0);
+  withId(fileItem, (ip: local Ptr) -> withId(fileMenu, (mp: local Ptr) -> lmsgVoid1LPtr(ip, "setSubmenu:", mp)));
+  withId(mainMenu, (mm: local Ptr) -> withId(fileItem, (ip: local Ptr) -> lmsgVoid1LPtr(mm, "addItem:", ip)));
+
+  // Edit Menu
+  let editItem = makeNsMenuItem("Edit", None, "");
+  let editMenu = makeNsMenu("Edit");
+  menuAddItem(editMenu, "Undo", "undo:", "z", None, 0);
+  menuAddItem(editMenu, "Redo", "redo:", "Z", None, cmdShift);
+  menuAddSeparator(editMenu);
+  menuAddItem(editMenu, "Cut", "cut:", "x", None, 0);
+  menuAddItem(editMenu, "Copy", "copy:", "c", None, 0);
+  menuAddItem(editMenu, "Paste", "paste:", "v", None, 0);
+  menuAddItem(editMenu, "Select All", "selectAll:", "a", None, 0);
+  menuAddSeparator(editMenu);
+  menuAddItem(editMenu, "Find…", "carafeMenuFind:", "f", Some(delegate), 0);
+  withId(editItem, (ip: local Ptr) -> withId(editMenu, (mp: local Ptr) -> lmsgVoid1LPtr(ip, "setSubmenu:", mp)));
+  withId(mainMenu, (mm: local Ptr) -> withId(editItem, (ip: local Ptr) -> lmsgVoid1LPtr(mm, "addItem:", ip)));
+
+  // Window Menu
+  let winItem = makeNsMenuItem("Window", None, "");
+  let winMenu = makeNsMenu("Window");
+  menuAddItem(winMenu, "Minimize", "performMiniaturize:", "m", None, 0);
+  menuAddItem(winMenu, "Zoom", "performZoom:", "", None, 0);
+  menuAddSeparator(winMenu);
+  menuAddItem(winMenu, "Enter Full Screen", "toggleFullScreen:", "f", None, ctrlCmd);
+  withId(winItem, (ip: local Ptr) -> withId(winMenu, (mp: local Ptr) -> lmsgVoid1LPtr(ip, "setSubmenu:", mp)));
+  withId(mainMenu, (mm: local Ptr) -> withId(winItem, (ip: local Ptr) -> lmsgVoid1LPtr(mm, "addItem:", ip)));
+
+  let _ = cmdMask;
+  match macosSharedApp() {
+    Some(app) -> {
+      withId(mainMenu, (mm: local Ptr) -> lmsgVoid1LPtr(app, "setMainMenu:", mm));
+      withId(winMenu, (wm: local Ptr) -> lmsgVoid1LPtr(app, "setWindowsMenu:", wm))
+    },
+    None -> (),
+  };
+
+  let pv = @gPendingMenuItems;
+  let n = vecLen(pv);
+  if (n > 0) {
+    let i = cell 0;
+    while (@i < n) {
+      match vecGet(pv, @i) {
+        Some(d) -> insertMenuItemNow(d.pmMenu, d.pmItem, d.pmKey, d.pmMods, d.pmId),
+        None -> (),
+      };
+      i <- @i + 1
+    };
+    vecClear(pv);
+    mapClear(@gPendingLastWasUpdate)
+  }
+}
+
+// ============================================================================
+// CarafeMetalView Core Methods
+// ============================================================================
+
+def viewCurrentBackingScale(viewPtr: Ptr): Float = {
+  let dpr = cell 0.0;
+  let win = lmsg0(viewPtr, "window");
+  if (ptrIsNonNull(win)) {
+    let ws = lmsgF64_0(win, "backingScaleFactor");
+    dpr <- ws;
+    if (@dpr < 1.0) {
+      let scr = lmsg0(win, "screen");
+      if (ptrIsNonNull(scr)) dpr <- lmsgF64_0(scr, "backingScaleFactor")
+    }
+  };
+  if (@dpr < 1.0) {
+    match c_msgPtrCls0(cls("NSScreen"), sel("mainScreen")) {
+      Some(ms) -> dpr <- lmsgF64_0(ms, "backingScaleFactor"),
+      None -> (),
+    }
+  };
+  if (@dpr < 1.0) 2.0 else @dpr
+}
+
+def viewSyncLayerMetrics(viewPtr: Ptr, st: MacosViewState): Void =
+  match @st.mvMetalLayer {
+    None -> (),
+    Some(ml) -> {
+      let dpr = viewCurrentBackingScale(viewPtr);
+      if (abs(caLayerContentsScale(ml) - dpr) > 0.001) caLayerSetContentsScale(ml, dpr);
+      let b = c_msgRect0(viewPtr, sel("bounds"));
+      if (b.size.width > 0.0 && b.size.height > 0.0) {
+        let (pw, ph) = appleMetalPixelSize(b.size.width, b.size.height, dpr);
+        let cur = caMetalLayerDrawableSize(ml);
+        if (cur.width != intToFloat(pw) || cur.height != intToFloat(ph)) {
+          caMetalLayerSetDrawableSize(ml, CGSize { width: intToFloat(pw), height: intToFloat(ph) })
+        }
+      }
+    },
+  }
+
+def viewViewportMismatch(st: MacosViewState, w: Float, h: Float, dpr: Float): Bool =
+  abs(w - @st.mvPresentedW) > 0.01 || abs(h - @st.mvPresentedH) > 0.01 || abs(dpr - @st.mvPresentedDpr) > 0.01
+
+def viewCurrentMarkedOrigin(st: MacosViewState): Int =
+  if (imeIsFocused()) {
+    let cur = cbCarafeImeInfo(6);
+    if (cur >= 0) cur else if (@st.mvMarkedOrigin == kNsNotFound) 0 else @st.mvMarkedOrigin
+  } else if (@st.mvMarkedOrigin == kNsNotFound) 0 else @st.mvMarkedOrigin
+
+def viewCurrentImeCaretU16(st: MacosViewState): Int = {
+  let mLen = utf16Length(@st.mvMarkedText);
+  if (mLen > 0) {
+    let origin = viewCurrentMarkedOrigin(st);
+    let rel = if (@st.mvMarkedSelLoc < mLen) @st.mvMarkedSelLoc else mLen;
+    origin + rel
+  } else if (imeIsFocused()) {
+    let cur = cbCarafeImeInfo(6);
+    if (cur >= 0) cur else 0
+  } else 0
+}
+
+def viewFirstRectForRange(viewPtr: Ptr, st: MacosViewState, loc: Int, len: Int): (CGRect, Int, Int) = {
+  let win = lmsg0(viewPtr, "window");
+  if (!ptrIsNonNull(win)) {
+    (CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } }, kNsNotFound, 0)
+  } else {
+    let bounds = c_msgRect0(viewPtr, sel("bounds"));
+    let (localRect, actLoc, actLen) = macosImeLocalRect(
+      loc, len, viewCurrentImeCaretU16(st), @gImeRect, bounds, imeIsFocused()
+    );
+    let winRect = c_msgRect1RectOptPtr(viewPtr, sel("convertRect:toView:"), localRect, None);
+    let screenRect = c_msgRect1Rect(win, sel("convertRectToScreen:"), winRect);
+    (screenRect, actLoc, actLen)
+  }
+}
+
+def viewSyncImeCoordsIfNeeded(viewPtr: Ptr, st: MacosViewState): Void =
+  if (!@gImeActive && !imeIsFocused()) {
+    st.mvLastImeStateGen <- -1;
+    st.mvLastImeScreenRect <- CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } }
+  } else {
+    let gen = if (imeBridgeAvailable()) cbCarafeImeInfo(8) else -1;
+    let (cur, _, _) = viewFirstRectForRange(viewPtr, st, viewCurrentImeCaretU16(st), 0);
+    let prev = @st.mvLastImeScreenRect;
+    if (gen != @st.mvLastImeStateGen
+      || abs(cur.origin.x - prev.origin.x) > 0.5
+      || abs(cur.origin.y - prev.origin.y) > 0.5
+      || abs(cur.size.height - prev.size.height) > 0.5) {
+      st.mvLastImeStateGen <- gen;
+      st.mvLastImeScreenRect <- cur;
+      viewInvalidateImeCoords(viewPtr, st)
+    }
+  }
+
+def viewRedrawIfDirty(viewPtr: Ptr, st: MacosViewState, force: Bool, syncTx: Bool): Void = {
+  if (@st.mvTestSuppressMetalDraw) {
+    st.mvTestRedrawCalls <- @st.mvTestRedrawCalls + 1
+  } else {
+    let b = c_msgRect0(viewPtr, sel("bounds"));
+    let w = b.size.width;
+    let h = b.size.height;
+    if (w > 0.0 && h > 0.0) {
+      match (@st.mvMetalLayer, @st.mvRenderer) {
+        (Some(ml), Some(renderer)) -> {
+          let dpr = viewCurrentBackingScale(viewPtr);
+          let (wantW, wantH) = appleMetalPixelSize(w, h, dpr);
+          if (abs(caLayerContentsScale(ml) - dpr) > 0.001) caLayerSetContentsScale(ml, dpr);
+          let curSz = caMetalLayerDrawableSize(ml);
+          if (curSz.width != intToFloat(wantW) || curSz.height != intToFloat(wantH)) {
+            caMetalLayerSetDrawableSize(ml, CGSize { width: intToFloat(wantW), height: intToFloat(wantH) })
+          };
+          let needDraw = force || viewViewportMismatch(st, w, h, dpr) || @st.mvForceNextFrame;
+          st.mvPresentedScrollThisStep <- false;
+          metalSetViewport(renderer, w, h, dpr);
+          let changed = cbCarafeStepFrame(w, h);
+          viewSyncImeCoordsIfNeeded(viewPtr, st);
+          if (@st.mvPresentedScrollThisStep) {
+            st.mvPresentedW <- w;
+            st.mvPresentedH <- h;
+            st.mvPresentedDpr <- dpr;
+            st.mvForceNextFrame <- false
+          } else if (changed || needDraw) {
+            match appleMetalNextDrawable(ml, w, h, dpr, st.mvLastDpr) {
+              Some(dr) -> {
+                let tex = caMetalDrawableTexture(dr);
+                if (mtlTextureWidth(tex) != wantW || mtlTextureHeight(tex) != wantH) {
+                  st.mvForceNextFrame <- true;
+                  viewWakeDisplayLink(viewPtr, st)
+                } else {
+                  let effSyncTx = syncTx || caMetalLayerPresentsWithTransaction(ml);
+                  metalRenderIntoTexture(renderer, tex, Some(dr), w, h, dpr, effSyncTx);
+                  st.mvPresentedW <- w;
+                  st.mvPresentedH <- h;
+                  st.mvPresentedDpr <- dpr;
+                  st.mvForceNextFrame <- false
+                }
+              },
+              None -> {
+                st.mvForceNextFrame <- true;
+                viewWakeDisplayLink(viewPtr, st)
+              },
+            }
+          }
+        },
+        _ -> (),
+      }
+    }
+  }
+}
+
+def viewRedrawForResize(viewPtr: Ptr, st: MacosViewState): Void = {
+  let b = c_msgRect0(viewPtr, sel("bounds"));
+  if (b.size.width > 0.0 && b.size.height > 0.0) {
+    let gen = @st.mvResizeTxGen + 1;
+    st.mvResizeTxGen <- gen;
+    let liveResize = c_msgBool0(viewPtr, sel("inLiveResize"));
+    c_msgVoidCls0(cls("CATransaction"), sel("begin"));
+    c_msgVoidClsBool(cls("CATransaction"), sel("setDisableActions:"), true);
+    match @st.mvMetalLayer { Some(ml) -> caMetalLayerSetPresentsWithTransaction(ml, true), None -> () };
+    viewRedrawIfDirty(viewPtr, st, true, true);
+    c_msgVoidCls0(cls("CATransaction"), sel("commit"));
+    st.mvLastResizeDrawTime <- caCurrentMediaTime();
+    if (!liveResize) {
+      let addr = toInt(viewPtr);
+      dispatchMainAsync(() -> match ptrFromInt(addr) {
+        Some(vp) -> {
+          if (!c_msgBool0(vp, sel("inLiveResize")) && @st.mvResizeTxGen == gen) {
+            match @st.mvMetalLayer { Some(ml) -> caMetalLayerSetPresentsWithTransaction(ml, false), None -> () };
+            let b2 = c_msgRect0(vp, sel("bounds"));
+            if (@st.mvForceNextFrame || viewViewportMismatch(st, b2.size.width, b2.size.height, viewCurrentBackingScale(vp))) {
+              viewRedrawIfDirty(vp, st, true, false)
+            }
+          }
+        },
+        None -> (),
+      })
+    }
+  }
+}
+
+def viewSyncWindowChromeFs(viewPtr: Ptr, st: MacosViewState, fs: Bool): Void = {
+  let winRaw = lmsg0(viewPtr, "window");
+  let winOpt = if (ptrIsNonNull(winRaw)) Some(winRaw) else match @gActiveWindow {
+    Some(w) -> withId(w, (wp: local Ptr) -> ptrFromInt(toInt(wp))),
+    None -> None,
+  };
+  match winOpt {
+    None -> (),
+    Some(win) -> {
+      let zoomed = c_msgBool0(win, sel("isZoomed"));
+      applyCustomWindowControls(win);
+      let insetTop = cell 0.0;
+      let insetLeft = cell 0.0;
+      if (!fs) {
+        let lr = c_msgRect0(win, sel("contentLayoutRect"));
+        let vb = c_msgRect0(viewPtr, sel("bounds"));
+        let it0 = vb.size.height - (lr.origin.y + lr.size.height);
+        insetTop <- if (it0 > 0.0) it0 else 0.0;
+        if (@insetTop < 1.0) {
+          let cv = lmsg0(win, "contentView");
+          if (ptrIsNonNull(cv)) {
+            let cvb = c_msgRect0(cv, sel("bounds"));
+            let it1 = cvb.size.height - (lr.origin.y + lr.size.height);
+            insetTop <- if (it1 > 0.0) it1 else 0.0
+          }
+        };
+        if (!usesCustomWindowControls()) {
+          match c_msgStdWinBtn(win, sel("standardWindowButton:"), 2) {
+            Some(zBtn) if (ptrIsNonNull(lmsg0(zBtn, "superview"))) -> {
+              let zb = c_msgRect0(zBtn, sel("bounds"));
+              let zr = c_msgRect1RectOptPtr(zBtn, sel("convertRect:toView:"), zb, Some(viewPtr));
+              let il = ceil(zr.origin.x + zr.size.width) + 12.0;
+              insetLeft <- if (il > 0.0) il else 0.0
+            },
+            _ -> (),
+          }
+        }
+      };
+      if (!(@st.mvChromeSynced && fs == @st.mvLastChromeFs && zoomed == @st.mvLastChromeZoomed
+        && abs(@insetTop - @st.mvLastChromeInsetTop) <= 0.25
+        && abs(@insetLeft - @st.mvLastChromeInsetLeft) <= 0.25)) {
+        st.mvChromeSynced <- true;
+        st.mvLastChromeFs <- fs;
+        st.mvLastChromeZoomed <- zoomed;
+        st.mvLastChromeInsetTop <- @insetTop;
+        st.mvLastChromeInsetLeft <- @insetLeft;
+        cbCarafeSetWindowChrome(1, if (fs) 1 else 0, if (zoomed) 1 else 0, @insetTop, @insetLeft, 0.0);
+        appleScheduleRedraw()
+      }
+    },
+  }
+}
+
+def viewSyncWindowChrome(viewPtr: Ptr, st: MacosViewState): Void = {
+  let winRaw = lmsg0(viewPtr, "window");
+  let winOpt = if (ptrIsNonNull(winRaw)) Some(winRaw) else match @gActiveWindow {
+    Some(w) -> withId(w, (wp: local Ptr) -> ptrFromInt(toInt(wp))),
+    None -> None,
+  };
+  match winOpt {
+    None -> (),
+    Some(win) -> {
+      let sm = lmsgI64_0(win, "styleMask");
+      viewSyncWindowChromeFs(viewPtr, st, (sm & (1 << 14)) != 0)
+    },
+  }
+}
+
+def viewPresentCompScroll(
+  viewPtr: Ptr, st: MacosViewState,
+  cx: Float, cy: Float, cw: Float, ch: Float, dy: Float, ty: Float, inOv: Bool
+): Bool =
+  match (@st.mvMetalLayer, @st.mvRenderer) {
+    (Some(ml), Some(renderer)) -> {
+      if (caMetalLayerPresentsWithTransaction(ml) || @st.mvForceNextFrame) false
+      else {
+        let b = c_msgRect0(viewPtr, sel("bounds"));
+        let dpr = viewCurrentBackingScale(viewPtr);
+        if (viewViewportMismatch(st, b.size.width, b.size.height, dpr)) false
+        else appleMetalPresentScroll(renderer, ml, b.size.width, b.size.height, dpr, st.mvLastDpr, st.mvPresentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv)
+      }
+    },
+    _ -> false,
+  }
+
+def viewPresentCompElasticScroll(
+  viewPtr: Ptr, st: MacosViewState,
+  cx: Float, cy: Float, cw: Float, ch: Float, dy: Float, ty: Float, inOv: Bool,
+  bands: MutArray Float32, bandCount: Int, tailDy: Float
+): Bool =
+  match (@st.mvMetalLayer, @st.mvRenderer) {
+    (Some(ml), Some(renderer)) -> {
+      if (caMetalLayerPresentsWithTransaction(ml) || @st.mvForceNextFrame) false
+      else {
+        let b = c_msgRect0(viewPtr, sel("bounds"));
+        let dpr = viewCurrentBackingScale(viewPtr);
+        if (viewViewportMismatch(st, b.size.width, b.size.height, dpr)) false
+        else appleMetalPresentElasticScroll(renderer, ml, b.size.width, b.size.height, dpr, st.mvLastDpr, st.mvPresentedScrollThisStep, cx, cy, cw, ch, dy, ty, inOv, bands, bandCount, tailDy)
+      }
+    },
+    _ -> false,
+  }
+
+// ============================================================================
+// CarafeMetalView ObjC IMPs
+// ============================================================================
+
+def getViewState(selfPtr: Ptr): Option MacosViewState =
+  match @gViewClassKey { Some(k) -> stateGet(selfPtr, k), None -> None }
+
+def nsPhaseCode(p: Int): Int =
+  if (p == 32) 1 // NSEventPhaseMayBegin
+  else if (p == 1) 2 // NSEventPhaseBegan
+  else if (p == 4) 3 // NSEventPhaseChanged
+  else if (p == 2) 4 // NSEventPhaseStationary
+  else if (p == 8) 5 // NSEventPhaseEnded
+  else if (p == 16) 6 // NSEventPhaseCancelled
+  else 0
+
+def impViewIsFlipped(_self: Ptr, _cmd: Ptr): Bool = true
+def impViewAcceptsFR(_self: Ptr, _cmd: Ptr): Bool = true
+
+def impViewDealloc(selfPtr: Ptr, _cmd: Ptr): Void = {
+  if (@gActiveViewPtr == toInt(selfPtr)) {
+    gActiveViewPtr <- 0;
+    gActiveViewState <- None
+  };
+  match getViewState(selfPtr) {
+    Some(st) -> match @st.mvDisplayLink {
+      Some(dl) -> {
+        withId(dl, (dlp: local Ptr) -> lmsgVoid0(dlp, "invalidate"));
+        st.mvDisplayLink <- None
+      },
+      None -> (),
+    },
+    None -> (),
+  };
+  withObjcSuper(selfPtr, cls("NSView"), (sup: local Ptr) -> c_superVoid0(sup, sel("dealloc")))
+}
+
+def impViewWillMoveToWin(selfPtr: Ptr, _cmd: Ptr, newWin: Ptr): Void = {
+  if (!ptrIsNonNull(newWin)) {
+    match getViewState(selfPtr) {
+      Some(st) -> match @st.mvDisplayLink {
+        Some(dl) -> {
+          withId(dl, (dlp: local Ptr) -> lmsgVoid0(dlp, "invalidate"));
+          st.mvDisplayLink <- None
+        },
+        None -> (),
+      },
+      None -> (),
+    }
+  };
+  let optW = if (ptrIsNonNull(newWin)) Some(newWin) else None;
+  withObjcSuper(selfPtr, cls("NSView"), (sup: local Ptr) -> c_superVoid1Ptr(sup, sel("viewWillMoveToWindow:"), optW))
+}
+
+def impViewDidMoveToWin(selfPtr: Ptr, _cmd: Ptr): Void = {
+  withObjcSuper(selfPtr, cls("NSView"), (sup: local Ptr) -> c_superVoid0(sup, sel("viewDidMoveToWindow")));
+  match getViewState(selfPtr) {
+    None -> (),
+    Some(st) -> {
+      let win = lmsg0(selfPtr, "window");
+      if (ptrIsNonNull(win) && @gActiveViewPtr == 0) {
+        gActiveViewPtr <- toInt(selfPtr);
+        gActiveViewState <- Some(st)
+      };
+      viewSyncLayerMetrics(selfPtr, st);
+      if (ptrIsNonNull(win) && (match @st.mvDisplayLink { None -> true, Some(_) -> false })) {
+        match c_msgDisplayLink(selfPtr, sel("displayLinkWithTarget:selector:"), selfPtr, sel("onDisplayLink:")) {
+          Some(dlRaw) -> {
+            let dl: Id NSObject = idRetain(dlRaw);
+            withId(dl, (dlp: local Ptr) -> {
+              c_msgSetFrameRate(dlp, sel("setPreferredFrameRateRange:"), CAFrameRateRange { minimum: 80.0f32, maximum: 120.0f32, preferred: 120.0f32 });
+              st.mvLastPacedHz <- 0.0;
+              c_msgVoidBool(dlp, sel("setPaused:"), !(@st.mvNeedsFrame || @st.mvForceNextFrame));
+              match appleConstPtr("NSRunLoopCommonModes") {
+                Some(modePtr) -> {
+                  let rl = nsRunLoopMainRunLoop();
+                  withId(rl, (rp: local Ptr) -> c_msgRunLoopAdd(dlp, sel("addToRunLoop:forMode:"), rp, modePtr))
+                },
+                None -> (),
+              }
+            });
+            st.mvDisplayLink <- Some(dl)
+          },
+          None -> (),
+        }
+      };
+      if (ptrIsNonNull(win)) {
+        let b = c_msgRect0(selfPtr, sel("bounds"));
+        if (viewViewportMismatch(st, b.size.width, b.size.height, viewCurrentBackingScale(selfPtr))) {
+          st.mvForceNextFrame <- true;
+          viewWakeDisplayLink(selfPtr, st)
+        }
+      }
+    },
+  }
+}
+
+def impViewDidChangeBacking(selfPtr: Ptr, _cmd: Ptr): Void = {
+  withObjcSuper(selfPtr, cls("NSView"), (sup: local Ptr) -> c_superVoid0(sup, sel("viewDidChangeBackingProperties")));
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewSyncLayerMetrics(selfPtr, st);
+      let b = c_msgRect0(selfPtr, sel("bounds"));
+      if (viewViewportMismatch(st, b.size.width, b.size.height, viewCurrentBackingScale(selfPtr))) {
+        st.mvForceNextFrame <- true;
+        viewRedrawForResize(selfPtr, st)
+      }
+    },
+    None -> (),
+  }
+}
+
+def impViewLayout(selfPtr: Ptr, _cmd: Ptr): Void = {
+  withObjcSuper(selfPtr, cls("NSView"), (sup: local Ptr) -> c_superVoid0(sup, sel("layout")));
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewSyncLayerMetrics(selfPtr, st);
+      let b = c_msgRect0(selfPtr, sel("bounds"));
+      if (b.size.width > 0.0 && b.size.height > 0.0 && viewViewportMismatch(st, b.size.width, b.size.height, viewCurrentBackingScale(selfPtr))) {
+        viewRedrawForResize(selfPtr, st)
+      }
+    },
+    None -> (),
+  }
+}
+
+def impViewSetFrameSize(selfPtr: Ptr, _cmd: Ptr, newSize: CGSize): Void = {
+  withObjcSuper(selfPtr, cls("NSView"), (sup: local Ptr) -> c_superVoidSize(sup, sel("setFrameSize:"), newSize));
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewSyncLayerMetrics(selfPtr, st);
+      if (newSize.width > 0.0 && newSize.height > 0.0
+        && (@st.mvForceNextFrame || viewViewportMismatch(st, newSize.width, newSize.height, viewCurrentBackingScale(selfPtr)))) {
+        viewRedrawForResize(selfPtr, st)
+      }
+    },
+    None -> (),
+  }
+}
+
+def impViewOnDisplayLink(selfPtr: Ptr, _cmd: Ptr, linkRaw: Ptr): Void =
+  match getViewState(selfPtr) {
+    None -> (),
+    Some(st) -> {
+      let skipResizeFrame = if (!@st.mvForceNextFrame && ptrIsNonNull(linkRaw)) {
+        let dur = lmsgF64_0(linkRaw, "targetTimestamp") - lmsgF64_0(linkRaw, "timestamp");
+        dur > 0.0 && (caCurrentMediaTime() - @st.mvLastResizeDrawTime) < dur
+      } else false;
+      if (!skipResizeFrame) {
+        if (!@st.mvNeedsFrame && !@st.mvForceNextFrame) {
+          let ticks = @st.mvIdleDisplayTicks + 1;
+          st.mvIdleDisplayTicks <- ticks;
+          if (ticks >= 4 && ptrIsNonNull(linkRaw)) c_msgVoidBool(linkRaw, sel("setPaused:"), true)
+        } else {
+          st.mvIdleDisplayTicks <- 0;
+          st.mvNeedsFrame <- false;
+          viewRedrawIfDirty(selfPtr, st, false, false);
+          if ((@st.mvNeedsFrame || @st.mvForceNextFrame) && ptrIsNonNull(linkRaw)) {
+            appleUpdateDisplayLinkRate(linkRaw, st.mvLastPacedHz)
+          }
+        }
+      }
+    },
+  }
+
+def impWinWillEnterFs(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) { Some(st) -> viewSyncWindowChromeFs(selfPtr, st, true), None -> () }
+
+def impWinDidEnterFs(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) { Some(st) -> viewSyncWindowChromeFs(selfPtr, st, true), None -> () }
+
+def impWinWillExitFs(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) { Some(st) -> viewSyncWindowChromeFs(selfPtr, st, false), None -> () }
+
+def impWinDidExitFs(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) { Some(st) -> viewSyncWindowChromeFs(selfPtr, st, false), None -> () }
+
+def impWinDidBecomeKey(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void = {
+  let w = lmsg0(selfPtr, "window");
+  if (ptrIsNonNull(w)) applyCustomWindowControls(w)
+  else match @gActiveWindow { Some(aw) -> withId(aw, (wp: local Ptr) -> match ptrFromInt(toInt(wp)) { Some(p) -> applyCustomWindowControls(p), None -> () }), None -> () }
+}
+
+def impWinDidResize(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewSyncLayerMetrics(selfPtr, st);
+      let b = c_msgRect0(selfPtr, sel("bounds"));
+      if (b.size.width > 0.0 && b.size.height > 0.0
+        && (@st.mvForceNextFrame || viewViewportMismatch(st, b.size.width, b.size.height, viewCurrentBackingScale(selfPtr)))) {
+        viewRedrawForResize(selfPtr, st)
+      };
+      viewSyncWindowChrome(selfPtr, st);
+      viewInvalidateImeCoords(selfPtr, st)
+    },
+    None -> (),
+  }
+
+def impWinDidMove(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) { Some(st) -> viewInvalidateImeCoords(selfPtr, st), None -> () }
+
+def impWinWillStartLiveResize(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      st.mvResizeTxGen <- @st.mvResizeTxGen + 1;
+      match @st.mvMetalLayer { Some(ml) -> caMetalLayerSetPresentsWithTransaction(ml, true), None -> () }
+    },
+    None -> (),
+  }
+
+def impWinDidEndLiveResize(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewSyncLayerMetrics(selfPtr, st);
+      let b = c_msgRect0(selfPtr, sel("bounds"));
+      if (@st.mvForceNextFrame || viewViewportMismatch(st, b.size.width, b.size.height, viewCurrentBackingScale(selfPtr))) {
+        viewRedrawForResize(selfPtr, st)
+      } else {
+        st.mvResizeTxGen <- @st.mvResizeTxGen + 1;
+        match @st.mvMetalLayer { Some(ml) -> caMetalLayerSetPresentsWithTransaction(ml, false), None -> () }
+      }
+    },
+    None -> (),
+  }
+
+def impWinDidChangeBacking(selfPtr: Ptr, _cmd: Ptr, _note: Ptr): Void =
+  impViewDidChangeBacking(selfPtr, _cmd)
+
+def localPtFromEvent(viewPtr: Ptr, ev: Ptr): CGPoint = {
+  let locWin = c_msgPt0(ev, sel("locationInWindow"));
+  c_msgPt1PtOptPtr(viewPtr, sel("convertPoint:fromView:"), locWin, None)
+}
+
+def impCursorUpdate(_self: Ptr, _cmd: Ptr, _ev: Ptr): Void = setCursorKindNow(@gCursorKind)
+
+def impMouseEntered(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let p = localPtFromEvent(selfPtr, ev);
+  cbCarafePointerMove(p.x, p.y);
+  setCursorKindNow(@gCursorKind);
+  appleScheduleRedraw()
+}
+
+def impMouseExited(_self: Ptr, _cmd: Ptr, _ev: Ptr): Void = setCursorKindNow(0)
+
+def impMouseMoved(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let p = localPtFromEvent(selfPtr, ev);
+  cbCarafePointerMove(p.x, p.y);
+  setCursorKindNow(@gCursorKind);
+  appleScheduleRedraw()
+}
+
+def impMouseDown(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let win = lmsg0(selfPtr, "window");
+  if (ptrIsNonNull(win)) { let _ = lmsg1Ptr(win, "makeFirstResponder:", selfPtr); () };
+  let p = localPtFromEvent(selfPtr, ev);
+  if (ptrIsNonNull(win) && cbCarafeWindowHitTest(p.x, p.y) == 1) {
+    let clicks = lmsgI64_0(ev, "clickCount");
+    if (clicks == 2) {
+      let act = match c_msgPtrCls0(cls("NSUserDefaults"), sel("standardUserDefaults")) {
+        Some(ud) -> {
+          let k = nsString("AppleActionOnDoubleClick");
+          let r = withId(k, (kp: local Ptr) -> lmsg1LPtr(ud, "stringForKey:", kp));
+          fromNSStringPtr(if (ptrIsNonNull(r)) Some(r) else None)
+        },
+        None -> "",
+      };
+      if (act == "Minimize") c_msgVoidPtrOpt(win, sel("performMiniaturize:"), None)
+      else if (act != "None") c_msgVoidPtrOpt(win, sel("performZoom:"), None)
+    } else {
+      c_msgVoidPtrOpt(win, sel("performWindowDragWithEvent:"), Some(ev))
+    }
+  } else {
+    cbCarafePointerDown(p.x, p.y);
+    appleScheduleRedraw()
+  }
+}
+
+def impMouseDragged(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let p = localPtFromEvent(selfPtr, ev);
+  cbCarafePointerDrag(p.x, p.y);
+  appleScheduleRedraw()
+}
+
+def impMouseUp(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let p = localPtFromEvent(selfPtr, ev);
+  cbCarafePointerUp(p.x, p.y);
+  appleScheduleRedraw()
+}
+
+def impScrollWheel(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let precise = c_msgBool0(ev, sel("hasPreciseScrollingDeltas"));
+  let sdy = lmsgF64_0(ev, "scrollingDeltaY");
+  let sdx = lmsgF64_0(ev, "scrollingDeltaX");
+  let dy = if (precise) -sdy else -sdy * 14.0;
+  let dx = if (precise) -sdx else -sdx * 14.0;
+  let ph = nsPhaseCode(lmsgI64_0(ev, "phase"));
+  let mph = nsPhaseCode(lmsgI64_0(ev, "momentumPhase"));
+  let hasDelta = abs(dx) >= 0.000001 || abs(dy) >= 0.000001;
+  if (hasDelta || ph != 0 || mph != 0) {
+    let p = localPtFromEvent(selfPtr, ev);
+    cbCarafeScrollWheelPhase(p.x, p.y, dx, dy, ph, mph);
+    appleScheduleRedraw()
+  }
+}
+
+def impMagnify(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let p = localPtFromEvent(selfPtr, ev);
+  let evPh = lmsgI64_0(ev, "phase");
+  let phase = if (evPh == 1) 0 else if (evPh == 8) 2 else if (evPh == 16) 3 else 1;
+  let f0 = 1.0 + lmsgF64_0(ev, "magnification");
+  let factor = if (f0 < 0.25) 0.25 else f0;
+  cbCarafePinchZoom(phase, p.x, p.y, factor);
+  appleScheduleRedraw()
+}
+
+def dispatchSpecialKey(ev: Ptr, shift: Bool, cmd: Bool): Void = {
+  let kc = c_msgKeyCode(ev, sel("keyCode")) & 0xFFFF;
+  let name =
+    if (kc == 48) "Tab"
+    else if (kc == 51) "Backspace"
+    else if (kc == 117) "Delete"
+    else if (kc == 36 || kc == 76) "Enter"
+    else if (kc == 53) "Escape"
+    else if (kc == 123) "ArrowLeft"
+    else if (kc == 124) "ArrowRight"
+    else if (kc == 126) "ArrowUp"
+    else if (kc == 125) "ArrowDown"
+    else if (kc == 115) "Home"
+    else if (kc == 119) "End"
+    else {
+      let cRaw = lmsg0(ev, "charactersIgnoringModifiers");
+      fromNSStringPtr(if (ptrIsNonNull(cRaw)) Some(cRaw) else None)
+    };
+  if (strLen(name) > 0) cbCarafeKeyDown(name, shift, cmd)
+}
+
+def impKeyDown(selfPtr: Ptr, _cmd: Ptr, ev: Ptr): Void = {
+  let flags = lmsgI64_0(ev, "modifierFlags");
+  let shift = (flags & (1 << 17)) != 0;
+  let cmd = (flags & ((1 << 20) | (1 << 18))) != 0;
+  let opt = (flags & (1 << 19)) != 0;
+  if ((@gImeActive || imeIsFocused()) && !cmd) {
+    match getViewState(selfPtr) { Some(st) -> st.mvHandlingKey <- true, None -> () };
+    let arr = nsMutArrayNew();
+    nsMutArrayAddId(arr, idRetain(ev));
+    withId(arr, (ap: local Ptr) -> lmsgVoid1LPtr(selfPtr, "interpretKeyEvents:", ap));
+    match getViewState(selfPtr) { Some(st) -> st.mvHandlingKey <- false, None -> () };
+    appleScheduleRedraw()
+  } else {
+    let charsRaw = lmsg0(ev, "charactersIgnoringModifiers");
+    let chars = asciiLower(fromNSStringPtr(if (ptrIsNonNull(charsRaw)) Some(charsRaw) else None));
+    let pastedFile = if (cmd && !opt && cbCarafeImeInfo(0) == 0 && chars == "v") {
+      match c_msgPtrCls0(cls("NSPasteboard"), sel("generalPasteboard")) {
+        Some(pb) -> macosTryDeliverPasteboardFiles(pb),
+        None -> false,
+      }
+    } else false;
+    if (!pastedFile) dispatchSpecialKey(ev, shift, cmd);
+    appleScheduleRedraw()
+  }
+}
+
+def extractStringFromId(obj: Ptr): String =
+  if (!ptrIsNonNull(obj)) ""
+  else if (isKindOfClassRaw(obj, "NSAttributedString")) {
+    let sRaw = lmsg0(obj, "string");
+    fromNSStringPtr(if (ptrIsNonNull(sRaw)) Some(sRaw) else None)
+  } else fromNSStringPtr(Some(obj))
+
+def impInsertText(selfPtr: Ptr, _cmd: Ptr, strObj: Ptr, _repRange: NSRange): Void = {
+  let s = extractStringFromId(strObj);
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewClearMarkedState(st);
+      if (strLen(s) > 0) cbCarafeImeCommit(s);
+      viewInvalidateImeCoords(selfPtr, st);
+      appleScheduleRedraw()
+    },
+    None -> (),
+  }
+}
+
+def impSetMarkedText(selfPtr: Ptr, _cmd: Ptr, strObj: Ptr, selRange: NSRange, _repRange: NSRange): Void = {
+  let next = extractStringFromId(strObj);
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      let nextU16 = utf16Length(next);
+      if (nextU16 == 0) {
+        viewClearMarkedState(st)
+      } else {
+        if (strLen(@st.mvMarkedText) == 0) {
+          let cur = if (imeIsFocused()) cbCarafeImeInfo(6) else 0;
+          st.mvMarkedOrigin <- if (cur > 0) cur else 0
+        };
+        st.mvMarkedText <- next;
+        let loc = if (selRange.location == kNsNotFound) nextU16 else if (selRange.location < nextU16) selRange.location else nextU16;
+        let len = if (selRange.location == kNsNotFound) 0 else if (selRange.length < nextU16 - loc) selRange.length else nextU16 - loc;
+        st.mvMarkedSelLoc <- loc;
+        st.mvMarkedSelLen <- len
+      };
+      cbCarafeImePreedit(@st.mvMarkedText);
+      viewInvalidateImeCoords(selfPtr, st);
+      appleScheduleRedraw()
+    },
+    None -> (),
+  }
+}
+
+def impUnmarkText(selfPtr: Ptr, _cmd: Ptr): Void =
+  match getViewState(selfPtr) {
+    Some(st) -> {
+      viewClearMarkedState(st);
+      cbCarafeImePreedit("");
+      viewInvalidateImeCoords(selfPtr, st);
+      appleScheduleRedraw()
+    },
+    None -> (),
+  }
+
+def impSelectedRange(selfPtr: Ptr, _cmd: Ptr): NSRange =
+  match getViewState(selfPtr) {
+    None -> NSRange { location: 0, length: 0 },
+    Some(st) -> {
+      let mLen = utf16Length(@st.mvMarkedText);
+      if (mLen > 0) {
+        let origin = viewCurrentMarkedOrigin(st);
+        let loc = if (@st.mvMarkedSelLoc < mLen) @st.mvMarkedSelLoc else mLen;
+        let len = if (@st.mvMarkedSelLen < mLen - loc) @st.mvMarkedSelLen else mLen - loc;
+        NSRange { location: origin + loc, length: len }
+      } else if (imeIsFocused()) {
+        let s0 = cbCarafeImeInfo(2);
+        let selStart = if (s0 > 0) s0 else 0;
+        let e0 = cbCarafeImeInfo(3);
+        let selEnd = if (e0 > selStart) e0 else selStart;
+        NSRange { location: selStart, length: selEnd - selStart }
+      } else NSRange { location: 0, length: 0 }
+    },
+  }
+
+def impMarkedRange(selfPtr: Ptr, _cmd: Ptr): NSRange =
+  match getViewState(selfPtr) {
+    None -> NSRange { location: kNsNotFound, length: 0 },
+    Some(st) -> {
+      let mLen = utf16Length(@st.mvMarkedText);
+      if (mLen > 0) NSRange { location: viewCurrentMarkedOrigin(st), length: mLen }
+      else NSRange { location: kNsNotFound, length: 0 }
+    },
+  }
+
+def impHasMarkedText(selfPtr: Ptr, _cmd: Ptr): Bool =
+  match getViewState(selfPtr) { Some(st) -> strLen(@st.mvMarkedText) > 0, None -> false }
+
+def impAttrSubstring(_self: Ptr, _cmd: Ptr, _rng: NSRange, _outPtr: Ptr): Option Ptr = None
+
+def impValidAttributes(_self: Ptr, _cmd: Ptr): Ptr = msgSend0(objcClass("NSArray"), objcSel("array"))
+
+def impCharIndexForPt(_self: Ptr, _cmd: Ptr, _pt: CGPoint): Int = 0
+
+def impFirstRectForRange(selfPtr: Ptr, _cmd: Ptr, rng: NSRange, actualRangeOut: Ptr): CGRect =
+  match getViewState(selfPtr) {
+    None -> {
+      nsRangeWriteOut(actualRangeOut, kNsNotFound, 0);
+      CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } }
+    },
+    Some(st) -> {
+      let (rect, actLoc, actLen) = viewFirstRectForRange(selfPtr, st, rng.location, rng.length);
+      nsRangeWriteOut(actualRangeOut, actLoc, actLen);
+      rect
+    },
+  }
+
+def impDoCommandBySel(_self: Ptr, _cmd: Ptr, sPtr: Ptr): Void = {
+  let (shift, cmd) = match macosSharedApp() {
+    Some(app) -> {
+      let ev = lmsg0(app, "currentEvent");
+      if (ptrIsNonNull(ev)) {
+        let f = lmsgI64_0(ev, "modifierFlags");
+        ((f & (1 << 17)) != 0, (f & ((1 << 20) | (1 << 18))) != 0)
+      } else (false, false)
+    },
+    None -> (false, false),
+  };
+  let s = toInt(sPtr);
+  if (s == toInt(objcSel("deleteBackward:"))) cbCarafeKeyDown("Backspace", shift, cmd)
+  else if (s == toInt(objcSel("deleteForward:"))) cbCarafeKeyDown("Delete", shift, cmd)
+  else if (s == toInt(objcSel("insertNewline:"))) cbCarafeKeyDown("Enter", shift, cmd)
+  else if (s == toInt(objcSel("insertTab:"))) cbCarafeKeyDown("Tab", false, false)
+  else if (s == toInt(objcSel("insertBacktab:"))) cbCarafeKeyDown("Tab", true, false)
+  else if (s == toInt(objcSel("cancelOperation:"))) cbCarafeKeyDown("Escape", false, false)
+  else if (s == toInt(objcSel("moveLeft:"))) cbCarafeKeyDown("ArrowLeft", false, false)
+  else if (s == toInt(objcSel("moveLeftAndModifySelection:"))) cbCarafeKeyDown("ArrowLeft", true, false)
+  else if (s == toInt(objcSel("moveRight:"))) cbCarafeKeyDown("ArrowRight", false, false)
+  else if (s == toInt(objcSel("moveRightAndModifySelection:"))) cbCarafeKeyDown("ArrowRight", true, false)
+  else if (s == toInt(objcSel("moveUp:"))) cbCarafeKeyDown("ArrowUp", false, false)
+  else if (s == toInt(objcSel("moveUpAndModifySelection:"))) cbCarafeKeyDown("ArrowUp", true, false)
+  else if (s == toInt(objcSel("moveDown:"))) cbCarafeKeyDown("ArrowDown", false, false)
+  else if (s == toInt(objcSel("moveDownAndModifySelection:"))) cbCarafeKeyDown("ArrowDown", true, false)
+  else if (s == toInt(objcSel("moveToBeginningOfLine:")) || s == toInt(objcSel("moveToBeginningOfDocument:"))) cbCarafeKeyDown("Home", false, false)
+  else if (s == toInt(objcSel("moveToEndOfLine:")) || s == toInt(objcSel("moveToEndOfDocument:"))) cbCarafeKeyDown("End", false, false)
+}
+
+def impEditUndo(_self: Ptr, _cmd: Ptr, _sender: Ptr): Void = { cbCarafeKeyDown("z", false, true); appleScheduleRedraw() }
+def impEditRedo(_self: Ptr, _cmd: Ptr, _sender: Ptr): Void = { cbCarafeKeyDown("z", true, true); appleScheduleRedraw() }
+def impEditCut(_self: Ptr, _cmd: Ptr, _sender: Ptr): Void = { cbCarafeKeyDown("x", false, true); appleScheduleRedraw() }
+def impEditCopy(_self: Ptr, _cmd: Ptr, _sender: Ptr): Void = { cbCarafeKeyDown("c", false, true); appleScheduleRedraw() }
+def impEditSelectAll(_self: Ptr, _cmd: Ptr, _sender: Ptr): Void = { cbCarafeKeyDown("a", false, true); appleScheduleRedraw() }
+def impEditPaste(_self: Ptr, _cmd: Ptr, _sender: Ptr): Void = {
+  let handledFile = if (cbCarafeImeInfo(0) == 0) {
+    match c_msgPtrCls0(cls("NSPasteboard"), sel("generalPasteboard")) {
+      Some(pb) -> macosTryDeliverPasteboardFiles(pb),
+      None -> false,
+    }
+  } else false;
+  if (!handledFile) cbCarafeKeyDown("v", false, true);
+  appleScheduleRedraw()
+}
+
+def impDraggingEntered(_self: Ptr, _cmd: Ptr, sender: Ptr): Int = {
+  let pb = lmsg0(sender, "draggingPasteboard");
+  if (!ptrIsNonNull(pb)) 0
+  else match appleConstPtr("NSPasteboardURLReadingFileURLsOnlyKey") {
+    None -> 0,
+    Some(kOnly) -> {
+      let clss = nsMutArrayNew();
+      nsMutArrayAddId(clss, idRetain(objcClass("NSURL")));
+      let opts = nsMutDictNew();
+      nsMutDictSetRawKeyValId(opts, kOnly, nsNumberInt(1));
+      let canRead = withId(clss, (cp: local Ptr) -> withId(opts, (op: local Ptr) ->
+        c_msgCanReadObjs(pb, sel("canReadObjectForClasses:options:"), cp, op)
+      ));
+      if (canRead) 1 else 0 // NSDragOperationCopy == 1
+    },
+  }
+}
+
+def impPerformDragOp(_self: Ptr, _cmd: Ptr, sender: Ptr): Bool = {
+  let pb = lmsg0(sender, "draggingPasteboard");
+  if (!ptrIsNonNull(pb)) false
+  else {
+    let urls = pbReadFileUrls(pb);
+    let any = cell false;
+    for uObj in urls {
+      let u: Id carafe.sdk_apple.classes.NSURL = unsafeCastId(uObj);
+      let pStr = match nsurlPath(u) { Some(ps) -> fromNSString(ps), None -> "" };
+      if (strLen(pStr) > 0 && cbCarafeOnOpenFilePath(pStr)) any <- true
+    };
+    if (@any) {
+      match @gActiveWindow { Some(w) -> withId(w, (wp: local Ptr) -> c_msgVoidPtrOpt(wp, sel("makeKeyAndOrderFront:"), None)), None -> () };
+      match macosSharedApp() { Some(app) -> c_msgVoidBool(app, sel("activateIgnoringOtherApps:"), true), None -> () };
+      appleScheduleRedraw()
+    };
+    @any
+  }
+}
+
+def ensureMacosViewClass(): Option (StateKey MacosViewState) =
+  match @gViewClassKey {
+    Some(k) -> Some(k),
+    None -> match classBuilderNew("NSView", "CarafeSidraMetalView") {
+      None -> None,
+      Some(b) -> {
+        let _ = classBuilderAddProtocol(b, "NSTextInputClient");
+        let _ = classBuilderAddProtocol(b, "NSWindowDelegate");
+        let _ = classBuilderAddProtocol(b, "NSDraggingDestination");
+        let _ = cbAddMethod(b, "isFlipped", fnPtrTyped(impViewIsFlipped), "B@:");
+        let _ = cbAddMethod(b, "acceptsFirstResponder", fnPtrTyped(impViewAcceptsFR), "B@:");
+        let _ = cbAddMethod(b, "dealloc", fnPtrTyped(impViewDealloc), "v@:");
+        let _ = cbAddMethod(b, "viewWillMoveToWindow:", fnPtrTyped(impViewWillMoveToWin), "v@:@");
+        let _ = cbAddMethod(b, "viewDidMoveToWindow", fnPtrTyped(impViewDidMoveToWin), "v@:");
+        let _ = cbAddMethod(b, "viewDidChangeBackingProperties", fnPtrTyped(impViewDidChangeBacking), "v@:");
+        let _ = cbAddMethod(b, "layout", fnPtrTyped(impViewLayout), "v@:");
+        let _ = cbAddMethod(b, "setFrameSize:", fnPtrTyped(impViewSetFrameSize), "v@:{CGSize=dd}");
+        let _ = cbAddMethod(b, "onDisplayLink:", fnPtrTyped(impViewOnDisplayLink), "v@:@");
+        let _ = cbAddMethod(b, "windowWillEnterFullScreen:", fnPtrTyped(impWinWillEnterFs), "v@:@");
+        let _ = cbAddMethod(b, "windowDidEnterFullScreen:", fnPtrTyped(impWinDidEnterFs), "v@:@");
+        let _ = cbAddMethod(b, "windowWillExitFullScreen:", fnPtrTyped(impWinWillExitFs), "v@:@");
+        let _ = cbAddMethod(b, "windowDidExitFullScreen:", fnPtrTyped(impWinDidExitFs), "v@:@");
+        let _ = cbAddMethod(b, "windowDidBecomeKey:", fnPtrTyped(impWinDidBecomeKey), "v@:@");
+        let _ = cbAddMethod(b, "windowDidResize:", fnPtrTyped(impWinDidResize), "v@:@");
+        let _ = cbAddMethod(b, "windowDidMove:", fnPtrTyped(impWinDidMove), "v@:@");
+        let _ = cbAddMethod(b, "windowWillStartLiveResize:", fnPtrTyped(impWinWillStartLiveResize), "v@:@");
+        let _ = cbAddMethod(b, "windowDidEndLiveResize:", fnPtrTyped(impWinDidEndLiveResize), "v@:@");
+        let _ = cbAddMethod(b, "windowDidChangeBackingProperties:", fnPtrTyped(impWinDidChangeBacking), "v@:@");
+        let _ = cbAddMethod(b, "cursorUpdate:", fnPtrTyped(impCursorUpdate), "v@:@");
+        let _ = cbAddMethod(b, "mouseEntered:", fnPtrTyped(impMouseEntered), "v@:@");
+        let _ = cbAddMethod(b, "mouseExited:", fnPtrTyped(impMouseExited), "v@:@");
+        let _ = cbAddMethod(b, "mouseMoved:", fnPtrTyped(impMouseMoved), "v@:@");
+        let _ = cbAddMethod(b, "mouseDown:", fnPtrTyped(impMouseDown), "v@:@");
+        let _ = cbAddMethod(b, "mouseDragged:", fnPtrTyped(impMouseDragged), "v@:@");
+        let _ = cbAddMethod(b, "mouseUp:", fnPtrTyped(impMouseUp), "v@:@");
+        let _ = cbAddMethod(b, "scrollWheel:", fnPtrTyped(impScrollWheel), "v@:@");
+        let _ = cbAddMethod(b, "magnifyWithEvent:", fnPtrTyped(impMagnify), "v@:@");
+        let _ = cbAddMethod(b, "keyDown:", fnPtrTyped(impKeyDown), "v@:@");
+        let _ = cbAddMethod(b, "insertText:replacementRange:", fnPtrTyped(impInsertText), "v@:@{_NSRange=QQ}");
+        let _ = cbAddMethod(b, "setMarkedText:selectedRange:replacementRange:", fnPtrTyped(impSetMarkedText), "v@:@{_NSRange=QQ}{_NSRange=QQ}");
+        let _ = cbAddMethod(b, "unmarkText", fnPtrTyped(impUnmarkText), "v@:");
+        let _ = cbAddMethod(b, "selectedRange", fnPtrTyped(impSelectedRange), "{_NSRange=QQ}@:");
+        let _ = cbAddMethod(b, "markedRange", fnPtrTyped(impMarkedRange), "{_NSRange=QQ}@:");
+        let _ = cbAddMethod(b, "hasMarkedText", fnPtrTyped(impHasMarkedText), "B@:");
+        let _ = cbAddMethod(b, "attributedSubstringForProposedRange:actualRange:", fnPtrTyped(impAttrSubstring), "@@:{_NSRange=QQ}^{_NSRange=QQ}");
+        let _ = cbAddMethod(b, "validAttributesForMarkedText", fnPtrTyped(impValidAttributes), "@@:");
+        let _ = cbAddMethod(b, "characterIndexForPoint:", fnPtrTyped(impCharIndexForPt), "Q@:{CGPoint=dd}");
+        let _ = cbAddMethod(b, "firstRectForCharacterRange:actualRange:", fnPtrTyped(impFirstRectForRange), "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
+        let _ = cbAddMethod(b, "doCommandBySelector:", fnPtrTyped(impDoCommandBySel), "v@::");
+        let _ = cbAddMethod(b, "undo:", fnPtrTyped(impEditUndo), "v@:@");
+        let _ = cbAddMethod(b, "redo:", fnPtrTyped(impEditRedo), "v@:@");
+        let _ = cbAddMethod(b, "cut:", fnPtrTyped(impEditCut), "v@:@");
+        let _ = cbAddMethod(b, "copy:", fnPtrTyped(impEditCopy), "v@:@");
+        let _ = cbAddMethod(b, "paste:", fnPtrTyped(impEditPaste), "v@:@");
+        let _ = cbAddMethod(b, "selectAll:", fnPtrTyped(impEditSelectAll), "v@:@");
+        let _ = cbAddMethod(b, "draggingEntered:", fnPtrTyped(impDraggingEntered), "Q@:@");
+        let _ = cbAddMethod(b, "performDragOperation:", fnPtrTyped(impPerformDragOp), "B@:@");
+        let sk = classBuilderRegister(b);
+        gViewClassKey <- Some(sk);
+        Some(sk)
+      },
+    },
+  }
+
+def createMacosMetalView(frame: CGRect): Option (Id NSObject, MacosViewState) =
+  match ensureMacosViewClass() {
+    None -> None,
+    Some(sk) -> {
+      let allocRaw = msgSend0(objcClass("CarafeSidraMetalView"), objcSel("alloc"));
+      match c_msgInitFrame(allocRaw, sel("initWithFrame:"), frame) {
+        None -> None,
+        Some(raw) -> {
+          let viewId: Id NSObject = idAdopt(raw);
+          // NSViewWidthSizable (2) | NSViewHeightSizable (16) == 18
+          c_msgVoidI64(raw, sel("setAutoresizingMask:"), 18);
+          // NSViewLayerContentsRedrawDuringViewResize == 2
+          c_msgVoidI64(raw, sel("setLayerContentsRedrawPolicy:"), 2);
+          // NSViewLayerContentsPlacementTopLeft == 11
+          c_msgVoidI64(raw, sel("setLayerContentsPlacement:"), 11);
+          c_msgVoidBool(raw, sel("setWantsLayer:"), true);
+
+          let mlRaw = msgSend0(objcClass("CAMetalLayer"), objcSel("layer"));
+          let mlOpt: Option (Id CAMetalLayer) = if (ptrIsNonNull(mlRaw)) Some(idRetain(mlRaw)) else None;
+          let devOpt = metalDefaultDevice();
+          let rendOpt = match devOpt { Some(d) -> metalRendererNew(d), None -> None };
+          match mlOpt {
+            Some(ml) -> {
+              caMetalLayerSetDevice(ml, devOpt);
+              caMetalLayerSetPixelFormat(ml, mtlPixelFormatBGRA8Unorm());
+              withId(ml, (mp: local Ptr) -> c_msgVoidBool(mp, sel("setFramebufferOnly:"), true));
+              caLayerSetOpaque(ml, true);
+              match appleConstPtr("kCAGravityTopLeft") {
+                Some(grav) -> {
+                  let g: Id NSString = idRetain(grav);
+                  caLayerSetContentsGravity(ml, g)
+                },
+                None -> (),
+              };
+              caMetalLayerSetPresentsWithTransaction(ml, false);
+              withId(ml, (mp: local Ptr) -> lmsgVoid1LPtr(raw, "setLayer:", mp))
+            },
+            None -> (),
+          };
+
+          let st = MacosViewState {
+            mvSelfAddr: toInt(raw),
+            mvMetalLayer: cell mlOpt,
+            mvRenderer: cell rendOpt,
+            mvDisplayLink: cell None,
+            mvNeedsFrame: cell false,
+            mvForceNextFrame: cell true,
+            mvPresentedScrollThisStep: cell false,
+            mvIdleDisplayTicks: cell 0,
+            mvMarkedText: cell "",
+            mvMarkedSelLoc: cell 0,
+            mvMarkedSelLen: cell 0,
+            mvMarkedOrigin: cell kNsNotFound,
+            mvLastImeStateGen: cell -1,
+            mvLastImeScreenRect: cell (CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } }),
+            mvHandlingKey: cell false,
+            mvLastDpr: cell 0.0,
+            mvPresentedW: cell 0.0,
+            mvPresentedH: cell 0.0,
+            mvPresentedDpr: cell 0.0,
+            mvResizeTxGen: cell 0,
+            mvLastPacedHz: cell -1.0,
+            mvLastResizeDrawTime: cell 0.0,
+            mvChromeSynced: cell false,
+            mvLastChromeFs: cell false,
+            mvLastChromeZoomed: cell false,
+            mvLastChromeInsetTop: cell 0.0,
+            mvLastChromeInsetLeft: cell 0.0,
+            mvTestInvalidateHook: cell None,
+            mvTestSuppressMetalDraw: cell false,
+            mvTestRedrawCalls: cell 0,
+          };
+          let _ = stateSet(raw, sk, st);
+          viewSyncLayerMetrics(raw, st);
+
+          // NSTrackingArea: MouseEnteredAndExited(1)|MouseMoved(2)|CursorUpdate(4)|ActiveAlways(128)|InVisibleRect(512) = 647
+          let taAlloc = msgSend0(objcClass("NSTrackingArea"), objcSel("alloc"));
+          let zeroR = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } };
+          match c_msgInitTrack(taAlloc, sel("initWithRect:options:owner:userInfo:"), zeroR, 647, raw, None) {
+            Some(taRaw) -> {
+              let ta: Id NSObject = idAdopt(taRaw);
+              withId(ta, (tp: local Ptr) -> lmsgVoid1LPtr(raw, "addTrackingArea:", tp))
+            },
+            None -> (),
+          };
+          match appleConstPtr("NSPasteboardTypeFileURL") {
+            Some(kFileUrl) -> {
+              let dragTypes = nsMutArrayNew();
+              nsMutArrayAddId(dragTypes, idRetain(kFileUrl));
+              withId(dragTypes, (dp: local Ptr) -> lmsgVoid1LPtr(raw, "registerForDraggedTypes:", dp))
+            },
+            None -> (),
+          };
+          Some((viewId, st))
+        },
+      }
+    },
+  }
+
+// ============================================================================
+// CarafeAppDelegate Class
+// ============================================================================
+
+def deliverOpenPath(st: AppDelegateState, path: String): Void =
+  if (strLen(path) == 0) ()
+  else if (!@st.adReady) {
+    vecPush(@st.adPendingOpenPaths, path)
+  } else if (cbCarafeOnOpenFilePath(path)) {
+    match @gActiveWindow { Some(w) -> withId(w, (wp: local Ptr) -> c_msgVoidPtrOpt(wp, sel("makeKeyAndOrderFront:"), None)), None -> () };
+    match macosSharedApp() { Some(app) -> c_msgVoidBool(app, sel("activateIgnoringOtherApps:"), true), None -> () };
+    appleScheduleRedraw()
+  }
+
+def appDelegateMarkReadyAndFlush(st: AppDelegateState): Void = {
+  st.adReady <- true;
+  let pv = @st.adPendingOpenPaths;
+  let n = vecLen(pv);
+  if (n > 0) {
+    let i = cell 0;
+    while (@i < n) {
+      match vecGet(pv, @i) { Some(p) -> deliverOpenPath(st, p), None -> () };
+      i <- @i + 1
+    };
+    vecClear(pv)
+  }
+}
+
+def impAppOpenUrls(selfPtr: Ptr, _cmd: Ptr, _app: Ptr, urlsRaw: Ptr): Void =
+  match @gAppDelClassKey {
+    Some(k) -> match stateGet(selfPtr, k) {
+      Some(st) if (ptrIsNonNull(urlsRaw)) -> {
+        let n = lmsgI64_0(urlsRaw, "count");
+        let i = cell 0;
+        while (@i < n) {
+          match c_msgItemAtIdx(urlsRaw, sel("objectAtIndex:"), @i) {
+            Some(uRaw) -> {
+              let u: Id carafe.sdk_apple.classes.NSURL = idRetain(uRaw);
+              if (nsurlIsFileURL(u)) {
+                let pStr = match nsurlPath(u) { Some(ps) -> fromNSString(ps), None -> "" };
+                if (strLen(pStr) > 0) deliverOpenPath(st, pStr)
+              }
+            },
+            None -> (),
+          };
+          i <- @i + 1
+        }
+      },
+      _ -> (),
+    },
+    None -> (),
+  }
+
+def impAppShouldReopen(_self: Ptr, _cmd: Ptr, _sender: Ptr, hasVis: Bool): Bool = {
+  if (!hasVis) {
+    match @gActiveWindow {
+      Some(w) -> {
+        withId(w, (wp: local Ptr) -> c_msgVoidPtrOpt(wp, sel("makeKeyAndOrderFront:"), None));
+        match macosSharedApp() { Some(app) -> c_msgVoidBool(app, sel("activateIgnoringOtherApps:"), true), None -> () }
+      },
+      None -> (),
+    }
+  };
+  true
+}
+
+def bringMainWinFront(): Void =
+  match @gActiveWindow { Some(w) -> withId(w, (wp: local Ptr) -> c_msgVoidPtrOpt(wp, sel("makeKeyAndOrderFront:"), None)), None -> () }
+
+def isKeyWindowOther(): Bool =
+  match (macosSharedApp(), @gActiveWindow) {
+    (Some(app), Some(aw)) -> {
+      let kw = lmsg0(app, "keyWindow");
+      ptrIsNonNull(kw) && withId(aw, (wp: local Ptr) -> toInt(kw) != toInt(wp))
+    },
+    _ -> false,
+  }
+
+def impMenuNew(_s: Ptr, _c: Ptr, _x: Ptr): Void = { bringMainWinFront(); cbCarafeKeyDown("n", false, true); appleScheduleRedraw() }
+def impMenuOpen(_s: Ptr, _c: Ptr, _x: Ptr): Void = { bringMainWinFront(); cbCarafeKeyDown("o", false, true); appleScheduleRedraw() }
+def impMenuOpenFolder(_s: Ptr, _c: Ptr, _x: Ptr): Void = { bringMainWinFront(); cbCarafeKeyDown("o", true, true); appleScheduleRedraw() }
+def impMenuSave(_s: Ptr, _c: Ptr, _x: Ptr): Void = if (!isKeyWindowOther()) { cbCarafeKeyDown("s", false, true); appleScheduleRedraw() }
+def impMenuSaveAs(_s: Ptr, _c: Ptr, _x: Ptr): Void = if (!isKeyWindowOther()) { cbCarafeKeyDown("s", true, true); appleScheduleRedraw() }
+def impMenuFind(_s: Ptr, _c: Ptr, _x: Ptr): Void = if (!isKeyWindowOther()) { cbCarafeKeyDown("f", false, true); appleScheduleRedraw() }
+def impMenuSettings(_s: Ptr, _c: Ptr, _x: Ptr): Void = { bringMainWinFront(); cbCarafeKeyDown(",", false, true); appleScheduleRedraw() }
+
+def impMenuClose(_s: Ptr, _c: Ptr, sender: Ptr): Void =
+  match (macosSharedApp(), @gActiveWindow) {
+    (Some(app), Some(aw)) -> {
+      let kw = lmsg0(app, "keyWindow");
+      if (ptrIsNonNull(kw) && withId(aw, (wp: local Ptr) -> toInt(kw) != toInt(wp))) {
+        c_msgVoidPtrOpt(kw, sel("performClose:"), if (ptrIsNonNull(sender)) Some(sender) else None)
+      } else {
+        cbCarafeKeyDown("w", false, true);
+        appleScheduleRedraw()
+      }
+    },
+    _ -> { cbCarafeKeyDown("w", false, true); appleScheduleRedraw() },
+  }
+
+def impMenuCustomAction(_s: Ptr, _c: Ptr, sender: Ptr): Void =
+  if (ptrIsNonNull(sender) && isKindOfClassRaw(sender, "NSMenuItem")) {
+    bringMainWinFront();
+    let tag = lmsgI64_0(sender, "tag");
+    let _ = cbCarafeOnMenuAction(tag);
+    appleScheduleRedraw()
+  }
+
+def ensureAppDelegateClass(): Option (StateKey AppDelegateState) =
+  match @gAppDelClassKey {
+    Some(k) -> Some(k),
+    None -> match classBuilderNew("NSObject", "CarafeSidraAppDelegate") {
+      None -> None,
+      Some(b) -> {
+        let _ = classBuilderAddProtocol(b, "NSApplicationDelegate");
+        let _ = cbAddMethod(b, "application:openURLs:", fnPtrTyped(impAppOpenUrls), "v@:@@");
+        let _ = cbAddMethod(b, "applicationShouldHandleReopen:hasVisibleWindows:", fnPtrTyped(impAppShouldReopen), "B@:@B");
+        let _ = cbAddMethod(b, "carafeMenuNew:", fnPtrTyped(impMenuNew), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuOpen:", fnPtrTyped(impMenuOpen), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuOpenFolder:", fnPtrTyped(impMenuOpenFolder), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuSave:", fnPtrTyped(impMenuSave), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuSaveAs:", fnPtrTyped(impMenuSaveAs), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuClose:", fnPtrTyped(impMenuClose), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuFind:", fnPtrTyped(impMenuFind), "v@:@");
+        let _ = cbAddMethod(b, "carafeMenuSettings:", fnPtrTyped(impMenuSettings), "v@:@");
+        let _ = cbAddMethod(b, "carafeCustomMenuAction:", fnPtrTyped(impMenuCustomAction), "v@:@");
+        let sk = classBuilderRegister(b);
+        gAppDelClassKey <- Some(sk);
+        Some(sk)
+      },
+    },
+  }
+
+// ============================================================================
+// NativeHostHooks Registration & Main Entry Point
+// ============================================================================
+
+pub def buildMacosHostBridge(): HostBridge = {
+  setNativeInputEditMenu(false);
+  HostBridge {
+    measureText: (txt, fid, sz, wt) -> appleMeasureText(txt, fid, sz, wt),
+    present: (fb: FrameBuffers) -> appleHostPresent(
+      fb.ops, fb.opCount, fb.f32s, fb.f32Count, fb.i32s, fb.i32Count, fb.strs, fb.strCount, colorRaw(fb.bgColor)
+    ),
+    presentScroll: (cx, cy, cw, ch, dy, ty, inOv) ->
+      match (activeViewPtrOpt(), @gActiveViewState) {
+        (Some(vp), Some(st)) -> viewPresentCompScroll(vp, st, cx, cy, cw, ch, dy, ty, inOv),
+        _ -> false,
+      },
+    presentElasticScroll: (cx, cy, cw, ch, dy, ty, inOv, bands, bandCount, tailDy) ->
+      match (activeViewPtrOpt(), @gActiveViewState) {
+        (Some(vp), Some(st)) -> viewPresentCompElasticScroll(vp, st, cx, cy, cw, ch, dy, ty, inOv, bands, bandCount, tailDy),
+        _ -> false,
+      },
+    setCursor: c -> macosSetCursor(c),
+    focusIme: (id, txt, x, y, w, h, hint) -> macosFocusIme(id, txt, x, y, w, h, hint),
+    blurIme: () -> macosBlurIme(),
+    asyncHost: AsyncHost {
+      httpSend: (id, m, u, h, b) -> appleHttpSend(id, m, u, h, b),
+      httpSendBytes: (id, m, u, h, b, n) -> appleHttpSendBytes(id, m, u, h, b, n),
+      httpSendFileSlice: (id, m, u, h, fid, off, n) -> appleHttpSendFileSlice(id, m, u, h, fid, off, n),
+      httpAbort: id -> appleHttpAbort(id),
+      fileClose: fid -> appleFileClose(fid),
+      filePath: fid -> appleFilePath(fid),
+      sseOpen: (id, u) -> appleSseOpen(id, u),
+      sseClose: id -> appleSseClose(id),
+      timerStart: (id, ms, rep) -> appleTimerStart(id, ms, rep),
+      timerStop: id -> appleTimerStop(id),
+      clipboardWrite: txt -> macosClipboardWriteRich(txt, ""),
+      clipboardWriteRich: (plain, html) -> macosClipboardWriteRich(plain, html),
+      clipboardRead: () -> macosClipboardRead(),
+      openUrl: u -> macosOpenUrl(u),
+      requestRedraw: () -> macosScheduleRedraw(),
+      pickFiles: (id, accept, multiple, maxBytes) -> macosPickFiles(id, accept, multiple, maxBytes),
+      openPathDialog: (id, title, flags) -> macosOpenPathDialog(id, title, flags),
+      savePathDialog: (id, title, suggestedName) -> macosSavePathDialog(id, title, suggestedName),
+      addMenuItem: (mt, it, ke, mm, aid) -> macosAddMenuItem(mt, it, ke, mm, aid),
+      setFileDrop: (_en, _mb) -> (),
+      uploadImage: (u, b64) -> appleHostUploadImage(u, b64),
+      configureFontSlot: (slot, fam, sc, woff, bw) -> appleConfigureFontSlot(slot, fam, sc, woff, bw),
+      invalidateFonts: () -> appleInvalidateFonts(),
+    },
+    nowMs: () -> intToFloat(monotonicNanos()) / 1000000.0,
+    reducedMotion: () -> macosReducedMotion(),
+    systemLocale: () -> appleSystemLocale(),
+    windowAction: act -> macosWindowAction(act),
+    setWindowAppearance: (dark, bgRgba) -> macosSetWindowAppearance(dark, bgRgba),
+  }
+}
+
+pub def registerMacosHostHooks(): Void = {
+  setAppleScheduleRedrawHook(Some(() -> macosScheduleRedraw()));
+  registerNativeHostHooks(NativeHostHooks {
+    nhEnvHost: buildMacosHostBridge,
+    nhDarkMode: macosDarkMode,
+    nhModifiers: macosModifiers,
+    nhRequestRedraw: macosScheduleRedraw,
+  })
+}
+
+def parseFloatOr(s: String, fallback: Float): Float =
+  match parseFloat(s) { Ok(v) -> v, Err(_) -> fallback }
+
+/// Run the macOS Carafe host (interactive AppKit window OR `--smoke` / Retina Metal `--shot`).
+pub def macosRunApp(): Void =
+  if (!isMacHost()) ()
+  else {
+    registerMacosHostHooks();
+    let argv = args();
+    let shotPath = cell "";
+    let smokeMode = cell false;
+    let winW = cell 1040.0;
+    let winH = cell 720.0;
+    let clicks: Vec (Float, Float) = vecNew();
+    let cur = cell argv;
+    // skip argv[0]
+    match @cur { Cons(_, rest) -> cur <- rest, Nil -> () };
+    while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+      match @cur {
+        Cons(a, rest) -> {
+          if (a == "--shot") {
+            match rest { Cons(p, r2) -> { shotPath <- p; cur <- r2 }, Nil -> cur <- Nil }
+          } else if (a == "--smoke") {
+            smokeMode <- true;
+            cur <- rest
+          } else if (a == "--width") {
+            match rest { Cons(v, r2) -> { winW <- parseFloatOr(v, @winW); cur <- r2 }, Nil -> cur <- Nil }
+          } else if (a == "--height") {
+            match rest { Cons(v, r2) -> { winH <- parseFloatOr(v, @winH); cur <- r2 }, Nil -> cur <- Nil }
+          } else if (a == "--click") {
+            match rest {
+              Cons(xs, Cons(ys, r3)) -> {
+                if (vecLen(clicks) < 8) vecPush(clicks, (parseFloatOr(xs, 0.0), parseFloatOr(ys, 0.0)));
+                cur <- r3
+              },
+              _ -> cur <- Nil,
+            }
+          } else {
+            cur <- rest
+          }
+        },
+        Nil -> (),
+      }
+    };
+
+    withAutoreleasePool(() -> {
+      let w = @winW;
+      let h = @winH;
+      cbCarafeInit(w, h);
+      let _ = cbCarafeStepFrame(w, h);
+
+      if (@smokeMode) {
+        let ops0 = appleCapturedOpCount();
+        if (ops0 <= 0) {
+          eprintLn("carafe --smoke: expected ops > 0, got " + intToStr(ops0));
+          exit(1)
+        };
+        let idle = cbCarafeStepFrame(w, h);
+        if (idle) {
+          eprintLn("carafe --smoke: expected 0%-idle frame skip");
+          exit(1)
+        };
+        cbCarafePointerMove(155.0, 82.0);
+        cbCarafePointerDown(155.0, 82.0);
+        cbCarafePointerUp(155.0, 82.0);
+        let updated = cbCarafeStepFrame(w, h);
+        let ops1 = appleCapturedOpCount();
+        if (!updated || ops1 <= 0) {
+          eprintLn("carafe --smoke: expected dirty redraw after click");
+          exit(1)
+        };
+        eprintLn("carafe --smoke: PASS (pure-Sidra CoreText + M2 ABI + 0%-idle + click redraw, ops=" + intToStr(ops1) + ")");
+        exit(0)
+      };
+
+      if (strLen(@shotPath) > 0) {
+        let n = vecLen(clicks);
+        let ci = cell 0;
+        while (@ci < n) {
+          match vecGet(clicks, @ci) {
+            Some((cx, cy)) -> {
+              cbCarafePointerMove(cx, cy);
+              cbCarafePointerDown(cx, cy);
+              cbCarafePointerUp(cx, cy);
+              let _ = cbCarafeStepFrame(w, h);
+              ()
+            },
+            None -> (),
+          };
+          ci <- @ci + 1
+        };
+        let rc = appleRenderOffscreenPng(@shotPath, w, h, 2.0);
+        if (rc == 0) {
+          eprintLn("carafe: wrote Metal Retina screenshot to " + @shotPath + " (ops=" + intToStr(appleCapturedOpCount()) + ")")
+        };
+        exit(rc)
+      };
+
+      // Interactive AppKit window
+      match macosSharedApp() {
+        None -> (),
+        Some(app) -> {
+          // NSApplicationActivationPolicyRegular == 0
+          c_msgVoidI64(app, sel("setActivationPolicy:"), 0);
+
+          let bundleName = cell "Carafe";
+          match c_msgPtrCls0(cls("NSBundle"), sel("mainBundle")) {
+            Some(mb) -> {
+              let kIcon = nsString("CFBundleIconFile");
+              let icRaw = withId(kIcon, (kp: local Ptr) -> lmsg1LPtr(mb, "objectForInfoDictionaryKey:", kp));
+              if (ptrIsNonNull(icRaw) && isKindOfClassRaw(icRaw, "NSString")) {
+                let icFile = fromNSStringPtr(Some(icRaw));
+                if (strLen(icFile) > 0) {
+                  let base = if (strEndsWith(icFile, ".icns")) strSlice(icFile, 0, strLen(icFile) - 5) else icFile;
+                  let p1 = withId(nsString(base), (bp: local Ptr) -> withId(nsString("icns"), (ep: local Ptr) ->
+                    c_msgPathForRes(mb, sel("pathForResource:ofType:"), bp, ptrFromInt(toInt(ep)))
+                  ));
+                  let icPath = match p1 {
+                    Some(p) -> fromNSStringPtr(Some(p)),
+                    None -> match withId(nsString(icFile), (fp: local Ptr) -> c_msgPathForRes(mb, sel("pathForResource:ofType:"), fp, None)) {
+                      Some(p) -> fromNSStringPtr(Some(p)),
+                      None -> "",
+                    },
+                  };
+                  if (strLen(icPath) > 0) {
+                    let imgAlloc = msgSend0(objcClass("NSImage"), objcSel("alloc"));
+                    let nsIp = nsString(icPath);
+                    let imgRaw = withId(nsIp, (ip: local Ptr) -> lmsg1LPtr(imgAlloc, "initWithContentsOfFile:", ip));
+                    if (ptrIsNonNull(imgRaw)) {
+                      let imgId: Id NSObject = idAdopt(imgRaw);
+                      withId(imgId, (ip: local Ptr) -> lmsgVoid1LPtr(app, "setApplicationIconImage:", ip))
+                    }
+                  }
+                }
+              };
+              let kName = nsString("CFBundleName");
+              let nmRaw = withId(kName, (kp: local Ptr) -> lmsg1LPtr(mb, "objectForInfoDictionaryKey:", kp));
+              let nmStr = fromNSStringPtr(if (ptrIsNonNull(nmRaw)) Some(nmRaw) else None);
+              if (strLen(nmStr) > 0) bundleName <- nmStr
+            },
+            None -> (),
+          };
+
+          match ensureAppDelegateClass() {
+            None -> (),
+            Some(delKey) -> {
+              let delRaw = msgSend0(msgSend0(objcClass("CarafeSidraAppDelegate"), objcSel("alloc")), objcSel("init"));
+              let delId: Id NSObject = idAdopt(delRaw);
+              let delSt = AppDelegateState { adPendingOpenPaths: cell (vecNew()), adReady: cell false };
+              let _ = stateSet(delRaw, delKey, delSt);
+              gAppDelegate <- Some(delId);
+              gAppDelegateState <- Some(delSt);
+              withId(delId, (dp: local Ptr) -> lmsgVoid1LPtr(app, "setDelegate:", dp));
+              setupMainMenu(delId, @bundleName);
+
+              // NSWindow styleMask: Titled(1)|Closable(2)|Miniaturizable(4)|Resizable(8)|FullSizeContentView(32768) = 32783
+              let wAlloc = msgSend0(objcClass("NSWindow"), objcSel("alloc"));
+              let rect = CGRect { origin: CGPoint { x: 120.0, y: 120.0 }, size: CGSize { width: w, height: h } };
+              match c_msgInitWin(wAlloc, sel("initWithContentRect:styleMask:backing:defer:"), rect, 32783, 2, false) {
+                None -> (),
+                Some(winRaw) -> {
+                  let winId: Id NSObject = idAdopt(winRaw);
+                  gActiveWindow <- Some(winId);
+                  withId(nsString(@bundleName), (tp: local Ptr) -> lmsgVoid1LPtr(winRaw, "setTitle:", tp));
+                  c_msgVoidBool(winRaw, sel("setTitlebarAppearsTransparent:"), true);
+                  c_msgVoidI64(winRaw, sel("setTitleVisibility:"), 1); // NSWindowTitleHidden
+                  c_msgVoidI64(winRaw, sel("setTitlebarSeparatorStyle:"), 1); // NSTitlebarSeparatorStyleNone
+                  c_msgVoidBool(winRaw, sel("setMovableByWindowBackground:"), false);
+
+                  let tbAlloc = msgSend0(objcClass("NSToolbar"), objcSel("alloc"));
+                  let tbRaw = withId(nsString("CarafeImmersiveTitlebar"), (ip: local Ptr) -> lmsg1LPtr(tbAlloc, "initWithIdentifier:", ip));
+                  if (ptrIsNonNull(tbRaw)) {
+                    let tb: Id NSObject = idAdopt(tbRaw);
+                    c_msgVoidBool(tbRaw, sel("setShowsBaselineSeparator:"), false);
+                    c_msgVoidI64(tbRaw, sel("setDisplayMode:"), 2); // NSToolbarDisplayModeIconOnly
+                    withId(tb, (tp: local Ptr) -> lmsgVoid1LPtr(winRaw, "setToolbar:", tp));
+                    c_msgVoidI64(winRaw, sel("setToolbarStyle:"), 3) // NSWindowToolbarStyleUnified
+                  };
+
+                  // Active / Resign lifecycle observers
+                  match (c_msgPtrCls0(cls("NSNotificationCenter"), sel("defaultCenter")),
+                    appleConstPtr("NSApplicationDidBecomeActiveNotification"),
+                    appleConstPtr("NSApplicationDidResignActiveNotification")) {
+                    (Some(nc), Some(actN), Some(resN)) -> {
+                      let mainQ = nsOperationQueueMainQueue();
+                      let actStr = fromNSStringPtr(Some(actN));
+                      let obsBlk = objcBlock1Ptr((notePtr: Ptr) -> {
+                        let nm = fromNSStringPtr({ let r = lmsg0(notePtr, "name"); if (ptrIsNonNull(r)) Some(r) else None });
+                        cbCarafeOnLifecycle(if (nm == actStr) 1 else 0);
+                        appleScheduleRedraw()
+                      });
+                      withId(mainQ, (qp: local Ptr) -> withForeign(obsBlk, (bp: local Ptr) -> {
+                        let _ = c_msgAddObsBlk(nc, sel("addObserverForName:object:queue:usingBlock:"), actN, app, qp, bp);
+                        let _ = c_msgAddObsBlk(nc, sel("addObserverForName:object:queue:usingBlock:"), resN, app, qp, bp);
+                        ()
+                      }))
+                    },
+                    _ -> (),
+                  };
+                  c_msgVoidBool(winRaw, sel("setAcceptsMouseMovedEvents:"), true);
+
+                  let vf = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
+                  match createMacosMetalView(vf) {
+                    None -> (),
+                    Some((viewId, viewSt)) -> {
+                      let viewRaw = withId(viewId, (vp: local Ptr) -> toInt(vp));
+                      gActiveViewPtr <- viewRaw;
+                      gActiveViewState <- Some(viewSt);
+                      withId(viewId, (vp: local Ptr) -> {
+                        lmsgVoid1LPtr(winRaw, "setDelegate:", vp);
+                        lmsgVoid1LPtr(winRaw, "setContentView:", vp);
+                        let _ = lmsg1LPtr(winRaw, "makeFirstResponder:", vp);
+                        ()
+                      });
+                      match ptrFromInt(viewRaw) {
+                        Some(vp) -> {
+                          viewSyncWindowChrome(vp, viewSt);
+                          c_msgVoidPtrOpt(winRaw, sel("makeKeyAndOrderFront:"), None);
+                          applyCustomWindowControls(winRaw);
+                          c_msgVoidBool(app, sel("activateIgnoringOtherApps:"), true);
+                          viewSyncWindowChrome(vp, viewSt);
+                          viewSyncLayerMetrics(vp, viewSt);
+                          appDelegateMarkReadyAndFlush(delSt);
+                          viewRedrawIfDirty(vp, viewSt, true, false);
+                          lmsgVoid0(app, "run")
+                        },
+                        None -> (),
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    })
+  }
+
+// ============================================================================
+// Deterministic Test Helpers (for `tests/macos_paste_spec.sdr` & `macos_ime_spec.sdr`)
+// ============================================================================
+
+pub def macosTestCreateView(w: Float, h: Float): Option (Id NSObject) =
+  match createMacosMetalView(CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } }) {
+    None -> None,
+    Some((viewId, st)) -> {
+      let addr = withId(viewId, (vp: local Ptr) -> toInt(vp));
+      gActiveViewPtr <- addr;
+      gActiveViewState <- Some(st);
+      Some(viewId)
+    },
+  }
+
+pub def macosTestConfigureView(view: Id NSObject, invHook: Option (() -> Void), suppressDraw: Bool): Void =
+  withId(view, (vp: local Ptr) -> match ptrFromInt(toInt(vp)) {
+    Some(p) -> match getViewState(p) {
+      Some(st) -> {
+        st.mvTestInvalidateHook <- invHook;
+        st.mvTestSuppressMetalDraw <- suppressDraw;
+        st.mvTestRedrawCalls <- 0;
+        if (suppressDraw) st.mvForceNextFrame <- false
+      },
+      None -> (),
+    },
+    None -> (),
+  })
+
+pub def macosTestRedrawCalls(view: Id NSObject): Int =
+  withId(view, (vp: local Ptr) -> match ptrFromInt(toInt(vp)) {
+    Some(p) -> match getViewState(p) { Some(st) -> @st.mvTestRedrawCalls, None -> 0 },
+    None -> 0,
+  })
+
+pub def macosTestViewFirstRect(view: Id NSObject, loc: Int, len: Int): (CGRect, Int, Int) =
+  withStack(16, (outBuf: local Ptr) -> {
+    sys.ffi.writeI64Le(outBuf, 0, kNsNotFound);
+    sys.ffi.writeI64Le(outBuf, 8, 0);
+    let r = withId(view, (vp: local Ptr) ->
+      c_msgFirstRect(vp, sel("firstRectForCharacterRange:actualRange:"), NSRange { location: loc, length: len }, outBuf)
+    );
+    (r, sys.ffi.readI64Le(outBuf, 0), sys.ffi.readI64Le(outBuf, 8))
+  })
+
+pub def macosTestViewSelectedRange(view: Id NSObject): (Int, Int) = {
+  let r = withId(view, (vp: local Ptr) -> c_msgRange0(vp, sel("selectedRange")));
+  (r.location, r.length)
+}
+
+pub def macosTestViewMarkedRange(view: Id NSObject): (Int, Int) = {
+  let r = withId(view, (vp: local Ptr) -> c_msgRange0(vp, sel("markedRange")));
+  (r.location, r.length)
+}
+
+pub def macosTestViewHasMarkedText(view: Id NSObject): Bool =
+  withId(view, (vp: local Ptr) -> c_msgBool0(vp, sel("hasMarkedText")))
+
+pub def macosTestViewSetMarkedText(view: Id NSObject, txt: String, selLoc: Int, selLen: Int): Void = {
+  let ns = nsString(txt);
+  withId(view, (vp: local Ptr) -> withId(ns, (sp: local Ptr) ->
+    c_msgSetMarked(vp, sel("setMarkedText:selectedRange:replacementRange:"), sp, NSRange { location: selLoc, length: selLen }, NSRange { location: kNsNotFound, length: 0 })
+  ))
+}
+
+pub def macosTestViewInsertText(view: Id NSObject, txt: String): Void = {
+  let ns = nsString(txt);
+  withId(view, (vp: local Ptr) -> withId(ns, (sp: local Ptr) ->
+    c_msgInsertText(vp, sel("insertText:replacementRange:"), sp, NSRange { location: kNsNotFound, length: 0 })
+  ))
+}
+
+pub def macosTestViewUnmarkText(view: Id NSObject): Void =
+  withId(view, (vp: local Ptr) -> lmsgVoid0(vp, "unmarkText"))
+
+pub def macosTestViewSyncImeCoords(view: Id NSObject): Void =
+  withId(view, (vp: local Ptr) -> match ptrFromInt(toInt(vp)) {
+    Some(p) -> match getViewState(p) { Some(st) -> viewSyncImeCoordsIfNeeded(p, st), None -> () },
+    None -> (),
+  })
+
+pub def macosTestViewWakeDisplayLink(view: Id NSObject): Void =
+  withId(view, (vp: local Ptr) -> match ptrFromInt(toInt(vp)) {
+    Some(p) -> match getViewState(p) { Some(st) -> viewWakeDisplayLink(p, st), None -> () },
+    None -> (),
+  })
+
+pub def macosTestViewSetMockDisplayLink(view: Id NSObject, dlOpt: Option (Id NSObject)): Void =
+  withId(view, (vp: local Ptr) -> match ptrFromInt(toInt(vp)) {
+    Some(p) -> match getViewState(p) { Some(st) -> st.mvDisplayLink <- dlOpt, None -> () },
+    None -> (),
+  })
+
+pub def macosTestViewTickDisplayLink(view: Id NSObject, dl: Id NSObject): Void =
+  withId(view, (vp: local Ptr) -> withId(dl, (dlp: local Ptr) -> lmsgVoid1LPtr(vp, "onDisplayLink:", dlp)))
+
+pub def macosTestViewDispatchScroll(view: Id NSObject, ev: Id NSObject): Void =
+  withId(view, (vp: local Ptr) -> withId(ev, (ep: local Ptr) -> lmsgVoid1LPtr(vp, "scrollWheel:", ep)))

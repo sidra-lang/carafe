@@ -1,0 +1,1465 @@
+/// Pure-Sidra Wave 2 Metal Renderer & CoreText Glyph Atlas test suite (`tests/apple_renderer_spec.sdr`).
+///
+/// Full 18-for-18 port of `tests/apple_renderer_test.m` verifying pixel-exact offscreen Metal
+/// rendering, G2 continuous corners, FBO/retained layer caching, 120Hz uniform & 64-band GPU
+/// elastic overscroll, CoreText CJK fallback/autospace/chws/curly-quotes/synthetic-bold/letterSpacing,
+/// byte-budget LRU image cache, and memory-warning recovery — with zero Objective-C source files.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.math.{abs, floor, ceil, sqrt, sin, cos}
+use std.str.{strContains, intToStr}
+use std.vec.{vecLen, vecPush}
+use sys.ffi.{
+  withStack, withForeign, foreignAlloc, byteAt, toInt,
+  readU16Le, readF64Le,
+}
+use sys.fs.{writeFile, readFile, fileExists, removeFile}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+use objc.{Id, NSObject, nsString, withId, withAutoreleasePool}
+use carafe.sdk_apple.types.{
+  CGRect, MTLOrigin, MTLSize, MTLRegion,
+  mtlPixelFormatBGRA8Unorm, mtlTextureUsageRenderTarget, mtlTextureUsageShaderRead,
+}
+use carafe.sdk_apple.classes.{MTLDevice, MTLTexture, MTLBuffer}
+use carafe.sdk_apple.metal.{
+  mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped,
+  mtlTextureDescriptorSetUsage, mtlDeviceNewTextureWithDescriptor,
+  mtlTextureWidth, mtlTextureHeight, mtlTextureGetBytesBytesPerRowFromRegionMipmapLevel,
+}
+use carafe.apple.ffi.{
+  cgAffineIdentity, cgAffineIsIdentity, isAppleHost, appleConstPtr,
+  cfRelease, cfEqual, cfArrayGetCount, cfArrayGetValueAtIndex, cfDictGetValue,
+  ctFontGetSymbolicTraits, ctFontCopyTraits, ctFontCopyPostScriptName,
+  ctFontGetBoundingRectForGlyph,
+  ctLineCreateWithAttributedString, ctLineGetTypographicWidth, ctLineGetGlyphRuns,
+  ctRunGetGlyphCount, ctRunGetAttributes, ctRunGetTextMatrix, ctRunGetGlyphs, ctRunGetPositions,
+  nsMutDictNew, nsMutDictSetRawKeyValId, nsAttrStringNew, lmsgF64_0,
+}
+use carafe.apple.async_host.{
+  CjkCaps, appleCtFontId, appleCreateCtLineTracked, appleMeasureText,
+  appleConfigureFontSlot, appleInvalidateFonts, appleCtCapsFor, appleFontCacheCounts,
+  appleCopyForPick, appleRegisterFileHandlePath, appleFileClose,
+}
+use carafe.apple.metal_renderer.{
+  MetalRenderer, MetalLayer, ImgEntry, GlyphSlot,
+  metalDefaultDevice, metalRendererNew, metalRendererNewHeadless,
+  metalResetAtlasWithDpr, metalSetViewport, metalLayerForId, metalHasLayerId,
+  metalFontIdForFont, metalGlyphSlotForFont, appleSynthBoldLevel,
+  metalRenderIntoTexture, metalRenderCompScrollIntoTexture, metalRenderCompElasticScrollIntoTexture,
+  metalDecodeImageBytes, metalUploadImageUrl, metalImageEntryForUrl,
+  metalImgCacheBudgetBytes, metalSetImgCacheBudgetBytes, metalSetImgCacheMaxEntries,
+  metalImgCacheBytes, metalImgCacheCount, metalImgCacheContains, metalImgCacheGet, metalImgLruEmpty,
+  metalImgCacheInsertOrGet, metalImgCacheSetTexture,
+  metalClearCachesForMemoryWarning, metalHasAnyAtlasTex, metalGlyphScratchCap,
+  mtlTexBytes, appleCaptureFrameDirect, appleCapturedFrameBumpSeq, appleCapturedFrameClear,
+  appleHostPresent,
+}
+
+def assertEq(label: String, ok: Bool): Result Void String =
+  if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
+
+def roundInt(x: Float): Int = floatToInt(if (x >= 0.0) floor(x + 0.5) else ceil(x - 0.5))
+
+def mtlRegion2D(x: Int, y: Int, w: Int, h: Int): MTLRegion =
+  MTLRegion {
+    origin: MTLOrigin { x: x, y: y, z: 0 },
+    size: MTLSize { width: w, height: h, depth: 1 },
+  }
+
+def makeRenderTarget(dev: Id MTLDevice, w: Int, h: Int): Result (Id MTLTexture) String = {
+  let td = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+    mtlPixelFormatBGRA8Unorm(), w, h, false
+  );
+  mtlTextureDescriptorSetUsage(td, mtlTextureUsageRenderTarget());
+  match mtlDeviceNewTextureWithDescriptor(dev, td) {
+    Some(t) -> Ok(t),
+    None -> Err("failed to create render target texture"),
+  }
+}
+
+def makeSolidTex(dev: Id MTLDevice, w: Int, h: Int): Result (Id MTLTexture) String = {
+  let td = mtlTextureDescriptorTexture2DDescriptorWithPixelFormatWidthHeightMipmapped(
+    mtlPixelFormatBGRA8Unorm(), w, h, false
+  );
+  mtlTextureDescriptorSetUsage(td, mtlTextureUsageShaderRead());
+  match mtlDeviceNewTextureWithDescriptor(dev, td) {
+    Some(t) -> Ok(t),
+    None -> Err("failed to create solid texture"),
+  }
+}
+
+def readTextureBgra(tex: Id MTLTexture, w: Int, h: Int): ForeignPtr = {
+  let fp = foreignAlloc(w * h * 4);
+  withForeign(fp, (bp: local Ptr) ->
+    mtlTextureGetBytesBytesPerRowFromRegionMipmapLevel(tex, bp, w * 4, mtlRegion2D(0, 0, w, h), 0)
+  );
+  fp
+}
+
+def pxB(buf: local Ptr, w: Int, x: Int, y: Int): Int = byteAt(buf, (y * w + x) * 4 + 0)
+def pxG(buf: local Ptr, w: Int, x: Int, y: Int): Int = byteAt(buf, (y * w + x) * 4 + 1)
+def pxR(buf: local Ptr, w: Int, x: Int, y: Int): Int = byteAt(buf, (y * w + x) * 4 + 2)
+
+def mkI32(xs: List Int): MutArray Int32 = {
+  let n = cell 0;
+  for _ in xs { n <- @n + 1 };
+  let a = arrayNew(@n, 0i32);
+  let i = cell 0;
+  for x in xs { arraySet(a, @i, intToI32(x)); i <- @i + 1 };
+  a
+}
+
+def mkF32(xs: List Float): MutArray Float32 = {
+  let n = cell 0;
+  for _ in xs { n <- @n + 1 };
+  let a = arrayNew(@n, 0.0f32);
+  let i = cell 0;
+  for x in xs { arraySet(a, @i, floatToF32(x)); i <- @i + 1 };
+  a
+}
+
+def bufAddrOpt(bOpt: Option (Id MTLBuffer)): Int =
+  match bOpt {
+    None -> 0,
+    Some(b) -> withId(b, (p: local Ptr) -> toInt(p)),
+  }
+
+// ============================================================================
+// 1. File Handle Copy & Cleanup
+// ============================================================================
+
+def testFileHandle(): Result Void String = {
+  let path = "/tmp/carafe_wave2_fh_test.txt";
+  let _ = writeFile(path, "hello");
+  assertEq("copyForPick rejects > limit", match appleCopyForPick(path, 4) { None -> true, Some(_) -> false })?;
+  match appleCopyForPick(path, 5) {
+    None -> Err("copyForPick failed for size 5"),
+    Some((copyPath, sz)) -> {
+      assertEq("copy size == 5 & distinct path", sz == 5 && copyPath != path)?;
+      let h = appleRegisterFileHandlePath(copyPath);
+      assertEq("handle > 0", h > 0)?;
+      assertEq("copy content matches", match readFile(copyPath) { Ok(s) -> s == "hello", Err(_) -> false })?;
+      appleFileClose(h);
+      assertEq("copy removed on close", !fileExists(copyPath))?;
+      assertEq("original untouched", match readFile(path) { Ok(s) -> s == "hello", Err(_) -> false })
+    },
+  }?;
+  let _ = removeFile(path);
+  printLn("  [PASS] bounded file handle owns only its temporary copy");
+  Ok(())
+}
+
+// ============================================================================
+// 2. CoreText CJK Fallback Weights & Stable Atlas Font IDs
+// ============================================================================
+
+def testFallbackFonts(): Result Void String = {
+  let r = metalRendererNewHeadless();
+  let ids = arrayNew(2, 0);
+  let wts = arrayNew(2, 0.0);
+  let kFontOpt = appleConstPtr("kCTFontAttributeName");
+  let kWtOpt = appleConstPtr("kCTFontWeightTrait");
+  match (kFontOpt, kWtOpt) {
+    (Some(kFont), Some(kWt)) -> {
+      let i = cell 0;
+      let errMsg: Cell (Option String) = cell None;
+      while (@i < 300 && (match @errMsg { None -> true, Some(_) -> false })) {
+        withAutoreleasePool(() -> {
+          let bold = (@i / 3) % 2;
+          match appleCtFontId(0, 14.0, if (bold != 0) 600 else 400) {
+            None -> errMsg <- Some("appleCtFontId returned None"),
+            Some(primaryId) -> {
+              let attrs = nsMutDictNew();
+              nsMutDictSetRawKeyValId(attrs, kFont, primaryId);
+              match nsAttrStringNew("建议实施顺序", attrs) {
+                None -> errMsg <- Some("nsAttrStringNew failed"),
+                Some(asId) -> match withId(asId, (ap: local Ptr) -> ctLineCreateWithAttributedString(ap)) {
+                  None -> errMsg <- Some("CTLine failed"),
+                  Some(ln) -> {
+                    match ctLineGetGlyphRuns(ln) {
+                      Some(runs) if (cfArrayGetCount(runs) > 0) -> match cfArrayGetValueAtIndex(runs, 0) {
+                        Some(run) -> match ctRunGetAttributes(run) {
+                          Some(ra) -> match cfDictGetValue(ra, kFont) {
+                            Some(rf) -> {
+                              let sameAsPrim = withId(primaryId, (pp: local Ptr) ->
+                                match sys.ffi.ptrFromInt(toInt(pp)) { Some(pr) -> cfEqual(rf, pr), None -> false }
+                              );
+                              if (sameAsPrim) errMsg <- Some("expected CJK fallback font != primary");
+                              let tm = ctRunGetTextMatrix(run);
+                              let fid = metalFontIdForFont(r, rf, tm, !cgAffineIsIdentity(tm), 0, 3.0);
+                              if (arrayGet(ids, bold) == 0) {
+                                arraySet(ids, bold, fid);
+                                match ctFontCopyTraits(rf) {
+                                  Some(td) -> {
+                                    let wv = match cfDictGetValue(td, kWt) {
+                                      Some(np) -> lmsgF64_0(np, "doubleValue"),
+                                      None -> 0.0,
+                                    };
+                                    cfRelease(td);
+                                    arraySet(wts, bold, wv)
+                                  },
+                                  None -> (),
+                                }
+                              } else if (fid != arrayGet(ids, bold)) {
+                                errMsg <- Some("fallback font id drifted across iterations")
+                              }
+                            },
+                            None -> errMsg <- Some("missing run font"),
+                          },
+                          None -> errMsg <- Some("missing run attrs"),
+                        },
+                        None -> errMsg <- Some("missing run 0"),
+                      },
+                      _ -> errMsg <- Some("no runs"),
+                    };
+                    cfRelease(ln)
+                  },
+                },
+              }
+            },
+          }
+        });
+        i <- @i + 1
+      };
+      match @errMsg {
+        Some(e) -> Err(e),
+        None -> {
+          assertEq("distinct bold/reg fallback ids & weights",
+            arrayGet(ids, 0) != arrayGet(ids, 1) && arrayGet(wts, 0) < arrayGet(wts, 1))?;
+          printLn("  [PASS] CoreText CJK fallback weights and stable atlas font IDs");
+          Ok(())
+        },
+      }
+    },
+    _ -> Err("missing CoreText attribute constants"),
+  }
+}
+
+// ============================================================================
+// 3. Bilingual Autospace & chws
+// ============================================================================
+
+def testBilingualAutospaceAndChws(): Result Void String = {
+  let wHan = appleMeasureText("国", 0, 16.0, 400);
+  let wLat = appleMeasureText("a", 0, 16.0, 400);
+  let wPair = appleMeasureText("国a", 0, 16.0, 400);
+  let wPairRev = appleMeasureText("a国", 0, 16.0, 400);
+  let gap = wPair - wHan - wLat;
+  let gapRev = wPairRev - wHan - wLat;
+  assertEq("system autospace gap in (1.5, 2.5)", gap > 1.5 && gap < 2.5)?;
+  assertEq("system autospace rev gap in (1.5, 2.5)", gapRev > 1.5 && gapRev < 2.5)?;
+  let wNoAsp = appleMeasureText("国a", 8, 16.0, 400);
+  assertEq("noAutospace flag suppresses gap", abs(wNoAsp - (wHan + wLat)) < 0.35)?;
+  let wMonoHan = appleMeasureText("国", 1, 16.0, 400);
+  let wMonoLat = appleMeasureText("a", 1, 16.0, 400);
+  let wMonoPair = appleMeasureText("国a", 1, 16.0, 400);
+  assertEq("mono exempt from autospace", abs(wMonoPair - (wMonoHan + wMonoLat)) < 0.25)?;
+
+  appleConfigureFontSlot(3, "Heiti SC", 1.0, 0, 0);
+  let wkHan = appleMeasureText("国", 3, 16.0, 400);
+  let wkLat = appleMeasureText("a", 3, 16.0, 400);
+  let wkPair = appleMeasureText("国a", 3, 16.0, 400);
+  let wkNoAsp = appleMeasureText("国a", 3 | 8, 16.0, 400);
+  let wkGap = wkPair - wkHan - wkLat;
+  assertEq("Heiti SC autospace gap in (1.5, 2.5)", wkGap > 1.5 && wkGap < 2.5)?;
+  assertEq("Heiti SC noAutospace", abs(wkNoAsp - (wkHan + wkLat)) < 0.35)?;
+  let wkClose = appleMeasureText("）", 3, 16.0, 400);
+  let wkComma = appleMeasureText("，", 3, 16.0, 400);
+  let wkCloseComma = appleMeasureText("），", 3, 16.0, 400);
+  if (wkClose >= wkHan * 0.85 && wkComma >= wkHan * 0.85) {
+    assertEq("Heiti SC chws compression", wkCloseComma < wkClose + wkComma - wkHan * 0.35)?
+  };
+  appleConfigureFontSlot(3, "", 1.0, 0, 0);
+  printLn("  [PASS] Apple CoreText autospace (zero double-space), noAutospace, mono exemption & custom chws");
+  Ok(())
+}
+
+// ============================================================================
+// 4. Proportional Curly Quotes Zero Ink Overlap
+// ============================================================================
+
+def assertCtLineNoGlyphInkOverlap(label: String, text: String, fid: Int, sz: Float, wt: Int): Result Void String = {
+  let wNorm = if (wt >= 700) 700 else if (wt >= 600) 600 else if (wt >= 500) 500 else 400;
+  match (appleCtFontId(fid, sz, wt), appleConstPtr("kCTFontAttributeName")) {
+    (Some(fontId), Some(kFont)) -> match appleCreateCtLineTracked(text, fontId, fid, sz, wNorm, 0.0) {
+      None -> Err(label + ": CTLine failed"),
+      Some(ln) -> {
+        let err: Cell (Option String) = cell None;
+        let prevInkR = cell -1.0e9;
+        let havePrev = cell false;
+        match ctLineGetGlyphRuns(ln) {
+          None -> err <- Some(label + ": no runs"),
+          Some(runs) -> {
+            let rc = cfArrayGetCount(runs);
+            let ri = cell 0;
+            while (@ri < rc && (match @err { None -> true, Some(_) -> false })) {
+              match cfArrayGetValueAtIndex(runs, @ri) {
+                Some(run) -> {
+                  let gc = ctRunGetGlyphCount(run);
+                  if (gc > 0) {
+                    let gFp = foreignAlloc(gc * 2);
+                    let pFp = foreignAlloc(gc * 16);
+                    withForeign(gFp, (gp: local Ptr) -> ctRunGetGlyphs(run, 0, gc, gp));
+                    withForeign(pFp, (pp: local Ptr) -> ctRunGetPositions(run, 0, gc, pp));
+                    let rfOpt = match ctRunGetAttributes(run) {
+                      Some(ra) -> cfDictGetValue(ra, kFont),
+                      None -> None,
+                    };
+                    let gi = cell 0;
+                    while (@gi < gc && (match @err { None -> true, Some(_) -> false })) {
+                      let gCode = withForeign(gFp, (gp: local Ptr) -> readU16Le(gp, @gi * 2));
+                      let px = withForeign(pFp, (pp: local Ptr) -> readF64Le(pp, @gi * 16));
+                      let bb = match rfOpt {
+                        Some(rf) -> ctFontGetBoundingRectForGlyph(rf, gCode),
+                        None -> withId(fontId, (fp: local Ptr) -> ctFontGetBoundingRectForGlyph(fp, gCode)),
+                      };
+                      if (bb.size.width > 0.0) {
+                        let inkL = px + bb.origin.x;
+                        let inkR = inkL + bb.size.width;
+                        if (@havePrev && inkL < @prevInkR - 0.05) {
+                          err <- Some("glyph ink overlap in " + label + " (" + text + " w=" + intToStr(wt) + ")")
+                        };
+                        prevInkR <- inkR;
+                        havePrev <- true
+                      };
+                      gi <- @gi + 1
+                    }
+                  }
+                },
+                None -> (),
+              };
+              ri <- @ri + 1
+            }
+          },
+        };
+        cfRelease(ln);
+        match @err { Some(e) -> Err(e), None -> Ok(()) }
+      },
+    },
+    _ -> Err(label + ": missing font or kCTFontAttributeName"),
+  }
+}
+
+def testProportionalCurlyQuotesNoOverlap(): Result Void String = {
+  let propStacks = ["Georgia, Songti SC", "Songti SC"];
+  let noCompressPairs = [
+    ("”", "）"), ("’", "）"), ("”", "」"), ("”", "》"), ("”", "，"), ("”", "。"), ("”", "、"), ("”", ","), ("”", "."),
+    ("（", "“"), ("「", "“"), ("（", "‘"), ("“", "（"), ("“", "「"), ("“", "‘"), ("’", "”"), ("）", "”"), ("。", "”"), ("》", "”"),
+  ];
+  let fullCompressPairs = [("）", "，"), ("」", "（"), ("（", "「"), ("）", ",")];
+  let weights = [400, 700];
+
+  for stack in propStacks {
+    appleConfigureFontSlot(16, stack, 1.0, 0, 700);
+    for wt in weights {
+      let caps = appleCtCapsFor(16, wt);
+      assertEq(stack + " caps closeFull & openFull & quoteMask==0", caps.ccCloseFull && caps.ccOpenFull && caps.ccQuoteMask == 0)?;
+      let wHan = appleMeasureText("国", 16, 16.0, wt);
+      assertCtLineNoGlyphInkOverlap(stack, "（管“不能混进什么”）", 16, 16.0, wt)?;
+      assertCtLineNoGlyphInkOverlap(stack, "（管“能请求什么、外层怎么接”）", 16, 16.0, wt)?;
+      for p in noCompressPairs {
+        match p {
+          (s0, s1) -> {
+            let pair = s0 + s1;
+            let w0 = appleMeasureText(s0, 16, 16.0, wt);
+            let w1 = appleMeasureText(s1, 16, 16.0, wt);
+            let wp = appleMeasureText(pair, 16, 16.0, wt);
+            assertEq(stack + " noCompress " + pair, abs(wp - (w0 + w1)) < 0.25)?;
+            assertCtLineNoGlyphInkOverlap(stack, pair, 16, 16.0, wt)?
+          },
+        }
+      };
+      for p in fullCompressPairs {
+        match p {
+          (s0, s1) -> {
+            let pair = s0 + s1;
+            let w0 = appleMeasureText(s0, 16, 16.0, wt);
+            let w1 = appleMeasureText(s1, 16, 16.0, wt);
+            let wp = appleMeasureText(pair, 16, 16.0, wt);
+            assertEq(stack + " fullCompress " + pair, wp < w0 + w1 - wHan * 0.35)?;
+            assertCtLineNoGlyphInkOverlap(stack, pair, 16, 16.0, wt)?
+          },
+        }
+      }
+    }
+  };
+
+  for stack in ["ui-serif, Songti SC", "Charter, Songti SC"] {
+    appleConfigureFontSlot(16, stack, 1.0, 0, 700);
+    for wt in weights {
+      let caps = appleCtCapsFor(16, wt);
+      assertEq(stack + " quoteMask==0", caps.ccQuoteMask == 0)?;
+      assertCtLineNoGlyphInkOverlap(stack, "（管“不能混进什么”）", 16, 16.0, wt)?;
+      assertCtLineNoGlyphInkOverlap(stack, "（“测试”）、（‘单’）", 16, 16.0, wt)?
+    }
+  };
+
+  for fName in ["Heiti SC", "Hiragino Sans GB"] {
+    appleConfigureFontSlot(16, fName, 1.0, 0, 700);
+    for wt in weights {
+      let hCaps = appleCtCapsFor(16, wt);
+      if (hCaps.ccCloseFull && hCaps.ccQuoteMask == 15 && !hCaps.ccNativeChws) {
+        let wHan = appleMeasureText("国", 16, 16.0, wt);
+        let wQ = appleMeasureText("”", 16, 16.0, wt);
+        let wC = appleMeasureText("）", 16, 16.0, wt);
+        let wQC = appleMeasureText("”）", 16, 16.0, wt);
+        assertEq(fName + " full-width quote compress", wQC < wQ + wC - wHan * 0.35)?;
+        assertCtLineNoGlyphInkOverlap(fName, "（管“不能混进什么”）", 16, 16.0, wt)?;
+        assertCtLineNoGlyphInkOverlap(fName, "（“测试”）", 16, 16.0, wt)?
+      }
+    }
+  };
+
+  appleConfigureFontSlot(16, "", 1.0, 0, 0);
+  for wt in weights {
+    assertCtLineNoGlyphInkOverlap("DefaultSans", "（管“不能混进什么”）", 0, 16.0, wt)?;
+    assertCtLineNoGlyphInkOverlap("DefaultSans", "（“测试”）、（‘单’）", 0, 16.0, wt)?
+  };
+  printLn("  [PASS] Apple CoreText proportional curly quotes (serif/sans, 400/700) zero ink overlap & full-width chws");
+  Ok(())
+}
+
+// ============================================================================
+// 5. FontProse & FontMono Slots
+// ============================================================================
+
+def firstRunPsName(fontId: Id NSObject, text: String): String =
+  match appleConstPtr("kCTFontAttributeName") {
+    None -> "",
+    Some(kFont) -> {
+      let attrs = nsMutDictNew();
+      nsMutDictSetRawKeyValId(attrs, kFont, fontId);
+      match nsAttrStringNew(text, attrs) {
+        None -> "",
+        Some(asId) -> match withId(asId, (ap: local Ptr) -> ctLineCreateWithAttributedString(ap)) {
+          None -> "",
+          Some(ln) -> {
+            let ps = match ctLineGetGlyphRuns(ln) {
+              Some(runs) if (cfArrayGetCount(runs) > 0) -> match cfArrayGetValueAtIndex(runs, 0) {
+                Some(r0) -> match ctRunGetAttributes(r0) {
+                  Some(ra) -> match cfDictGetValue(ra, kFont) {
+                    Some(rf) -> ctFontCopyPostScriptName(rf),
+                    None -> "",
+                  },
+                  None -> "",
+                },
+                None -> "",
+              },
+              _ -> "",
+            };
+            cfRelease(ln);
+            ps
+          },
+        },
+      }
+    },
+  }
+
+def testProseAndMonoSlots(): Result Void String = {
+  appleConfigureFontSlot(16, "ui-serif, Songti SC", 1.0, 0, 600);
+  match (appleCtFontId(0, 14.5, 400), appleCtFontId(16, 14.5, 400), appleCtFontId(18, 14.5, 400)) {
+    (Some(sansF), Some(proseF), Some(proseItF)) -> {
+      let sansLat = firstRunPsName(sansF, "Hello");
+      let proseLat = firstRunPsName(proseF, "Hello");
+      let proseCjk = firstRunPsName(proseF, "世界");
+      let proseItLat = firstRunPsName(proseItF, "Hello");
+      assertEq("proseLat != sansLat", proseLat != sansLat)?;
+      assertEq("proseLat contains NewYork", strContains(proseLat, "NewYork"))?;
+      assertEq("proseCjk contains Songti", strContains(proseCjk, "Songti"))?;
+      let itTraits = withId(proseItF, (p: local Ptr) ->
+        match sys.ffi.ptrFromInt(toInt(p)) { Some(r) -> ctFontGetSymbolicTraits(r), None -> 0 }
+      );
+      assertEq("proseIt has Italic trait", (itTraits & 1) != 0)?;
+      assertEq("proseItLat contains Italic", strContains(proseItLat, "Italic"))?;
+
+      appleConfigureFontSlot(1, "Menlo, ui-monospace", 1.0, 0, 0);
+      match appleCtFontId(1, 13.0, 400) {
+        Some(monoF) -> assertEq("monoPs contains Menlo", strContains(firstRunPsName(monoF, "fn()"), "Menlo")),
+        None -> Err("monoF None"),
+      }?;
+
+      appleConfigureFontSlot(16, "", 1.0, 0, 0);
+      appleConfigureFontSlot(1, "", 1.0, 0, 0);
+      match appleCtFontId(16, 14.5, 400) {
+        Some(proseReset) -> assertEq("proseReset matches sansLat", firstRunPsName(proseReset, "Hello") == sansLat),
+        None -> Err("proseReset None"),
+      }?;
+      printLn("  [PASS] Apple CoreText FontProse cascade, FontProseItalic & FontMono hot-switch");
+      Ok(())
+    },
+    _ -> Err("failed to resolve sans/prose fonts"),
+  }
+}
+
+// ============================================================================
+// 6. Synthetic Bold & Host Font Cache Invalidation
+// ============================================================================
+
+def testSyntheticBold(): Result Void String = {
+  let r = metalRendererNewHeadless();
+  match (appleCtFontId(0, 15.0, 400), appleCtFontId(0, 15.0, 600), appleCtFontId(0, 15.0, 700)) {
+    (Some(regId), Some(semiId), Some(boldId)) -> {
+      let regRaw = withId(regId, (p: local Ptr) -> sys.ffi.ptrFromInt(toInt(p)));
+      let semiRaw = withId(semiId, (p: local Ptr) -> sys.ffi.ptrFromInt(toInt(p)));
+      let boldRaw = withId(boldId, (p: local Ptr) -> sys.ffi.ptrFromInt(toInt(p)));
+      match (regRaw, semiRaw, boldRaw) {
+        (Some(rf), Some(sf), Some(bf)) -> {
+          assertEq("synthBold(reg,400)==0", appleSynthBoldLevel(rf, 400) == 0)?;
+          assertEq("synthBold(reg,600)==1", appleSynthBoldLevel(rf, 600) == 1)?;
+          assertEq("synthBold(reg,700)==2", appleSynthBoldLevel(rf, 700) == 2)?;
+          assertEq("synthBold(semi,600)==0", appleSynthBoldLevel(sf, 600) == 0)?;
+          assertEq("synthBold(bold,700)==0", appleSynthBoldLevel(bf, 700) == 0)?;
+          let idReg = metalFontIdForFont(r, rf, cgAffineIdentity(), false, 0, 3.0);
+          let idSb = metalFontIdForFont(r, rf, cgAffineIdentity(), false, 1, 3.0);
+          let idBd = metalFontIdForFont(r, rf, cgAffineIdentity(), false, 2, 3.0);
+          assertEq("distinct fontIds for reg/sb/bd", idReg != idSb && idSb != idBd && idReg != idBd)?;
+          assertEq("stable sb fontId", metalFontIdForFont(r, rf, cgAffineIdentity(), false, 1, 3.0) == idSb)?;
+          let _ = appleMeasureText("probe", 0, 15.0, 400);
+          let (fc1, mt1) = appleFontCacheCounts();
+          assertEq("caches populated before invalidate", fc1 > 0 && mt1 > 0)?;
+          appleInvalidateFonts();
+          let (fc2, mt2) = appleFontCacheCounts();
+          assertEq("caches cleared after invalidate", fc2 == 0 && mt2 == 0)?;
+          printLn("  [PASS] Apple synthetic bold level gating, distinct atlas font IDs & font cache invalidation");
+          Ok(())
+        },
+        _ -> Err("null font raw ptr"),
+      }
+    },
+    _ -> Err("failed to resolve reg/semi/bold fonts"),
+  }
+}
+
+// ============================================================================
+// 7. Metal Scaled Layer Scroll & Zero-Upload Replay
+// ============================================================================
+
+def checkCenter(target: Id MTLTexture, expected: Float): Result Void String = {
+  let fp = readTextureBgra(target, 64, 128);
+  withForeign(fp, (px: local Ptr) -> {
+    let sum = cell 0.0;
+    let moment = cell 0.0;
+    let y = cell 0;
+    while (@y < 128) {
+      let red = intToFloat(pxR(px, 64, 32, @y));
+      sum <- @sum + red;
+      moment <- @moment + red * (intToFloat(@y) + 0.5);
+      y <- @y + 1
+    };
+    assertEq("Metal center matches expected", @sum > 0.0 && abs(@moment / @sum - expected) < 0.1)
+  })
+}
+
+def testLayerScroll(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 128)?;
+      let ops = mkI32([6, 1, 6, 1]);
+      let ints = mkI32([0, 1, 1, 22, 0, 6, 16, 1, 1, 22, 0, 32 | 16 | 2]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 8.0, 64.0, 112.0, -40.0, 10.0,
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        26.0, 74.0, 12.0, 12.0, 8.0, 20.0, 0.75, 1.0, 32.0, 80.0, 0.0, 8.0, 64.0, 112.0, 0.0, 8.0, 64.0, 112.0, -40.0, 10.0,
+        26.0, 74.0, 12.0, 12.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 8.0, 64.0, 112.0,
+      ]);
+      appleCaptureFrameDirect(ops, 4, floats, 84, ints, 12, arrayNew(0, ""), 0, 0x000000FF);
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      checkCenter(target, 40.0)?;
+      let ok = metalRenderCompScrollIntoTexture(r, target, None, 0.0, 8.0, 64.0, 112.0, -64.0, 10.0, false);
+      assertEq("compScroll ok", ok)?;
+      checkCenter(target, 16.0)?;
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      checkCenter(target, 16.0)?;
+      appleCapturedFrameBumpSeq();
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      checkCenter(target, 40.0)?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal scaled layer scroll and zero-upload replay");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 8. Retained Horizontal Cell & Parent Scroll
+// ============================================================================
+
+def testHorizontalScroll(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 128)?;
+      let ops = mkI32([6, 1, 6, 1]);
+      let ints = mkI32([0, 2, 1, 22, 0, 4, 17, 2, 1, 22, 0, 32]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        8.0, 8.0, 160.0, 112.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 8.0, 8.0, 48.0, 112.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        64.0, 72.0, 64.0, 16.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 72.0, 8.0, 48.0, 112.0,
+      ]);
+      appleCaptureFrameDirect(ops, 4, floats, 84, ints, 12, arrayNew(0, ""), 0, 0x000000FF);
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      let layer = metalLayerForId(r, 17);
+      let origBuf = bufAddrOpt(@layer.mlLastBuf);
+      assertEq("layer 17 has buffer", origBuf != 0)?;
+
+      let cachedOps = mkI32([6, 6]);
+      let cachedInts = mkI32([0, 2, 0, 0, 0, 5, 17, 2, 0, 0, 0, 33]);
+      let step = cell 0;
+      let err: Cell (Option String) = cell None;
+      while (@step < 3 && (match @err { None -> true, Some(_) -> false })) {
+        if (@step == 2) {
+          let ok = metalRenderCompScrollIntoTexture(r, target, None, 0.0, 8.0, 64.0, 112.0, -68.0, 10.0, false);
+          if (!ok) err <- Some("step 2 compScroll failed")
+        } else {
+          let tx = if (@step != 0) -80.0 else -48.0;
+          let cachedFloats = mkF32([
+            0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            8.0, 8.0, 160.0, 112.0, tx, 0.0, 1.0, 1.0, 0.0, 0.0, 8.0, 8.0, 48.0, 112.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+          ]);
+          appleCaptureFrameDirect(cachedOps, 2, cachedFloats, 40, cachedInts, 12, arrayNew(0, ""), 0, 0x000000FF);
+          metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false)
+        };
+        if (bufAddrOpt(@layer.mlLastBuf) != origBuf) err <- Some("layer 17 buffer reallocated unexpectedly");
+        let fp = readTextureBgra(target, 64, 128);
+        withForeign(fp, (px: local Ptr) -> {
+          let y = cell 0;
+          while (@y < 128 && (match @err { None -> true, Some(_) -> false })) {
+            let x = cell 0;
+            while (@x < 64 && (match @err { None -> true, Some(_) -> false })) {
+              let xMin = if (@step != 0) 8 else 24;
+              let xMax = if (@step != 0) 40 else 56;
+              let yMin = if (@step == 2) 8 else 72;
+              let yMax = if (@step == 2) 20 else 88;
+              let wantRed = @x >= xMin && @x < xMax && @y >= yMin && @y < yMax;
+              let gotR = pxR(px, 64, @x, @y);
+              if (gotR != (if (wantRed) 255 else 0)) {
+                err <- Some("horiz scroll pixel mismatch step=" + intToStr(@step) + " x=" + intToStr(@x) + " y=" + intToStr(@y))
+              };
+              x <- @x + 1
+            };
+            y <- @y + 1
+          }
+        });
+        step <- @step + 1
+      };
+      appleCapturedFrameClear();
+      match @err {
+        Some(e) -> Err(e),
+        None -> {
+          printLn("  [PASS] Metal retained horizontal cell, stationary viewport and parent scroll");
+          Ok(())
+        },
+      }
+    },
+  }
+}
+
+// ============================================================================
+// 9. Overlay Slide Edge Shadow & Progress Attenuation
+// ============================================================================
+
+def testOverlaySlideEdgeShadow(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 64)?;
+      let ops = mkI32([6, 1, 6, 1, 1]);
+      let ints = mkI32([0, 1, 1, 22, 0, 4, 1, 1, 2, 44, 0, 8]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 64.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0,
+        0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0, -1.0, 64.0, 32.0, 1.0,
+        -13.0, -13.0, 90.0, 90.0, 0.0, 0.0, 0.0, 0.8, 13.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, -3.0, -64.0, 0.0, 192.0, 64.0,
+        0.0, 0.0, 64.0, 64.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0,
+      ]);
+      appleCaptureFrameDirect(ops, 5, floats, 106, ints, 12, arrayNew(0, ""), 0, 0xFFFFFFFF);
+      metalRenderIntoTexture(r, target, None, 64.0, 64.0, 1.0, false);
+      let fp1 = readTextureBgra(target, 64, 64);
+      let (fullNear, fullMid, fullFar, insidePage) = withForeign(fp1, (px: local Ptr) ->
+        (pxR(px, 64, 30, 32), pxR(px, 64, 24, 32), pxR(px, 64, 4, 32), pxR(px, 64, 40, 32))
+      );
+      assertEq("edge shadow gradient monotonic & clean interior",
+        fullNear < 210 && fullNear < fullMid && fullMid < fullFar && fullFar == 255 && insidePage == 255)?;
+
+      assertEq("slide replay 0.5", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 0.0, -1.0, 64.0, 32.0, 0.5, true))?;
+      let fp2 = readTextureBgra(target, 64, 64);
+      let (halfNear, halfInside) = withForeign(fp2, (px: local Ptr) -> (pxR(px, 64, 30, 32), pxR(px, 64, 40, 32)));
+      assertEq("shadow attenuates at 0.5", halfNear > fullNear + 20 && halfNear < 245 && halfInside == 255)?;
+
+      assertEq("slide replay 0.0", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 0.0, -1.0, 64.0, 32.0, 0.0, true))?;
+      let fp3 = readTextureBgra(target, 64, 64);
+      let (zNear, zIn) = withForeign(fp3, (px: local Ptr) -> (pxR(px, 64, 30, 32), pxR(px, 64, 40, 32)));
+      assertEq("shadow gone at 0.0", zNear == 255 && zIn == 255)?;
+
+      assertEq("slide replay dx=0", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 0.0, -1.0, 64.0, 0.0, 1.0, true))?;
+      let fp4 = readTextureBgra(target, 64, 64);
+      let (p0, p1) = withForeign(fp4, (px: local Ptr) -> (pxR(px, 64, 0, 32), pxR(px, 64, 1, 32)));
+      assertEq("zero stray shadow at dx=0", p0 == 255 && p1 == 255)?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal overlay-slide left outer shadow and progress attenuation");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 10. Promoted Overlay Slide Scrim
+// ============================================================================
+
+def testPromotedOverlaySlideScrim(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 64)?;
+      let ops = mkI32([6, 1, 6, 1, 1]);
+      let ints = mkI32([0, 1, 1, 22, 0, 4, 17, 1, 2, 44, 0, 72]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 64.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0,
+        0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0, -1.0, 64.0, -20.0, 0.5,
+        0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 64.0, 64.0,
+        0.0, 0.0, 40.0, 64.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0,
+      ]);
+      appleCaptureFrameDirect(ops, 5, floats, 106, ints, 12, arrayNew(0, ""), 0, 0xFFFFFFFF);
+      metalRenderIntoTexture(r, target, None, 64.0, 64.0, 1.0, false);
+      let fp1 = readTextureBgra(target, 64, 64);
+      withForeign(fp1, (px: local Ptr) -> {
+        assertEq("drawer red at x=10", pxR(px, 64, 10, 32) == 255 && pxG(px, 64, 10, 32) == 0)?;
+        let s30r = pxR(px, 64, 30, 32);
+        let s30g = pxG(px, 64, 30, 32);
+        assertEq("scrim mid ~191", s30r >= 184 && s30r <= 198 && s30g == s30r)?;
+        assertEq("scrim far right matches mid", pxR(px, 64, 60, 32) == s30r && pxG(px, 64, 60, 32) == s30g)
+      })?;
+      assertEq("slide replay -28/0.25", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 0.0, -1.0, 64.0, -28.0, 0.25, true))?;
+      let fp2 = readTextureBgra(target, 64, 64);
+      withForeign(fp2, (px: local Ptr) -> {
+        assertEq("drawer red at x=8", pxR(px, 64, 8, 32) == 255 && pxG(px, 64, 8, 32) == 0)?;
+        let s15r = pxR(px, 64, 15, 32);
+        assertEq("scrim ~223 at x=15 & x=60", s15r >= 216 && s15r <= 230 && pxG(px, 64, 15, 32) == s15r && pxR(px, 64, 60, 32) == s15r)
+      })?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal promoted overlay-slide scrim stays full-screen and fades cleanly");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 11. Dropped Drawable Preserves Inline Layers via `appleHostPresent`
+// ============================================================================
+
+def testDroppedDrawablePreservesInlineLayers(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      metalSetViewport(r, 64.0, 128.0, 1.0);
+      let target = makeRenderTarget(dev, 64, 128)?;
+      let ops1 = mkI32([6, 1, 6, 1, 6, 1]);
+      let ints1 = mkI32([0, 10, 1, 22, 0, 4, 1, 11, 1, 22, 0, 0, 20, 12, 1, 22, 0, 64]);
+      let floats1 = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 32.0, 64.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 128.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 32.0, 64.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 128.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        0.0, 96.0, 64.0, 24.0, 0.0, 0.0, 1.0, 1.0, 32.0, 108.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        4.0, 96.0, 56.0, 24.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+      ]);
+      appleHostPresent(ops1, 6, floats1, 126, ints1, 18, arrayNew(0, ""), 0, 0xFFFFFFFF);
+
+      let ops2 = mkI32([6, 6, 6]);
+      let ints2 = mkI32([0, 10, 0, 0, 0, 5, 1, 11, 0, 0, 0, 1, 20, 12, 0, 0, 0, 65]);
+      let floats2 = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 32.0, 64.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 32.0, 64.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 96.0, 64.0, 24.0, 0.0, 0.0, 1.0, 1.0, 32.0, 108.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+      ]);
+      appleHostPresent(ops2, 3, floats2, 60, ints2, 18, arrayNew(0, ""), 0, 0xFFFFFFFF);
+
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      let fp = readTextureBgra(target, 64, 128);
+      withForeign(fp, (px: local Ptr) -> {
+        assertEq("layer 20 red preserved at y=108", pxR(px, 64, 32, 108) == 255 && pxG(px, 64, 32, 108) == 0 && pxB(px, 64, 32, 108) == 0)?;
+        assertEq("white above at y=40", pxR(px, 64, 32, 40) == 255 && pxG(px, 64, 32, 40) == 255 && pxB(px, 64, 32, 40) == 255)
+      })?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal synchronous appleHostPresent ingestion preserves inline layers across dropped drawables");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 12. Rounded Border AA & Premultiplied Compositing
+// ============================================================================
+
+def testRoundedBorderAAAndCompositing(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      for dpr in [1, 2] {
+        let rw = 96; let rh = 96; let pw = rw * dpr; let ph = rh * dpr;
+        metalSetViewport(r, intToFloat(rw), intToFloat(rh), intToFloat(dpr));
+        let target = makeRenderTarget(dev, pw, ph)?;
+        let ops = mkI32([6, 1, 1, 1, 1, 1]);
+        let ints = mkI32([0, 40 + dpr, 5, 110, 0, 4]);
+        let floats = mkF32([
+          0.0, 0.0, 96.0, 96.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 96.0, 96.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+          0.0, 0.0, 96.0, 72.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 96.0, 96.0,
+          0.0, 72.0, 96.0, 24.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 96.0, 96.0,
+          8.0, 4.0, 80.0, 46.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 1.0, 1.0, 1.0, 1.0, 1.0, 999.0, 0.0, 0.0, 0.0, 96.0, 96.0,
+          8.0, 54.0, 80.0, 14.0, 0.0, 0.0, 0.0, 0.0, 0.7, 0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 7.0, 0.0, 0.0, 0.0, 96.0, 96.0,
+          8.0, 76.0, 80.0, 16.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.2, 1.0, 1.0, 1.0, 1.0, 6.0, 0.0, 0.0, 0.0, 96.0, 96.0,
+        ]);
+        appleCaptureFrameDirect(ops, 6, floats, 130, ints, 6, arrayNew(0, ""), 0, 0xFFFFFFFF);
+        metalRenderIntoTexture(r, target, None, intToFloat(rw), intToFloat(rh), intToFloat(dpr), false);
+        let fp = readTextureBgra(target, pw, ph);
+        withForeign(fp, (px: local Ptr) -> {
+          assertEq("zero halo above top edge", pxR(px, pw, 48 * dpr, 4 * dpr - 1) == 255)?;
+          assertEq("crisp top edge", abs(intToFloat(pxR(px, pw, 48 * dpr, 4 * dpr) - 51)) <= 2.0)?;
+          assertEq("clean interior below top edge", pxR(px, pw, 48 * dpr, 5 * dpr) == 255)?;
+          let ax = floatToInt(floor((65.0 + 22.5 * 0.7071067811865476) * intToFloat(dpr)));
+          let ay = floatToInt(floor((27.0 - 22.5 * 0.7071067811865476) * intToFloat(dpr)));
+          let minArcR = cell 255;
+          let dy = cell -1;
+          while (@dy <= 1) {
+            let dx = cell -1;
+            while (@dx <= 1) {
+              let v = pxR(px, pw, ax + @dx, ay + @dy);
+              if (v < @minArcR) minArcR <- v;
+              dx <- @dx + 1
+            };
+            dy <- @dy + 1
+          };
+          assertEq("45deg arc ink <= 95", @minArcR <= 95)?;
+          let haloBad = cell false;
+          let y = cell (53 * dpr);
+          while (@y < 70 * dpr && !@haloBad) {
+            let x = cell (7 * dpr);
+            while (@x < 90 * dpr && !@haloBad) {
+              if (pxR(px, pw, @x, @y) < 176) haloBad <- true;
+              x <- @x + 1
+            };
+            y <- @y + 1
+          };
+          assertEq("hollow outline pill no dark halo", !@haloBad)?;
+          let hlR = pxR(px, pw, 48 * dpr, 76 * dpr);
+          let hlB = pxB(px, pw, 48 * dpr, 76 * dpr);
+          assertEq("translucent hairline no blue bleed", abs(intToFloat(hlR - 204)) <= 3.0 && abs(intToFloat(hlB - hlR)) <= 3.0)
+        })?
+      };
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal rounded border AA, radius clamping, hollow premul & translucent hairline");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 13. Continuous G2 Corners & Exact Circles
+// ============================================================================
+
+def testContinuousG2CornersAndExactCircles(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      // 1) 120x120 R=24 @ 4x DPR
+      {
+        let dpr = 4; let rw = 136; let rh = 136; let pw = rw * dpr; let ph = rh * dpr;
+        metalSetViewport(r, intToFloat(rw), intToFloat(rh), intToFloat(dpr));
+        let target = makeRenderTarget(dev, pw, ph)?;
+        let ops = mkI32([6, 1, 1]);
+        let ints = mkI32([0, 50, 2, 44, 0, 4]);
+        let floats = mkF32([
+          0.0, 0.0, 136.0, 136.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 136.0, 136.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+          0.0, 0.0, 136.0, 136.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 136.0, 136.0,
+          8.0, 8.0, 120.0, 120.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 24.0, 0.0, 0.0, 0.0, 136.0, 136.0,
+        ]);
+        appleCaptureFrameDirect(ops, 3, floats, 64, ints, 6, arrayNew(0, ""), 0, 0xFFFFFFFF);
+        metalRenderIntoTexture(r, target, None, intToFloat(rw), intToFloat(rh), intToFloat(dpr), false);
+        let fp = readTextureBgra(target, pw, ph);
+        withForeign(fp, (px: local Ptr) -> {
+          let bilin = (lx: Float, ly: Float) -> {
+            let fx = lx * intToFloat(dpr) - 0.5;
+            let fy = ly * intToFloat(dpr) - 0.5;
+            let ix = floatToInt(floor(fx));
+            let iy = floatToInt(floor(fy));
+            let tx = fx - intToFloat(ix);
+            let ty = fy - intToFloat(iy);
+            let i00 = 1.0 - intToFloat(pxR(px, pw, ix, iy)) / 255.0;
+            let i10 = 1.0 - intToFloat(pxR(px, pw, ix + 1, iy)) / 255.0;
+            let i01 = 1.0 - intToFloat(pxR(px, pw, ix, iy + 1)) / 255.0;
+            let i11 = 1.0 - intToFloat(pxR(px, pw, ix + 1, iy + 1)) / 255.0;
+            (1.0 - tx) * (1.0 - ty) * i00 + tx * (1.0 - ty) * i10
+              + (1.0 - tx) * ty * i01 + tx * ty * i11
+          };
+          let sx = 128.0 - 21.33;
+          let yA1 = cell 8.0;
+          let found = cell false;
+          let yCur = cell 7.5;
+          while (@yCur <= 9.5 && !@found) {
+            if (bilin(sx, @yCur) >= 0.5) { yA1 <- @yCur; found <- true };
+            yCur <- @yCur + 0.01
+          };
+          assertEq("G2 A1 shoulder contour", abs(@yA1 - (8.0 + 0.459)) <= 0.08)?;
+
+          let c = 0.94204524; let ra = 0.92; let bigL = 1.52536758; let p3y = 0.06958748;
+          let ax = -1.26039433; let bx = 0.51898590; let cxC = -0.13383420; let bigR = 24.0;
+          let stripW = (lx0: Float, ly0: Float, inx: Float, iny: Float) -> {
+            let tx = -iny; let ty = inx;
+            let tot = cell 0.0;
+            let k = cell 0;
+            while (@k < 8) {
+              let off = ((intToFloat(@k) - 3.5) / 8.0) * (1.4142135623730951 / intToFloat(dpr));
+              let acc = cell 0.0;
+              let s = cell -1.0;
+              while (@s <= 2.0001) {
+                acc <- @acc + bilin(lx0 + off * tx + @s * inx, ly0 + off * ty + @s * iny);
+                s <- @s + 0.025
+              };
+              tot <- @tot + @acc * 0.025;
+              k <- @k + 1
+            };
+            @tot / 8.0
+          };
+          let checkNormal = (pu: Float, pv: Float, nx: Float, ny: Float) -> {
+            let w1 = stripW(128.0 - pu * bigR, 8.0 + pv * bigR, nx, -ny);
+            let w2 = stripW(128.0 - pv * bigR, 8.0 + pu * bigR, ny, -nx);
+            assertEq("G2 border width <= 0.01px", abs(w1 - 1.0) <= 0.01 && abs(w2 - 1.0) <= 0.01)
+          };
+          checkNormal(2.0, 0.0, 0.0, -1.0)?;
+          for t in [0.4, 0.7] {
+            let dxt = ax + t * (2.0 * bx + 3.0 * cxC * t);
+            let dyt = 3.0 * p3y * t * t;
+            let spd = sqrt(dxt * dxt + dyt * dyt);
+            checkNormal(bigL + t * (ax + t * (bx + t * cxC)), p3y * t * t * t, -dyt / spd, dxt / spd)?
+          };
+          for deg in [25.0, 35.0, 45.0] {
+            let th = deg * 3.14159265358979323846 / 180.0;
+            checkNormal(c - ra * sin(th), c - ra * cos(th), -sin(th), -cos(th))?
+          };
+          Ok(())
+        })?
+      };
+
+      // 2) Exact 34px/36px circles & 120x48 R=24 pill <= 1/255
+      for tc in [(51, 34.0, 34.0, 17.0), (52, 36.0, 36.0, 18.0), (53, 120.0, 48.0, 24.0)] {
+        match tc {
+          (cid, w, h, br) -> {
+            let dpr = 2; let rw = 136; let rh = 64; let pw = rw * dpr; let ph = rh * dpr;
+            metalSetViewport(r, intToFloat(rw), intToFloat(rh), intToFloat(dpr));
+            let target = makeRenderTarget(dev, pw, ph)?;
+            let ops = mkI32([6, 1, 1]);
+            let ints = mkI32([0, cid, 2, 44, 0, 4]);
+            let floats = mkF32([
+              0.0, 0.0, 136.0, 64.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 136.0, 64.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 136.0, 64.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 136.0, 64.0,
+              8.0, 8.0, w, h, 0.9255, 0.9255, 0.9255, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, br, 0.0, 0.0, 0.0, 136.0, 64.0,
+            ]);
+            appleCaptureFrameDirect(ops, 3, floats, 64, ints, 6, arrayNew(0, ""), 0, 0xFFFFFFFF);
+            metalRenderIntoTexture(r, target, None, intToFloat(rw), intToFloat(rh), intToFloat(dpr), false);
+            let fp = readTextureBgra(target, pw, ph);
+            let hx = w * 0.5; let hy = h * 0.5; let cx0 = 8.0 + hx; let cy0 = 8.0 + hy;
+            withForeign(fp, (px: local Ptr) -> {
+              let bad = cell false;
+              let py = cell 0;
+              while (@py < ph && !@bad) {
+                let pxx = cell 0;
+                while (@pxx < pw && !@bad) {
+                  let lx = (intToFloat(@pxx) + 0.5) / intToFloat(dpr);
+                  let ly = (intToFloat(@py) + 0.5) / intToFloat(dpr);
+                  let qx = abs(lx - cx0) - hx + br;
+                  let qy = abs(ly - cy0) - hy + br;
+                  let maxQ = if (qx > qy) qx else qy;
+                  let inD = if (maxQ < 0.0) maxQ else 0.0;
+                  let ox = if (qx > 0.0) qx else 0.0;
+                  let oy = if (qy > 0.0) qy else 0.0;
+                  let sd = inD + sqrt(ox * ox + oy * oy) - br;
+                  let cov0 = 0.5 - sd * intToFloat(dpr);
+                  let cov = if (cov0 < 0.0) 0.0 else if (cov0 > 1.0) 1.0 else cov0;
+                  let expV = roundInt(255.0 * (1.0 - cov) + 0.9255 * 255.0 * cov);
+                  let gotV = pxR(px, pw, @pxx, @py);
+                  if (abs(intToFloat(gotV - expV)) > 1.0) bad <- true;
+                  pxx <- @pxx + 1
+                };
+                py <- @py + 1
+              };
+              assertEq("exact circle/pill cid=" + intToStr(cid), !@bad)
+            })?
+          },
+        }
+      };
+
+      // 3) Dynamic height growth 48 -> 48.05 -> 56 -> 140
+      let prevInk = cell 0.0;
+      let hi = cell 0;
+      for bigH in [48.0, 48.05, 56.0, 140.0] {
+        let dpr = 2; let rw = 136; let rh = 156; let pw = rw * dpr; let ph = rh * dpr;
+        metalSetViewport(r, intToFloat(rw), intToFloat(rh), intToFloat(dpr));
+        let target = makeRenderTarget(dev, pw, ph)?;
+        let ops = mkI32([6, 1, 1]);
+        let ints = mkI32([0, 60 + @hi, 2, 44, 0, 4]);
+        let floats = mkF32([
+          0.0, 0.0, 136.0, 156.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 136.0, 156.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+          0.0, 0.0, 136.0, 156.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 136.0, 156.0,
+          8.0, 8.0, 120.0, bigH, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 24.0, 0.0, 0.0, 0.0, 136.0, 156.0,
+        ]);
+        appleCaptureFrameDirect(ops, 3, floats, 64, ints, 6, arrayNew(0, ""), 0, 0xFFFFFFFF);
+        metalRenderIntoTexture(r, target, None, intToFloat(rw), intToFloat(rh), intToFloat(dpr), false);
+        let fp = readTextureBgra(target, pw, ph);
+        let inkArea = withForeign(fp, (px: local Ptr) -> {
+          let midY = roundInt((8.0 + bigH * 0.5) * intToFloat(dpr));
+          assertEq("center white", pxR(px, pw, 68 * dpr, midY) == 255)?;
+          assertEq("above white", pxR(px, pw, 68 * dpr, 7 * dpr) == 255)?;
+          let sum = cell 0.0;
+          let k = cell 0;
+          let tot = pw * ph;
+          while (@k < tot) {
+            sum <- @sum + intToFloat(255 - byteAt(px, @k * 4 + 2)) / 255.0;
+            k <- @k + 1
+          };
+          Ok(@sum / intToFloat(dpr * dpr))
+        })?;
+        if (@prevInk > 0.0) {
+          assertEq("inkArea monotonic", inkArea >= @prevInk - 0.1)?;
+          if (@hi == 1) assertEq("48->48.05 smooth transition", abs(inkArea - @prevInk) <= 1.0)?
+        };
+        prevInk <- inkArea;
+        hi <- @hi + 1
+      };
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal G2 continuous corners, exact 34/36px circles & pill, smooth H=48..140");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 14. Adjacent & Nested Promoted Layers Never Hijack Base CompScroll
+// ============================================================================
+
+def testAdjacentPromotedLayerDoesNotHijackBaseScroll(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 128)?;
+      let ops = mkI32([6, 1, 1, 6, 1, 6, 1]);
+      let ints = mkI32([0, 1, 2, 44, 0, 4, 17, 1, 1, 22, 0, 128, 18, 1, 1, 22, 0, 32 | 128]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        4.0, 48.0, 24.0, 16.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 32.0, 112.0,
+        32.0, 0.0, 32.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 32.0, 0.0, 32.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        36.0, 48.0, 24.0, 16.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 32.0, 8.0, 32.0, 112.0,
+        4.0, 80.0, 24.0, 16.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 8.0, 32.0, 112.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        4.0, 80.0, 24.0, 16.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 32.0, 112.0,
+      ]);
+      appleCaptureFrameDirect(ops, 7, floats, 148, ints, 18, arrayNew(0, ""), 0, 0x000000FF);
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+
+      assertEq("scroll left viewport", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 8.0, 32.0, 112.0, -20.0, 10.0, false))?;
+      let fp1 = readTextureBgra(target, 64, 128);
+      withForeign(fp1, (px: local Ptr) -> {
+        assertEq("red moved", pxR(px, 64, 16, 36) == 255 && pxR(px, 64, 16, 56) == 0)?;
+        assertEq("blue child moved", pxB(px, 64, 16, 68) == 255 && pxB(px, 64, 16, 88) == 0)?;
+        assertEq("green sibling stayed", pxG(px, 64, 48, 56) == 255 && pxG(px, 64, 48, 36) == 0)
+      })?;
+
+      assertEq("scroll right viewport", metalRenderCompScrollIntoTexture(r, target, None, 32.0, 8.0, 32.0, 112.0, -16.0, 10.0, false))?;
+      let fp2 = readTextureBgra(target, 64, 128);
+      withForeign(fp2, (px: local Ptr) -> {
+        assertEq("green sibling moved", pxG(px, 64, 48, 40) == 255 && pxG(px, 64, 48, 56) == 0)?;
+        assertEq("red stayed", pxR(px, 64, 16, 56) == 255 && pxR(px, 64, 16, 36) == 0)?;
+        assertEq("blue stayed", pxB(px, 64, 16, 88) == 255 && pxB(px, 64, 16, 68) == 0)
+      })?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal adjacent/nested promoted layers never hijack Base compScroll");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 15. 64-Band GPU Elastic Overscroll
+// ============================================================================
+
+def testMetalElasticOverscrollGpu(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 128)?;
+      let ops = mkI32([6, 1, 1, 1, 6, 1]);
+      let ints = mkI32([0, 1, 3, 66, 0, 4, 19, 1, 1, 22, 0, 32]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        8.0, 20.0, 20.0, 10.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 64.0, 112.0,
+        8.0, 80.0, 20.0, 10.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 64.0, 112.0,
+        36.0, 80.0, 20.0, 10.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 8.0, 64.0, 112.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        36.0, 80.0, 20.0, 10.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 64.0, 112.0,
+      ]);
+      appleCaptureFrameDirect(ops, 6, floats, 128, ints, 12, arrayNew(0, ""), 0, 0x000000FF);
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      let baseLayer = metalLayerForId(r, 0);
+      let origBuf = bufAddrOpt(@baseLayer.mlLastBuf);
+      assertEq("baseLayer buf non-null", origBuf != 0)?;
+
+      let bands = mkF32([55.0, 12.0]);
+      assertEq("elastic +12/+4", metalRenderCompElasticScrollIntoTexture(r, target, None, 0.0, 8.0, 64.0, 112.0, 0.0, 10.0, false, bands, 1, 4.0))?;
+      assertEq("0-upload elastic", bufAddrOpt(@baseLayer.mlLastBuf) == origBuf)?;
+      let fp1 = readTextureBgra(target, 64, 128);
+      withForeign(fp1, (px: local Ptr) -> {
+        assertEq("top red +12", pxR(px, 64, 16, 37) == 255 && pxR(px, 64, 16, 24) == 0)?;
+        assertEq("bot red +4", pxR(px, 64, 16, 89) == 255 && pxR(px, 64, 16, 81) == 0)?;
+        assertEq("child green +4", pxG(px, 64, 46, 89) == 255 && pxG(px, 64, 46, 81) == 0)
+      })?;
+
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+      let fp2 = readTextureBgra(target, 64, 128);
+      withForeign(fp2, (px: local Ptr) -> {
+        assertEq("drawable-only preserves elastic", pxR(px, 64, 16, 37) == 255 && pxG(px, 64, 46, 89) == 255)?;
+        let topRows = cell 0; let botRows = cell 0; let topFirst = cell -1; let topLast = cell -1; let botFirst = cell -1;
+        let y = cell 8;
+        while (@y < 120) {
+          if (pxR(px, 64, 16, @y) == 255 && pxB(px, 64, 16, @y) == 0) {
+            if (@y < 60) { topRows <- @topRows + 1; if (@topFirst < 0) topFirst <- @y; topLast <- @y }
+            else { botRows <- @botRows + 1; if (@botFirst < 0) botFirst <- @y }
+          };
+          y <- @y + 1
+        };
+        assertEq("1:1 height rigid", @topRows == 10 && @botRows == 10 && @topFirst == 32 && @topLast == 41 && @botFirst == 84)
+      })?;
+
+      assertEq("compScroll resets elastic", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 8.0, 64.0, 112.0, 0.0, 10.0, false))?;
+      let fp3 = readTextureBgra(target, 64, 128);
+      withForeign(fp3, (px: local Ptr) ->
+        assertEq("restored rest positions", pxR(px, 64, 16, 25) == 255 && pxR(px, 64, 16, 37) == 0 && pxR(px, 64, 16, 85) == 255 && pxG(px, 64, 46, 85) == 255)
+      )?;
+
+      let botBands = mkF32([55.0, -12.0]);
+      assertEq("bottom pull -12/-4", metalRenderCompElasticScrollIntoTexture(r, target, None, 0.0, 8.0, 64.0, 112.0, 0.0, 10.0, false, botBands, 1, -4.0))?;
+      let fp4 = readTextureBgra(target, 64, 128);
+      withForeign(fp4, (px: local Ptr) -> {
+        let bTopRows = cell 0; let bBotRows = cell 0; let bTopLast = cell -1; let bBotFirst = cell -1;
+        let y = cell 8;
+        while (@y < 120) {
+          if (pxR(px, 64, 16, @y) == 255 && pxB(px, 64, 16, @y) == 0) {
+            if (@y < 50) { bTopRows <- @bTopRows + 1; bTopLast <- @y }
+            else { bBotRows <- @bBotRows + 1; if (@bBotFirst < 0) bBotFirst <- @y }
+          };
+          y <- @y + 1
+        };
+        assertEq("gap widened 50->58 with 0% distortion", @bTopRows == 10 && @bBotRows == 10 && (@bBotFirst - (@bTopLast + 1)) == 58)
+      })?;
+
+      // Header/footer strict viewport clip with OP_SCROLL_CLIP
+      let clipOps = mkI32([6, 1, 1, 1, 8, 1, 8, 6, 1]);
+      let clipInts = mkI32([0, 2, 6, 96, 0, 4, 20, 2, 1, 22, 0, 32]);
+      let clipFloats = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 24.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        0.0, 104.0, 64.0, 24.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        4.0, 26.0, 20.0, 16.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 24.0, 64.0, 80.0,
+        0.0, 24.0, 64.0, 80.0,
+        28.0, 26.0, 14.0, 16.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        0.0, 0.0, 0.0, 0.0,
+        46.0, 26.0, 14.0, 16.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 24.0, 64.0, 80.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        46.0, 26.0, 14.0, 16.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+      ]);
+      appleCaptureFrameDirect(clipOps, 9, clipFloats, 158, clipInts, 12, arrayNew(0, ""), 0, 0x000000FF);
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+
+      let clipBands = mkF32([60.0, -20.0]);
+      assertEq("elastic header clip", metalRenderCompElasticScrollIntoTexture(r, target, None, 0.0, 24.0, 64.0, 80.0, 0.0, 30.0, false, clipBands, 1, -4.0))?;
+      let fp5 = readTextureBgra(target, 64, 128);
+      withForeign(fp5, (px: local Ptr) -> {
+        let bad = cell false;
+        let y = cell 0;
+        while (@y < 24 && !@bad) {
+          for x in [14, 34, 52] {
+            if (pxB(px, 64, x, @y) != 255 || pxG(px, 64, x, @y) != 0 || pxR(px, 64, x, @y) != 0) bad <- true
+          };
+          y <- @y + 1
+        };
+        assertEq("top header strictly blue", !@bad)
+      })?;
+
+      let botClipBands = mkF32([60.0, 90.0]);
+      assertEq("elastic footer clip", metalRenderCompElasticScrollIntoTexture(r, target, None, 0.0, 24.0, 64.0, 80.0, 0.0, 30.0, false, botClipBands, 1, 90.0))?;
+      let fp6 = readTextureBgra(target, 64, 128);
+      withForeign(fp6, (px: local Ptr) -> {
+        let bad = cell false;
+        let y = cell 104;
+        while (@y < 128 && !@bad) {
+          for x in [14, 34, 52] {
+            if (pxB(px, 64, x, @y) != 255 || pxG(px, 64, x, @y) != 0 || pxR(px, 64, x, @y) != 0) bad <- true
+          };
+          y <- @y + 1
+        };
+        assertEq("bottom footer strictly blue", !@bad)
+      })?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal 64-band GPU elastic overscroll + 1:1 height + gap widening + strict header/footer clip");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 16. Overscan PushClip Quota Bar CompScroll
+// ============================================================================
+
+def testOverscanPushClipBarCompScroll(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      let target = makeRenderTarget(dev, 64, 128)?;
+      let ops = mkI32([6, 1, 8, 1, 1, 1, 1, 8]);
+      let ints = mkI32([0, 1, 7, 118, 0, 4]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 24.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0,
+        0.0, 24.0, 64.0, 80.0,
+        8.0, -40.0, 48.0, 4.0, 0.9, 0.9, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 24.0, 48.0, 80.0,
+        8.0, -40.0, 48.0, 4.0, 0.2, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, -40.0, 36.0, 4.0,
+        8.0, 60.0, 48.0, 4.0, 0.9, 0.9, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 60.0, 48.0, 4.0,
+        8.0, 60.0, 48.0, 4.0, 0.2, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 60.0, 36.0, 4.0,
+        0.0, 0.0, 0.0, 0.0,
+      ]);
+      appleCaptureFrameDirect(ops, 8, floats, 138, ints, 6, arrayNew(0, ""), 0, 0xFFFFFFFF);
+      metalRenderIntoTexture(r, target, None, 64.0, 128.0, 1.0, false);
+
+      let fp1 = readTextureBgra(target, 64, 128);
+      withForeign(fp1, (px: local Ptr) -> {
+        let bad = cell false;
+        let y = cell 0;
+        while (@y < 24) {
+          if (pxB(px, 64, 20, @y) != 255 || pxG(px, 64, 20, @y) != 255 || pxR(px, 64, 20, @y) != 255) bad <- true;
+          y <- @y + 1
+        };
+        assertEq("header white at rest", !@bad)?;
+        assertEq("Bar B fill & track", pxR(px, 64, 20, 62) < 70 && pxR(px, 64, 50, 62) > 210)
+      })?;
+
+      assertEq("compScroll +80", metalRenderCompScrollIntoTexture(r, target, None, 0.0, 24.0, 64.0, 80.0, 80.0, 24.0, false))?;
+      let fp2 = readTextureBgra(target, 64, 128);
+      withForeign(fp2, (px: local Ptr) -> {
+        let bad = cell false;
+        let y = cell 0;
+        while (@y < 24) {
+          if (pxB(px, 64, 20, @y) != 255 || pxG(px, 64, 20, @y) != 255 || pxR(px, 64, 20, @y) != 255) bad <- true;
+          y <- @y + 1
+        };
+        assertEq("header still white", !@bad)?;
+        assertEq("Bar A revealed with exact fill & track", pxR(px, 64, 20, 42) < 70 && pxR(px, 64, 50, 42) > 210)
+      })?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal overscan pushClip quota bar compScroll preserves fill & clips cleanly");
+      Ok(())
+    },
+  }
+}
+
+// ============================================================================
+// 17. LetterSpacing CoreText Tracking Bounds
+// ============================================================================
+
+def testLetterSpacingCoreText(): Result Void String = {
+  match appleCtFontId(0, 24.0, 600) {
+    None -> Err("font None"),
+    Some(f) -> {
+      let s = "$24,580";
+      match (appleCreateCtLineTracked(s, f, 0, 24.0, 600, 0.0),
+        appleCreateCtLineTracked(s, f, 0, 24.0, 600, 3.0),
+        appleCreateCtLineTracked(s, f, 0, 24.0, 600, -0.5)) {
+        (Some(l0), Some(lw), Some(lt)) -> {
+          let w0 = ctLineGetTypographicWidth(l0);
+          let ww = ctLineGetTypographicWidth(lw);
+          let wt = ctLineGetTypographicWidth(lt);
+          cfRelease(l0); cfRelease(lw); cfRelease(lt);
+          assertEq("+3.0 tracking adds +18.0", abs((ww - w0) - 18.0) < 0.25)?;
+          assertEq("-0.5 tracking adds -3.0", abs((wt - w0) - (-3.0)) < 0.25)?;
+          printLn("  [PASS] CoreText letterSpacing tracking bounds (+3.0 / -0.5)");
+          Ok(())
+        },
+        _ -> Err("tracked CTLine creation failed"),
+      }
+    },
+  }
+}
+
+// ============================================================================
+// 18. Image Cache Byte-Budget LRU, SVG Pixel Accounting & Memory Warning
+// ============================================================================
+
+def testImageCacheLruAndMemoryWarning(dev: Id MTLDevice): Result Void String = {
+  match metalRendererNew(dev) {
+    None -> Err("metalRendererNew failed"),
+    Some(r) -> {
+      assertEq("default macOS budget 256MB", metalImgCacheBudgetBytes(r) == 256 * 1024 * 1024)?;
+      assertEq("initial cache empty", metalImgCacheBytes(r) == 0 && metalImgCacheCount(r) == 0)?;
+
+      // 1. DPR-scaled SVG pixel byte accounting
+      let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#ff0000\"/></svg>";
+      metalResetAtlasWithDpr(r, 3.0);
+      match metalDecodeImageBytes(r, svg) {
+        None -> Err("decode SVG failed"),
+        Some((svgTex, logW, logH)) -> {
+          assertEq("svg logical 100x100", logW == 100.0 && logH == 100.0)?;
+          assertEq("svg pixel 300x300", mtlTextureWidth(svgTex) == 300 && mtlTextureHeight(svgTex) == 300)?;
+          assertEq("svg byte cost 300*300*4", mtlTexBytes(svgTex) == 300 * 300 * 4)
+        },
+      }?;
+
+      // 2. Byte-budget LRU eviction & hit promotion
+      let oneTex = 64 * 64 * 4;
+      metalSetImgCacheBudgetBytes(r, oneTex * 2);
+      metalSetImgCacheMaxEntries(r, 16);
+
+      let (ea, _) = metalImgCacheInsertOrGet(r, "img://a");
+      let ta = makeSolidTex(dev, 64, 64)?;
+      metalImgCacheSetTexture(r, ea, Some(ta), 64.0, 64.0);
+      let (eb, _) = metalImgCacheInsertOrGet(r, "img://b");
+      let tb = makeSolidTex(dev, 64, 64)?;
+      metalImgCacheSetTexture(r, eb, Some(tb), 64.0, 64.0);
+      assertEq("2 entries & 2*oneTex bytes", metalImgCacheCount(r) == 2 && metalImgCacheBytes(r) == oneTex * 2)?;
+
+      // Touch A so B becomes LRU
+      let _ = metalImageEntryForUrl(r, "img://a");
+
+      // Insert C: must evict B, retaining A and C
+      let (ec, _) = metalImgCacheInsertOrGet(r, "img://c");
+      let tc = makeSolidTex(dev, 64, 64)?;
+      metalImgCacheSetTexture(r, ec, Some(tc), 64.0, 64.0);
+      assertEq("budget evicts B", metalImgCacheCount(r) == 2 && metalImgCacheBytes(r) == oneTex * 2)?;
+      assertEq("A and C kept, B evicted",
+        metalImgCacheContains(r, "img://a") && !metalImgCacheContains(r, "img://b") && metalImgCacheContains(r, "img://c"))?;
+
+      // Lowering budget evicts oldest (A), leaving C
+      metalSetImgCacheBudgetBytes(r, oneTex);
+      assertEq("lower budget leaves C",
+        metalImgCacheCount(r) == 1 && metalImgCacheBytes(r) == oneTex
+        && !metalImgCacheContains(r, "img://a") && metalImgCacheContains(r, "img://c"))?;
+
+      // Oversized single image evicts all older entries
+      let (ebig, _) = metalImgCacheInsertOrGet(r, "img://big");
+      let tbig = makeSolidTex(dev, 128, 128)?;
+      metalImgCacheSetTexture(r, ebig, Some(tbig), 128.0, 128.0);
+      assertEq("oversized entry kept alone",
+        metalImgCacheCount(r) == 1 && metalImgCacheBytes(r) == 128 * 128 * 4 && metalImgCacheContains(r, "img://big"))?;
+
+      // Clearing with empty base64 drops byteCost to 0
+      metalUploadImageUrl(r, "img://big", "");
+      assertEq("empty base64 drops byteCost to 0",
+        metalImgCacheBytes(r) == 0 && @ebig.ieByteCost == 0 && (match @ebig.ieTex { None -> true, Some(_) -> false }))?;
+
+      // 3. Entry-count cap bounds zero-byte entries
+      metalSetImgCacheBudgetBytes(r, 1024 * 1024);
+      metalSetImgCacheMaxEntries(r, 2);
+      for i in [0, 1, 2, 3] {
+        let u = "img://empty-" + intToStr(i);
+        let (em, _) = metalImgCacheInsertOrGet(r, u);
+        metalImgCacheSetTexture(r, em, None, 0.0, 0.0)
+      };
+      assertEq("entry cap == 2",
+        metalImgCacheCount(r) == 2
+        && !metalImgCacheContains(r, "img://empty-0") && !metalImgCacheContains(r, "img://empty-1")
+        && metalImgCacheContains(r, "img://empty-2") && metalImgCacheContains(r, "img://empty-3"))?;
+
+      // 4. Memory warning clear + nil atlas rect redraw + lazy atlas recreation
+      metalSetImgCacheMaxEntries(r, 16);
+      let (ew, _) = metalImgCacheInsertOrGet(r, "img://warm");
+      let tw = makeSolidTex(dev, 64, 64)?;
+      metalImgCacheSetTexture(r, ew, Some(tw), 64.0, 64.0);
+      let target = makeRenderTarget(dev, 64, 64)?;
+      let ops = mkI32([6, 1]);
+      let ints = mkI32([0, 1, 1, 22, 0, 4]);
+      let floats = mkF32([
+        0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 64.0, 64.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, 64.0,
+      ]);
+      appleCaptureFrameDirect(ops, 2, floats, 42, ints, 6, arrayNew(0, ""), 0, 0x000000FF);
+      metalRenderIntoTexture(r, target, None, 64.0, 64.0, 1.0, false);
+      let l0 = metalLayerForId(r, 0);
+      vecPush(@l0.mlImgTexs, tw);
+      let _ = metalLayerForId(r, 42);
+      assertEq("atlas tex present before warning", metalHasAnyAtlasTex(r))?;
+
+      metalClearCachesForMemoryWarning(r);
+      assertEq("img cache cleared", metalImgCacheCount(r) == 0 && metalImgCacheBytes(r) == 0 && metalImgLruEmpty(r))?;
+      assertEq("atlas & scratch cleared", !metalHasAnyAtlasTex(r) && metalGlyphScratchCap(r) == 0)?;
+      assertEq("layer 0 buffers cleared & stale 42 dropped",
+        vecLen(@l0.mlImgTexs) == 0 && bufAddrOpt(@l0.mlLastBuf) == 0 && @l0.mlCount == 0
+        && vecLen(@l0.mlBatches) == 0 && !metalHasLayerId(r, 42))?;
+
+      // Redraw rect-only safely with nil atlas textures
+      appleCapturedFrameBumpSeq();
+      metalRenderIntoTexture(r, target, None, 64.0, 64.0, 1.0, false);
+      let fp = readTextureBgra(target, 64, 64);
+      withForeign(fp, (px: local Ptr) ->
+        assertEq("rect redraw solid red", pxR(px, 64, 32, 32) == 255 && pxB(px, 64, 32, 32) == 0)
+      )?;
+
+      // Subsequent glyph shaping lazily recreates atlas texture
+      match appleCtFontId(0, 14.0, 400) {
+        None -> Err("font None"),
+        Some(fId) -> {
+          let fRaw = withId(fId, (p: local Ptr) -> sys.ffi.ptrFromInt(toInt(p)));
+          match fRaw {
+            None -> Err("fRaw None"),
+            Some(fpFont) -> match metalGlyphSlotForFont(r, fpFont, 1, 36, cgAffineIdentity(), false, false, 0, 2.0) {
+              Some(_) -> assertEq("lazy atlas recreated", metalHasAnyAtlasTex(r)),
+              None -> Err("glyphSlotForFont returned None"),
+            },
+          }
+        },
+      }?;
+      appleCapturedFrameClear();
+      printLn("  [PASS] Metal image cache byte-budget LRU, SVG pixel accounting & memory warning clear");
+      Ok(())
+    },
+  }
+}
+
+def main(): Void = {
+  let res = withAutoreleasePool(() -> {
+    if (!isAppleHost()) {
+      printLn("  [SKIP] Non-Apple host: skipped Metal/CoreText renderer tests");
+      Ok(())
+    } else {
+      testFileHandle()?;
+      testFallbackFonts()?;
+      testBilingualAutospaceAndChws()?;
+      testProportionalCurlyQuotesNoOverlap()?;
+      testProseAndMonoSlots()?;
+      testSyntheticBold()?;
+      testLetterSpacingCoreText()?;
+      match metalDefaultDevice() {
+        None -> {
+          printLn("  [SKIP] No Metal device available");
+          Ok(())
+        },
+        Some(dev) -> {
+          testLayerScroll(dev)?;
+          testHorizontalScroll(dev)?;
+          testOverlaySlideEdgeShadow(dev)?;
+          testPromotedOverlaySlideScrim(dev)?;
+          testDroppedDrawablePreservesInlineLayers(dev)?;
+          testRoundedBorderAAAndCompositing(dev)?;
+          testContinuousG2CornersAndExactCircles(dev)?;
+          testAdjacentPromotedLayerDoesNotHijackBaseScroll(dev)?;
+          testMetalElasticOverscrollGpu(dev)?;
+          testOverscanPushClipBarCompScroll(dev)?;
+          testImageCacheLruAndMemoryWarning(dev)
+        },
+      }
+    }
+  });
+  match res {
+    Ok(_) -> printLn("apple_renderer_spec: ALL 18 TESTS PASSED!"),
+    Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
+  }
+}

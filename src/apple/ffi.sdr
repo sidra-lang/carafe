@@ -1,0 +1,1247 @@
+/// Shared Apple FFI foundation for Carafe (`carafe.apple.ffi`).
+///
+/// Dynamically resolves CoreFoundation, CoreGraphics, CoreText, ImageIO, and Metal C symbols
+/// via `sys.ffi.dlSymDefault` + `extern ptr` so this package compiles and links cleanly on
+/// macOS, iOS, iOS Simulator, Linux, and Windows with zero Apple `.m`/`.c` shims.
+
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.math.{sin, cos}
+use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesToString}
+use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.str.{intToStr}
+use sys.env.{hostOs}
+use sys.ffi.{
+  dlSymDefault, ptrFromInt, toInt, sliceToString, toString,
+  withStack, withBytes, withForeign, offset, fnPtrRaw,
+  readI32Le, readI64Le, readF64Le, writeI32Le, writeI64Le, writeF64Le,
+  copyBytes, copyFromStr, zeroBytes, foreignAlloc,
+}
+use objc.{
+  Id, Ref, Sel, Class, NSObject, NSString, NSData, ClassBuilder,
+  sel, cls, clsOpt, nsString, fromNSString, fromNSStringPtr,
+  idAdopt, idAdoptData, idRetain, idRetainOpt, withId, withAutoreleasePool,
+  objcClass, objcSel, objcPtrIsNull, objcRetainRaw, objcReleaseRaw,
+  objcAddMethodTyped, objcAddClassMethod,
+  msgSend0, msgSend1Ptr, msgSend2Ptr, msgSendVoid0, msgSendVoid1Ptr, msgSendVoid2Ptr,
+  msgSendBool0, msgSendInt0, msgSendI64_0,
+}
+use carafe.sdk_apple.types.{CGPoint, CGSize, CGRect, NSRange}
+
+// ============================================================================
+// Platform Predicates
+// ============================================================================
+
+pub def isIosHost(): Bool = hostOs() == "ios"
+pub def isMacHost(): Bool = hostOs() == "macos"
+pub def isWindowsHost(): Bool = hostOs() == "windows"
+pub def isAppleHost(): Bool = isIosHost() || isMacHost()
+
+extern "sdr_objc_ptr_is_null" def c_ptrIsNull(p: local Ptr): Int32
+
+pub def ptrIsNonNull(p: local Ptr): Bool = c_ptrIsNull(p) == 0
+
+// ============================================================================
+// C ABI Structs Not Emitted by `objc-bindgen` (CoreGraphics / CoreText / QuartzCore)
+// ============================================================================
+
+pub extern data CGAffineTransform {
+  a: Float,
+  b: Float,
+  c: Float,
+  d: Float,
+  tx: Float,
+  ty: Float,
+}
+
+pub extern data CAFrameRateRange {
+  minimum: Float32,
+  maximum: Float32,
+  preferred: Float32,
+}
+
+pub extern data UIEdgeInsets {
+  top: Float,
+  left: Float,
+  bottom: Float,
+  right: Float,
+}
+
+pub extern data CFRange {
+  location: Int,
+  length: Int,
+}
+
+pub extern data CAFrameRateRange {
+  minimum: Float32,
+  maximum: Float32,
+  preferred: Float32,
+}
+
+pub def cgAffineIdentity(): CGAffineTransform =
+  CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+
+pub def cgAffineTranslation(tx: Float, ty: Float): CGAffineTransform =
+  CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: tx, ty: ty }
+
+pub def cgAffineScale(sx: Float, sy: Float): CGAffineTransform =
+  CGAffineTransform { a: sx, b: 0.0, c: 0.0, d: sy, tx: 0.0, ty: 0.0 }
+
+pub def cgAffineRotation(rad: Float): CGAffineTransform = {
+  let cs = cos(rad);
+  let sn = sin(rad);
+  CGAffineTransform { a: cs, b: sn, c: 0.0 - sn, d: cs, tx: 0.0, ty: 0.0 }
+}
+
+pub def cgAffineIsIdentity(m: CGAffineTransform): Bool =
+  m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.tx == 0.0 && m.ty == 0.0
+
+pub def cgAffineEqual(x: CGAffineTransform, y: CGAffineTransform): Bool =
+  x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.tx == y.tx && x.ty == y.ty
+
+pub def cgRectZero(): CGRect =
+  CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } }
+
+pub def cgRectMake(x: Float, y: Float, w: Float, h: Float): CGRect =
+  CGRect { origin: CGPoint { x: x, y: y }, size: CGSize { width: w, height: h } }
+
+// ============================================================================
+// Send-Safe Assoc-List & Dynamic Symbol Resolution Cache
+// ============================================================================
+
+pub def (Eq k) => assocGet(xs: List (k, v), key: k): Option v = {
+  let cur = cell xs;
+  let res: Cell (Option v) = cell None;
+  while (match (@cur, @res) { (Cons(_, _), None) -> true, _ -> false }) {
+    match @cur {
+      Cons((k0, v0), rest) -> {
+        if (k0 == key) res <- Some(v0);
+        cur <- rest
+      },
+      Nil -> (),
+    }
+  };
+  @res
+}
+
+pub def (Eq k) => assocSet(xs: List (k, v), key: k, val: v): List (k, v) = {
+  let acc: Cell (List (k, v)) = cell Nil;
+  let replaced = cell false;
+  for pair in xs {
+    match pair {
+      (k0, _) if (k0 == key) -> {
+        acc <- Cons((key, val), @acc);
+        replaced <- true
+      },
+      other -> acc <- Cons(other, @acc),
+    }
+  };
+  let out = listRev(@acc);
+  if (@replaced) out else Cons((key, val), out)
+}
+
+pub def (Eq k) => assocRemove(xs: List (k, v), key: k): (List (k, v), Option v) = {
+  let acc: Cell (List (k, v)) = cell Nil;
+  let removed: Cell (Option v) = cell None;
+  for pair in xs {
+    match pair {
+      (k0, v0) if (k0 == key) -> removed <- Some(v0),
+      other -> acc <- Cons(other, @acc),
+    }
+  };
+  (listRev(@acc), @removed)
+}
+
+def gSymCache: MVar (List (String, Int)) = mvarNew(Nil)
+def gFrameworksLoaded: MVar Bool = mvarNew(false)
+
+def ensureAppleFrameworksLoaded(): Void =
+  if (!isAppleHost() || mvarRead(gFrameworksLoaded)) ()
+  else {
+    let already = mvarTake(gFrameworksLoaded);
+    if (!already) {
+      if (isMacHost()) {
+        let _ = sys.ffi.dlOpen("/System/Library/Frameworks/Cocoa.framework/Cocoa");
+        let _ = sys.ffi.dlOpen("/System/Library/Frameworks/AppKit.framework/AppKit");
+        // Trigger +[NSFont initialize] before any CoreText call so CTFontRef
+        // registers NSFont (not __NSCFType) as its toll-free bridge class.
+        let nsFontCls = objcClass("NSFont");
+        if (ptrIsNonNull(nsFontCls)) { let _ = msgSend0(nsFontCls, objcSel("self")); () };
+        ()
+      } else if (isIosHost()) {
+        let _ = sys.ffi.dlOpen("/System/Library/Frameworks/UIKit.framework/UIKit");
+        let uiFontCls = objcClass("UIFont");
+        if (ptrIsNonNull(uiFontCls)) { let _ = msgSend0(uiFontCls, objcSel("self")); () };
+        ()
+      };
+      let _ = sys.ffi.dlOpen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+      let _ = sys.ffi.dlOpen("/System/Library/Frameworks/CoreText.framework/CoreText");
+      let _ = sys.ffi.dlOpen("/System/Library/Frameworks/ImageIO.framework/ImageIO");
+      let _ = sys.ffi.dlOpen("/System/Library/Frameworks/Metal.framework/Metal");
+      let _ = sys.ffi.dlOpen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+      ()
+    };
+    mvarPut(gFrameworksLoaded, true)
+  }
+
+pub def resolveSym(name: String): Option Ptr = {
+  let snap = mvarRead(gSymCache);
+  match assocGet(snap, name) {
+    Some(addr) -> ptrFromInt(addr),
+    None -> {
+      ensureAppleFrameworksLoaded();
+      match dlSymDefault(name) {
+        Some(p) -> {
+          let cur = mvarTake(gSymCache);
+          mvarPut(gSymCache, assocSet(cur, name, toInt(p)));
+          Some(p)
+        },
+        None -> None,
+      }
+    },
+  }
+}
+
+pub def appleConstPtr(symName: String): Option Ptr =
+  match resolveSym(symName) {
+    None -> None,
+    Some(addrPtr) -> ptrFromInt(readI64Le(addrPtr, 0)),
+  }
+
+pub def appleConstF64(symName: String, fallback: Float): Float =
+  match resolveSym(symName) {
+    None -> fallback,
+    Some(addrPtr) -> readF64Le(addrPtr, 0),
+  }
+
+// ============================================================================
+// CoreFoundation Helpers
+// ============================================================================
+
+extern ptr def c_cfVoid1Ptr(fp: Ptr, a0: Ptr): Void
+extern ptr def c_cfPtr1Ptr(fp: Ptr, a0: Ptr): Ptr
+extern ptr def c_cfOptPtr1LPtr(fp: Ptr, a0: local Ptr): Option Ptr
+extern ptr def c_cfBool2Ptr(fp: Ptr, a0: Ptr, a1: Ptr): Bool
+extern ptr def c_cfI64_1Ptr(fp: Ptr, a0: Ptr): Int
+extern ptr def c_cfOptPtr2(fp: Ptr, a0: Ptr, idx: Int): Option Ptr
+extern ptr def c_cfDictVal(fp: Ptr, d: Ptr, k: Ptr): Option Ptr
+
+pub def cfRelease(p: Ptr): Void =
+  if (ptrIsNonNull(p)) match resolveSym("CFRelease") {
+    Some(fp) -> c_cfVoid1Ptr(fp, p),
+    None -> (),
+  }
+
+pub def cfRetain(p: Ptr): Ptr =
+  if (!ptrIsNonNull(p)) p
+  else match resolveSym("CFRetain") {
+    Some(fp) -> c_cfPtr1Ptr(fp, p),
+    None -> p,
+  }
+
+pub def cfRetainLocal(p: local Ptr): Option Ptr =
+  if (!ptrIsNonNull(p)) None
+  else match resolveSym("CFRetain") {
+    Some(fp) -> c_cfOptPtr1LPtr(fp, p),
+    None -> None,
+  }
+
+pub def cfEqual(a: Ptr, b: Ptr): Bool =
+  if (!ptrIsNonNull(a) && !ptrIsNonNull(b)) true
+  else if (!ptrIsNonNull(a) || !ptrIsNonNull(b)) false
+  else if (toInt(a) == toInt(b)) true
+  else match resolveSym("CFEqual") {
+    Some(fp) -> c_cfBool2Ptr(fp, a, b),
+    None -> false,
+  }
+
+pub def cfArrayGetCount(arr: Ptr): Int =
+  if (!ptrIsNonNull(arr)) 0
+  else match resolveSym("CFArrayGetCount") {
+    Some(fp) -> c_cfI64_1Ptr(fp, arr),
+    None -> 0,
+  }
+
+pub def cfArrayGetValueAtIndex(arr: Ptr, idx: Int): Option Ptr =
+  if (!ptrIsNonNull(arr) || idx < 0) None
+  else match resolveSym("CFArrayGetValueAtIndex") {
+    Some(fp) -> c_cfOptPtr2(fp, arr, idx),
+    None -> None,
+  }
+
+pub def cfDictGetValue(dict: Ptr, key: Ptr): Option Ptr =
+  if (!ptrIsNonNull(dict) || !ptrIsNonNull(key)) None
+  else match resolveSym("CFDictionaryGetValue") {
+    Some(fp) -> c_cfDictVal(fp, dict, key),
+    None -> None,
+  }
+
+// ============================================================================
+// CoreGraphics Helpers
+// ============================================================================
+
+extern ptr def c_cgCsCreateName(fp: Ptr, name: Ptr): Option Ptr
+extern ptr def c_cgCsCreateRgb(fp: Ptr): Option Ptr
+extern ptr def c_cgBmpCreate(fp: Ptr, bmpData: local Ptr, w: Int, h: Int, bpc: Int, bpr: Int, cs: Ptr, info: Int32): Option Ptr
+extern ptr def c_cgCtxVoid(fp: Ptr, ctx: Ptr): Void
+extern ptr def c_cgCtxBool(fp: Ptr, ctx: Ptr, v: Bool): Void
+extern ptr def c_cgCtxI32(fp: Ptr, ctx: Ptr, v: Int32): Void
+extern ptr def c_cgCtxF64(fp: Ptr, ctx: Ptr, v: Float): Void
+extern ptr def c_cgCtx2F64(fp: Ptr, ctx: Ptr, a: Float, b: Float): Void
+extern ptr def c_cgCtx4F64(fp: Ptr, ctx: Ptr, a: Float, b: Float, c: Float, d: Float): Void
+extern ptr def c_cgCtxPtr(fp: Ptr, ctx: Ptr, p: Ptr): Void
+extern ptr def c_cgCtxOptPtr(fp: Ptr, ctx: Ptr, p: Option Ptr): Void
+extern ptr def c_cgCtxLocalPtr(fp: Ptr, ctx: Ptr, p: local Ptr): Void
+extern ptr def c_cgCtxRect(fp: Ptr, ctx: Ptr, r: CGRect): Void
+extern ptr def c_cgCtxRectPtr(fp: Ptr, ctx: Ptr, r: CGRect, img: Ptr): Void
+extern ptr def c_cgCtxTransform(fp: Ptr, ctx: Ptr, m: CGAffineTransform): Void
+extern ptr def c_cgCtxLineDash(fp: Ptr, ctx: Ptr, phase: Float, lengths: local Ptr, count: Int): Void
+extern ptr def c_cgCtxLineDashNull(fp: Ptr, ctx: Ptr, phase: Float, lengths: Option Ptr, count: Int): Void
+extern ptr def c_cgColorCreate(fp: Ptr, cs: Ptr, comps: local Ptr): Option Ptr
+extern ptr def c_cgGradCreate(fp: Ptr, cs: Ptr, comps: local Ptr, locs: local Ptr, count: Int): Option Ptr
+extern ptr def c_cgCtxLinearGrad(fp: Ptr, ctx: Ptr, grad: Ptr, p0: CGPoint, p1: CGPoint, opts: Int32): Void
+extern ptr def c_cgCtxRadialGrad(fp: Ptr, ctx: Ptr, grad: Ptr, c0: CGPoint, r0: Float, c1: CGPoint, r1: Float, opts: Int32): Void
+extern ptr def c_cgPathCreate(fp: Ptr): Option Ptr
+extern ptr def c_cgPathBool(fp: Ptr, path: Ptr): Bool
+extern ptr def c_cgPathBBox(fp: Ptr, path: Ptr): CGRect
+extern ptr def c_cgPathMoveLine(fp: Ptr, path: Ptr, xf: Option Ptr, x: Float, y: Float): Void
+extern ptr def c_cgPathCurve(fp: Ptr, path: Ptr, xf: Option Ptr, x1: Float, y1: Float, x2: Float, y2: Float, x: Float, y: Float): Void
+extern ptr def c_cgPathQuad(fp: Ptr, path: Ptr, xf: Option Ptr, x1: Float, y1: Float, x: Float, y: Float): Void
+extern ptr def c_cgPathRect(fp: Ptr, path: Ptr, xf: Option Ptr, r: CGRect): Void
+extern ptr def c_cgPathAddPath(fp: Ptr, path: Ptr, xf: Option Ptr, other: Ptr): Void
+extern ptr def c_cgRectApplyXf(fp: Ptr, r: CGRect, m: CGAffineTransform): CGRect
+extern ptr def c_cgImgSrcCreate(fp: Ptr, cfData: local Ptr, opts: Option Ptr): Option Ptr
+extern ptr def c_cgImgSrcImgAt(fp: Ptr, src: Ptr, idx: Int, opts: Option Ptr): Option Ptr
+extern ptr def c_cgDataProvCreate(fp: Ptr, info: Option Ptr, buf: local Ptr, size: Int, rel: Option Ptr): Option Ptr
+extern ptr def c_cgImgCreate(fp: Ptr, w: Int, h: Int, bpc: Int, bpp: Int, bpr: Int, cs: Ptr, info: Int32, prov: Ptr, dec: Option Ptr, interp: Bool, intent: Int32): Option Ptr
+extern ptr def c_cgImgDestUrl(fp: Ptr, url: local Ptr, uti: local Ptr, cnt: Int, opts: Option Ptr): Option Ptr
+extern ptr def c_cgImgDestAdd(fp: Ptr, dst: Ptr, img: Ptr, props: Option Ptr): Void
+extern ptr def c_cgImgDestFin(fp: Ptr, dst: Ptr): Bool
+
+def gSrgbCs: MVar Int = mvarNew(0)
+
+pub def carafeSrgbColorSpace(): Option Ptr = {
+  let cur = mvarRead(gSrgbCs);
+  if (cur != 0) ptrFromInt(cur)
+  else {
+    let csOpt = match (resolveSym("CGColorSpaceCreateWithName"), appleConstPtr("kCGColorSpaceSRGB")) {
+      (Some(fp), Some(nm)) -> c_cgCsCreateName(fp, nm),
+      _ -> match resolveSym("CGColorSpaceCreateDeviceRGB") {
+        Some(fp) -> c_cgCsCreateRgb(fp),
+        None -> None,
+      },
+    };
+    match csOpt {
+      Some(p) -> {
+        let old = mvarTake(gSrgbCs);
+        if (old != 0) {
+          mvarPut(gSrgbCs, old);
+          cfRelease(p);
+          ptrFromInt(old)
+        } else {
+          mvarPut(gSrgbCs, toInt(p));
+          Some(p)
+        }
+      },
+      None -> None,
+    }
+  }
+}
+
+/// kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12 = 8192) = 8194
+pub def kCgBitmapInfoBgraPremul(): Int32 = 8194i32
+
+pub def cgBitmapContextCreate(buf: local Ptr, w: Int, h: Int, bpr: Int, cs: Ptr): Option Ptr =
+  match resolveSym("CGBitmapContextCreate") {
+    Some(fp) -> c_cgBmpCreate(fp, buf, w, h, 8, bpr, cs, kCgBitmapInfoBgraPremul()),
+    None -> None,
+  }
+
+pub def cgContextRelease(cg: Ptr): Void =
+  if (ptrIsNonNull(cg)) match resolveSym("CGContextRelease") {
+    Some(fp) -> c_cgCtxVoid(fp, cg),
+    None -> (),
+  }
+
+pub def cgContextSaveGState(cg: Ptr): Void =
+  match resolveSym("CGContextSaveGState") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextRestoreGState(cg: Ptr): Void =
+  match resolveSym("CGContextRestoreGState") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextSetAllowsAntialiasing(cg: Ptr, v: Bool): Void =
+  match resolveSym("CGContextSetAllowsAntialiasing") { Some(fp) -> c_cgCtxBool(fp, cg, v), None -> () }
+
+pub def cgContextSetShouldAntialias(cg: Ptr, v: Bool): Void =
+  match resolveSym("CGContextSetShouldAntialias") { Some(fp) -> c_cgCtxBool(fp, cg, v), None -> () }
+
+pub def cgContextSetAllowsFontSmoothing(cg: Ptr, v: Bool): Void =
+  match resolveSym("CGContextSetAllowsFontSmoothing") { Some(fp) -> c_cgCtxBool(fp, cg, v), None -> () }
+
+pub def cgContextSetShouldSmoothFonts(cg: Ptr, v: Bool): Void =
+  match resolveSym("CGContextSetShouldSmoothFonts") { Some(fp) -> c_cgCtxBool(fp, cg, v), None -> () }
+
+pub def cgContextSetInterpolationQuality(cg: Ptr, q: Int32): Void =
+  match resolveSym("CGContextSetInterpolationQuality") { Some(fp) -> c_cgCtxI32(fp, cg, q), None -> () }
+
+pub def cgContextSetFillColorSpace(cg: Ptr, cs: Ptr): Void =
+  match resolveSym("CGContextSetFillColorSpace") { Some(fp) -> c_cgCtxPtr(fp, cg, cs), None -> () }
+
+pub def cgContextSetStrokeColorSpace(cg: Ptr, cs: Ptr): Void =
+  match resolveSym("CGContextSetStrokeColorSpace") { Some(fp) -> c_cgCtxPtr(fp, cg, cs), None -> () }
+
+pub def cgContextSetAlpha(cg: Ptr, a: Float): Void =
+  match resolveSym("CGContextSetAlpha") { Some(fp) -> c_cgCtxF64(fp, cg, a), None -> () }
+
+pub def cgContextBeginTransparencyLayer(cg: Ptr): Void =
+  match resolveSym("CGContextBeginTransparencyLayer") { Some(fp) -> c_cgCtxOptPtr(fp, cg, None), None -> () }
+
+pub def cgContextEndTransparencyLayer(cg: Ptr): Void =
+  match resolveSym("CGContextEndTransparencyLayer") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextTranslateCTM(cg: Ptr, tx: Float, ty: Float): Void =
+  match resolveSym("CGContextTranslateCTM") { Some(fp) -> c_cgCtx2F64(fp, cg, tx, ty), None -> () }
+
+pub def cgContextScaleCTM(cg: Ptr, sx: Float, sy: Float): Void =
+  match resolveSym("CGContextScaleCTM") { Some(fp) -> c_cgCtx2F64(fp, cg, sx, sy), None -> () }
+
+pub def cgContextRotateCTM(cg: Ptr, rad: Float): Void =
+  match resolveSym("CGContextRotateCTM") { Some(fp) -> c_cgCtxF64(fp, cg, rad), None -> () }
+
+pub def cgContextConcatCTM(cg: Ptr, m: CGAffineTransform): Void =
+  match resolveSym("CGContextConcatCTM") { Some(fp) -> c_cgCtxTransform(fp, cg, m), None -> () }
+
+pub def cgContextClipToRect(cg: Ptr, r: CGRect): Void =
+  match resolveSym("CGContextClipToRect") { Some(fp) -> c_cgCtxRect(fp, cg, r), None -> () }
+
+pub def cgContextAddPath(cg: Ptr, path: Ptr): Void =
+  match resolveSym("CGContextAddPath") { Some(fp) -> c_cgCtxPtr(fp, cg, path), None -> () }
+
+pub def cgContextClip(cg: Ptr): Void =
+  match resolveSym("CGContextClip") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextEOClip(cg: Ptr): Void =
+  match resolveSym("CGContextEOClip") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextFillPath(cg: Ptr): Void =
+  match resolveSym("CGContextFillPath") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextEOFillPath(cg: Ptr): Void =
+  match resolveSym("CGContextEOFillPath") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextStrokePath(cg: Ptr): Void =
+  match resolveSym("CGContextStrokePath") { Some(fp) -> c_cgCtxVoid(fp, cg), None -> () }
+
+pub def cgContextSetFillColor(cg: Ptr, r: Float, g: Float, b: Float, a: Float): Void =
+  match resolveSym("CGContextSetFillColor") {
+    Some(fp) -> withStack(32, (buf: local Ptr) -> {
+      writeF64Le(buf, 0, r);
+      writeF64Le(buf, 8, g);
+      writeF64Le(buf, 16, b);
+      writeF64Le(buf, 24, a);
+      c_cgCtxLocalPtr(fp, cg, buf)
+    }),
+    None -> (),
+  }
+
+pub def cgContextSetStrokeColor(cg: Ptr, r: Float, g: Float, b: Float, a: Float): Void =
+  match resolveSym("CGContextSetStrokeColor") {
+    Some(fp) -> withStack(32, (buf: local Ptr) -> {
+      writeF64Le(buf, 0, r);
+      writeF64Le(buf, 8, g);
+      writeF64Le(buf, 16, b);
+      writeF64Le(buf, 24, a);
+      c_cgCtxLocalPtr(fp, cg, buf)
+    }),
+    None -> (),
+  }
+
+pub def cgContextSetRGBFillColor(cg: Ptr, r: Float, g: Float, b: Float, a: Float): Void =
+  match resolveSym("CGContextSetRGBFillColor") { Some(fp) -> c_cgCtx4F64(fp, cg, r, g, b, a), None -> () }
+
+pub def cgContextSetRGBStrokeColor(cg: Ptr, r: Float, g: Float, b: Float, a: Float): Void =
+  match resolveSym("CGContextSetRGBStrokeColor") { Some(fp) -> c_cgCtx4F64(fp, cg, r, g, b, a), None -> () }
+
+pub def cgContextSetLineWidth(cg: Ptr, w: Float): Void =
+  match resolveSym("CGContextSetLineWidth") { Some(fp) -> c_cgCtxF64(fp, cg, w), None -> () }
+
+pub def cgContextSetLineCap(cg: Ptr, cap: Int32): Void =
+  match resolveSym("CGContextSetLineCap") { Some(fp) -> c_cgCtxI32(fp, cg, cap), None -> () }
+
+pub def cgContextSetLineJoin(cg: Ptr, join: Int32): Void =
+  match resolveSym("CGContextSetLineJoin") { Some(fp) -> c_cgCtxI32(fp, cg, join), None -> () }
+
+pub def cgContextSetMiterLimit(cg: Ptr, lim: Float): Void =
+  match resolveSym("CGContextSetMiterLimit") { Some(fp) -> c_cgCtxF64(fp, cg, lim), None -> () }
+
+pub def cgContextSetLineDash(cg: Ptr, phase: Float, lengths: local Ptr, count: Int): Void =
+  match resolveSym("CGContextSetLineDash") { Some(fp) -> c_cgCtxLineDash(fp, cg, phase, lengths, count), None -> () }
+
+pub def cgContextClearLineDash(cg: Ptr): Void =
+  match resolveSym("CGContextSetLineDash") { Some(fp) -> c_cgCtxLineDashNull(fp, cg, 0.0, None, 0), None -> () }
+
+pub def cgContextSetTextDrawingMode(cg: Ptr, mode: Int32): Void =
+  match resolveSym("CGContextSetTextDrawingMode") { Some(fp) -> c_cgCtxI32(fp, cg, mode), None -> () }
+
+pub def cgContextSetTextPosition(cg: Ptr, x: Float, y: Float): Void =
+  match resolveSym("CGContextSetTextPosition") { Some(fp) -> c_cgCtx2F64(fp, cg, x, y), None -> () }
+
+pub def cgContextDrawImage(cg: Ptr, rect: CGRect, img: Ptr): Void =
+  match resolveSym("CGContextDrawImage") { Some(fp) -> c_cgCtxRectPtr(fp, cg, rect, img), None -> () }
+
+pub def cgColorCreateRgba(cs: Ptr, r: Float, g: Float, b: Float, a: Float): Option Ptr =
+  match resolveSym("CGColorCreate") {
+    Some(fp) -> withStack(32, (buf: local Ptr) -> {
+      writeF64Le(buf, 0, r);
+      writeF64Le(buf, 8, g);
+      writeF64Le(buf, 16, b);
+      writeF64Le(buf, 24, a);
+      c_cgColorCreate(fp, cs, buf)
+    }),
+    None -> None,
+  }
+
+pub def cgColorRelease(col: Ptr): Void =
+  if (ptrIsNonNull(col)) match resolveSym("CGColorRelease") { Some(fp) -> c_cgCtxVoid(fp, col), None -> () }
+
+pub def cgGradientCreate(cs: Ptr, comps: local Ptr, locs: local Ptr, count: Int): Option Ptr =
+  match resolveSym("CGGradientCreateWithColorComponents") {
+    Some(fp) -> c_cgGradCreate(fp, cs, comps, locs, count),
+    None -> None,
+  }
+
+pub def cgGradientRelease(grad: Ptr): Void =
+  if (ptrIsNonNull(grad)) match resolveSym("CGGradientRelease") { Some(fp) -> c_cgCtxVoid(fp, grad), None -> () }
+
+pub def cgContextDrawLinearGradient(cg: Ptr, grad: Ptr, p0: CGPoint, p1: CGPoint, opts: Int32): Void =
+  match resolveSym("CGContextDrawLinearGradient") { Some(fp) -> c_cgCtxLinearGrad(fp, cg, grad, p0, p1, opts), None -> () }
+
+pub def cgContextDrawRadialGradient(cg: Ptr, grad: Ptr, c0: CGPoint, r0: Float, c1: CGPoint, r1: Float, opts: Int32): Void =
+  match resolveSym("CGContextDrawRadialGradient") { Some(fp) -> c_cgCtxRadialGrad(fp, cg, grad, c0, r0, c1, r1, opts), None -> () }
+
+pub def cgPathCreateMutable(): Option Ptr =
+  match resolveSym("CGPathCreateMutable") { Some(fp) -> c_cgPathCreate(fp), None -> None }
+
+pub def cgPathRelease(path: Ptr): Void =
+  if (ptrIsNonNull(path)) match resolveSym("CGPathRelease") { Some(fp) -> c_cgCtxVoid(fp, path), None -> () }
+
+pub def cgPathIsEmpty(path: Ptr): Bool =
+  if (!ptrIsNonNull(path)) true
+  else match resolveSym("CGPathIsEmpty") { Some(fp) -> c_cgPathBool(fp, path), None -> true }
+
+pub def cgPathGetBoundingBox(path: Ptr): CGRect =
+  match resolveSym("CGPathGetBoundingBox") { Some(fp) -> c_cgPathBBox(fp, path), None -> cgRectZero() }
+
+pub def cgPathMoveToPoint(path: Ptr, x: Float, y: Float): Void =
+  match resolveSym("CGPathMoveToPoint") { Some(fp) -> c_cgPathMoveLine(fp, path, None, x, y), None -> () }
+
+pub def cgPathAddLineToPoint(path: Ptr, x: Float, y: Float): Void =
+  match resolveSym("CGPathAddLineToPoint") { Some(fp) -> c_cgPathMoveLine(fp, path, None, x, y), None -> () }
+
+pub def cgPathAddCurveToPoint(path: Ptr, x1: Float, y1: Float, x2: Float, y2: Float, x: Float, y: Float): Void =
+  match resolveSym("CGPathAddCurveToPoint") { Some(fp) -> c_cgPathCurve(fp, path, None, x1, y1, x2, y2, x, y), None -> () }
+
+pub def cgPathAddQuadCurveToPoint(path: Ptr, x1: Float, y1: Float, x: Float, y: Float): Void =
+  match resolveSym("CGPathAddQuadCurveToPoint") { Some(fp) -> c_cgPathQuad(fp, path, None, x1, y1, x, y), None -> () }
+
+pub def cgPathCloseSubpath(path: Ptr): Void =
+  match resolveSym("CGPathCloseSubpath") { Some(fp) -> c_cgCtxVoid(fp, path), None -> () }
+
+pub def cgPathAddRect(path: Ptr, r: CGRect): Void =
+  match resolveSym("CGPathAddRect") { Some(fp) -> c_cgPathRect(fp, path, None, r), None -> () }
+
+pub def cgPathAddEllipseInRect(path: Ptr, r: CGRect): Void =
+  match resolveSym("CGPathAddEllipseInRect") { Some(fp) -> c_cgPathRect(fp, path, None, r), None -> () }
+
+pub def cgPathAddPath(path: Ptr, other: Ptr): Void =
+  match resolveSym("CGPathAddPath") { Some(fp) -> c_cgPathAddPath(fp, path, None, other), None -> () }
+
+pub def cgRectApplyAffineTransform(r: CGRect, m: CGAffineTransform): CGRect =
+  match resolveSym("CGRectApplyAffineTransform") { Some(fp) -> c_cgRectApplyXf(fp, r, m), None -> r }
+
+pub def cgImageSourceCreateWithData(nsData: local Ptr): Option Ptr =
+  match resolveSym("CGImageSourceCreateWithData") { Some(fp) -> c_cgImgSrcCreate(fp, nsData, None), None -> None }
+
+pub def cgImageSourceCreateImageAtIndex(src: Ptr, idx: Int): Option Ptr =
+  match resolveSym("CGImageSourceCreateImageAtIndex") { Some(fp) -> c_cgImgSrcImgAt(fp, src, idx, None), None -> None }
+
+pub def cgImageGetWidth(img: Ptr): Int =
+  match resolveSym("CGImageGetWidth") { Some(fp) -> c_cfI64_1Ptr(fp, img), None -> 0 }
+
+pub def cgImageGetHeight(img: Ptr): Int =
+  match resolveSym("CGImageGetHeight") { Some(fp) -> c_cfI64_1Ptr(fp, img), None -> 0 }
+
+pub def cgImageRelease(img: Ptr): Void =
+  if (ptrIsNonNull(img)) match resolveSym("CGImageRelease") { Some(fp) -> c_cgCtxVoid(fp, img), None -> () }
+
+pub def saveBgraPngToPath(path: String, bgra: local Ptr, w: Int, h: Int): Bool =
+  match (carafeSrgbColorSpace(), resolveSym("CGDataProviderCreateWithData"), resolveSym("CGImageCreate"),
+    resolveSym("CGImageDestinationCreateWithURL"), resolveSym("CGImageDestinationAddImage"),
+    resolveSym("CGImageDestinationFinalize")) {
+    (Some(cs), Some(fpProv), Some(fpImg), Some(fpDst), Some(fpAdd), Some(fpFin)) ->
+      withAutoreleasePool(() -> {
+        let bpr = w * 4;
+        match c_cgDataProvCreate(fpProv, None, bgra, bpr * h, None) {
+          None -> false,
+          Some(prov) -> {
+            let ok = match c_cgImgCreate(fpImg, w, h, 8, 32, bpr, cs, kCgBitmapInfoBgraPremul(), prov, None, false, 0i32) {
+              None -> false,
+              Some(img) -> {
+                let nsPath = nsString(path);
+                let urlRaw = withId(nsPath, (pp: local Ptr) -> c_msg1LPtr(objcClass("NSURL"), objcSel("fileURLWithPath:"), pp));
+                let uti = nsString("public.png");
+                let res = if (ptrIsNonNull(urlRaw)) {
+                  let urlId: Id NSObject = idRetain(urlRaw);
+                  withId(urlId, (up: local Ptr) -> withId(uti, (tp: local Ptr) ->
+                    match c_cgImgDestUrl(fpDst, up, tp, 1, None) {
+                      None -> false,
+                      Some(dst) -> {
+                        c_cgImgDestAdd(fpAdd, dst, img, None);
+                        let finOk = c_cgImgDestFin(fpFin, dst);
+                        cfRelease(dst);
+                        finOk
+                      },
+                    }
+                  ))
+                } else false;
+                cgImageRelease(img);
+                res
+              },
+            };
+            cfRelease(prov);
+            ok
+          },
+        }
+      }),
+    _ -> false,
+  }
+
+// ============================================================================
+// CoreText Helpers
+// ============================================================================
+
+extern ptr def c_ctFontCreateName(fp: Ptr, name: local Ptr, sz: Float, mat: Option Ptr): Option Ptr
+extern ptr def c_ctFontCreateUi(fp: Ptr, uiType: Int32, sz: Float, lang: Option Ptr): Option Ptr
+extern ptr def c_ctFontCopyTraits(fp: Ptr, font: Ptr, sz: Float, mat: Option Ptr, val: Int32, mask: Int32): Option Ptr
+extern ptr def c_ctFontDescCreateAttrs(fp: Ptr, attrs: local Ptr): Option Ptr
+extern ptr def c_ctFontDescMatchMany(fp: Ptr, desc: Ptr, mand: local Ptr): Option Ptr
+extern ptr def c_ctFontDescMatchOne(fp: Ptr, desc: Ptr, mand: local Ptr): Option Ptr
+extern ptr def c_ctFontDescCopyAttr(fp: Ptr, desc: Ptr, attr: Ptr): Option Ptr
+extern ptr def c_ctFontDescCopyWithAttrs(fp: Ptr, desc: Ptr, attrs: local Ptr): Option Ptr
+extern ptr def c_ctFontCreateDesc(fp: Ptr, desc: Ptr, sz: Float, mat: Option Ptr): Option Ptr
+extern ptr def c_ctFontGetF64(fp: Ptr, font: Ptr): Float
+extern ptr def c_ctFontGetU32(fp: Ptr, font: Ptr): Int32
+extern ptr def c_ctFontCopyDict(fp: Ptr, font: Ptr): Option Ptr
+extern ptr def c_ctFontBBoxGlyphs(fp: Ptr, font: local Ptr, orient: Int32, glyphs: local Ptr, rects: local Ptr, count: Int): CGRect
+extern ptr def c_ctFontDrawGlyphs(fp: Ptr, font: Ptr, glyphs: local Ptr, positions: local Ptr, count: Int, cg: Ptr): Void
+extern ptr def c_ctLineCreate(fp: Ptr, attrStr: local Ptr): Option Ptr
+extern ptr def c_ctLineDraw(fp: Ptr, line: Ptr, cg: Ptr): Void
+extern ptr def c_ctLineBounds(fp: Ptr, line: Ptr, asc: local Ptr, desc: local Ptr, lead: local Ptr): Float
+extern ptr def c_ctLineBoundsNull(fp: Ptr, line: Ptr, asc: Option Ptr, desc: Option Ptr, lead: Option Ptr): Float
+extern ptr def c_ctLineRuns(fp: Ptr, line: Ptr): Option Ptr
+extern ptr def c_ctRunCount(fp: Ptr, run: Ptr): Int
+extern ptr def c_ctRunAttrs(fp: Ptr, run: Ptr): Option Ptr
+extern ptr def c_ctRunTextMatrix(fp: Ptr, run: Ptr): CGAffineTransform
+extern ptr def c_ctRunPtr(fp: Ptr, run: Ptr): Option Ptr
+extern ptr def c_ctRunCopyBuf(fp: Ptr, run: Ptr, rng: CFRange, buf: local Ptr): Void
+
+pub def ctFontCreateWithName(name: String, sz: Float): Option Ptr =
+  match resolveSym("CTFontCreateWithName") {
+    Some(fp) -> {
+      let ns = nsString(name);
+      withId(ns, (np: local Ptr) -> c_ctFontCreateName(fp, np, sz, None))
+    },
+    None -> None,
+  }
+
+pub def ctFontCreateUISystem(sz: Float): Option Ptr =
+  // kCTFontUIFontSystem == 2
+  match resolveSym("CTFontCreateUIFontForLanguage") {
+    Some(fp) -> c_ctFontCreateUi(fp, 2i32, sz, None),
+    None -> None,
+  }
+
+pub def ctFontCreateCopyWithSymbolicTraits(base: Ptr, sz: Float, traitVal: Int32, traitMask: Int32): Option Ptr =
+  match resolveSym("CTFontCreateCopyWithSymbolicTraits") {
+    Some(fp) -> c_ctFontCopyTraits(fp, base, sz, None, traitVal, traitMask),
+    None -> None,
+  }
+
+pub def ctFontDescriptorCreateWithAttributes(attrs: local Ptr): Option Ptr =
+  match resolveSym("CTFontDescriptorCreateWithAttributes") {
+    Some(fp) -> c_ctFontDescCreateAttrs(fp, attrs),
+    None -> None,
+  }
+
+pub def ctFontDescriptorCreateMatchingMany(desc: Ptr, mandatory: local Ptr): Option Ptr =
+  match resolveSym("CTFontDescriptorCreateMatchingFontDescriptors") {
+    Some(fp) -> c_ctFontDescMatchMany(fp, desc, mandatory),
+    None -> None,
+  }
+
+pub def ctFontDescriptorCreateMatchingOne(desc: Ptr, mandatory: local Ptr): Option Ptr =
+  match resolveSym("CTFontDescriptorCreateMatchingFontDescriptor") {
+    Some(fp) -> c_ctFontDescMatchOne(fp, desc, mandatory),
+    None -> None,
+  }
+
+pub def ctFontDescriptorCopyAttribute(desc: Ptr, attr: Ptr): Option Ptr =
+  match resolveSym("CTFontDescriptorCopyAttribute") {
+    Some(fp) -> c_ctFontDescCopyAttr(fp, desc, attr),
+    None -> None,
+  }
+
+pub def ctFontDescriptorCreateCopyWithAttributes(desc: Ptr, attrs: local Ptr): Option Ptr =
+  match resolveSym("CTFontDescriptorCreateCopyWithAttributes") {
+    Some(fp) -> c_ctFontDescCopyWithAttrs(fp, desc, attrs),
+    None -> None,
+  }
+
+pub def ctFontCreateWithFontDescriptor(desc: Ptr, sz: Float): Option Ptr =
+  match resolveSym("CTFontCreateWithFontDescriptor") {
+    Some(fp) -> c_ctFontCreateDesc(fp, desc, sz, None),
+    None -> None,
+  }
+
+pub def ctFontGetSize(font: Ptr): Float =
+  match resolveSym("CTFontGetSize") { Some(fp) -> c_ctFontGetF64(fp, font), None -> 12.0 }
+
+pub def ctFontGetAscent(font: Ptr): Float =
+  match resolveSym("CTFontGetAscent") { Some(fp) -> c_ctFontGetF64(fp, font), None -> 0.0 }
+
+pub def ctFontGetDescent(font: Ptr): Float =
+  match resolveSym("CTFontGetDescent") { Some(fp) -> c_ctFontGetF64(fp, font), None -> 0.0 }
+
+pub def ctFontGetCapHeight(font: Ptr): Float =
+  match resolveSym("CTFontGetCapHeight") { Some(fp) -> c_ctFontGetF64(fp, font), None -> 0.0 }
+
+pub def ctFontGetSymbolicTraits(font: Ptr): Int =
+  match resolveSym("CTFontGetSymbolicTraits") { Some(fp) -> i32ToInt(c_ctFontGetU32(fp, font)) & 0xFFFFFFFF, None -> 0 }
+
+pub def ctFontCopyTraits(font: Ptr): Option Ptr =
+  match resolveSym("CTFontCopyTraits") { Some(fp) -> c_ctFontCopyDict(fp, font), None -> None }
+
+pub def ctFontCopyPostScriptName(font: Ptr): String =
+  match resolveSym("CTFontCopyPostScriptName") {
+    Some(fp) -> match c_ctFontCopyDict(fp, font) {
+      Some(cfStr) -> {
+        let s = fromNSStringPtr(Some(cfStr));
+        cfRelease(cfStr);
+        s
+      },
+      None -> "",
+    },
+    None -> "",
+  }
+
+pub def ctFontGetBoundingRectForGlyph(font: local Ptr, glyph: Int): CGRect =
+  match resolveSym("CTFontGetBoundingRectsForGlyphs") {
+    Some(fp) -> withStack(4, (gBuf: local Ptr) -> withStack(32, (rBuf: local Ptr) -> {
+      // CGGlyph is uint16_t
+      sys.ffi.setByte(gBuf, 0, glyph & 255);
+      sys.ffi.setByte(gBuf, 1, (glyph >>> 8) & 255);
+      zeroBytes(rBuf, 0, 32);
+      let _ = c_ctFontBBoxGlyphs(fp, font, 0i32, gBuf, rBuf, 1);
+      CGRect {
+        origin: CGPoint { x: readF64Le(rBuf, 0), y: readF64Le(rBuf, 8) },
+        size: CGSize { width: readF64Le(rBuf, 16), height: readF64Le(rBuf, 24) },
+      }
+    })),
+    None -> cgRectZero(),
+  }
+
+pub def ctFontDrawSingleGlyph(font: Ptr, glyph: Int, x: Float, y: Float, cg: Ptr): Void =
+  match resolveSym("CTFontDrawGlyphs") {
+    Some(fp) -> withStack(4, (gBuf: local Ptr) -> withStack(16, (pBuf: local Ptr) -> {
+      sys.ffi.setByte(gBuf, 0, glyph & 255);
+      sys.ffi.setByte(gBuf, 1, (glyph >>> 8) & 255);
+      writeF64Le(pBuf, 0, x);
+      writeF64Le(pBuf, 8, y);
+      c_ctFontDrawGlyphs(fp, font, gBuf, pBuf, 1, cg)
+    })),
+    None -> (),
+  }
+
+pub def ctLineCreateWithAttributedString(attrStr: local Ptr): Option Ptr =
+  match resolveSym("CTLineCreateWithAttributedString") {
+    Some(fp) -> c_ctLineCreate(fp, attrStr),
+    None -> None,
+  }
+
+pub def ctLineDraw(line: Ptr, cg: Ptr): Void =
+  match resolveSym("CTLineDraw") { Some(fp) -> c_ctLineDraw(fp, line, cg), None -> () }
+
+pub def ctLineGetTypographicWidth(line: Ptr): Float =
+  match resolveSym("CTLineGetTypographicBounds") {
+    Some(fp) -> c_ctLineBoundsNull(fp, line, None, None, None),
+    None -> 0.0,
+  }
+
+pub def ctLineGetTypographicBounds(line: Ptr): (Float, Float, Float, Float) =
+  match resolveSym("CTLineGetTypographicBounds") {
+    Some(fp) -> withStack(8, (aBuf: local Ptr) -> withStack(8, (dBuf: local Ptr) -> withStack(8, (lBuf: local Ptr) -> {
+      writeF64Le(aBuf, 0, 0.0);
+      writeF64Le(dBuf, 0, 0.0);
+      writeF64Le(lBuf, 0, 0.0);
+      let w = c_ctLineBounds(fp, line, aBuf, dBuf, lBuf);
+      (w, readF64Le(aBuf, 0), readF64Le(dBuf, 0), readF64Le(lBuf, 0))
+    }))),
+    None -> (0.0, 0.0, 0.0, 0.0),
+  }
+
+pub def ctLineGetGlyphRuns(line: Ptr): Option Ptr =
+  match resolveSym("CTLineGetGlyphRuns") { Some(fp) -> c_ctLineRuns(fp, line), None -> None }
+
+pub def ctRunGetGlyphCount(run: Ptr): Int =
+  match resolveSym("CTRunGetGlyphCount") { Some(fp) -> c_ctRunCount(fp, run), None -> 0 }
+
+pub def ctRunGetAttributes(run: Ptr): Option Ptr =
+  match resolveSym("CTRunGetAttributes") { Some(fp) -> c_ctRunAttrs(fp, run), None -> None }
+
+pub def ctRunGetTextMatrix(run: Ptr): CGAffineTransform =
+  match resolveSym("CTRunGetTextMatrix") { Some(fp) -> c_ctRunTextMatrix(fp, run), None -> cgAffineIdentity() }
+
+pub def ctRunGetGlyphsPtr(run: Ptr): Option Ptr =
+  match resolveSym("CTRunGetGlyphsPtr") { Some(fp) -> c_ctRunPtr(fp, run), None -> None }
+
+pub def ctRunGetGlyphs(run: Ptr, loc: Int, len: Int, dst: local Ptr): Void =
+  match resolveSym("CTRunGetGlyphs") { Some(fp) -> c_ctRunCopyBuf(fp, run, CFRange { location: loc, length: len }, dst), None -> () }
+
+pub def ctRunGetPositionsPtr(run: Ptr): Option Ptr =
+  match resolveSym("CTRunGetPositionsPtr") { Some(fp) -> c_ctRunPtr(fp, run), None -> None }
+
+pub def ctRunGetPositions(run: Ptr, loc: Int, len: Int, dst: local Ptr): Void =
+  match resolveSym("CTRunGetPositions") { Some(fp) -> c_ctRunCopyBuf(fp, run, CFRange { location: loc, length: len }, dst), None -> () }
+
+// ============================================================================
+// Metal C Entry Point
+// ============================================================================
+
+extern ptr def c_mtlCreateDefaultDev(fp: Ptr): Option Ptr
+
+pub def mtlCreateSystemDefaultDevice(): Option Ptr =
+  match resolveSym("MTLCreateSystemDefaultDevice") {
+    Some(fp) -> c_mtlCreateDefaultDev(fp),
+    None -> None,
+  }
+
+// ============================================================================
+// GCD Semaphore Helpers (for Metal in-flight command buffer pacing)
+// ============================================================================
+
+extern ptr def c_dispSemCreate(fp: Ptr, val: Int): Option Ptr
+extern ptr def c_dispSemWait(fp: Ptr, sem: Ptr, timeout: Int): Int
+extern ptr def c_dispSemSignal(fp: Ptr, sem: Ptr): Int
+extern ptr def c_dispRelease(fp: Ptr, obj: Ptr): Void
+
+pub def dispatchSemaphoreCreate(val: Int): Option Ptr =
+  match resolveSym("dispatch_semaphore_create") {
+    Some(fp) -> c_dispSemCreate(fp, val),
+    None -> None,
+  }
+
+pub def dispatchSemaphoreWaitForever(sem: Ptr): Void =
+  if (ptrIsNonNull(sem)) match resolveSym("dispatch_semaphore_wait") {
+    Some(fp) -> { let _ = c_dispSemWait(fp, sem, -1); () },
+    None -> (),
+  }
+
+pub def dispatchSemaphoreSignal(sem: Ptr): Void =
+  if (ptrIsNonNull(sem)) match resolveSym("dispatch_semaphore_signal") {
+    Some(fp) -> { let _ = c_dispSemSignal(fp, sem); () },
+    None -> (),
+  }
+
+pub def dispatchRelease(obj: Ptr): Void =
+  if (ptrIsNonNull(obj)) match resolveSym("dispatch_release") {
+    Some(fp) -> c_dispRelease(fp, obj),
+    None -> (),
+  }
+
+// ============================================================================
+// Foundation / ObjC Local-Ptr Convenience Helpers
+// ============================================================================
+
+extern "objc_msgSend" def c_lmsg0(o: local Ptr, s: Ptr): Ptr
+extern "objc_msgSend" def c_lmsg1Ptr(o: local Ptr, s: Ptr, a0: Ptr): Ptr
+extern "objc_msgSend" def c_lmsg1LPtr(o: local Ptr, s: Ptr, a0: local Ptr): Ptr
+extern "objc_msgSend" def c_lmsg2LPtr(o: local Ptr, s: Ptr, a0: local Ptr, a1: local Ptr): Ptr
+extern "objc_msgSend" def c_lmsg2PtrL(o: local Ptr, s: Ptr, a0: local Ptr, a1: Ptr): Ptr
+extern "objc_msgSend" def c_lmsgVoid0(o: local Ptr, s: Ptr): Void
+extern "objc_msgSend" def c_lmsgVoid1LPtr(o: local Ptr, s: Ptr, a0: local Ptr): Void
+extern "objc_msgSend" def c_lmsgVoid2LPtr(o: local Ptr, s: Ptr, a0: local Ptr, a1: local Ptr): Void
+extern "objc_msgSend" def c_lmsgVoid2PtrL(o: local Ptr, s: Ptr, a0: local Ptr, a1: Ptr): Void
+extern "objc_msgSend" def c_lmsgVoid2PtrRaw(o: local Ptr, s: Ptr, a0: Ptr, a1: Ptr): Void
+extern "objc_msgSend" def c_lmsgVoidAttrRange(o: local Ptr, s: Ptr, k: Ptr, v: local Ptr, rng: NSRange): Void
+extern "objc_msgSend" def c_lmsgBool1Ptr(o: local Ptr, s: Ptr, a0: Ptr): Bool
+extern "objc_msgSend" def c_lmsgI64_0(o: local Ptr, s: Ptr): Int
+extern "objc_msgSend" def c_lmsgF64_0(o: local Ptr, s: Ptr): Float
+extern "objc_msgSend" def c_lmsgU32_0(o: local Ptr, s: Ptr): Int32
+extern "objc_msgSend" def c_msg1LPtr(c: Ptr, s: Ptr, a0: local Ptr): Ptr
+extern "objc_msgSend" def c_msgDataWithBytes(c: Ptr, s: Ptr, bytes: local Ptr, len: Int): Option Ptr
+extern "objc_msgSend" def c_msgNumI64(c: Ptr, s: Ptr, v: Int): Ptr
+extern "objc_msgSend" def c_msgNumF64(c: Ptr, s: Ptr, v: Float): Ptr
+extern "objc_msgSend" def c_msgFontSysWt(c: Ptr, s: Ptr, sz: Float, wt: Float): Option Ptr
+extern "objc_msgSend" def c_msgFontDescSym(o: local Ptr, s: Ptr, traits: Int32): Option Ptr
+extern "objc_msgSend" def c_msgFontWithDesc(c: Ptr, s: Ptr, desc: local Ptr, sz: Float): Option Ptr
+
+pub def lmsg0(o: local Ptr, selName: String): Ptr = c_lmsg0(o, objcSel(selName))
+pub def lmsg1Ptr(o: local Ptr, selName: String, a0: Ptr): Ptr = c_lmsg1Ptr(o, objcSel(selName), a0)
+pub def lmsg1LPtr(o: local Ptr, selName: String, a0: local Ptr): Ptr = c_lmsg1LPtr(o, objcSel(selName), a0)
+pub def lmsgVoid0(o: local Ptr, selName: String): Void = c_lmsgVoid0(o, objcSel(selName))
+pub def lmsgVoid1LPtr(o: local Ptr, selName: String, a0: local Ptr): Void = c_lmsgVoid1LPtr(o, objcSel(selName), a0)
+pub def lmsgBool1Ptr(o: local Ptr, selName: String, a0: Ptr): Bool = c_lmsgBool1Ptr(o, objcSel(selName), a0)
+pub def lmsgI64_0(o: local Ptr, selName: String): Int = c_lmsgI64_0(o, objcSel(selName))
+pub def lmsgF64_0(o: local Ptr, selName: String): Float = c_lmsgF64_0(o, objcSel(selName))
+pub def lmsgU32_0(o: local Ptr, selName: String): Int = i32ToInt(c_lmsgU32_0(o, objcSel(selName))) & 0xFFFFFFFF
+
+pub def isKindOfClassRaw(obj: local Ptr, clsName: String): Bool =
+  if (!ptrIsNonNull(obj)) false
+  else {
+    let c = objcClass(clsName);
+    if (!ptrIsNonNull(c)) false
+    else c_lmsgBool1Ptr(obj, objcSel("isKindOfClass:"), c)
+  }
+
+pub def nsNumberInt(v: Int): Id NSObject =
+  idRetain(c_msgNumI64(objcClass("NSNumber"), objcSel("numberWithLongLong:"), v))
+
+pub def nsNumberFloat(v: Float): Id NSObject =
+  idRetain(c_msgNumF64(objcClass("NSNumber"), objcSel("numberWithDouble:"), v))
+
+pub def nsMutDictNew(): Id NSObject =
+  idAdopt(msgSend0(msgSend0(objcClass("NSMutableDictionary"), objcSel("alloc")), objcSel("init")))
+
+pub def nsMutDictSetRawKeyValId(dict: Id NSObject, keyRaw: Ptr, valObj: Id NSObject): Void =
+  withId(dict, (dp: local Ptr) -> withId(valObj, (vp: local Ptr) ->
+    c_lmsgVoid2PtrL(dp, objcSel("setObject:forKey:"), vp, keyRaw)
+  ))
+
+pub def nsMutDictSetRawKeyRawVal(dict: Id NSObject, keyRaw: Ptr, valRaw: Ptr): Void =
+  withId(dict, (dp: local Ptr) ->
+    c_lmsgVoid2PtrRaw(dp, objcSel("setObject:forKey:"), valRaw, keyRaw)
+  )
+
+pub def nsMutArrayNew(): Id NSObject =
+  idAdopt(msgSend0(msgSend0(objcClass("NSMutableArray"), objcSel("alloc")), objcSel("init")))
+
+pub def nsMutArrayAddRaw(arr: Id NSObject, valRaw: Ptr): Void =
+  withId(arr, (ap: local Ptr) -> c_lmsgVoid1LPtr(ap, objcSel("addObject:"), valRaw))
+
+pub def nsMutArrayAddId(arr: Id NSObject, valObj: Id NSObject): Void =
+  withId(arr, (ap: local Ptr) -> withId(valObj, (vp: local Ptr) ->
+    c_lmsgVoid1LPtr(ap, objcSel("addObject:"), vp)
+  ))
+
+pub def nsSetWithRawObj(objRaw: Ptr): Id NSObject =
+  idRetain(msgSend1Ptr(objcClass("NSSet"), objcSel("setWithObject:"), objRaw))
+
+pub def nsDataFromString(s: String): Option (Id NSData) = {
+  let n = strLen(s);
+  if (n == 0) {
+    let raw = msgSend0(objcClass("NSData"), objcSel("data"));
+    if (ptrIsNonNull(raw)) Some(idRetain(raw)) else None
+  } else {
+    withBytes(n, (buf: local Ptr) -> {
+      copyFromStr(buf, 0, s, n);
+      match c_msgDataWithBytes(objcClass("NSData"), objcSel("dataWithBytes:length:"), buf, n) {
+        Some(raw) -> Some(idRetain(raw)),
+        None -> None,
+      }
+    })
+  }
+}
+
+pub def nsDataFromPtr(p: local Ptr, n: Int): Option (Id NSData) =
+  if (n <= 0) {
+    let raw = msgSend0(objcClass("NSData"), objcSel("data"));
+    if (ptrIsNonNull(raw)) Some(idRetain(raw)) else None
+  } else match c_msgDataWithBytes(objcClass("NSData"), objcSel("dataWithBytes:length:"), p, n) {
+    Some(raw) -> Some(idRetain(raw)),
+    None -> None,
+  }
+
+pub def nsDataToString(d: Id NSData): String =
+  withId(d, (dp: local Ptr) -> {
+    let n = lmsgI64_0(dp, "length");
+    if (n <= 0) ""
+    else {
+      let bytesPtr = lmsg0(dp, "bytes");
+      if (!ptrIsNonNull(bytesPtr)) ""
+      else sliceToString(bytesPtr, n)
+    }
+  })
+
+pub def nsDataRawToString(rawData: Ptr): String =
+  if (!ptrIsNonNull(rawData)) ""
+  else {
+    let n = c_lmsgI64_0(rawData, objcSel("length"));
+    if (n <= 0) ""
+    else {
+      let bp = c_lmsg0(rawData, objcSel("bytes"));
+      if (!ptrIsNonNull(bp)) "" else sliceToString(bp, n)
+    }
+  }
+
+pub def nsAttrStringNew(text: String, attrs: Id NSObject): Option (Id NSObject) = {
+  let allocRaw = msgSend0(objcClass("NSAttributedString"), objcSel("alloc"));
+  if (!ptrIsNonNull(allocRaw)) None
+  else {
+    let ns = nsString(text);
+    let raw = withId(ns, (sp: local Ptr) -> withId(attrs, (ap: local Ptr) ->
+      c_lmsg2LPtr(allocRaw, objcSel("initWithString:attributes:"), sp, ap)
+    ));
+    if (ptrIsNonNull(raw)) Some(idAdopt(raw)) else None
+  }
+}
+
+pub def nsMutAttrStringNew(text: String, attrs: Id NSObject): Option (Id NSObject) = {
+  let allocRaw = msgSend0(objcClass("NSMutableAttributedString"), objcSel("alloc"));
+  if (!ptrIsNonNull(allocRaw)) None
+  else {
+    let ns = nsString(text);
+    let raw = withId(ns, (sp: local Ptr) -> withId(attrs, (ap: local Ptr) ->
+      c_lmsg2LPtr(allocRaw, objcSel("initWithString:attributes:"), sp, ap)
+    ));
+    if (ptrIsNonNull(raw)) Some(idAdopt(raw)) else None
+  }
+}
+
+pub def nsMutAttrAddKern(mas: Id NSObject, kernKey: Ptr, kernVal: Float, loc: Int, len: Int): Void = {
+  let num = nsNumberFloat(kernVal);
+  withId(mas, (mp: local Ptr) -> withId(num, (np: local Ptr) ->
+    c_lmsgVoidAttrRange(mp, objcSel("addAttribute:value:range:"), kernKey, np, NSRange { location: loc, length: len })
+  ))
+}
+
+pub def platformSystemFont(isMono: Bool, isTab: Bool, effSize: Float, effW: Int): Option (Id NSObject) = {
+  let clsNm = if (isIosHost()) "UIFont" else "NSFont";
+  let wSym = if (isIosHost()) {
+    if (effW >= 700) "UIFontWeightBold"
+    else if (effW >= 600) "UIFontWeightSemibold"
+    else if (effW >= 500) "UIFontWeightMedium"
+    else "UIFontWeightRegular"
+  } else {
+    if (effW >= 700) "NSFontWeightBold"
+    else if (effW >= 600) "NSFontWeightSemibold"
+    else if (effW >= 500) "NSFontWeightMedium"
+    else "NSFontWeightRegular"
+  };
+  let wtFallback = if (effW >= 700) 0.4 else if (effW >= 600) 0.3 else if (effW >= 500) 0.23 else 0.0;
+  let wt = appleConstF64(wSym, wtFallback);
+  let selNm = if (isMono) "monospacedSystemFontOfSize:weight:"
+    else if (isTab) "monospacedDigitSystemFontOfSize:weight:"
+    else "systemFontOfSize:weight:";
+  match c_msgFontSysWt(objcClass(clsNm), objcSel(selNm), effSize, wt) {
+    Some(raw) -> Some(idRetain(raw)),
+    None -> None,
+  }
+}
+
+pub def platformFontDescWithDesign(desc: Id NSObject, designSym: String): Id NSObject =
+  match appleConstPtr(designSym) {
+    None -> desc,
+    Some(designPtr) -> {
+      let raw = withId(desc, (dp: local Ptr) -> c_lmsg1Ptr(dp, objcSel("fontDescriptorWithDesign:"), designPtr));
+      if (ptrIsNonNull(raw)) idRetain(raw) else desc
+    },
+  }
+
+pub def platformFontDescWithItalic(desc: Id NSObject): Id NSObject = {
+  let curTraits = withId(desc, (dp: local Ptr) -> lmsgU32_0(dp, "symbolicTraits"));
+  // Both UIFontDescriptorTraitItalic and NSFontDescriptorTraitItalic == 1
+  let nextTraits = intToI32(curTraits | 1);
+  let rawOpt = withId(desc, (dp: local Ptr) -> c_msgFontDescSym(dp, objcSel("fontDescriptorWithSymbolicTraits:"), nextTraits));
+  match rawOpt {
+    Some(r) -> idRetain(r),
+    None -> desc,
+  }
+}
+
+pub def platformFontDescAddAttrs(desc: Id NSObject, attrs: Id NSObject): Id NSObject = {
+  let raw = withId(desc, (dp: local Ptr) -> withId(attrs, (ap: local Ptr) ->
+    c_lmsg1LPtr(dp, objcSel("fontDescriptorByAddingAttributes:"), ap)
+  ));
+  if (ptrIsNonNull(raw)) idRetain(raw) else desc
+}
+
+pub def platformFontWithDescriptor(desc: Id NSObject, effSize: Float): Option (Id NSObject) = {
+  let clsNm = if (isIosHost()) "UIFont" else "NSFont";
+  let rawOpt = withId(desc, (dp: local Ptr) -> c_msgFontWithDesc(objcClass(clsNm), objcSel("fontWithDescriptor:size:"), dp, effSize));
+  match rawOpt {
+    Some(r) -> Some(idRetain(r)),
+    None -> None,
+  }
+}
+
+pub def asciiLower(s: String): String = {
+  let n = strLen(s);
+  let b = bytesWithCap(n);
+  let i = cell 0;
+  while (@i < n) {
+    let c = strByteAt(s, @i);
+    bytesPushByte(b, if (c >= 65 && c <= 90) c + 32 else c);
+    i <- @i + 1
+  };
+  bytesToString(b)
+}
+
+// ============================================================================
+// Wave 3 Apple Shell FFI Helpers (ImageIO Export, QuartzCore, AppKit, UIKit)
+// ============================================================================
+
+extern ptr def c_caCurMediaTime(fp: Ptr): Float
+extern ptr def c_cgEvFlagsState(fp: Ptr, stateId: Int32): Int
+extern ptr def c_cgDataProvCreate(fp: Ptr, info: Option Ptr, bytes: local Ptr, size: Int, releaseCb: Option Ptr): Option Ptr
+extern ptr def c_cgDataProvRelease(fp: Ptr, prov: Ptr): Void
+extern ptr def c_cgImageCreate(
+  fp: Ptr, w: Int, h: Int, bpc: Int, bpp: Int, bpr: Int,
+  cs: Ptr, bitmapInfo: Int32, prov: Ptr, decode: Option Ptr, shouldInterp: Bool, intent: Int32
+): Option Ptr
+extern ptr def c_cgImgDestWithData(fp: Ptr, mutData: local Ptr, uti: local Ptr, count: Int, opts: Option Ptr): Option Ptr
+extern ptr def c_cgImgDestWithUrl(fp: Ptr, url: local Ptr, uti: local Ptr, count: Int, opts: Option Ptr): Option Ptr
+extern ptr def c_cgImgDestAddImage(fp: Ptr, dest: Ptr, img: Ptr, props: Option Ptr): Void
+extern ptr def c_cgImgDestFinalize(fp: Ptr, dest: Ptr): Bool
+extern ptr def c_uiAppMain(fp: Ptr, argc: Int32, argv: Option Ptr, principal: Option Ptr, delCls: local Ptr): Int32
+extern ptr def c_uiReduceMotion(fp: Ptr): Bool
+extern ptr def c_uiImgPngRep(fp: Ptr, img: local Ptr): Option Ptr
+extern ptr def c_rcTrim(fp: Ptr): Void
+
+pub def caCurrentMediaTime(): Float =
+  match resolveSym("CACurrentMediaTime") { Some(fp) -> c_caCurMediaTime(fp), None -> 0.0 }
+
+pub def cgEventSourceFlagsStateCombined(): Int =
+  match resolveSym("CGEventSourceFlagsState") { Some(fp) -> c_cgEvFlagsState(fp, 0i32), None -> 0 }
+
+pub def cgImageCreateFromBgra(pixels: local Ptr, w: Int, h: Int, bpr: Int): Option Ptr =
+  match (carafeSrgbColorSpace(), resolveSym("CGDataProviderCreateWithData"), resolveSym("CGDataProviderRelease"), resolveSym("CGImageCreate")) {
+    (Some(cs), Some(fProv), Some(fRelProv), Some(fImg)) ->
+      match c_cgDataProvCreate(fProv, None, pixels, bpr * h, None) {
+        None -> None,
+        Some(prov) -> {
+          let imgOpt = c_cgImageCreate(fImg, w, h, 8, 32, bpr, cs, kCgBitmapInfoBgraPremul(), prov, None, false, 0i32);
+          c_cgDataProvRelease(fRelProv, prov);
+          imgOpt
+        },
+      },
+    _ -> None,
+  }
+
+pub def cgImageWritePngToUrl(img: Ptr, urlObj: Id NSObject): Bool =
+  match (resolveSym("CGImageDestinationCreateWithURL"), resolveSym("CGImageDestinationAddImage"), resolveSym("CGImageDestinationFinalize")) {
+    (Some(fDest), Some(fAdd), Some(fFin)) -> {
+      let uti = nsString("public.png");
+      match withId(urlObj, (up: local Ptr) -> withId(uti, (tp: local Ptr) -> c_cgImgDestWithUrl(fDest, up, tp, 1, None))) {
+        None -> false,
+        Some(dest) -> {
+          c_cgImgDestAddImage(fAdd, dest, img, None);
+          let ok = c_cgImgDestFinalize(fFin, dest);
+          cfRelease(dest);
+          ok
+        },
+      }
+    },
+    _ -> false,
+  }
+
+pub def cgImageEncodeToNsData(img: Ptr, utiStr: String): Option (Id NSData) =
+  match (resolveSym("CGImageDestinationCreateWithData"), resolveSym("CGImageDestinationAddImage"), resolveSym("CGImageDestinationFinalize")) {
+    (Some(fDest), Some(fAdd), Some(fFin)) -> {
+      let mutDataRaw = msgSend0(objcClass("NSMutableData"), objcSel("data"));
+      if (!ptrIsNonNull(mutDataRaw)) None
+      else {
+        let mutData: Id NSData = idRetain(mutDataRaw);
+        let uti = nsString(utiStr);
+        let ok = match withId(mutData, (dp: local Ptr) -> withId(uti, (tp: local Ptr) -> c_cgImgDestWithData(fDest, dp, tp, 1, None))) {
+          None -> false,
+          Some(dest) -> {
+            c_cgImgDestAddImage(fAdd, dest, img, None);
+            let res = c_cgImgDestFinalize(fFin, dest);
+            cfRelease(dest);
+            res
+          },
+        };
+        if (ok && withId(mutData, (dp: local Ptr) -> lmsgI64_0(dp, "length")) > 0) Some(mutData)
+        else None
+      }
+    },
+    _ -> None,
+  }
+
+pub def convertTiffNsDataToPng(tiffData: Id NSData): Option (Id NSData) =
+  match withId(tiffData, (dp: local Ptr) -> cgImageSourceCreateWithData(dp)) {
+    None -> None,
+    Some(src) -> {
+      let imgOpt = cgImageSourceCreateImageAtIndex(src, 0);
+      cfRelease(src);
+      match imgOpt {
+        None -> None,
+        Some(img) -> {
+          let pngOpt = cgImageEncodeToNsData(img, "public.png");
+          cgImageRelease(img);
+          pngOpt
+        },
+      }
+    },
+  }
+
+pub def uiApplicationMainCall(delegateClassName: String): Int =
+  match resolveSym("UIApplicationMain") {
+    None -> 1,
+    Some(fp) -> {
+      let ns = nsString(delegateClassName);
+      i32ToInt(withId(ns, (np: local Ptr) -> c_uiAppMain(fp, 0i32, None, None, np)))
+    },
+  }
+
+pub def uiAccessibilityIsReduceMotionEnabled(): Bool =
+  match resolveSym("UIAccessibilityIsReduceMotionEnabled") {
+    Some(fp) -> c_uiReduceMotion(fp),
+    None -> false,
+  }
+
+pub def uiImagePngRepresentation(uiImg: local Ptr): Option (Id NSData) =
+  if (!ptrIsNonNull(uiImg)) None
+  else match resolveSym("UIImagePNGRepresentation") {
+    Some(fp) -> match c_uiImgPngRep(fp, uiImg) { Some(p) -> Some(idRetain(p)), None -> None },
+    None -> None,
+  }
+
+pub def rcTrimIfAvailable(): Void =
+  match resolveSym("rc_trim") {
+    Some(fp) -> c_rcTrim(fp),
+    None -> (),
+  }
+
+pub def cfStringIsSurrogateLow(u16: Int): Bool = u16 >= 0xDC00 && u16 <= 0xDFFF
+
+pub def nsRangeWriteOut(outPtr: Ptr, loc: Int, len: Int): Void =
+  if (ptrIsNonNull(outPtr)) {
+    writeI64Le(outPtr, 0, loc);
+    writeI64Le(outPtr, 8, len)
+  }
+
+pub def formatTimestampedPasteName(ext: String): String =
+  withAutoreleasePool(() -> {
+    let dfRaw = msgSend0(msgSend0(objcClass("NSDateFormatter"), objcSel("alloc")), objcSel("init"));
+    if (!ptrIsNonNull(dfRaw)) "pasted-image." + ext
+    else {
+      let df: Id NSObject = idAdopt(dfRaw);
+      let fmt = nsString("yyyyMMdd-HHmmss-SSS");
+      withId(df, (dp: local Ptr) -> withId(fmt, (fp: local Ptr) ->
+        c_lmsgVoid1LPtr(dp, objcSel("setDateFormat:"), fp)
+      ));
+      let nowRaw = msgSend0(objcClass("NSDate"), objcSel("date"));
+      let stamp = if (ptrIsNonNull(nowRaw)) {
+        let sRaw = withId(df, (dp: local Ptr) -> c_lmsg1Ptr(dp, objcSel("stringFromDate:"), nowRaw));
+        fromNSStringPtr(if (ptrIsNonNull(sRaw)) Some(sRaw) else None)
+      } else "00000000-000000-000";
+      "pasted-image-" + stamp + "." + ext
+    }
+  })
+
+pub def cbAddMethod(b: ClassBuilder st, selName: String, imp: CFnPtr a, typeEnc: String): Bool =
+  objcAddMethodTyped(b.cbCls, selName, imp, typeEnc)
+
+pub def cbAddClassMethod(b: ClassBuilder st, selName: String, imp: CFnPtr a, typeEnc: String): Bool =
+  objcAddClassMethod(b.cbCls, selName, fnPtrRaw(imp), typeEnc)

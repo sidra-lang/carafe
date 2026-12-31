@@ -1,0 +1,347 @@
+/// Unified Carafe Apple host -> app callback dispatcher (`carafe.apple.callbacks`).
+///
+/// Supports both explicit pure-Sidra callback registration (for headless/unit tests and
+/// direct `runApp` usage) and automatic `dlSymDefault` resolution of exported `carafe_*`
+/// entry points (for legacy/cross-platform `examples/showcase` & `loom` apps).
+
+use std.option.{Option, Some, None}
+use std.math.{abs}
+use sys.ffi.{ptrToStrOpt}
+use carafe.apple.ffi.{resolveSym}
+
+// C ABI signatures for exported Sidra `carafe_*` functions (trailing `fv: Option Ptr = None`).
+extern ptr def c_cbInit(fp: Ptr, w: Float, h: Float, fv: Option Ptr): Void
+extern ptr def c_cbStepFrame(fp: Ptr, w: Float, h: Float, fv: Option Ptr): Bool
+extern ptr def c_cb2F(fp: Ptr, x: Float, y: Float, fv: Option Ptr): Void
+extern ptr def c_cb0V(fp: Ptr, fv: Option Ptr): Void
+extern ptr def c_cb0F(fp: Ptr, fv: Option Ptr): Float
+extern ptr def c_cb1I32V(fp: Ptr, a0: Int32, fv: Option Ptr): Void
+extern ptr def c_cb1BoolV(fp: Ptr, a0: Bool, fv: Option Ptr): Void
+extern ptr def c_cb1StrV(fp: Ptr, a0: String, fv: Option Ptr): Void
+extern ptr def c_cb1StrBool(fp: Ptr, a0: String, fv: Option Ptr): Bool
+extern ptr def c_cb1I32Bool(fp: Ptr, a0: Int32, fv: Option Ptr): Bool
+extern ptr def c_cb1I32I32(fp: Ptr, a0: Int32, fv: Option Ptr): Int32
+extern ptr def c_cb2I32V(fp: Ptr, a0: Int32, a1: Int32, fv: Option Ptr): Void
+extern ptr def c_cb2I32I32(fp: Ptr, a0: Int32, a1: Int32, fv: Option Ptr): Int32
+extern ptr def c_cb2I32F(fp: Ptr, a0: Int32, a1: Int32, fv: Option Ptr): Float
+extern ptr def c_cb2FI32(fp: Ptr, x: Float, y: Float, fv: Option Ptr): Int32
+extern ptr def c_cb4FV(fp: Ptr, a: Float, b: Float, c: Float, d: Float, fv: Option Ptr): Void
+extern ptr def c_cb1FV(fp: Ptr, a: Float, fv: Option Ptr): Void
+extern ptr def c_cbHttpResp(fp: Ptr, reqId: Int32, status: Int32, body: String, fv: Option Ptr): Void
+extern ptr def c_cbSseEv(fp: Ptr, subId: Int32, evType: String, payload: String, fv: Option Ptr): Void
+extern ptr def c_cbSseChunk(fp: Ptr, subId: Int32, chunk: String, fv: Option Ptr): Void
+extern ptr def c_cbImgLoaded(fp: Ptr, url: String, w: Float, h: Float, fv: Option Ptr): Void
+extern ptr def c_cbKeyDown(fp: Ptr, key: String, shift: Bool, cmd: Bool, fv: Option Ptr): Void
+extern ptr def c_cbScrollPhase(fp: Ptr, x: Float, y: Float, dx: Float, dy: Float, ph: Int32, mph: Int32, fv: Option Ptr): Void
+extern ptr def c_cbPinchTouch(fp: Ptr, ph: Int32, x1: Float, y1: Float, x2: Float, y2: Float, fv: Option Ptr): Void
+extern ptr def c_cbPinchZoom(fp: Ptr, ph: Int32, x: Float, y: Float, sd: Float, fv: Option Ptr): Void
+extern ptr def c_cbWinChrome(fp: Ptr, k: Int32, fs: Int32, mx: Int32, it: Float, il: Float, ir: Float, fv: Option Ptr): Void
+extern ptr def c_cbFilePicked(fp: Ptr, id: Int32, nm: String, mime: String, sz: Int32, b64: String, err: String, fv: Option Ptr): Void
+extern ptr def c_cbFileHandle(fp: Ptr, kind: String, tid: Int32, hid: Int32, nm: String, mime: String, sz: Int32, err: String, fv: Option Ptr): Bool
+extern ptr def c_cbPathDialog(fp: Ptr, reqId: Int32, path: String, isLast: Int32, err: String, fv: Option Ptr): Void
+extern ptr def c_cbImeText(fp: Ptr, fv: Option Ptr): Option Ptr
+extern ptr def c_cbEdgeSwipeEnd(fp: Ptr, vx: Float, cancelled: Bool, fv: Option Ptr): Bool
+
+// Optional in-process Sidra hook overrides (primarily for deterministic unit tests and pure-Sidra entry)
+def gOnHttpResponseHook: Cell (Option ((Int, Int, String) -> Void)) = cell None
+def gOnSseChunkHook: Cell (Option ((Int, String) -> Void)) = cell None
+def gOnSseErrorHook: Cell (Option ((Int, String) -> Void)) = cell None
+def gOnTimerHook: Cell (Option (Int -> Void)) = cell None
+def gOnImageLoadedHook: Cell (Option ((String, Float, Float) -> Void)) = cell None
+def gOnImageRequestHook: Cell (Option (String -> Bool)) = cell None
+def gScheduleRedrawHook: Cell (Option (() -> Void)) = cell None
+def gInvalidateFontCachesHook: Cell (Option (() -> Void)) = cell None
+def gInitHook: Cell (Option ((Float, Float) -> Void)) = cell None
+def gStepFrameHook: Cell (Option ((Float, Float) -> Bool)) = cell None
+def gKeyDownHook: Cell (Option ((String, Bool, Bool) -> Void)) = cell None
+def gScrollWheelPhaseHook: Cell (Option ((Float, Float, Float, Float, Int, Int) -> Void)) = cell None
+def gImePreeditHook: Cell (Option (String -> Void)) = cell None
+def gImeCommitHook: Cell (Option (String -> Void)) = cell None
+def gImeInfoHook: Cell (Option (Int -> Int)) = cell None
+def gImeTextHook: Cell (Option (() -> String)) = cell None
+def gImeSetSelectionHook: Cell (Option ((Int, Int) -> Void)) = cell None
+def gImeCaretRectHook: Cell (Option ((Int, Int) -> Float)) = cell None
+def gImePosAtPointHook: Cell (Option ((Float, Float) -> Int)) = cell None
+def gImeMoveVerticalHook: Cell (Option ((Int, Int) -> Int)) = cell None
+def gFilePasteInfoHook: Cell (Option (Int -> Int)) = cell None
+def gOnFileHandleHook: Cell (Option ((String, Int, Int, String, String, Int, String) -> Bool)) = cell None
+def gOnFilePastedHook: Cell (Option ((Int, String, String, Int, String, String) -> Void)) = cell None
+def gOnClipboardHook: Cell (Option (String -> Void)) = cell None
+def gOnMenuActionHook: Cell (Option (Int -> Bool)) = cell None
+
+pub def setAppleHttpResponseHook(f: Option ((Int, Int, String) -> Void)): Void = gOnHttpResponseHook <- f
+pub def setAppleSseChunkHook(f: Option ((Int, String) -> Void)): Void = gOnSseChunkHook <- f
+pub def setAppleSseErrorHook(f: Option ((Int, String) -> Void)): Void = gOnSseErrorHook <- f
+pub def setAppleTimerHook(f: Option (Int -> Void)): Void = gOnTimerHook <- f
+pub def setAppleImageLoadedHook(f: Option ((String, Float, Float) -> Void)): Void = gOnImageLoadedHook <- f
+pub def setAppleImageRequestHook(f: Option (String -> Bool)): Void = gOnImageRequestHook <- f
+pub def setAppleScheduleRedrawHook(f: Option (() -> Void)): Void = gScheduleRedrawHook <- f
+pub def setAppleInvalidateFontCachesHook(f: Option (() -> Void)): Void = gInvalidateFontCachesHook <- f
+pub def setAppleInitHook(f: Option ((Float, Float) -> Void)): Void = gInitHook <- f
+pub def setAppleStepFrameHook(f: Option ((Float, Float) -> Bool)): Void = gStepFrameHook <- f
+pub def setAppleKeyDownHook(f: Option ((String, Bool, Bool) -> Void)): Void = gKeyDownHook <- f
+pub def setAppleScrollWheelPhaseHook(f: Option ((Float, Float, Float, Float, Int, Int) -> Void)): Void = gScrollWheelPhaseHook <- f
+pub def setAppleImePreeditHook(f: Option (String -> Void)): Void = gImePreeditHook <- f
+pub def setAppleImeCommitHook(f: Option (String -> Void)): Void = gImeCommitHook <- f
+pub def setAppleImeInfoHook(f: Option (Int -> Int)): Void = gImeInfoHook <- f
+pub def setAppleImeTextHook(f: Option (() -> String)): Void = gImeTextHook <- f
+pub def setAppleImeSetSelectionHook(f: Option ((Int, Int) -> Void)): Void = gImeSetSelectionHook <- f
+pub def setAppleImeCaretRectHook(f: Option ((Int, Int) -> Float)): Void = gImeCaretRectHook <- f
+pub def setAppleImePosAtPointHook(f: Option ((Float, Float) -> Int)): Void = gImePosAtPointHook <- f
+pub def setAppleImeMoveVerticalHook(f: Option ((Int, Int) -> Int)): Void = gImeMoveVerticalHook <- f
+pub def setAppleFilePasteInfoHook(f: Option (Int -> Int)): Void = gFilePasteInfoHook <- f
+pub def setAppleOnFileHandleHook(f: Option ((String, Int, Int, String, String, Int, String) -> Bool)): Void = gOnFileHandleHook <- f
+pub def setAppleOnFilePastedHook(f: Option ((Int, String, String, Int, String, String) -> Void)): Void = gOnFilePastedHook <- f
+pub def setAppleOnClipboardHook(f: Option (String -> Void)): Void = gOnClipboardHook <- f
+pub def setAppleOnMenuActionHook(f: Option (Int -> Bool)): Void = gOnMenuActionHook <- f
+
+pub def appleScheduleRedraw(): Void = match @gScheduleRedrawHook {
+  Some(f) -> f(),
+  None -> (),
+}
+
+pub def appleNotifyFontCachesInvalidated(): Void = match @gInvalidateFontCachesHook {
+  Some(f) -> f(),
+  None -> (),
+}
+
+pub def cbCarafeInit(w: Float, h: Float): Void = match @gInitHook {
+  Some(f) -> f(w, h),
+  None -> match resolveSym("carafe_init") { Some(fp) -> c_cbInit(fp, w, h, None), None -> () },
+}
+
+pub def cbCarafeStepFrame(w: Float, h: Float): Bool = match @gStepFrameHook {
+  Some(f) -> f(w, h),
+  None -> match resolveSym("carafe_step_frame") { Some(fp) -> c_cbStepFrame(fp, w, h, None), None -> false },
+}
+
+pub def cbCarafePointerMove(x: Float, y: Float): Void =
+  match resolveSym("carafe_pointer_move") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafePointerDrag(x: Float, y: Float): Void =
+  match resolveSym("carafe_pointer_drag") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafePointerDown(x: Float, y: Float): Void =
+  match resolveSym("carafe_pointer_down") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafePointerUp(x: Float, y: Float): Void =
+  match resolveSym("carafe_pointer_up") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafeTouchStart(x: Float, y: Float): Void =
+  match resolveSym("carafe_touch_start") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafeTouchMove(x: Float, y: Float): Void =
+  match resolveSym("carafe_touch_move") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafeTouchEnd(x: Float, y: Float): Void =
+  match resolveSym("carafe_touch_end") { Some(fp) -> c_cb2F(fp, x, y, None), None -> () }
+
+pub def cbCarafeTouchCancel(): Void =
+  match resolveSym("carafe_touch_cancel") { Some(fp) -> c_cb0V(fp, None), None -> () }
+
+pub def cbCarafePinchTouch(phase: Int, x1: Float, y1: Float, x2: Float, y2: Float): Void =
+  match resolveSym("carafe_pinch_touch") { Some(fp) -> c_cbPinchTouch(fp, intToI32(phase), x1, y1, x2, y2, None), None -> () }
+
+pub def cbCarafePinchZoom(phase: Int, x: Float, y: Float, scaleDelta: Float): Void =
+  match resolveSym("carafe_pinch_zoom") { Some(fp) -> c_cbPinchZoom(fp, intToI32(phase), x, y, scaleDelta, None), None -> () }
+
+pub def cbCarafeAnimStepMs(): Float =
+  match resolveSym("carafe_anim_step_ms") { Some(fp) -> c_cb0F(fp, None), None -> 0.0 }
+
+pub def cbCarafeSetSafeArea(t: Float, r: Float, b: Float, l: Float): Void =
+  match resolveSym("carafe_set_safe_area") { Some(fp) -> c_cb4FV(fp, t, r, b, l, None), None -> () }
+
+pub def cbCarafeSetKeyboardHeight(h: Float): Void =
+  match resolveSym("carafe_set_keyboard_height") { Some(fp) -> c_cb1FV(fp, h, None), None -> () }
+
+pub def cbCarafeSetSystemDark(dark: Bool): Void =
+  match resolveSym("carafe_set_system_dark") { Some(fp) -> c_cb1BoolV(fp, dark, None), None -> () }
+
+pub def cbCarafeSetWindowChrome(kind: Int, fs: Int, mx: Int, it: Float, il: Float, ir: Float): Void =
+  match resolveSym("carafe_set_window_chrome") {
+    Some(fp) -> c_cbWinChrome(fp, intToI32(kind), intToI32(fs), intToI32(mx), it, il, ir, None),
+    None -> (),
+  }
+
+pub def cbCarafeWindowHitTest(x: Float, y: Float): Int =
+  match resolveSym("carafe_window_hit_test") { Some(fp) -> i32ToInt(c_cb2FI32(fp, x, y, None)), None -> 0 }
+
+pub def cbCarafeOnLifecycle(fg: Int): Void =
+  match resolveSym("carafe_on_lifecycle") { Some(fp) -> c_cb1I32V(fp, intToI32(fg), None), None -> () }
+
+pub def cbCarafeOnMemoryWarning(): Void =
+  match resolveSym("carafe_on_memory_warning") { Some(fp) -> c_cb0V(fp, None), None -> () }
+
+pub def cbCarafeOnStatusBarTap(): Void =
+  match resolveSym("carafe_on_status_bar_tap") { Some(fp) -> c_cb0V(fp, None), None -> () }
+
+pub def cbCarafeOnImageRequest(url: String): Bool = match @gOnImageRequestHook {
+  Some(f) -> f(url),
+  None -> match resolveSym("carafe_on_image_request") { Some(fp) -> c_cb1StrBool(fp, url, None), None -> false },
+}
+
+pub def cbCarafeOnFilePicked(reqId: Int, name: String, mime: String, sz: Int, b64: String, err: String): Void =
+  match resolveSym("carafe_on_file_picked") {
+    Some(fp) -> c_cbFilePicked(fp, intToI32(reqId), name, mime, intToI32(sz), b64, err, None),
+    None -> (),
+  }
+
+pub def cbCarafeOnFileHandle(kind: String, tid: Int, hid: Int, name: String, mime: String, sz: Int, err: String): Bool = match @gOnFileHandleHook {
+  Some(f) -> f(kind, tid, hid, name, mime, sz, err),
+  None -> match resolveSym("carafe_on_file_handle") {
+    Some(fp) -> c_cbFileHandle(fp, kind, intToI32(tid), intToI32(hid), name, mime, intToI32(sz), err, None),
+    None -> false,
+  },
+}
+
+pub def cbCarafeOnPathDialog(reqId: Int, path: String, isLast: Int, err: String): Void =
+  match resolveSym("carafe_on_path_dialog") {
+    Some(fp) -> c_cbPathDialog(fp, intToI32(reqId), path, intToI32(isLast), err, None),
+    None -> (),
+  }
+
+pub def cbCarafeOnOpenFilePath(path: String): Bool =
+  match resolveSym("carafe_on_open_file_path") { Some(fp) -> c_cb1StrBool(fp, path, None), None -> false }
+
+pub def cbCarafeOnMenuAction(actionId: Int): Bool = match @gOnMenuActionHook {
+  Some(f) -> f(actionId),
+  None -> match resolveSym("carafe_on_menu_action") { Some(fp) -> c_cb1I32Bool(fp, intToI32(actionId), None), None -> false },
+}
+
+pub def cbCarafeFilePasteInfo(field: Int): Int = match @gFilePasteInfoHook {
+  Some(f) -> f(field),
+  None -> match resolveSym("carafe_file_paste_info") { Some(fp) -> i32ToInt(c_cb1I32I32(fp, intToI32(field), None)), None -> 0 },
+}
+
+pub def cbCarafeOnFilePasted(nodeId: Int, name: String, mime: String, sz: Int, b64: String, err: String): Void = match @gOnFilePastedHook {
+  Some(f) -> f(nodeId, name, mime, sz, b64, err),
+  None -> match resolveSym("carafe_on_file_pasted") {
+    Some(fp) -> c_cbFilePicked(fp, intToI32(nodeId), name, mime, intToI32(sz), b64, err, None),
+    None -> (),
+  },
+}
+
+pub def cbCarafeScrollWheel(x: Float, y: Float, dx: Float, dy: Float): Void =
+  match resolveSym("carafe_scroll_wheel") { Some(fp) -> c_cb4FV(fp, x, y, dx, dy, None), None -> () }
+
+pub def cbCarafeScrollWheelEnd(): Void =
+  match resolveSym("carafe_scroll_wheel_end") { Some(fp) -> c_cb0V(fp, None), None -> () }
+
+pub def cbCarafeScrollWheelPhase(x: Float, y: Float, dx: Float, dy: Float, phase: Int, mPhase: Int): Void = match @gScrollWheelPhaseHook {
+  Some(f) -> f(x, y, dx, dy, phase, mPhase),
+  None -> match resolveSym("carafe_scroll_wheel_phase") {
+    Some(fp) -> c_cbScrollPhase(fp, x, y, dx, dy, intToI32(phase), intToI32(mPhase), None),
+    None -> {
+      if (abs(dx) >= 0.000001 || abs(dy) >= 0.000001) cbCarafeScrollWheel(x, y, dx, dy);
+      if (phase == 5 || phase == 6 || mPhase == 5 || mPhase == 6) cbCarafeScrollWheelEnd()
+    },
+  },
+}
+
+pub def cbCarafeKeyDown(key: String, shift: Bool, cmd: Bool): Void = match @gKeyDownHook {
+  Some(f) -> f(key, shift, cmd),
+  None -> match resolveSym("carafe_key_down") { Some(fp) -> c_cbKeyDown(fp, key, shift, cmd, None), None -> () },
+}
+
+pub def cbCarafeTextInput(txt: String): Void =
+  match resolveSym("carafe_text_input") { Some(fp) -> c_cb1StrV(fp, txt, None), None -> () }
+
+pub def cbCarafeImePreedit(pre: String): Void = match @gImePreeditHook {
+  Some(f) -> f(pre),
+  None -> match resolveSym("carafe_ime_preedit") { Some(fp) -> c_cb1StrV(fp, pre, None), None -> () },
+}
+
+pub def cbCarafeImeCommit(txt: String): Void = match @gImeCommitHook {
+  Some(f) -> f(txt),
+  None -> match resolveSym("carafe_ime_commit") { Some(fp) -> c_cb1StrV(fp, txt, None), None -> () },
+}
+
+pub def cbCarafeImeInfo(field: Int): Int = match @gImeInfoHook {
+  Some(f) -> f(field),
+  None -> match resolveSym("carafe_ime_info") { Some(fp) -> i32ToInt(c_cb1I32I32(fp, intToI32(field), None)), None -> -999999 },
+}
+
+pub def cbCarafeImeText(): String = match @gImeTextHook {
+  Some(f) -> f(),
+  None -> match resolveSym("carafe_ime_text") {
+    Some(fp) -> match ptrToStrOpt(c_cbImeText(fp, None)) { Some(s) -> s, None -> "" },
+    None -> "",
+  },
+}
+
+pub def cbCarafeImeSetSelection(anchorU16: Int, cursorU16: Int): Void = match @gImeSetSelectionHook {
+  Some(f) -> f(anchorU16, cursorU16),
+  None -> match resolveSym("carafe_ime_set_selection") { Some(fp) -> c_cb2I32V(fp, intToI32(anchorU16), intToI32(cursorU16), None), None -> () },
+}
+
+pub def cbCarafeImeCaretRect(u16Pos: Int, field: Int): Float = match @gImeCaretRectHook {
+  Some(f) -> f(u16Pos, field),
+  None -> match resolveSym("carafe_ime_caret_rect") { Some(fp) -> c_cb2I32F(fp, intToI32(u16Pos), intToI32(field), None), None -> -1.0 },
+}
+
+pub def cbCarafeImePosAtPoint(x: Float, y: Float): Int = match @gImePosAtPointHook {
+  Some(f) -> f(x, y),
+  None -> match resolveSym("carafe_ime_pos_at_point") { Some(fp) -> i32ToInt(c_cb2FI32(fp, x, y, None)), None -> -1 },
+}
+
+pub def cbCarafeImeMoveVertical(u16Pos: Int, lines: Int): Int = match @gImeMoveVerticalHook {
+  Some(f) -> f(u16Pos, lines),
+  None -> match resolveSym("carafe_ime_move_vertical") { Some(fp) -> i32ToInt(c_cb2I32I32(fp, intToI32(u16Pos), intToI32(lines), None)), None -> -1 },
+}
+
+pub def cbCarafeBlur(): Void =
+  match resolveSym("carafe_blur") { Some(fp) -> c_cb0V(fp, None), None -> () }
+
+pub def cbCarafeOnHttpResponse(reqId: Int, status: Int, body: String): Void = match @gOnHttpResponseHook {
+  Some(f) -> f(reqId, status, body),
+  None -> match resolveSym("carafe_on_http_response") {
+    Some(fp) -> c_cbHttpResp(fp, intToI32(reqId), intToI32(status), body, None),
+    None -> (),
+  },
+}
+
+pub def cbCarafeOnSseEvent(subId: Int, evType: String, payload: String): Void =
+  match resolveSym("carafe_on_sse_event") {
+    Some(fp) -> c_cbSseEv(fp, intToI32(subId), evType, payload, None),
+    None -> (),
+  }
+
+pub def cbCarafeOnSseChunk(subId: Int, chunk: String): Void = match @gOnSseChunkHook {
+  Some(f) -> f(subId, chunk),
+  None -> match resolveSym("carafe_on_sse_chunk") {
+    Some(fp) -> c_cbSseChunk(fp, intToI32(subId), chunk, None),
+    None -> (),
+  },
+}
+
+pub def cbCarafeOnSseError(subId: Int, err: String): Void = match @gOnSseErrorHook {
+  Some(f) -> f(subId, err),
+  None -> match resolveSym("carafe_on_sse_error") {
+    Some(fp) -> c_cbSseChunk(fp, intToI32(subId), err, None),
+    None -> (),
+  },
+}
+
+pub def cbCarafeOnTimer(timerId: Int): Void = match @gOnTimerHook {
+  Some(f) -> f(timerId),
+  None -> match resolveSym("carafe_on_timer") { Some(fp) -> c_cb1I32V(fp, intToI32(timerId), None), None -> () },
+}
+
+pub def cbCarafeOnClipboard(txt: String): Void = match @gOnClipboardHook {
+  Some(f) -> f(txt),
+  None -> match resolveSym("carafe_on_clipboard") { Some(fp) -> c_cb1StrV(fp, txt, None), None -> () },
+}
+
+pub def cbCarafeOnImageLoaded(url: String, w: Float, h: Float): Void = match @gOnImageLoadedHook {
+  Some(f) -> f(url, w, h),
+  None -> match resolveSym("carafe_on_image_loaded") { Some(fp) -> c_cbImgLoaded(fp, url, w, h, None), None -> () },
+}
+
+pub def cbCarafeEdgeSwipeStart(x: Float, y: Float): Int =
+  match resolveSym("carafe_edge_swipe_start") { Some(fp) -> i32ToInt(c_cb2FI32(fp, x, y, None)), None -> 0 }
+
+pub def cbCarafeEdgeSwipeMove(x: Float, y: Float): Int =
+  match resolveSym("carafe_edge_swipe_move") { Some(fp) -> i32ToInt(c_cb2FI32(fp, x, y, None)), None -> 0 }
+
+pub def cbCarafeEdgeSwipeEnd(vx: Float, cancelled: Bool): Bool =
+  match resolveSym("carafe_edge_swipe_end") { Some(fp) -> c_cbEdgeSwipeEnd(fp, vx, cancelled, None), None -> false }

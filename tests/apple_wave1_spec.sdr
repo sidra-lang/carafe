@@ -1,0 +1,353 @@
+/// Pure-Sidra Wave 1 test suite (`tests/apple_wave1_spec.sdr`):
+/// Ports all 5 native tests from `tests/apple_svg_test.m` (SVG sniffing, RFC 2397 `data:` URLs,
+/// `icon.svg`, `logo.svg`, and Loom diagram/gradient/CSS/use/text rasterization) plus
+/// HTTP/SSE/Timer/FileHandle/Font-slot/CoreText `measureText` & `NSLocale` tests.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
+use std.math.{abs}
+use std.str.{strContains, intToStr}
+use sys.ffi.{withForeign, byteAt}
+use sys.fs.{writeFile, fileExists, removeFile}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+use objc.{withAutoreleasePool}
+use carafe.sdk_apple.foundation.{nsRunLoopMainRunLoop, nsRunLoopRunUntilDate, nsDateDateWithTimeIntervalSinceNow}
+use carafe.apple.ffi.{isAppleHost, isMacHost}
+use carafe.apple.svg.{
+  SvgBitmap, isSvgData, decodeDataUrl, decodeBase64IgnoreUnknown, percentDecodeUtf8,
+  svgRasterizeBgra,
+}
+use carafe.apple.callbacks.{
+  setAppleHttpResponseHook, setAppleSseChunkHook, setAppleSseErrorHook,
+  setAppleTimerHook, setAppleScheduleRedrawHook,
+}
+use carafe.apple.async_host.{
+  appleSystemLocale, appleFontSlotIndex,
+  appleConfigureFontSlot, appleInvalidateFonts, appleMeasureText,
+  appleRegisterFileHandlePath, appleFilePath, appleFileClose, appleCopyForPick,
+  appleHttpSend, appleHttpAbort, appleSseOpen, appleSseClose,
+  appleTimerStart, appleTimerStop,
+}
+
+def assertEq(label: String, ok: Bool): Result Void String =
+  if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
+
+def nearRgb(r: Int, g: Int, b: Int, er: Int, eg: Int, eb: Int, tol: Int): Bool =
+  abs(intToFloat(r - er)) <= intToFloat(tol)
+  && abs(intToFloat(g - eg)) <= intToFloat(tol)
+  && abs(intToFloat(b - eb)) <= intToFloat(tol)
+
+def readBgra(buf: local Ptr, w: Int, x: Int, y: Int): (Int, Int, Int, Int) = {
+  let off = (y * w + x) * 4;
+  let b = byteAt(buf, off + 0);
+  let g = byteAt(buf, off + 1);
+  let r = byteAt(buf, off + 2);
+  let a = byteAt(buf, off + 3);
+  (r, g, b, a)
+}
+
+def pumpMainRunLoopMs(ms: Int): Void = {
+  let rl = nsRunLoopMainRunLoop();
+  let steps = if (ms / 15 > 1) ms / 15 else 1;
+  let i = cell 0;
+  while (@i < steps) {
+    let dt = nsDateDateWithTimeIntervalSinceNow(0.015);
+    nsRunLoopRunUntilDate(rl, dt);
+    i <- @i + 1
+  }
+}
+
+def bytesFromInts(xs: List Int): String = {
+  let b = bytesWithCap(16);
+  for x in xs { bytesPushByte(b, x) };
+  bytesToString(b)
+}
+
+def runPortableTests(): Result Void String = {
+  // 1. SVG Signature Sniffing
+  let iconSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\" width=\"256\" height=\"256\">\n"
+    + "  <title>Sidra Icon</title>\n"
+    + "  <rect width=\"256\" height=\"256\" rx=\"56\" fill=\"#141312\"/>\n"
+    + "  <g transform=\"translate(18, 18) scale(0.859375)\"><path d=\"M 198 76 A 70 46 0 0 0 64 82 C 64 114 94 124 132 132 C 166 139 182 148 182 168 A 54 34 0 0 1 78 176 L 54 188 A 80 54 0 0 0 208 168 C 208 132 178 120 140 112 C 106 105 90 96 90 80 A 44 26 0 0 1 174 86 Z\" fill=\"#FAF8F5\"/><rect x=\"108\" y=\"118\" width=\"40\" height=\"20\" rx=\"10\" fill=\"#D1432A\"/></g>\n"
+    + "</svg>";
+  let bom = bytesFromInts([0xEF, 0xBB, 0xBF]);
+  let pngMagic = bytesFromInts([0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A]);
+  assertEq("isSvgData(iconSvg)", isSvgData(iconSvg))?;
+  assertEq("isSvgData with BOM + PI + comment + DOCTYPE",
+    isSvgData(bom + "  <?xml version=\"1.0\"?>\n<!-- hi -->\n<!DOCTYPE svg>\n<svg width=\"10\" height=\"10\"/>"))?;
+  assertEq("!isSvgData(html)", !isSvgData("<!DOCTYPE html><html><svg></svg></html>"))?;
+  assertEq("!isSvgData(json)", !isSvgData("{\"error\":\"not found\"}"))?;
+  assertEq("!isSvgData(png)", !isSvgData(pngMagic))?;
+
+  // 2. RFC 2397 `data:` URL Decoding (percent-encoded UTF-8 + unescaped '%' + base64)
+  let pctUrl = "data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22100%%22%20viewBox=%220%200%2020%2020%22%3E%3Ctext%3E%E4%B8%AD%E6%96%87%3C/text%3E%3C/svg%3E";
+  match decodeDataUrl(pctUrl) {
+    None -> Err("decodeDataUrl(pctUrl) returned None"),
+    Some(pctDec) -> {
+      assertEq("pctDec isSvgData", isSvgData(pctDec))?;
+      assertEq("pctDec preserves width=100%", strContains(pctDec, "width=\"100%\""))?;
+      assertEq("pctDec decodes UTF-8 中文", strContains(pctDec, "中文"))
+    },
+  }?;
+
+  let b64Url = "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTAiIGhlaWdodD0iMTAiLz4=";
+  match decodeDataUrl(b64Url) {
+    None -> Err("decodeDataUrl(b64Url) returned None"),
+    Some(b64Dec) -> assertEq("b64Dec matches expected SVG", b64Dec == "<svg width=\"10\" height=\"10\"/>"),
+  }?;
+
+  // 3. Font slot index bit mapping
+  assertEq("slot(0)==0", appleFontSlotIndex(0) == 0)?;
+  assertEq("slot(1)==1", appleFontSlotIndex(1) == 1)?;
+  assertEq("slot(2)==2", appleFontSlotIndex(2) == 2)?;
+  assertEq("slot(16)==4", appleFontSlotIndex(16) == 4)?;
+  assertEq("slot(18)==6", appleFontSlotIndex(18) == 6)?;
+  assertEq("slot(19)==7", appleFontSlotIndex(19) == 7)?;
+
+  Ok(())
+}
+
+def runAppleSvgRasterTests(): Result Void String = {
+  let iconSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\" width=\"256\" height=\"256\">\n"
+    + "  <title>Sidra Icon</title>\n"
+    + "  <rect width=\"256\" height=\"256\" rx=\"56\" fill=\"#141312\"/>\n"
+    + "  <g transform=\"translate(18, 18) scale(0.859375)\"><path d=\"M 198 76 A 70 46 0 0 0 64 82 C 64 114 94 124 132 132 C 166 139 182 148 182 168 A 54 34 0 0 1 78 176 L 54 188 A 80 54 0 0 0 208 168 C 208 132 178 120 140 112 C 106 105 90 96 90 80 A 44 26 0 0 1 174 86 Z\" fill=\"#FAF8F5\"/><rect x=\"108\" y=\"118\" width=\"40\" height=\"20\" rx=\"10\" fill=\"#D1432A\"/></g>\n"
+    + "</svg>";
+  let logoSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\" width=\"256\" height=\"256\">\n"
+    + "  <title>Sidra</title>\n"
+    + "  <path d=\"M 198 76 A 70 46 0 0 0 64 82 C 64 114 94 124 132 132 C 166 139 182 148 182 168 A 54 34 0 0 1 78 176 L 54 188 A 80 54 0 0 0 208 168 C 208 132 178 120 140 112 C 106 105 90 96 90 80 A 44 26 0 0 1 174 86 Z\" fill=\"#141312\"/><rect x=\"108\" y=\"118\" width=\"40\" height=\"20\" rx=\"10\" fill=\"#D1432A\"/>\n"
+    + "</svg>";
+
+  // 3. Rasterize icon.svg
+  match svgRasterizeBgra(iconSvg, 2.0, 2048) {
+    None -> Err("svgRasterizeBgra(iconSvg) returned None"),
+    Some(bm) -> {
+      assertEq("icon dims 512x512", bm.sbPixW == 512 && bm.sbPixH == 512)?;
+      assertEq("icon logical 256x256", abs(bm.sbLogicalW - 256.0) < 0.1 && abs(bm.sbLogicalH - 256.0) < 0.1)?;
+      withForeign(bm.sbPixels, (buf: local Ptr) -> {
+        let (_, _, _, a0) = readBgra(buf, bm.sbPixW, 4, 4);
+        assertEq("icon corner transparent", a0 == 0)?;
+        let (r1, g1, b1, a1) = readBgra(buf, bm.sbPixW, 120, 40);
+        assertEq("icon dark background #141312", a1 == 255 && nearRgb(r1, g1, b1, 0x14, 0x13, 0x12, 4))?;
+        let (r2, g2, b2, a2) = readBgra(buf, bm.sbPixW, 256, 256);
+        assertEq("icon center red pill #D1432A", a2 == 255 && nearRgb(r2, g2, b2, 0xD1, 0x43, 0x2A, 5))?;
+        let whiteTop = cell 0;
+        let whiteBot = cell 0;
+        let y = cell 0;
+        while (@y < bm.sbPixH) {
+          let x = cell 0;
+          while (@x < bm.sbPixW) {
+            let (r, g, b, a) = readBgra(buf, bm.sbPixW, @x, @y);
+            if (a > 240 && r > 235 && g > 235 && b > 230) {
+              if (@y < bm.sbPixH / 2) whiteTop <- @whiteTop + 1 else whiteBot <- @whiteBot + 1
+            };
+            x <- @x + 1
+          };
+          y <- @y + 1
+        };
+        assertEq("icon S-curve light pixels top & bottom > 3000", @whiteTop > 3000 && @whiteBot > 3000)
+      })
+    },
+  }?;
+
+  // 4. Rasterize logo.svg
+  match svgRasterizeBgra(logoSvg, 2.0, 2048) {
+    None -> Err("svgRasterizeBgra(logoSvg) returned None"),
+    Some(bm) -> {
+      assertEq("logo dims 512x512", bm.sbPixW == 512 && bm.sbPixH == 512)?;
+      withForeign(bm.sbPixels, (buf: local Ptr) -> {
+        let (_, _, _, a0) = readBgra(buf, bm.sbPixW, 8, 8);
+        assertEq("logo corner transparent", a0 == 0)?;
+        let (r2, g2, b2, a2) = readBgra(buf, bm.sbPixW, 256, 256);
+        assertEq("logo center red pill #D1432A", a2 == 255 && nearRgb(r2, g2, b2, 0xD1, 0x43, 0x2A, 5))?;
+        let darkTop = cell 0;
+        let darkBot = cell 0;
+        let y = cell 0;
+        while (@y < bm.sbPixH) {
+          let x = cell 0;
+          while (@x < bm.sbPixW) {
+            let (r, g, b, a) = readBgra(buf, bm.sbPixW, @x, @y);
+            if (a > 240 && r < 40 && g < 40 && b < 40) {
+              if (@y < bm.sbPixH / 2) darkTop <- @darkTop + 1 else darkBot <- @darkBot + 1
+            };
+            x <- @x + 1
+          };
+          y <- @y + 1
+        };
+        assertEq("logo S-curve dark pixels top & bottom > 4000", @darkTop > 4000 && @darkBot > 4000)
+      })
+    },
+  }?;
+
+  // 5. Rasterize Loom-style diagram + CSS + linearGradient + dashed line + <use> + CoreText <text>
+  let diagSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 120\">\n"
+    + "  <defs>\n"
+    + "    <linearGradient id=\"g1\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"0%\">\n"
+    + "      <stop offset=\"0%\" stop-color=\"#3B82F6\"/>\n"
+    + "      <stop offset=\"100%\" stop-color=\"#16A34A\"/>\n"
+    + "    </linearGradient>\n"
+    + "    <circle id=\"dot\" cx=\"0\" cy=\"0\" r=\"6\" fill=\"#D1432A\"/>\n"
+    + "  </defs>\n"
+    + "  <style>.box { fill: #F8F8FA; stroke: #D4D4D8; stroke-width: 1.5; }</style>\n"
+    + "  <rect class=\"box\" x=\"8\" y=\"8\" width=\"224\" height=\"104\" rx=\"8\"/>\n"
+    + "  <rect x=\"20\" y=\"20\" width=\"200\" height=\"24\" rx=\"4\" fill=\"url(#g1)\"/>\n"
+    + "  <line x1=\"20\" y1=\"60\" x2=\"220\" y2=\"60\" stroke=\"#71717A\" stroke-width=\"1.5\" stroke-dasharray=\"5 3\"/>\n"
+    + "  <use href=\"#dot\" x=\"32\" y=\"88\"/>\n"
+    + "  <text x=\"128\" y=\"92\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"600\" fill=\"#18181B\">∑ Loom 图形</text>\n"
+    + "</svg>";
+  match svgRasterizeBgra(diagSvg, 2.0, 2048) {
+    None -> Err("svgRasterizeBgra(diagSvg) returned None"),
+    Some(bm) -> {
+      assertEq("diag dims 480x240", bm.sbPixW == 480 && bm.sbPixH == 240)?;
+      assertEq("diag logical 240x120", abs(bm.sbLogicalW - 240.0) < 0.1 && abs(bm.sbLogicalH - 120.0) < 0.1)?;
+      withForeign(bm.sbPixels, (buf: local Ptr) -> {
+        let (rl, _, bl, al) = readBgra(buf, bm.sbPixW, 50, 64);
+        assertEq("gradient left blue (#3B82F6)", al == 255 && bl > rl + 100)?;
+        let (rr, gr, _, ar) = readBgra(buf, bm.sbPixW, 430, 64);
+        assertEq("gradient right green (#16A34A)", ar == 255 && gr > rr + 80)?;
+        let (rd, gd, bd, ad) = readBgra(buf, bm.sbPixW, 64, 176);
+        assertEq("<use href=#dot> red circle", ad == 255 && nearRgb(rd, gd, bd, 0xD1, 0x43, 0x2A, 8))?;
+        let textPx = cell 0;
+        let y = cell 155;
+        while (@y < 205) {
+          let x = cell 130;
+          while (@x < 380) {
+            let (r, g, b, a) = readBgra(buf, bm.sbPixW, @x, @y);
+            if (a > 200 && r < 100 && g < 100 && b < 100) textPx <- @textPx + 1;
+            x <- @x + 1
+          };
+          y <- @y + 1
+        };
+        assertEq("CoreText <text> rendered > 120 dark pixels", @textPx > 120)
+      })
+    },
+  }?;
+  printLn("  [PASS] Apple pure-Sidra SVG rasterizer & data: URLs (icon, logo, diagram/gradient/CSS/use/CoreText)");
+  Ok(())
+}
+
+def runAppleAsyncHostTests(): Result Void String = {
+  // 1. System locale
+  let loc = appleSystemLocale();
+  assertEq("appleSystemLocale non-empty", strLen(loc) > 0)?;
+
+  // 2. CoreText measureText (ASCII, CJK, bold, mono, italic, font-slot scaling)
+  let wHello = appleMeasureText("Hello", 0, 16.0, 400);
+  let wHelloAgain = appleMeasureText("Hello", 0, 16.0, 400);
+  assertEq("measureText positive & cached identically", wHello > 20.0 && wHello == wHelloAgain)?;
+  let wCjk = appleMeasureText("你好，Carafe", 0, 16.0, 400);
+  assertEq("measureText CJK+Latin positive", wCjk > wHello)?;
+  let wMono = appleMeasureText("0123456789", 1, 14.0, 400);
+  assertEq("measureText mono positive", wMono > 40.0)?;
+  let wItalic = appleMeasureText("Italic", 2, 16.0, 400);
+  assertEq("measureText italic positive", wItalic > 15.0)?;
+
+  // Custom font slot scaling
+  appleConfigureFontSlot(0, "Helvetica", 1.5, 0, 700);
+  let wScaled = appleMeasureText("Hello", 0, 16.0, 400);
+  assertEq("configureFontSlot scale 1.5 increases width", wScaled > wHello * 1.2)?;
+  appleConfigureFontSlot(0, "", 1.0, 0, 0);
+  let wReset = appleMeasureText("Hello", 0, 16.0, 400);
+  assertEq("configureFontSlot reset restores width", abs(wReset - wHello) < 0.01)?;
+
+  // 3. FileHandle registry & copyForPick + unlink on close
+  let srcTmp = "/tmp/carafe_wave1_pick_src.txt";
+  let _ = writeFile(srcTmp, "hello carafe pure sidra");
+  match appleCopyForPick(srcTmp, 1024) {
+    None -> Err("appleCopyForPick failed on valid file"),
+    Some((snapPath, sz)) -> {
+      assertEq("copyForPick size == 23", sz == 23)?;
+      let hid = appleRegisterFileHandlePath(snapPath);
+      assertEq("registerFileHandlePath positive id", hid > 0)?;
+      assertEq("filePath matches snapshot", appleFilePath(hid) == snapPath)?;
+      assertEq("snapshot exists before close", fileExists(snapPath))?;
+      appleFileClose(hid);
+      assertEq("filePath empty after close", appleFilePath(hid) == "")?;
+      assertEq("snapshot unlinked after close", !fileExists(snapPath))
+    },
+  }?;
+  let _ = removeFile(srcTmp);
+
+  // 4. Timers (one-shot + repeating + stop)
+  let firedIds: Cell (List Int) = cell Nil;
+  let redraws = cell 0;
+  setAppleTimerHook(Some(tid -> firedIds <- Cons(tid, @firedIds)));
+  setAppleScheduleRedrawHook(Some(() -> redraws <- @redraws + 1));
+
+  appleTimerStart(101, 15, false);
+  appleTimerStart(102, 20, true);
+  appleTimerStart(103, 50, false);
+  appleTimerStop(103); // cancel before firing
+  pumpMainRunLoopMs(90);
+  appleTimerStop(102);
+
+  let countId = (target: Int) -> {
+    let c = cell 0;
+    for x in @firedIds { if (x == target) c <- @c + 1 };
+    @c
+  };
+  assertEq("one-shot timer 101 fired once (got " + intToStr(countId(101)) + ")", countId(101) == 1)?;
+  assertEq("repeating timer 102 fired >= 2 times (got " + intToStr(countId(102)) + ")", countId(102) >= 2)?;
+  assertEq("cancelled timer 103 never fired", countId(103) == 0)?;
+  assertEq("timers triggered scheduleRedraw", @redraws >= 3)?;
+
+  // 5. Async HTTP error delivery (both NSURL parse failure and live NSURLSession completion) & pre-abort suppression
+  let httpGot = cell (0, -1, "");
+  setAppleHttpResponseHook(Some((rid, st, body) -> httpGot <- (rid, st, body)));
+  appleHttpSend(200, "GET", "", "{}", "");
+  pumpMainRunLoopMs(80);
+  let (rid0, st0, body0) = @httpGot;
+  assertEq("http NSURLSession async completion delivers reqId=200 status=0 (got " + intToStr(rid0) + "," + intToStr(st0) + "," + body0 + ")", rid0 == 200 && st0 == 0 && strLen(body0) > 0)?;
+
+  httpGot <- (0, -1, "");
+  appleHttpSend(201, "GET", "http://[::1", "{}", "");
+  pumpMainRunLoopMs(50);
+  let (rid1, st1, body1) = @httpGot;
+  assertEq("http invalid url delivers reqId=201 status=0 (got " + intToStr(rid1) + "," + intToStr(st1) + "," + body1 + ")", rid1 == 201 && st1 == 0 && body1 == "invalid url")?;
+
+  // Pre-aborted request with valid JSON headers must be suppressed
+  let abortedHit = cell false;
+  setAppleHttpResponseHook(Some((rid, _, _) -> if (rid == 202) abortedHit <- true));
+  appleHttpAbort(202);
+  appleHttpSend(202, "POST", "http://127.0.0.1:1/unreachable", "{\"X-Test\":\"1\"}", "payload");
+  pumpMainRunLoopMs(40);
+  assertEq("pre-aborted http request 202 suppressed", !@abortedHit)?;
+
+  // 6. SSE open/close lifecycle (clean cancel without firing spurious error)
+  let sseErrHit = cell false;
+  setAppleSseErrorHook(Some((sid, _) -> if (sid == 301) sseErrHit <- true));
+  appleSseOpen(301, "http://127.0.0.1:1/events");
+  appleSseClose(301);
+  pumpMainRunLoopMs(30);
+  assertEq("cancelled SSE stream 301 emits no error", !@sseErrHit)?;
+
+  setAppleTimerHook(None);
+  setAppleHttpResponseHook(None);
+  setAppleSseErrorHook(None);
+  setAppleScheduleRedrawHook(None);
+  printLn("  [PASS] Apple pure-Sidra Async Host (locale, CoreText fonts/measureText, FileHandle, NSTimer, HTTP, SSE)");
+  Ok(())
+}
+
+def main(): Void = {
+  let res = withAutoreleasePool(() -> {
+    runPortableTests()?;
+    if (isAppleHost()) {
+      runAppleSvgRasterTests()?;
+      runAppleAsyncHostTests()
+    } else {
+      printLn("  [SKIP] Non-Apple host: skipped CoreGraphics/CoreText/NSURLSession runtime tests");
+      Ok(())
+    }
+  });
+  match res {
+    Ok(_) -> printLn("apple_wave1_spec: ALL PASSED!"),
+    Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
+  }
+}

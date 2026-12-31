@@ -1,0 +1,1458 @@
+/// Pure-Sidra Apple Async Host & CoreText Font/Shaping Engine (`carafe.apple.async_host`).
+///
+/// Full zero-Objective-C-source migration of the non-Metal subsystems in `host/apple/carafe_apple_core.h`:
+/// - `NSLocale` system locale query
+/// - 8-slot custom font configuration (`configureFontSlot` / `invalidateFonts`)
+/// - CoreText font cascade resolver, CJK autospace / OpenType `chws` punctuation kerning,
+///   and 2-generation FNV-1a `measureText` cache
+/// - Thread-safe file handle registry (`registerFileHandlePath`, `copyForPick`, `filePath`, `fileClose`)
+/// - `NSURLSession` async HTTP (`httpSend`, `httpSendBytes`, `httpSendFileSlice`, `httpAbort`)
+///   with `objcBlock2PtrStop` JSON header enumeration
+/// - Streaming SSE (`CarafeSidraSseDelegate` via `ClassBuilder`)
+/// - `NSTimer` scheduling on `NSRunLoopCommonModes`
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesToString}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapEntries, mapLen}
+use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.str.{strTrim, strSplitChar, strEndsWith, intToStr}
+use std.math.{abs, floor, ceil, isNaN, isInfinite}
+use sys.fs.{removeFile}
+use sys.ffi.{
+  withStack, withBytes, withForeign, ptrFromInt, toInt,
+  setByte, readI64Le, readU16Le, copyFromStr, fnPtrTyped,
+}
+use objc.{
+  Id, Ref, Sel, Class, NSObject, NSString, NSData, StateKey,
+  sel, cls, nsString, fromNSString, fromNSStringPtr, unsafeCastId, utf16Length,
+  idAdopt, idAdoptOpt, idRetain, idRetainOpt,
+  withId, withAutoreleasePool, objcClass, objcSel, objcRetainRaw, objcReleaseRaw,
+  classBuilderNew, classBuilderAddMethod, classBuilderRegister, stateSet, stateGet,
+  objcBlock1Ptr, objcBlock3Ptr, objcBlock2PtrStop,
+  dispatchIsMainThread, dispatchMainAsync, dispatchGlobalAsync, QosUserInitiated,
+  msgSend0, msgSend1Ptr, msgSendVoid0, msgSendVoid1Ptr, msgSendVoid1Float, msgSendI64_0,
+}
+use carafe.sdk_apple.types.{CGRect, NSRange, NSJSONReadingOptions}
+use carafe.sdk_apple.classes.{
+  IsNSObject, IsNSString, IsNSData, IsNSURL, IsNSMutableURLRequest,
+  IsNSURLSession, IsNSURLSessionConfiguration, IsNSURLSessionTask, IsNSURLSessionDataTask,
+  IsNSHTTPURLResponse, IsNSError, IsNSDictionary, IsNSFileHandle, IsNSTimer, IsNSRunLoop,
+  NSURL, NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, NSTimer, NSDictionary,
+  NSMutableURLRequest,
+  asNSObject, asNSData,
+}
+use carafe.sdk_apple.foundation.{
+  nsLocalePreferredLanguages, nsLocaleCurrentLocale, nsLocaleLocaleIdentifier,
+  nsArrayFirstObject, nsurlURLWithString,
+  nsMutableURLRequestSetHTTPMethod,
+  nsMutableURLRequestSetValueForHTTPHeaderField, nsMutableURLRequestSetHTTPBody,
+  nsMutableURLRequestHTTPMethod,
+  nsurlSessionSharedSession, nsurlSessionConfigurationDefaultSessionConfiguration,
+  nsurlSessionConfigurationSetTimeoutIntervalForRequest,
+  nsurlSessionDataTaskWithRequest,
+  nsurlSessionTaskResume, nsurlSessionTaskCancel,
+  nsurlSessionInvalidateAndCancel,
+  nshttpurlResponseStatusCode, nsErrorCode, nsErrorLocalizedDescription,
+  nsjsonSerializationJSONObjectWithDataOptionsError,
+  nsDictionaryEnumerateKeysAndObjectsUsingBlock,
+  nsFileHandleFileHandleForReadingAtPath, nsFileHandleSeekToFileOffset,
+  nsFileHandleReadDataOfLength, nsFileHandleCloseFile,
+  nsRunLoopMainRunLoop, nsTimerInvalidate, nsTimerSetTolerance,
+  nsTimerScheduledTimerWithTimeIntervalRepeatsBlock,
+  nsOperationQueueMainQueue, nsuuidUUID, nsuuidUUIDString,
+  nsFileManagerDefaultManager,
+}
+use carafe.apple.ffi.{
+  isIosHost, isMacHost, isAppleHost, ptrIsNonNull, asciiLower,
+  assocGet, assocSet, assocRemove, resolveSym, appleConstPtr,
+  cfRelease, cfRetain, cfRetainLocal, cfArrayGetCount, cfArrayGetValueAtIndex, cfDictGetValue,
+  ctFontDescriptorCreateWithAttributes, ctFontDescriptorCreateMatchingMany,
+  ctFontDescriptorCreateMatchingOne, ctFontDescriptorCopyAttribute,
+  ctFontDescriptorCreateCopyWithAttributes, ctFontCreateWithFontDescriptor,
+  ctFontGetBoundingRectForGlyph,
+  ctLineCreateWithAttributedString, ctLineGetTypographicWidth, ctLineGetGlyphRuns,
+  ctRunGetGlyphCount, ctRunGetAttributes, ctRunGetGlyphs,
+  lmsg0, lmsg1Ptr, lmsg1LPtr, lmsgVoid0, lmsgVoid1LPtr, lmsgI64_0, lmsgF64_0,
+  isKindOfClassRaw, nsNumberInt, nsNumberFloat,
+  nsMutDictNew, nsMutDictSetRawKeyValId, nsMutDictSetRawKeyRawVal,
+  nsMutArrayNew, nsMutArrayAddRaw, nsMutArrayAddId, nsSetWithRawObj,
+  nsDataFromString, nsDataFromPtr, nsDataRawToString,
+  nsAttrStringNew, nsMutAttrStringNew, nsMutAttrAddKern,
+  platformSystemFont, platformFontDescWithDesign, platformFontDescWithItalic,
+  platformFontDescAddAttrs, platformFontWithDescriptor,
+}
+use carafe.apple.callbacks.{
+  appleScheduleRedraw, appleNotifyFontCachesInvalidated,
+  cbCarafeOnHttpResponse, cbCarafeOnSseChunk, cbCarafeOnSseError, cbCarafeOnTimer,
+}
+
+// ============================================================================
+// Extra ObjC `objc_msgSend` Signatures for Session / Timer / FileManager
+// ============================================================================
+
+extern "objc_msgSend" def c_msgDataTaskWithReqBlk(sess: local Ptr, s: Sel, req: local Ptr, blk: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgSessionWithCfgDelQ(c: Class, s: Sel, cfg: local Ptr, del: local Ptr, q: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgTimerSched(c: Class, s: Sel, sec: Float, rep: Bool, blk: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgRunLoopAddTimer(rl: local Ptr, s: Sel, tm: local Ptr, mode: Ptr): Void
+extern "objc_msgSend" def c_msgCopyItemErr(fm: local Ptr, s: Sel, src: local Ptr, dst: local Ptr, err: Option Ptr): Bool
+extern "objc_msgSend" def c_msgRemoveItemErr(fm: local Ptr, s: Sel, p: local Ptr, err: Option Ptr): Bool
+extern "objc_msgSend" def c_msgAttrsItemErr(fm: local Ptr, s: Sel, p: local Ptr, err: Option Ptr): Option Ptr
+extern "objc_msgSend" def c_msgStringFromRaw(obj: Ptr, s: Sel): Option Ptr
+extern "objc_msgSend" def c_msgReqWithUrl(c: Class, s: Sel, url: local Ptr): Option Ptr
+extern ptr def c_nsTempDir(fp: Ptr): Option Ptr
+
+def nsMutableURLRequestRequestWithURL(url: Id NSURL): Id NSMutableURLRequest =
+  withId(url, (up: local Ptr) ->
+    match c_msgReqWithUrl(cls("NSMutableURLRequest"), sel("requestWithURL:"), up) {
+      Some(p) -> idRetain(p),
+      None -> idAdopt(msgSend0(msgSend0(objcClass("NSMutableURLRequest"), objcSel("alloc")), objcSel("init"))),
+    }
+  )
+
+// ============================================================================
+// System Locale
+// ============================================================================
+
+def roundF(x: Float): Float = if (x >= 0.0) floor(x + 0.5) else ceil(x - 0.5)
+
+/// Query the active Apple system locale identifier (e.g. `"zh-Hans-CN"` or `"en-US"`).
+pub def appleSystemLocale(): String =
+  if (!isAppleHost()) ""
+  else withAutoreleasePool(() -> {
+    let langs = nsLocalePreferredLanguages();
+    match nsArrayFirstObject(langs) {
+      Some(first) -> {
+        let s = fromNSString(unsafeCastId(first));
+        if (strLen(s) > 0) s
+        else fromNSString(nsLocaleLocaleIdentifier(nsLocaleCurrentLocale()))
+      },
+      None -> fromNSString(nsLocaleLocaleIdentifier(nsLocaleCurrentLocale())),
+    }
+  })
+
+// ============================================================================
+// CoreText Font Slot Configuration, Resolution & CJK Shaping (`measureText`)
+// ============================================================================
+
+pub data FontSlotCfg {
+  fscFamilyName: String,
+  fscScale: Float,
+  fscWeightOffset: Int,
+  fscBoldWeight: Int,
+}
+
+def defaultFontSlotCfg(): FontSlotCfg = FontSlotCfg {
+  fscFamilyName: "",
+  fscScale: 1.0,
+  fscWeightOffset: 0,
+  fscBoldWeight: 0,
+}
+
+pub def appleFontSlotIndex(fid: Int): Int = (fid & 3) | ((fid & 16) >>> 2)
+
+def gFontSlots: MutArray FontSlotCfg = arrayNew(8, defaultFontSlotCfg())
+def gCtFontCache: Cell (Map Int (Id NSObject)) = cell (mapNew())
+
+def slotIsDefault(s: FontSlotCfg): Bool =
+  strLen(s.fscFamilyName) == 0 && s.fscScale == 1.0 && s.fscWeightOffset == 0 && s.fscBoldWeight == 0
+
+pub def appleEffectiveFontSlot(slotIdx: Int): FontSlotCfg = {
+  let idx = slotIdx & 7;
+  let s = arrayGet(gFontSlots, idx);
+  if (strLen(s.fscFamilyName) > 0) s
+  else {
+    let fbOpt: Option FontSlotCfg =
+      if (idx == 6) {
+        let s4 = arrayGet(gFontSlots, 4);
+        let s2 = arrayGet(gFontSlots, 2);
+        let s0 = arrayGet(gFontSlots, 0);
+        if (strLen(s4.fscFamilyName) > 0) Some(s4)
+        else if (strLen(s2.fscFamilyName) > 0) Some(s2)
+        else if (strLen(s0.fscFamilyName) > 0) Some(s0)
+        else None
+      } else if (idx == 4 || idx == 2) {
+        let s0 = arrayGet(gFontSlots, 0);
+        if (strLen(s0.fscFamilyName) > 0) Some(s0) else None
+      } else if (idx == 7) {
+        let s3 = arrayGet(gFontSlots, 3);
+        if (strLen(s3.fscFamilyName) > 0) Some(s3) else None
+      } else None;
+    match fbOpt {
+      None -> s,
+      Some(fb) -> if (slotIsDefault(s)) fb else FontSlotCfg {
+        fscFamilyName: fb.fscFamilyName,
+        fscScale: s.fscScale,
+        fscWeightOffset: s.fscWeightOffset,
+        fscBoldWeight: s.fscBoldWeight,
+      },
+    }
+  }
+}
+
+def ctWeightTrait(w: Int): Float =
+  if (w <= 200) -0.60
+  else if (w <= 300) -0.40
+  else if (w <= 450) 0.0
+  else if (w <= 550) 0.23
+  else if (w <= 650) 0.30
+  else if (w <= 750) 0.40
+  else 0.56
+
+def isPureGenericCssFamily(s: String): Bool = {
+  let lo = asciiLower(s);
+  lo == "sans-serif" || lo == "serif" || lo == "monospace" || lo == "cursive" || lo == "fantasy"
+}
+
+def trimFontCand(s: String): String = {
+  let n = strLen(s);
+  let lo = cell 0;
+  let hi = cell n;
+  while (@lo < @hi && { let c = strByteAt(s, @lo); c == 32 || c == 9 || c == 13 || c == 10 || c == 34 || c == 39 }) {
+    lo <- @lo + 1
+  };
+  while (@hi > @lo && { let c = strByteAt(s, @hi - 1); c == 32 || c == 9 || c == 13 || c == 10 || c == 34 || c == 39 }) {
+    hi <- @hi - 1
+  };
+  strSlice(s, @lo, @hi)
+}
+
+def resolveSystemUiDescriptor(cand: String, effSize: Float, effW: Int, wantItalic: Bool): Option Ptr = {
+  let lo = asciiLower(cand);
+  let kind =
+    if (lo == "ui-serif") 2
+    else if (lo == "ui-monospace") 3
+    else if (lo == "ui-rounded") 4
+    else if (lo == "ui-sans-serif" || lo == "system-ui" || lo == "-apple-system" || lo == "blinkmacsystemfont") 1
+    else 0;
+  if (kind == 0) None
+  else match platformSystemFont(kind == 3, false, effSize, effW) {
+    None -> None,
+    Some(baseFont) -> {
+      let desc0Raw = withId(baseFont, (fp: local Ptr) -> lmsg0(fp, "fontDescriptor"));
+      if (!ptrIsNonNull(desc0Raw)) None
+      else {
+        let d0: Id NSObject = idRetain(desc0Raw);
+        let d1 =
+          if (kind == 2) platformFontDescWithDesign(d0, if (isIosHost()) "UIFontDescriptorSystemDesignSerif" else "NSFontDescriptorSystemDesignSerif")
+          else if (kind == 4) platformFontDescWithDesign(d0, if (isIosHost()) "UIFontDescriptorSystemDesignRounded" else "NSFontDescriptorSystemDesignRounded")
+          else d0;
+        let d2 = if (wantItalic) platformFontDescWithItalic(d1) else d1;
+        withId(d2, (dp: local Ptr) -> cfRetainLocal(dp))
+      }
+    },
+  }
+}
+
+def resolveCustomCtFont(familyCsv: String, effSize: Float, effW: Int, wantItalic: Bool, isTab: Bool): Option Ptr =
+  if (strLen(familyCsv) == 0) None
+  else match (appleConstPtr("kCTFontFamilyNameAttribute"), appleConstPtr("kCTFontNameAttribute"),
+    appleConstPtr("kCTFontURLAttribute"), appleConstPtr("kCTFontTraitsAttribute"),
+    appleConstPtr("kCTFontWeightTrait"), appleConstPtr("kCTFontSymbolicTrait")) {
+    (Some(kFamAttr), Some(kNameAttr), Some(kUrlAttr), Some(kTraitsAttr), Some(kWtTrait), Some(kSymTrait)) -> {
+      let targetWeight = ctWeightTrait(effW);
+      let famMand = nsSetWithRawObj(kFamAttr);
+      let psMand = nsSetWithRawObj(kNameAttr);
+      let primaryDesc: Cell (Option Ptr) = cell None;
+      let cascadeDescs: Cell (Option (Id NSObject)) = cell None;
+      let seenPs: Map String Bool = mapNew();
+
+      let parts = strSplitChar(familyCsv, ',');
+      let pCur = cell parts;
+      while (match @pCur { Nil -> false, Cons(_, _) -> true }) {
+        match @pCur {
+          Cons(rawPart, rest) -> {
+            pCur <- rest;
+            let cand = trimFontCand(rawPart);
+            if (strLen(cand) > 0 && !isPureGenericCssFamily(cand)) {
+              let bestDesc: Cell (Option Ptr) = cell (resolveSystemUiDescriptor(cand, effSize, effW, wantItalic));
+
+              if (match @bestDesc { None -> true, Some(_) -> false }) {
+                let qDict = nsMutDictNew();
+                let candNs = nsString(cand);
+                nsMutDictSetRawKeyValId(qDict, kFamAttr, unsafeCastToNSObj(candNs));
+                let qDescOpt = withId(qDict, (qp: local Ptr) -> ctFontDescriptorCreateWithAttributes(qp));
+                match qDescOpt {
+                  Some(qDesc) -> {
+                    let matchesOpt = withId(famMand, (mp: local Ptr) -> ctFontDescriptorCreateMatchingMany(qDesc, mp));
+                    cfRelease(qDesc);
+                    match matchesOpt {
+                      Some(matches) -> {
+                        let cnt = cfArrayGetCount(matches);
+                        let bestScore = cell 1000000000.0;
+                        let i = cell 0;
+                        while (@i < cnt) {
+                          match cfArrayGetValueAtIndex(matches, @i) {
+                            Some(md) -> {
+                              // Skip non-local MobileAsset stubs so headless/offline hosts never stall on fontd
+                              match ctFontDescriptorCopyAttribute(md, kUrlAttr) {
+                                None -> (),
+                                Some(urlRef) -> {
+                                  cfRelease(urlRef);
+                                  let (wt, isIt) = match ctFontDescriptorCopyAttribute(md, kTraitsAttr) {
+                                    None -> (0.0, false),
+                                    Some(traitsRef) -> {
+                                      let wv = match cfDictGetValue(traitsRef, kWtTrait) {
+                                        Some(wn) -> lmsgF64_0(wn, "doubleValue"),
+                                        None -> 0.0,
+                                      };
+                                      let sv = match cfDictGetValue(traitsRef, kSymTrait) {
+                                        Some(sn) -> lmsgI64_0(sn, "unsignedIntValue"),
+                                        None -> 0,
+                                      };
+                                      cfRelease(traitsRef);
+                                      (wv, (sv & 1) != 0)
+                                    },
+                                  };
+                                  let score = abs(wt - targetWeight) + (if (isIt == wantItalic) 0.0 else 4.0);
+                                  if (score < @bestScore) {
+                                    bestScore <- score;
+                                    match @bestDesc { Some(oldD) -> cfRelease(oldD), None -> () };
+                                    bestDesc <- Some(cfRetain(md))
+                                  }
+                                },
+                              }
+                            },
+                            None -> (),
+                          };
+                          i <- @i + 1
+                        };
+                        cfRelease(matches)
+                      },
+                      None -> (),
+                    }
+                  },
+                  None -> (),
+                }
+              };
+
+              if (match @bestDesc { None -> true, Some(_) -> false }) {
+                let psDict = nsMutDictNew();
+                let candNs = nsString(cand);
+                nsMutDictSetRawKeyValId(psDict, kNameAttr, unsafeCastToNSObj(candNs));
+                let psQueryOpt = withId(psDict, (qp: local Ptr) -> ctFontDescriptorCreateWithAttributes(qp));
+                match psQueryOpt {
+                  Some(psQ) -> {
+                    let mdOpt = withId(psMand, (mp: local Ptr) -> ctFontDescriptorCreateMatchingOne(psQ, mp));
+                    cfRelease(psQ);
+                    match mdOpt {
+                      Some(md) -> match ctFontDescriptorCopyAttribute(md, kUrlAttr) {
+                        Some(u) -> { cfRelease(u); bestDesc <- Some(md) },
+                        None -> cfRelease(md),
+                      },
+                      None -> (),
+                    }
+                  },
+                  None -> (),
+                }
+              };
+
+              match @bestDesc {
+                None -> (),
+                Some(bd) -> {
+                  let dup = match ctFontDescriptorCopyAttribute(bd, kNameAttr) {
+                    None -> false,
+                    Some(psRef) -> {
+                      let psName = fromNSStringPtr(Some(psRef));
+                      cfRelease(psRef);
+                      if (strLen(psName) > 0) {
+                        if (mapContains(seenPs, psName)) true
+                        else { mapInsert(seenPs, psName, true); false }
+                      } else false
+                    },
+                  };
+                  if (dup) {
+                    cfRelease(bd)
+                  } else match @primaryDesc {
+                    None -> primaryDesc <- Some(bd),
+                    Some(_) -> {
+                      let arr = match @cascadeDescs {
+                        Some(a) -> a,
+                        None -> {
+                          let a = nsMutArrayNew();
+                          cascadeDescs <- Some(a);
+                          a
+                        },
+                      };
+                      nsMutArrayAddRaw(arr, bd);
+                      cfRelease(bd)
+                    },
+                  }
+                },
+              }
+            }
+          },
+          Nil -> (),
+        }
+      };
+
+      match @primaryDesc {
+        None -> None,
+        Some(pDesc) -> {
+          let hasCasc = match @cascadeDescs { Some(_) -> true, None -> false };
+          let finalDesc =
+            if (isTab || hasCasc) {
+              let extra = nsMutDictNew();
+              if (isTab) {
+                match (appleConstPtr("kCTFontFeatureSettingsAttribute"),
+                  appleConstPtr("kCTFontFeatureTypeIdentifierKey"),
+                  appleConstPtr("kCTFontFeatureSelectorIdentifierKey")) {
+                  (Some(kFeat), Some(kTypeKey), Some(kSelKey)) -> {
+                    let fDict = nsMutDictNew();
+                    // kNumberSpacingType == 6, kMonospacedNumbersSelector == 0
+                    nsMutDictSetRawKeyValId(fDict, kTypeKey, nsNumberInt(6));
+                    nsMutDictSetRawKeyValId(fDict, kSelKey, nsNumberInt(0));
+                    let fArr = nsMutArrayNew();
+                    nsMutArrayAddId(fArr, fDict);
+                    nsMutDictSetRawKeyValId(extra, kFeat, fArr)
+                  },
+                  _ -> (),
+                }
+              };
+              match (@cascadeDescs, appleConstPtr("kCTFontCascadeListAttribute")) {
+                (Some(cArr), Some(kCasc)) -> nsMutDictSetRawKeyValId(extra, kCasc, cArr),
+                _ -> (),
+              };
+              let modOpt = withId(extra, (ep: local Ptr) -> ctFontDescriptorCreateCopyWithAttributes(pDesc, ep));
+              match modOpt {
+                Some(md) -> { cfRelease(pDesc); md },
+                None -> pDesc,
+              }
+            } else pDesc;
+          let ctOpt = ctFontCreateWithFontDescriptor(finalDesc, effSize);
+          cfRelease(finalDesc);
+          ctOpt
+        },
+      }
+    },
+    _ -> None,
+  }
+
+def unsafeCastToNSObj(s: Id NSString): Id NSObject = unsafeCastId(s)
+
+/// Resolve or fetch a cached `CTFontRef` (`Id NSObject` bridging `CTFont`/`NSFont`/`UIFont`).
+pub def appleCtFontId(familyId: Int, sizePx: Float, weight: Int): Option (Id NSObject) = {
+  let key = ((familyId & 0x17) << 44) | ((weight & 0xFFF) << 32) | (floatToInt(roundF(sizePx * 4.0)) & 0xFFFFFFFF);
+  match mapGet(@gCtFontCache, key) {
+    Some(cached) -> Some(cached),
+    None -> {
+      let slotIdx = appleFontSlotIndex(familyId);
+      let isMono = slotIdx == 1;
+      let isItalic = slotIdx == 2 || slotIdx == 6;
+      let isTab = (familyId & 4) != 0 && !isMono;
+      let slot = appleEffectiveFontSlot(slotIdx);
+      let effSize = sizePx * (if (slot.fscScale > 0.0) slot.fscScale else 1.0);
+      let effW0 = if (weight >= 600 && slot.fscBoldWeight > 0) slot.fscBoldWeight else weight + slot.fscWeightOffset;
+      let effW = if (effW0 < 100) 100 else if (effW0 > 900) 900 else effW0;
+
+      let customOpt: Option (Id NSObject) =
+        if (strLen(slot.fscFamilyName) > 0) {
+          match resolveCustomCtFont(slot.fscFamilyName, effSize, effW, isItalic, isTab) {
+            Some(rawCt) -> Some(idAdopt(rawCt)),
+            None -> None,
+          }
+        } else None;
+
+      let resolvedOpt = match customOpt {
+        Some(f) -> Some(f),
+        None -> match platformSystemFont(isMono, isTab, effSize, effW) {
+          None -> None,
+          Some(f0) ->
+            if (!isItalic) Some(f0)
+            else {
+              let descRaw = withId(f0, (fp: local Ptr) -> lmsg0(fp, "fontDescriptor"));
+              if (!ptrIsNonNull(descRaw)) Some(f0)
+              else {
+                let d0 = platformFontDescWithItalic(idRetain(descRaw));
+                let d1 =
+                  if (isTab) {
+                    let featAttrSym = if (isIosHost()) "UIFontDescriptorFeatureSettingsAttribute" else "NSFontFeatureSettingsAttribute";
+                    let typeKeySym = if (isIosHost()) "UIFontFeatureTypeIdentifierKey" else "NSFontFeatureTypeIdentifierKey";
+                    let selKeySym = if (isIosHost()) "UIFontFeatureSelectorIdentifierKey" else "NSFontFeatureSelectorIdentifierKey";
+                    match (appleConstPtr(featAttrSym), appleConstPtr(typeKeySym), appleConstPtr(selKeySym)) {
+                      (Some(kFeat), Some(kTypeKey), Some(kSelKey)) -> {
+                        let fDict = nsMutDictNew();
+                        nsMutDictSetRawKeyValId(fDict, kTypeKey, nsNumberInt(6));
+                        nsMutDictSetRawKeyValId(fDict, kSelKey, nsNumberInt(0));
+                        let fArr = nsMutArrayNew();
+                        nsMutArrayAddId(fArr, fDict);
+                        let addDict = nsMutDictNew();
+                        nsMutDictSetRawKeyValId(addDict, kFeat, fArr);
+                        platformFontDescAddAttrs(d0, addDict)
+                      },
+                      _ -> d0,
+                    }
+                  } else d0;
+                match platformFontWithDescriptor(d1, effSize) {
+                  Some(itFont) -> Some(itFont),
+                  None -> Some(f0),
+                }
+              }
+            },
+        },
+      };
+
+      match resolvedOpt {
+        Some(f) -> {
+          if (vecLen(mapEntries(@gCtFontCache)) < 256) {
+            mapInsert(@gCtFontCache, key, f)
+          };
+          Some(f)
+        },
+        None -> None,
+      }
+    },
+  }
+}
+
+// ---- CJK Autospace & OpenType chws Punctuation Kerning ----
+
+pub data CjkCaps {
+  ccNativeAutospace: Bool,
+  ccNativeChws: Bool,
+  ccNativeAsciiStopClose: Bool,
+  ccCloseFull: Bool,
+  ccOpenFull: Bool,
+  ccQuoteMask: Int,
+  ccStopFullMask: Int,
+  ccStopLeftMask: Int,
+  ccEmRatio: Float,
+}
+
+def gCjkCapsCache: Cell (Map Int CjkCaps) = cell (mapNew())
+
+def isAutospaceWide(c: Int): Bool =
+  (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)
+  || (c >= 0x20000 && c <= 0x323AF) || (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA) || c == 0x30FC
+
+def isAutospaceNarrow(c: Int): Bool =
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+def isAutospacePair(a: Int, b: Int): Bool =
+  (isAutospaceWide(a) && isAutospaceNarrow(b)) || (isAutospaceNarrow(a) && isAutospaceWide(b))
+
+def cjkPunctClass(c: Int): Int =
+  if (c == 0xFF09 || c == 0x300D || c == 0x300F || c == 0x3011 || c == 0x300B || c == 0x3009
+    || c == 0x3015 || c == 0x3017 || c == 0xFF3D || c == 0xFF5D || c == 0x201D || c == 0x2019) 1
+  else if (c == 0xFF08 || c == 0x300C || c == 0x300E || c == 0x3010 || c == 0x300A || c == 0x3008
+    || c == 0x3014 || c == 0x3016 || c == 0xFF3B || c == 0xFF5B || c == 0x201C || c == 0x2018) 2
+  else if (c == 0xFF0C || c == 0x3002 || c == 0x3001 || c == 0xFF1A || c == 0xFF1B) 3
+  else 0
+
+def cjkStopIdx(c: Int): Int =
+  if (c == 0xFF0C) 0
+  else if (c == 0x3002) 1
+  else if (c == 0x3001) 2
+  else if (c == 0xFF1A) 3
+  else if (c == 0xFF1B) 4
+  else -1
+
+def isAsciiStop(c: Int): Bool =
+  c == 44 || c == 46 || c == 58 || c == 59 || c == 33 || c == 63
+
+def punctIsFull(caps: CjkCaps, c: Int, clsId: Int): Bool =
+  if (c == 0x201C) (caps.ccQuoteMask & 1) != 0
+  else if (c == 0x2018) (caps.ccQuoteMask & 2) != 0
+  else if (c == 0x201D) (caps.ccQuoteMask & 4) != 0
+  else if (c == 0x2019) (caps.ccQuoteMask & 8) != 0
+  else if (clsId == 1) caps.ccCloseFull
+  else if (clsId == 2) caps.ccOpenFull
+  else if (clsId == 3) {
+    let idx = cjkStopIdx(c);
+    idx >= 0 && (caps.ccStopFullMask & (1 << idx)) != 0
+  } else false
+
+def rawCtWidth(font: Id NSObject, s: String): Float =
+  match appleConstPtr("kCTFontAttributeName") {
+    None -> 0.0,
+    Some(kFont) -> {
+      let attrs = nsMutDictNew();
+      nsMutDictSetRawKeyValId(attrs, kFont, font);
+      match nsAttrStringNew(s, attrs) {
+        None -> 0.0,
+        Some(asId) -> match withId(asId, (ap: local Ptr) -> ctLineCreateWithAttributedString(ap)) {
+          None -> 0.0,
+          Some(ln) -> {
+            let w = ctLineGetTypographicWidth(ln);
+            cfRelease(ln);
+            w
+          },
+        },
+      }
+    },
+  }
+
+def ctGlyphInk(font: Id NSObject, s: String): (Float, Float, Float, Bool) =
+  match appleConstPtr("kCTFontAttributeName") {
+    None -> (0.0, 0.0, 0.0, false),
+    Some(kFont) -> {
+      let attrs = nsMutDictNew();
+      nsMutDictSetRawKeyValId(attrs, kFont, font);
+      match nsAttrStringNew(s, attrs) {
+        None -> (0.0, 0.0, 0.0, false),
+        Some(asId) -> match withId(asId, (ap: local Ptr) -> ctLineCreateWithAttributedString(ap)) {
+          None -> (0.0, 0.0, 0.0, false),
+          Some(ln) -> {
+            let w = ctLineGetTypographicWidth(ln);
+            let inkL = cell 0.0;
+            let inkR = cell 0.0;
+            let hasInk = cell false;
+            match ctLineGetGlyphRuns(ln) {
+              Some(runs) if (cfArrayGetCount(runs) == 1) -> match cfArrayGetValueAtIndex(runs, 0) {
+                Some(run) if (ctRunGetGlyphCount(run) == 1) -> {
+                  let glyph = withStack(4, (gBuf: local Ptr) -> {
+                    ctRunGetGlyphs(run, 0, 1, gBuf);
+                    readU16Le(gBuf, 0)
+                  });
+                  let bb = match ctRunGetAttributes(run) {
+                    Some(ra) -> match cfDictGetValue(ra, kFont) {
+                      Some(f) -> ctFontGetBoundingRectForGlyph(f, glyph),
+                      None -> withId(font, (fp: local Ptr) -> ctFontGetBoundingRectForGlyph(fp, glyph)),
+                    },
+                    None -> withId(font, (fp: local Ptr) -> ctFontGetBoundingRectForGlyph(fp, glyph)),
+                  };
+                  if (bb.size.width > 0.0) {
+                    inkL <- bb.origin.x;
+                    inkR <- bb.origin.x + bb.size.width;
+                    hasInk <- true
+                  }
+                },
+                _ -> (),
+              },
+              _ -> (),
+            };
+            cfRelease(ln);
+            (w, @inkL, @inkR, @hasInk)
+          },
+        },
+      }
+    },
+  }
+
+def ctCjkCapsFor(fidMasked: Int, wNorm: Int): CjkCaps = {
+  let key = ((fidMasked & 31) << 11) | (wNorm & 1023);
+  match mapGet(@gCjkCapsCache, key) {
+    Some(c) -> c,
+    None -> {
+      let probeSz = 16.0;
+      let caps = match appleCtFontId(fidMasked, probeSz, wNorm) {
+        None -> CjkCaps {
+          ccNativeAutospace: false, ccNativeChws: false, ccNativeAsciiStopClose: false,
+          ccCloseFull: false, ccOpenFull: false, ccQuoteMask: 0,
+          ccStopFullMask: 0, ccStopLeftMask: 0, ccEmRatio: 1.0,
+        },
+        Some(pf) -> {
+          let wHan0 = rawCtWidth(pf, "国");
+          let wHan = if (wHan0 > 0.0) wHan0 else probeSz;
+          let wLat = rawCtWidth(pf, "a");
+          let wPair = rawCtWidth(pf, "国a");
+          let nativeAsp = (wPair - wHan - wLat) > (probeSz * 0.0625);
+          let wClose = rawCtWidth(pf, "）");
+          let wOpen = rawCtWidth(pf, "（");
+          let wComma = rawCtWidth(pf, "，");
+          let nativeChws = rawCtWidth(pf, "），") < (wClose + wComma - wHan * 0.25);
+          let wAsciiComma = rawCtWidth(pf, ",");
+          let nativeAsciiClose = rawCtWidth(pf, "）,") < (wClose + wAsciiComma - wHan * 0.25);
+          let stopChars = ["，", "。", "、", "：", "；"];
+          let stopFullMask = cell 0;
+          let stopLeftMask = cell 0;
+          let k = cell 0;
+          let sc = cell stopChars;
+          while (match @sc { Nil -> false, Cons(_, _) -> true }) {
+            match @sc {
+              Cons(ch, rest) -> {
+                let (adv, _, inkR, hasInk) = ctGlyphInk(pf, ch);
+                if (adv >= wHan * 0.85) {
+                  stopFullMask <- @stopFullMask | (1 << @k);
+                  if (!hasInk || inkR <= wHan * 0.45) {
+                    stopLeftMask <- @stopLeftMask | (1 << @k)
+                  }
+                };
+                k <- @k + 1;
+                sc <- rest
+              },
+              Nil -> (),
+            }
+          };
+          let quoteChars = ["“", "‘", "”", "’"];
+          let qMask = cell 0;
+          k <- 0;
+          let qc = cell quoteChars;
+          while (match @qc { Nil -> false, Cons(_, _) -> true }) {
+            match @qc {
+              Cons(ch, rest) -> {
+                let (adv, inkL, inkR, hasInk) = ctGlyphInk(pf, ch);
+                if (adv >= wHan * 0.85) {
+                  let halfAligned = !hasInk || (if (@k < 2) inkL >= wHan * 0.45 else inkR <= wHan * 0.55);
+                  if (halfAligned) qMask <- @qMask | (1 << @k)
+                };
+                k <- @k + 1;
+                qc <- rest
+              },
+              Nil -> (),
+            }
+          };
+          CjkCaps {
+            ccNativeAutospace: nativeAsp,
+            ccNativeChws: nativeChws,
+            ccNativeAsciiStopClose: nativeAsciiClose,
+            ccCloseFull: wClose >= wHan * 0.85,
+            ccOpenFull: wOpen >= wHan * 0.85,
+            ccQuoteMask: @qMask,
+            ccStopFullMask: @stopFullMask,
+            ccStopLeftMask: @stopLeftMask,
+            ccEmRatio: wHan / probeSz,
+          }
+        },
+      };
+      mapInsert(@gCjkCapsCache, key, caps);
+      caps
+    },
+  }
+}
+
+def decodeUtf8ScalarAt(s: String, pos: Int): (Int, Int) = {
+  let n = strLen(s);
+  let b0 = strByteAt(s, pos);
+  if (b0 < 128) (b0, 1)
+  else if (b0 < 224 && pos + 1 < n) {
+    let cp = ((b0 & 31) << 6) | (strByteAt(s, pos + 1) & 63);
+    (cp, 2)
+  } else if (b0 < 240 && pos + 2 < n) {
+    let cp = ((b0 & 15) << 12) | ((strByteAt(s, pos + 1) & 63) << 6) | (strByteAt(s, pos + 2) & 63);
+    (cp, 3)
+  } else if (pos + 3 < n) {
+    let cp = ((b0 & 7) << 18) | ((strByteAt(s, pos + 1) & 63) << 12)
+      | ((strByteAt(s, pos + 2) & 63) << 6) | (strByteAt(s, pos + 3) & 63);
+    (cp, 4)
+  } else (b0, 1)
+}
+
+/// Create a CoreText `CTLineRef` with exact tracking, CJK autospace, and `chws` punctuation kerning.
+/// Caller owns the returned `CTLineRef` and must release via `cfRelease`.
+pub def appleCreateCtLineTracked(
+  text: String, primaryFont: Id NSObject,
+  fid: Int, sz: Float, wNorm: Int, letterSpacing: Float
+): Option Ptr =
+  match (appleConstPtr("kCTFontAttributeName"), appleConstPtr("kCTKernAttributeName")) {
+    (Some(kFont), Some(kKern)) -> {
+      let u16Len = utf16Length(text);
+      let slotIdx = appleFontSlotIndex(fid);
+      let noAsp = slotIdx == 1 || (fid & 8) != 0;
+      let hasTracking0 = abs(letterSpacing) > 0.0005 && u16Len > 1;
+      let n = strLen(text);
+      let lastIs4Byte = n >= 4 && strByteAt(text, n - 4) >= 240;
+      let trackLen = if (hasTracking0) (if (lastIs4Byte && u16Len >= 2) u16Len - 2 else u16Len - 1) else 0;
+      let hasTracking = hasTracking0 && trackLen > 0;
+
+      let hasCjk = cell false;
+      if (u16Len > 1) {
+        let bi = cell 0;
+        while (!@hasCjk && @bi < n) {
+          let (cp, step) = decodeUtf8ScalarAt(text, @bi);
+          if (cp >= 0x2018) hasCjk <- true;
+          bi <- @bi + step
+        }
+      };
+
+      let baseAttrs = nsMutDictNew();
+      nsMutDictSetRawKeyValId(baseAttrs, kFont, primaryFont);
+
+      let makePlain = () ->
+        if (!hasTracking) {
+          match nsAttrStringNew(text, baseAttrs) {
+            Some(asId) -> withId(asId, (ap: local Ptr) -> ctLineCreateWithAttributedString(ap)),
+            None -> None,
+          }
+        } else {
+          match nsMutAttrStringNew(text, baseAttrs) {
+            Some(mas) -> {
+              nsMutAttrAddKern(mas, kKern, letterSpacing, 0, trackLen);
+              withId(mas, (mp: local Ptr) -> ctLineCreateWithAttributedString(mp))
+            },
+            None -> None,
+          }
+        };
+
+      if (!@hasCjk) {
+        makePlain()
+      } else {
+        let caps = ctCjkCapsFor(fid & 0x17, wNorm);
+        if ((!noAsp && caps.ccNativeAutospace && caps.ccNativeChws && caps.ccNativeAsciiStopClose)
+          || (noAsp && !caps.ccNativeAutospace)) {
+          makePlain()
+        } else {
+          let masOpt: Cell (Option (Id NSObject)) = cell None;
+          let ensureMas = () -> match @masOpt {
+            Some(m) -> Some(m),
+            None -> match nsMutAttrStringNew(text, baseAttrs) {
+              Some(m) -> {
+                if (hasTracking) nsMutAttrAddKern(m, kKern, letterSpacing, 0, trackLen);
+                masOpt <- Some(m);
+                Some(m)
+              },
+              None -> None,
+            },
+          };
+          let gap = sz * 0.125;
+          let half = sz * caps.ccEmRatio * 0.5;
+          let prevCp = cell 0;
+          let prevU16Start = cell 0;
+          let prevU16Len = cell 0;
+          let u16Pos = cell 0;
+          let bi = cell 0;
+          while (@bi < n) {
+            let (cp, bStep) = decodeUtf8ScalarAt(text, @bi);
+            let uStep = if (cp >= 0x10000) 2 else 1;
+            if (@prevCp != 0) {
+              let kern =
+                if (noAsp) {
+                  if (caps.ccNativeAutospace && isAutospacePair(@prevCp, cp)) 0.0 - gap else 0.0
+                } else if (!caps.ccNativeAutospace && isAutospacePair(@prevCp, cp)) {
+                  gap
+                } else {
+                  let ma = cjkPunctClass(@prevCp);
+                  if (ma == 1 && isAsciiStop(cp)) {
+                    if (!caps.ccNativeAsciiStopClose && punctIsFull(caps, @prevCp, 1)) 0.0 - half else 0.0
+                  } else if (!caps.ccNativeChws && ma != 0) {
+                    let mb = cjkPunctClass(cp);
+                    if (ma == 2 && mb == 2) {
+                      if (punctIsFull(caps, @prevCp, 2) && punctIsFull(caps, cp, 2)) 0.0 - half else 0.0
+                    } else if (mb != 0) {
+                      let openAfter =
+                        if (ma == 1) punctIsFull(caps, @prevCp, 1)
+                        else if (ma == 3) {
+                          let si = cjkStopIdx(@prevCp);
+                          si >= 0 && (caps.ccStopLeftMask & (1 << si)) != 0
+                        } else false;
+                      if (openAfter && punctIsFull(caps, cp, mb)) 0.0 - half else 0.0
+                    } else 0.0
+                  } else 0.0
+                };
+              if (kern != 0.0) {
+                match ensureMas() {
+                  Some(m) -> {
+                    let effKern = if (hasTracking) letterSpacing + kern else kern;
+                    nsMutAttrAddKern(m, kKern, effKern, @prevU16Start, @prevU16Len)
+                  },
+                  None -> (),
+                }
+              }
+            };
+            prevCp <- cp;
+            prevU16Start <- @u16Pos;
+            prevU16Len <- uStep;
+            u16Pos <- @u16Pos + uStep;
+            bi <- @bi + bStep
+          };
+          match @masOpt {
+            Some(m) -> withId(m, (mp: local Ptr) -> ctLineCreateWithAttributedString(mp)),
+            None -> makePlain(),
+          }
+        }
+      }
+    },
+    _ -> None,
+  }
+
+// ---- 2-Generation FNV-1a Measure-Text Cache ----
+
+def gMtHot: Cell (Map String Float) = cell (mapNew())
+def gMtWarm: Cell (Map String Float) = cell (mapNew())
+def gMtHotCount: Cell Int = cell 0
+
+/// Measure exact CoreText advance width for `text` with font slot, size, weight, and CJK shaping.
+pub def appleMeasureText(text: String, fontFamilyId: Int, sizePx: Float, weight: Int): Float =
+  if (!isAppleHost() || strLen(text) == 0) 0.0
+  else {
+    let n = strLen(text);
+    let wNorm = if (weight >= 700) 700 else if (weight >= 600) 600 else if (weight >= 500) 500 else 400;
+    let szTenths = floatToInt(roundF(sizePx * 10.0));
+    let cacheKey = if (n <= 192) intToStr(fontFamilyId & 31) + ":" + intToStr(wNorm) + ":" + intToStr(szTenths) + ":" + text else "";
+    if (n <= 192) {
+      match mapGet(@gMtHot, cacheKey) {
+        Some(w) -> w,
+        None -> match mapGet(@gMtWarm, cacheKey) {
+          Some(w) -> {
+            if (@gMtHotCount >= 1024) {
+              gMtWarm <- @gMtHot;
+              gMtHot <- mapNew();
+              gMtHotCount <- 0
+            };
+            mapInsert(@gMtHot, cacheKey, w);
+            gMtHotCount <- @gMtHotCount + 1;
+            w
+          },
+          None -> {
+            let measured = withAutoreleasePool(() ->
+              match appleCtFontId(fontFamilyId, sizePx, weight) {
+                None -> 0.0,
+                Some(font) -> match appleCreateCtLineTracked(text, font, fontFamilyId, sizePx, wNorm, 0.0) {
+                  None -> 0.0,
+                  Some(ln) -> {
+                    let w = ctLineGetTypographicWidth(ln);
+                    cfRelease(ln);
+                    w
+                  },
+                },
+              }
+            );
+            if (@gMtHotCount >= 1024) {
+              gMtWarm <- @gMtHot;
+              gMtHot <- mapNew();
+              gMtHotCount <- 0
+            };
+            mapInsert(@gMtHot, cacheKey, measured);
+            gMtHotCount <- @gMtHotCount + 1;
+            measured
+          },
+        },
+      }
+    } else {
+      withAutoreleasePool(() ->
+        match appleCtFontId(fontFamilyId, sizePx, weight) {
+          None -> 0.0,
+          Some(font) -> match appleCreateCtLineTracked(text, font, fontFamilyId, sizePx, wNorm, 0.0) {
+            None -> 0.0,
+            Some(ln) -> {
+              let w = ctLineGetTypographicWidth(ln);
+              cfRelease(ln);
+              w
+            },
+          },
+        }
+      )
+    }
+  }
+
+pub def appleCtCapsFor(fidMasked: Int, wNorm: Int): CjkCaps = ctCjkCapsFor(fidMasked, wNorm)
+
+pub def appleFontCacheCounts(): (Int, Int) = (mapLen(@gCtFontCache), @gMtHotCount)
+
+pub def appleClearFontCachesInternal(): Void = {
+  gCtFontCache <- mapNew();
+  gCjkCapsCache <- mapNew();
+  gMtHot <- mapNew();
+  gMtWarm <- mapNew();
+  gMtHotCount <- 0
+}
+
+pub def appleInvalidateFonts(): Void = {
+  let work = () -> {
+    appleClearFontCachesInternal();
+    appleNotifyFontCachesInvalidated();
+    appleScheduleRedraw()
+  };
+  if (!isAppleHost() || dispatchIsMainThread()) work()
+  else dispatchMainAsync(work)
+}
+
+pub def appleConfigureFontSlot(
+  familyId: Int, familyName: String, scale: Float, weightOffset: Int, boldWeight: Int
+): Void = {
+  let slot = appleFontSlotIndex(familyId);
+  let effScale = if (scale > 0.0 && !isNaN(scale) && !isInfinite(scale)) scale else 1.0;
+  arraySet(gFontSlots, slot, FontSlotCfg {
+    fscFamilyName: familyName,
+    fscScale: effScale,
+    fscWeightOffset: weightOffset,
+    fscBoldWeight: boldWeight,
+  });
+  appleInvalidateFonts()
+}
+
+// ============================================================================
+// Thread-Safe File Handle Registry (MVar-Protected)
+// ============================================================================
+
+data FileHandleRegistry {
+  fhrNextId: Int,
+  fhrPaths: List (Int, String),
+}
+
+def gFileHandles: MVar FileHandleRegistry = mvarNew(FileHandleRegistry { fhrNextId: 1, fhrPaths: Nil })
+
+/// Register a private temporary file path and return its positive handle ID.
+pub def appleRegisterFileHandlePath(path: String): Int =
+  if (strLen(path) == 0) 0
+  else {
+    let cur = mvarTake(gFileHandles);
+    let hid = cur.fhrNextId;
+    let nextId = if (hid + 1 <= 0) 1 else hid + 1;
+    mvarPut(gFileHandles, FileHandleRegistry {
+      fhrNextId: nextId,
+      fhrPaths: assocSet(cur.fhrPaths, hid, path),
+    });
+    hid
+  }
+
+/// Look up the file path registered under `handleId` (empty string if unknown/closed).
+pub def appleFilePath(handleId: Int): String = {
+  let snap = mvarRead(gFileHandles);
+  match assocGet(snap.fhrPaths, handleId) {
+    Some(p) -> p,
+    None -> "",
+  }
+}
+
+/// Close `handleId` and unlink its private snapshot file from disk.
+pub def appleFileClose(handleId: Int): Void = {
+  let cur = mvarTake(gFileHandles);
+  let (rest, removed) = assocRemove(cur.fhrPaths, handleId);
+  mvarPut(gFileHandles, FileHandleRegistry { fhrNextId: cur.fhrNextId, fhrPaths: rest });
+  match removed {
+    Some(path) if (strLen(path) > 0) -> {
+      if (isAppleHost()) {
+        withAutoreleasePool(() -> {
+          let fm = nsFileManagerDefaultManager();
+          let pNs = nsString(path);
+          let _ = withId(fm, (fmp: local Ptr) -> withId(pNs, (pp: local Ptr) ->
+            c_msgRemoveItemErr(fmp, sel("removeItemAtPath:error:"), pp, None)
+          ));
+          ()
+        })
+      } else {
+        let _ = removeFile(path);
+        ()
+      }
+    },
+    _ -> (),
+  }
+}
+
+/// Snapshot a user-selected regular file into a private temporary path (verifying size <= `limit`).
+pub def appleCopyForPick(srcPath: String, limit: Int): Option (String, Int) =
+  if (!isAppleHost() || strLen(srcPath) == 0 || limit < 0) None
+  else withAutoreleasePool(() -> {
+    let fm = nsFileManagerDefaultManager();
+    let srcNs = nsString(srcPath);
+    let attrsOpt = withId(fm, (fmp: local Ptr) -> withId(srcNs, (sp: local Ptr) ->
+      c_msgAttrsItemErr(fmp, sel("attributesOfItemAtPath:error:"), sp, None)
+    ));
+    match (attrsOpt, appleConstPtr("NSFileType"), appleConstPtr("NSFileTypeRegular"),
+      resolveSym("NSTemporaryDirectory")) {
+      (Some(attrsRaw), Some(kType), Some(vReg), Some(fpTmp)) -> {
+        let attrsId: Id NSObject = idRetain(attrsRaw);
+        let ftypeRaw = withId(attrsId, (ap: local Ptr) -> lmsg1Ptr(ap, "objectForKey:", kType));
+        let isReg = ptrIsNonNull(ftypeRaw) && fromNSStringPtr(Some(ftypeRaw)) == fromNSStringPtr(Some(vReg));
+        let fsz = withId(attrsId, (ap: local Ptr) -> lmsgI64_0(ap, "fileSize"));
+        if (!isReg || fsz > limit) None
+        else match c_nsTempDir(fpTmp) {
+          None -> None,
+          Some(tmpDirRaw) -> {
+            let tmpDir = fromNSStringPtr(Some(tmpDirRaw));
+            let uuid = fromNSString(nsuuidUUIDString(nsuuidUUID()));
+            let dstPath = if (strEndsWith(tmpDir, "/")) tmpDir + uuid else tmpDir + "/" + uuid;
+            let dstNs = nsString(dstPath);
+            let copied = withId(fm, (fmp: local Ptr) -> withId(srcNs, (sp: local Ptr) -> withId(dstNs, (dp: local Ptr) ->
+              c_msgCopyItemErr(fmp, sel("copyItemAtPath:toPath:error:"), sp, dp, None)
+            )));
+            if (!copied) None
+            else {
+              let copyAttrsOpt = withId(fm, (fmp: local Ptr) -> withId(dstNs, (dp: local Ptr) ->
+                c_msgAttrsItemErr(fmp, sel("attributesOfItemAtPath:error:"), dp, None)
+              ));
+              let okCopy = match copyAttrsOpt {
+                Some(caRaw) -> {
+                  let caId: Id NSObject = idRetain(caRaw);
+                  let ctRaw = withId(caId, (ap: local Ptr) -> lmsg1Ptr(ap, "objectForKey:", kType));
+                  let cIsReg = ptrIsNonNull(ctRaw) && fromNSStringPtr(Some(ctRaw)) == fromNSStringPtr(Some(vReg));
+                  let cSz = withId(caId, (ap: local Ptr) -> lmsgI64_0(ap, "fileSize"));
+                  cIsReg && cSz == fsz
+                },
+                None -> false,
+              };
+              if (!okCopy) {
+                let _ = withId(fm, (fmp: local Ptr) -> withId(dstNs, (dp: local Ptr) ->
+                  c_msgRemoveItemErr(fmp, sel("removeItemAtPath:error:"), dp, None)
+                ));
+                None
+              } else {
+                let clampedSz = if (fsz > 2147483647) 2147483647 else fsz;
+                Some((dstPath, clampedSz))
+              }
+            }
+          },
+        }
+      },
+      _ -> None,
+    }
+  })
+
+// ============================================================================
+// Async HTTP (`NSURLSession`) with Abort Tracking & `objcBlock2PtrStop` Headers
+// ============================================================================
+
+data HttpTaskRegistry {
+  htTasks: List (Int, Int), // reqId -> retained NSURLSessionDataTask* addr
+  htAborted: List (Int, Bool),
+}
+
+def gHttpReg: MVar HttpTaskRegistry = mvarNew(HttpTaskRegistry { htTasks: Nil, htAborted: Nil })
+
+def httpSendDataInternal(reqId: Int, method: String, url: String, headersJson: String, bodyDataOpt: Option (Id NSData)): Void =
+  withAutoreleasePool(() -> {
+    let urlNs = nsString(url);
+    match nsurlURLWithString(urlNs) {
+      None -> dispatchMainAsync(() -> {
+        cbCarafeOnHttpResponse(reqId, 0, "invalid url");
+        appleScheduleRedraw()
+      }),
+      Some(nsUrl) -> {
+        let req = nsMutableURLRequestRequestWithURL(nsUrl);
+        let effMethod = if (strLen(method) > 0) method else "GET";
+        nsMutableURLRequestSetHTTPMethod(req, nsString(effMethod));
+
+        if (strLen(headersJson) > 0) {
+          match nsDataFromString(headersJson) {
+            Some(hd) -> match nsjsonSerializationJSONObjectWithDataOptionsError(hd, NSJSONReadingOptions(0)) {
+              Ok(obj) -> {
+                let isDict = withId(obj, (op: local Ptr) -> isKindOfClassRaw(op, "NSDictionary"));
+                if (isDict) {
+                  let dictId: Id NSDictionary = unsafeCastId(obj);
+                  nsDictionaryEnumerateKeysAndObjectsUsingBlock(dictId, (kp: Ptr, vp: Ptr) -> {
+                    if (isKindOfClassRaw(kp, "NSString") && isKindOfClassRaw(vp, "NSString")) {
+                      let kStr = fromNSStringPtr(Some(kp));
+                      let vStr = fromNSStringPtr(Some(vp));
+                      nsMutableURLRequestSetValueForHTTPHeaderField(req, Some(nsString(vStr)), nsString(kStr))
+                    };
+                    false
+                  })
+                }
+              },
+              Err(_) -> (),
+            },
+            None -> (),
+          }
+        };
+
+        if (effMethod != "GET" && effMethod != "HEAD") {
+          match bodyDataOpt {
+            Some(bd) -> {
+              let blen = withId(bd, (bp: local Ptr) -> lmsgI64_0(bp, "length"));
+              if (blen > 0) nsMutableURLRequestSetHTTPBody(req, Some(bd))
+            },
+            None -> (),
+          }
+        };
+
+        // Check pre-aborted before starting task
+        let reg0 = mvarTake(gHttpReg);
+        let (abRest0, wasAborted0) = assocRemove(reg0.htAborted, reqId);
+        mvarPut(gHttpReg, HttpTaskRegistry { htTasks: reg0.htTasks, htAborted: abRest0 });
+        match wasAborted0 {
+          Some(_) -> (),
+          None -> {
+            let sess = nsurlSessionSharedSession();
+            let compBlk = objcBlock3Ptr((dataPtr: Ptr, respPtr: Ptr, errPtr: Ptr) -> {
+              let regC = mvarTake(gHttpReg);
+              let (tasksRest, taskAddrOpt) = assocRemove(regC.htTasks, reqId);
+              let (abRest, abOpt) = assocRemove(regC.htAborted, reqId);
+              mvarPut(gHttpReg, HttpTaskRegistry { htTasks: tasksRest, htAborted: abRest });
+              match taskAddrOpt {
+                Some(addr) -> match ptrFromInt(addr) { Some(tp) -> objcReleaseRaw(tp), None -> () },
+                None -> (),
+              };
+              let wasAborted = match abOpt { Some(_) -> true, None -> false };
+              let isCancelled = ptrIsNonNull(errPtr) && (lmsgI64_0(errPtr, "code") == -999);
+              if (!wasAborted && !isCancelled) {
+                let status =
+                  if (isKindOfClassRaw(respPtr, "NSHTTPURLResponse")) lmsgI64_0(respPtr, "statusCode")
+                  else 0;
+                let resStr =
+                  if (ptrIsNonNull(errPtr)) {
+                    let descRaw = lmsg0(errPtr, "localizedDescription");
+                    if (ptrIsNonNull(descRaw)) fromNSStringPtr(Some(descRaw)) else "network error"
+                  } else if (ptrIsNonNull(dataPtr)) {
+                    nsDataRawToString(dataPtr)
+                  } else "";
+                dispatchMainAsync(() -> {
+                  cbCarafeOnHttpResponse(reqId, status, resStr);
+                  appleScheduleRedraw()
+                })
+              }
+            });
+            let taskOpt = withId(sess, (sp: local Ptr) -> withId(req, (rp: local Ptr) ->
+              withForeign(compBlk, (bp: local Ptr) ->
+                c_msgDataTaskWithReqBlk(sp, sel("dataTaskWithRequest:completionHandler:"), rp, bp)
+              )
+            ));
+            match taskOpt {
+              None -> (),
+              Some(taskRaw) -> {
+                let reg1 = mvarTake(gHttpReg);
+                let (abRest1, abOpt1) = assocRemove(reg1.htAborted, reqId);
+                match abOpt1 {
+                  Some(_) -> {
+                    mvarPut(gHttpReg, HttpTaskRegistry { htTasks: reg1.htTasks, htAborted: abRest1 })
+                  },
+                  None -> {
+                    let retained = objcRetainRaw(taskRaw);
+                    mvarPut(gHttpReg, HttpTaskRegistry {
+                      htTasks: assocSet(reg1.htTasks, reqId, toInt(retained)),
+                      htAborted: abRest1,
+                    });
+                    lmsgVoid0(taskRaw, "resume")
+                  },
+                }
+              },
+            }
+          },
+        }
+      },
+    }
+  })
+
+pub def appleHttpSend(reqId: Int, method: String, url: String, headersJson: String, body: String): Void =
+  if (!isAppleHost()) ()
+  else {
+    let bodyOpt = if (strLen(body) > 0) nsDataFromString(body) else None;
+    httpSendDataInternal(reqId, method, url, headersJson, bodyOpt)
+  }
+
+pub def appleHttpSendBytes(reqId: Int, method: String, url: String, headersJson: String, body: ImmArray Char, bodyLen: Int): Void =
+  if (!isAppleHost()) ()
+  else {
+    let n = if (bodyLen < 0) 0 else if (bodyLen > immArrayLen(body)) immArrayLen(body) else bodyLen;
+    let bodyOpt =
+      if (n <= 0) nsDataFromString("")
+      else withBytes(n, (buf: local Ptr) -> {
+        let i = cell 0;
+        while (@i < n) {
+          setByte(buf, @i, charToInt(immArrayGet(body, @i)) & 255);
+          i <- @i + 1
+        };
+        nsDataFromPtr(buf, n)
+      });
+    httpSendDataInternal(reqId, method, url, headersJson, bodyOpt)
+  }
+
+pub def appleHttpSendFileSlice(
+  reqId: Int, method: String, url: String, headersJson: String,
+  handleId: Int, offsetBytes: Int, lenBytes: Int
+): Void =
+  if (!isAppleHost()) ()
+  else {
+    let path = appleFilePath(handleId);
+    if (strLen(path) == 0) {
+      dispatchMainAsync(() -> {
+        cbCarafeOnHttpResponse(reqId, 0, "invalid file handle");
+        appleScheduleRedraw()
+      })
+    } else {
+      let mStr = if (strLen(method) > 0) method else "PUT";
+      let hStr = if (strLen(headersJson) > 0) headersJson else "{}";
+      dispatchGlobalAsync(QosUserInitiated, () -> {
+        withAutoreleasePool(() -> {
+          match nsFileHandleFileHandleForReadingAtPath(nsString(path)) {
+            None -> dispatchMainAsync(() -> {
+              cbCarafeOnHttpResponse(reqId, 0, "failed to open file handle");
+              appleScheduleRedraw()
+            }),
+            Some(fh) -> {
+              let offU = if (offsetBytes > 0) offsetBytes else 0;
+              let lenU = if (lenBytes > 0) lenBytes else 0;
+              nsFileHandleSeekToFileOffset(fh, offU);
+              let sliceOpt = nsFileHandleReadDataOfLength(fh, lenU);
+              nsFileHandleCloseFile(fh);
+              httpSendDataInternal(reqId, mStr, url, hStr, sliceOpt)
+            },
+          }
+        })
+      })
+    }
+  }
+
+pub def appleHttpAbort(reqId: Int): Void = {
+  let cur = mvarTake(gHttpReg);
+  let (tasksRest, taskAddrOpt) = assocRemove(cur.htTasks, reqId);
+  mvarPut(gHttpReg, HttpTaskRegistry {
+    htTasks: tasksRest,
+    htAborted: assocSet(cur.htAborted, reqId, true),
+  });
+  match taskAddrOpt {
+    Some(addr) -> match ptrFromInt(addr) {
+      Some(tp) -> {
+        lmsgVoid0(tp, "cancel");
+        objcReleaseRaw(tp)
+      },
+      None -> (),
+    },
+    None -> (),
+  }
+}
+
+// ============================================================================
+// Streaming SSE (`CarafeSidraSseDelegate` via `ClassBuilder`)
+// ============================================================================
+
+data SseStreamState {
+  sseSubId: Int,
+  sseClosed: Cell Bool,
+  sseSession: Cell (Option (Id NSURLSession)),
+  sseTask: Cell (Option (Id NSURLSessionDataTask)),
+}
+
+def gSseKey: Cell (Option (StateKey SseStreamState)) = cell None
+def gSseStreams: Cell (Map Int (Id NSObject, SseStreamState)) = cell (mapNew())
+
+def sseDidReceiveDataImp(self: Ptr, _cmd: Ptr, _sess: Ptr, _task: Ptr, dataPtr: Ptr): Void = {
+  let _ = (_cmd, _sess, _task);
+  match @gSseKey {
+    Some(sk) -> match stateGet(self, sk) {
+      Some(st) if (!@st.sseClosed && ptrIsNonNull(dataPtr)) -> {
+        let chunk = nsDataRawToString(dataPtr);
+        if (strLen(chunk) > 0) {
+          cbCarafeOnSseChunk(st.sseSubId, chunk);
+          appleScheduleRedraw()
+        }
+      },
+      _ -> (),
+    },
+    None -> (),
+  }
+}
+
+def sseDidCompleteImp(self: Ptr, _cmd: Ptr, _sess: Ptr, _task: Ptr, errPtr: Ptr): Void = {
+  let _ = (_cmd, _sess, _task);
+  match @gSseKey {
+    Some(sk) -> match stateGet(self, sk) {
+      Some(st) if (!@st.sseClosed) -> {
+        let isCancelled = ptrIsNonNull(errPtr) && (lmsgI64_0(errPtr, "code") == -999);
+        if (!isCancelled) {
+          let msg =
+            if (ptrIsNonNull(errPtr)) {
+              let d = lmsg0(errPtr, "localizedDescription");
+              if (ptrIsNonNull(d)) fromNSStringPtr(Some(d)) else "sse closed"
+            } else "sse closed";
+          cbCarafeOnSseError(st.sseSubId, msg);
+          appleScheduleRedraw()
+        }
+      },
+      _ -> (),
+    },
+    None -> (),
+  }
+}
+
+def ensureSseDelegateClass(): Option (StateKey SseStreamState) = match @gSseKey {
+  Some(k) -> Some(k),
+  None -> match classBuilderNew("NSObject", "CarafeSidraSseDelegate") {
+    None -> None,
+    Some(b) -> {
+      let _ = classBuilderAddMethod(b, "URLSession:dataTask:didReceiveData:", fnPtrTyped(sseDidReceiveDataImp));
+      let _ = classBuilderAddMethod(b, "URLSession:task:didCompleteWithError:", fnPtrTyped(sseDidCompleteImp));
+      let sk = classBuilderRegister(b);
+      gSseKey <- Some(sk);
+      Some(sk)
+    },
+  },
+}
+
+pub def appleSseOpen(subId: Int, url: String): Void =
+  if (!isAppleHost()) ()
+  else withAutoreleasePool(() -> {
+    appleSseClose(subId);
+    match ensureSseDelegateClass() {
+      None -> (),
+      Some(sk) -> {
+        let delRaw = msgSend0(msgSend0(objcClass("CarafeSidraSseDelegate"), objcSel("alloc")), objcSel("init"));
+        if (ptrIsNonNull(delRaw)) {
+          let delId: Id NSObject = idAdopt(delRaw);
+          let st = SseStreamState {
+            sseSubId: subId,
+            sseClosed: cell false,
+            sseSession: cell None,
+            sseTask: cell None,
+          };
+          let _ = stateSet(delRaw, sk, st);
+          match nsurlURLWithString(nsString(url)) {
+            None -> (),
+            Some(nsUrl) -> {
+              let cfg = nsurlSessionConfigurationDefaultSessionConfiguration();
+              nsurlSessionConfigurationSetTimeoutIntervalForRequest(cfg, 3600.0);
+              let mainQ = nsOperationQueueMainQueue();
+              let sessOpt = withId(cfg, (cp: local Ptr) -> withId(delId, (dp: local Ptr) -> withId(mainQ, (qp: local Ptr) ->
+                c_msgSessionWithCfgDelQ(cls("NSURLSession"), sel("sessionWithConfiguration:delegate:delegateQueue:"), cp, dp, qp)
+              )));
+              match sessOpt {
+                Some(sessRaw) -> {
+                  let sessId: Id NSURLSession = idRetain(sessRaw);
+                  let req = nsMutableURLRequestRequestWithURL(nsUrl);
+                  nsMutableURLRequestSetValueForHTTPHeaderField(req, Some(nsString("text/event-stream")), nsString("Accept"));
+                  let task = nsurlSessionDataTaskWithRequest(sessId, req);
+                  st.sseSession <- Some(sessId);
+                  st.sseTask <- Some(task);
+                  nsurlSessionTaskResume(task)
+                },
+                None -> (),
+              }
+            },
+          };
+          mapInsert(@gSseStreams, subId, (delId, st))
+        }
+      },
+    }
+  })
+
+pub def appleSseClose(subId: Int): Void =
+  if (!isAppleHost()) ()
+  else withAutoreleasePool(() -> {
+    match mapGet(@gSseStreams, subId) {
+      None -> (),
+      Some((_, st)) -> {
+        st.sseClosed <- true;
+        match @st.sseTask { Some(t) -> nsurlSessionTaskCancel(t), None -> () };
+        match @st.sseSession { Some(s) -> nsurlSessionInvalidateAndCancel(s), None -> () };
+        st.sseTask <- None;
+        st.sseSession <- None;
+        let _ = mapRemove(@gSseStreams, subId);
+        ()
+      },
+    }
+  })
+
+// ============================================================================
+// Timers (`NSTimer` on `NSRunLoopCommonModes`)
+// ============================================================================
+
+def gTimers: Cell (Map Int (Id NSTimer)) = cell (mapNew())
+
+pub def appleTimerStart(timerId: Int, delayMs: Int, repeat: Bool): Void =
+  if (!isAppleHost()) ()
+  else withAutoreleasePool(() -> {
+    appleTimerStop(timerId);
+    let rawSec = intToFloat(delayMs) / 1000.0;
+    let sec = if (rawSec > 0.001) rawSec else 0.001;
+    let tm = nsTimerScheduledTimerWithTimeIntervalRepeatsBlock(sec, repeat, (_t: Ptr) -> {
+      if (!repeat) { let _ = mapRemove(@gTimers, timerId); () };
+      cbCarafeOnTimer(timerId);
+      appleScheduleRedraw()
+    });
+    let tol = if (sec * 0.1 < 0.05) sec * 0.1 else 0.05;
+    nsTimerSetTolerance(tm, tol);
+    match appleConstPtr("NSRunLoopCommonModes") {
+      Some(modePtr) -> {
+        let rl = nsRunLoopMainRunLoop();
+        withId(rl, (rp: local Ptr) -> withId(tm, (tp: local Ptr) ->
+          c_msgRunLoopAddTimer(rp, sel("addTimer:forMode:"), tp, modePtr)
+        ))
+      },
+      None -> (),
+    };
+    mapInsert(@gTimers, timerId, tm)
+  })
+
+pub def appleTimerStop(timerId: Int): Void =
+  if (!isAppleHost()) ()
+  else withAutoreleasePool(() -> {
+    match mapGet(@gTimers, timerId) {
+      None -> (),
+      Some(tm) -> {
+        nsTimerInvalidate(tm);
+        let _ = mapRemove(@gTimers, timerId);
+        ()
+      },
+    }
+  })

@@ -4,7 +4,7 @@
 
 ## Branch, Worktree & Pull Request Workflow
 
-`main` is gated by `Test & WasmGC Build (linux-x86_64)`. `Test & Native Metal Smoke (darwin-arm64)` runs automatically on `push` to `main`, `workflow_dispatch`, PRs touching `host/apple/**`/`sidra.toml`/`Makefile`, or PRs labeled `run-macos`.
+`main` is gated by `Test & WasmGC Build (linux-x86_64)`. `Test & Native Metal Smoke (darwin-arm64)` runs automatically on `push` to `main`, `workflow_dispatch`, PRs touching `src/apple/**`/`src/native.sdr`/`src/sdk_apple/**`/`host/apple/**`/`sidra.toml`/`Makefile`/`examples/showcase/**`, or PRs labeled `run-macos`.
 
 1. **Never edit or commit directly on `main` in `~/code/carafe`**:
    - Keep `~/code/carafe` strictly on clean `main` (`git pull --ff-only`).
@@ -23,7 +23,8 @@ Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS
 - **L3 Scroll & Virtual Lists**: `src/scroll.sdr` (pure Sidra inertia/rubber-band/spring physics & `ScrollSnapshot`), `src/list.sdr` (unified fixed + variable-height `virtualList`, `VirtualListController` with `scrollToKey`/`revealKey`/`keyOffsetY`, SMT-verified window slicing & `verify/list_protocol.sdr`).
 - **L4 Motion & Compositor**: `src/anim.sdr` (per-`Runtime` animation clock & springs), `src/motion.sdr` (`AutoLayer`, `TransitionSpec`, `presence`, `crossfadeReveal`, `enterMotion`).
 - **L5 Surfaces, Navigation & Focus**: `src/overlay.sdr` (4 unified animated headless primitives: `popover`, `modal`, `adaptiveSheet`, `toastHost`; priority ranks, closing pointer lockout, symmetric reversal & `CoreOverlayStyle` hook), `src/nav.sdr` (`NavigationStack`, `AdaptiveSplit`, `navTrackAnimating`, 120Hz swipe-back), `src/focus.sdr` (unified Responder/Shortcut/Dismiss chain).
-- **External L6 Component Library**: `theme`, `icon`, `ui`, `form`, `markdown`, and `chart` live in [`sidra-lang/carafe-components`](https://github.com/sidra-lang/carafe-components). `carafe` core itself has **zero** external Sidra package dependencies and exposes `CoreThemeHooks` (`src/app.sdr`) and `CoreOverlayStyle` (`src/overlay.sdr`) for optional theme integration.
+- **Pure-Sidra Apple Host (`src/apple/*`, `src/sdk_apple/*`, `src/native.sdr`)**: Zero Objective-C (`.m`/`.mm`) source files and zero `owns_main = true` / `boot_symbol` entry preemption. Native macOS/iOS/Windows apps own `main()` directly and call `carafe.native.runNativeApp()`. `src/apple/` implements SVG rasterization (`svg.sdr`), async HTTP/SSE/Timer/FileHandle/CoreText font config (`async_host.sdr`), Metal Uber renderer & 3-page glyph atlas (`metal_renderer.sdr`), macOS AppKit shell (`macos.sdr`), and iOS UIKit shell (`ios.sdr`) using `sidra-lang/objc.sdr` + `objc-bindgen` bindings (`src/sdk_apple/*`, config in `tools/objc-bindgen-apple.toml`). `host/apple/carafe_host_abi_stubs.c` contains only unreachable link-time fallback stubs for the Web/Windows/Android `extern "carafe_host_*"` declarations in `src/host.sdr`.
+- **External L6 Component Library**: `theme`, `icon`, `ui`, `form`, `markdown`, and `chart` live in [`sidra-lang/carafe-components`](https://github.com/sidra-lang/carafe-components). `carafe` core itself depends only on `sidra-lang/objc.sdr` (for the pure-Sidra Apple native host) and exposes `CoreThemeHooks` (`src/app.sdr`) and `CoreOverlayStyle` (`src/overlay.sdr`) for optional theme integration.
 
 ## Architectural Invariants
 
@@ -55,7 +56,7 @@ Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS
    - Every continuous frame-driven interaction (scrolling, finger drag, tab/page transitions, overlay/zoom motion) must share the same GPU compositor fast path (`DirtyComposite` / layer transforms + 120Hz interactive drag cadence) across both interactive drag and inertia/easing frames, demoting cleanly back to Base Layer 0 at rest — never triggering per-frame `DirtyLayout`, `DirtyPaint`, or UI rebuilds on Base/page layers (isolate concurrent header chrome in fixed-size layers).
    - Every new or modified continuous interaction/transition path must ship with regression tests asserting both zero per-frame Base/page relayout & rebuild during motion and cross-transition state invariants (scroll persistence, zero blank first frame, preview-to-settled alignment).
 5. **Host ABI parity**:
-   - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `host/apple/carafe_apple_core.h`, `host/apple/carafe_macos.m`, `host/apple/carafe_ios.m`, `host/windows/carafe_win.cpp`, `host/android/carafe_android.c`, and `host/web/carafe.js`.
+   - Any change to `src/paint.sdr` command layout or `src/host.sdr` externs must stay strictly synchronized across `src/apple/` (pure-Sidra Metal/AppKit/UIKit), `host/windows/carafe_win.cpp`, `host/android/carafe_android.c`, and `host/web/carafe.js`.
 6. **Sidra Taste & Flat Visual Identity**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Rect { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
@@ -69,12 +70,12 @@ Carafe is organized as a strictly acyclic, pure-Sidra layered DAG (zero L3 / CPS
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
 MACOSX_DEPLOYMENT_TARGET=14.0 make verify          # IEEE contracts + --float-model real geometry + --equiv compScroll
 MACOSX_DEPLOYMENT_TARGET=14.0 make verify-protocol # 8 protocols with --induction (∞-step proofs)
-MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test          # core headless + pure-Sidra Apple SVG/Metal/AppKit/iOS specs
 make check-host-budget
 make showcase-web && node tests/web_wasm_smoke.mjs
 node tests/web_renderer_test.mjs  # Chrome or CHROME_BIN
-make test-apple-svg test-apple-renderer  # macOS
 MACOSX_DEPLOYMENT_TARGET=14.0 make showcase-native && ./build/carafe-showcase --smoke
+MACOSX_DEPLOYMENT_TARGET=14.0 make showcase-ios-sim
 make showcase-android  # Android ARM64 APK (requires Android SDK + NDK + JDK 17)
 ```
 

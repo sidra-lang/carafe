@@ -2,6 +2,7 @@
 // Thin extern Host ABI shared identically across macOS (Metal + CoreText + AppKit),
 // iOS (Metal + CoreText + UIKit), and Web (`wasm-gc` + WebGL2 + Canvas Glyph Atlas).
 
+use std.option.{Option, Some, None}
 use sys.time.monotonicNanos
 use carafe.color.colorRaw
 use carafe.geom.{KeyModifiers, normalizeModifierMask, keyModifiersFromMask}
@@ -102,7 +103,11 @@ pub extern "carafe_host_clipboard_write" def carafeHostClipboardWrite(text: Stri
 pub extern "carafe_host_clipboard_write_rich" def carafeHostClipboardWriteRich(plain: String, html: String): Void
 pub extern "carafe_host_clipboard_read" def carafeHostClipboardRead(): Void
 pub extern "carafe_host_open_url" def carafeHostOpenUrl(url: String): Void
-pub extern "carafe_host_request_redraw" def carafeHostRequestRedraw(): Void
+extern "carafe_host_request_redraw" def c_carafeHostRequestRedraw(): Void
+pub def carafeHostRequestRedraw(): Void = match @gNativeHostHooks {
+  Some(h) -> h.nhRequestRedraw(),
+  None -> c_carafeHostRequestRedraw(),
+}
 pub extern "carafe_host_reduced_motion" def carafeHostReducedMotion(): Int32
 pub extern "carafe_host_dark_mode" def carafeHostDarkMode(): Int32
 pub extern "carafe_host_native_input_edit_menu" def carafeHostNativeInputEditMenu(): Int32
@@ -155,85 +160,113 @@ pub extern "carafe_host_invalidate_fonts" def carafeHostInvalidateFonts(): Void
 pub extern "carafe_host_window_action" def carafeHostWindowAction(action: Int32): Void
 pub extern "carafe_host_set_window_appearance" def carafeHostSetWindowAppearance(dark: Int32, bgRgba: Int32): Void
 
+/// Pluggable native host hooks registered by pure-Sidra Apple host (`carafe.apple.*`) before `carafe_init`.
+/// Leaves Web (WasmGC), Windows, and Android completely decoupled from `objc` / Apple modules.
+pub data NativeHostHooks {
+  nhEnvHost: () -> HostBridge,
+  nhDarkMode: () -> Bool,
+  nhModifiers: () -> Int,
+  nhRequestRedraw: () -> Void,
+}
+
+def gNativeHostHooks: Cell (Option NativeHostHooks) = cell None
+
+/// Register a native `HostBridge` provider (called by the pure-Sidra Apple host on startup).
+pub def registerNativeHostHooks(hooks: NativeHostHooks): Void =
+  gNativeHostHooks <- Some(hooks)
+
+/// Clear registered native host hooks (useful in deterministic tests).
+pub def clearNativeHostHooks(): Void =
+  gNativeHostHooks <- None
+
 /// Query whether the host OS / browser currently prefers dark appearance (`prefers-color-scheme: dark`).
-pub def systemDarkMode(): Bool = carafeHostDarkMode() != 0i32
+pub def systemDarkMode(): Bool = match @gNativeHostHooks {
+  Some(h) -> h.nhDarkMode(),
+  None -> carafeHostDarkMode() != 0i32,
+}
 
 /// Query the live host keyboard modifier bitmask normalized to the 4 defined bits (`0..15`).
-pub def hostModifierMask(): Int = normalizeModifierMask(i32ToInt(carafeHostModifiers()))
+pub def hostModifierMask(): Int = match @gNativeHostHooks {
+  Some(h) -> normalizeModifierMask(h.nhModifiers()),
+  None -> normalizeModifierMask(i32ToInt(carafeHostModifiers())),
+}
 
 /// Query the live host keyboard modifier state as a structured `KeyModifiers` value.
-pub def keyModifiers(): KeyModifiers = keyModifiersFromMask(i32ToInt(carafeHostModifiers()))
+pub def keyModifiers(): KeyModifiers = keyModifiersFromMask(hostModifierMask())
 
 /// Build the platform `HostBridge` backed by the active Native (macOS/iOS) or WasmGC host.
-pub def envHost(): HostBridge = {
-  setNativeInputEditMenu(carafeHostNativeInputEditMenu() != 0i32);
-  HostBridge {
-    measureText: (txt, fid, sz, wt) ->
-      f32ToFloat(carafeHostMeasureText(txt, intToI32(fid), floatToF32(sz), intToI32(wt))),
-    present: (fb: FrameBuffers) -> carafeHostPresent(
-      fb.ops, intToI32(fb.opCount),
-      fb.f32s, intToI32(fb.f32Count),
-      fb.i32s, intToI32(fb.i32Count),
-      fb.strs, intToI32(fb.strCount),
-      intToI32(colorRaw(fb.bgColor))
-    ),
-    presentScroll: (cx, cy, cw, ch, dy, ty, inOv) -> carafeHostPresentScroll(
-      floatToF32(cx), floatToF32(cy), floatToF32(cw), floatToF32(ch),
-      floatToF32(dy), floatToF32(ty), if (inOv) 1i32 else 0i32
-    ) != 0i32,
-    presentElasticScroll: (cx, cy, cw, ch, dy, ty, inOv, bands, bandCount, tailDy) -> carafeHostPresentElasticScroll(
-      floatToF32(cx), floatToF32(cy), floatToF32(cw), floatToF32(ch),
-      floatToF32(dy), floatToF32(ty), if (inOv) 1i32 else 0i32,
-      bands, intToI32(bandCount), floatToF32(tailDy)
-    ) != 0i32,
-    setCursor: c -> carafeHostSetCursor(c),
-    focusIme: (id, txt, x, y, w, h, hint) -> carafeHostFocusIme(
-      intToI32(id), txt, floatToF32(x), floatToF32(y), floatToF32(w), floatToF32(h), hint
-    ),
-    blurIme: () -> carafeHostBlurIme(),
-    asyncHost: AsyncHost {
-      httpSend: (id, m, u, h, b) -> carafeHostHttpSend(intToI32(id), m, u, h, b),
-      httpSendBytes: (id, m, u, h, b, n) -> carafeHostHttpSendBytes(intToI32(id), m, u, h, b, intToI32(n)),
-      httpSendFileSlice: (id, m, u, h, fid, off, n) -> carafeHostHttpSendFileSlice(
-        intToI32(id), m, u, h, intToI32(fid), intToI32(off), intToI32(n)
+pub def envHost(): HostBridge = match @gNativeHostHooks {
+  Some(h) -> h.nhEnvHost(),
+  None -> {
+    setNativeInputEditMenu(carafeHostNativeInputEditMenu() != 0i32);
+    HostBridge {
+      measureText: (txt, fid, sz, wt) ->
+        f32ToFloat(carafeHostMeasureText(txt, intToI32(fid), floatToF32(sz), intToI32(wt))),
+      present: (fb: FrameBuffers) -> carafeHostPresent(
+        fb.ops, intToI32(fb.opCount),
+        fb.f32s, intToI32(fb.f32Count),
+        fb.i32s, intToI32(fb.i32Count),
+        fb.strs, intToI32(fb.strCount),
+        intToI32(colorRaw(fb.bgColor))
       ),
-      httpAbort: id -> carafeHostHttpAbort(intToI32(id)),
-      fileClose: fid -> carafeHostFileClose(intToI32(fid)),
-      filePath: fid -> carafeHostFilePath(intToI32(fid)),
-      sseOpen: (id, u) -> carafeHostSseOpen(intToI32(id), u),
-      sseClose: id -> carafeHostSseClose(intToI32(id)),
-      timerStart: (id, ms, rep) -> carafeHostTimerStart(intToI32(id), intToI32(ms), if (rep) 1i32 else 0i32),
-      timerStop: id -> carafeHostTimerStop(intToI32(id)),
-      clipboardWrite: txt -> carafeHostClipboardWrite(txt),
-      clipboardWriteRich: (plain, html) -> carafeHostClipboardWriteRich(plain, html),
-      clipboardRead: () -> carafeHostClipboardRead(),
-      openUrl: u -> carafeHostOpenUrl(u),
-      requestRedraw: () -> carafeHostRequestRedraw(),
-      pickFiles: (id, accept, multiple, maxBytes) -> carafeHostPickFiles(
-        intToI32(id), accept, if (multiple) 1i32 else 0i32, intToI32(maxBytes)
+      presentScroll: (cx, cy, cw, ch, dy, ty, inOv) -> carafeHostPresentScroll(
+        floatToF32(cx), floatToF32(cy), floatToF32(cw), floatToF32(ch),
+        floatToF32(dy), floatToF32(ty), if (inOv) 1i32 else 0i32
+      ) != 0i32,
+      presentElasticScroll: (cx, cy, cw, ch, dy, ty, inOv, bands, bandCount, tailDy) -> carafeHostPresentElasticScroll(
+        floatToF32(cx), floatToF32(cy), floatToF32(cw), floatToF32(ch),
+        floatToF32(dy), floatToF32(ty), if (inOv) 1i32 else 0i32,
+        bands, intToI32(bandCount), floatToF32(tailDy)
+      ) != 0i32,
+      setCursor: c -> carafeHostSetCursor(c),
+      focusIme: (id, txt, x, y, w, h, hint) -> carafeHostFocusIme(
+        intToI32(id), txt, floatToF32(x), floatToF32(y), floatToF32(w), floatToF32(h), hint
       ),
-      openPathDialog: (id, title, flags) -> carafeHostOpenPathDialog(
-        intToI32(id), title, intToI32(flags)
-      ),
-      savePathDialog: (id, title, suggestedName) -> carafeHostSavePathDialog(
-        intToI32(id), title, suggestedName
-      ),
-      addMenuItem: (menuTitle, itemTitle, keyEquiv, modMask, actionId) -> carafeHostAddMenuItem(
-        menuTitle, itemTitle, keyEquiv, intToI32(modMask), intToI32(actionId)
-      ),
-      setFileDrop: (enabled, maxBytes) -> carafeHostSetFileDrop(
-        if (enabled) 1i32 else 0i32, intToI32(maxBytes)
-      ),
-      uploadImage: (url, dataBase64) -> carafeHostUploadImage(url, dataBase64),
-      configureFontSlot: (slot, familyName, scale, weightOffset, boldWeight) -> carafeHostConfigureFontSlot(
-        intToI32(slot), familyName, floatToF32(scale), intToI32(weightOffset), intToI32(boldWeight)
-      ),
-      invalidateFonts: () -> carafeHostInvalidateFonts(),
-    },
-    nowMs: () -> intToFloat(monotonicNanos()) / 1000000.0,
-    reducedMotion: () -> carafeHostReducedMotion() != 0i32,
-    systemLocale: () -> carafeHostSystemLocale(),
-    windowAction: act -> carafeHostWindowAction(intToI32(act)),
-    setWindowAppearance: (dark, bgRgba) -> carafeHostSetWindowAppearance(if (dark) 1i32 else 0i32, intToI32(bgRgba)),
-  }
+      blurIme: () -> carafeHostBlurIme(),
+      asyncHost: AsyncHost {
+        httpSend: (id, m, u, h, b) -> carafeHostHttpSend(intToI32(id), m, u, h, b),
+        httpSendBytes: (id, m, u, h, b, n) -> carafeHostHttpSendBytes(intToI32(id), m, u, h, b, intToI32(n)),
+        httpSendFileSlice: (id, m, u, h, fid, off, n) -> carafeHostHttpSendFileSlice(
+          intToI32(id), m, u, h, intToI32(fid), intToI32(off), intToI32(n)
+        ),
+        httpAbort: id -> carafeHostHttpAbort(intToI32(id)),
+        fileClose: fid -> carafeHostFileClose(intToI32(fid)),
+        filePath: fid -> carafeHostFilePath(intToI32(fid)),
+        sseOpen: (id, u) -> carafeHostSseOpen(intToI32(id), u),
+        sseClose: id -> carafeHostSseClose(intToI32(id)),
+        timerStart: (id, ms, rep) -> carafeHostTimerStart(intToI32(id), intToI32(ms), if (rep) 1i32 else 0i32),
+        timerStop: id -> carafeHostTimerStop(intToI32(id)),
+        clipboardWrite: txt -> carafeHostClipboardWrite(txt),
+        clipboardWriteRich: (plain, html) -> carafeHostClipboardWriteRich(plain, html),
+        clipboardRead: () -> carafeHostClipboardRead(),
+        openUrl: u -> carafeHostOpenUrl(u),
+        requestRedraw: () -> carafeHostRequestRedraw(),
+        pickFiles: (id, accept, multiple, maxBytes) -> carafeHostPickFiles(
+          intToI32(id), accept, if (multiple) 1i32 else 0i32, intToI32(maxBytes)
+        ),
+        openPathDialog: (id, title, flags) -> carafeHostOpenPathDialog(
+          intToI32(id), title, intToI32(flags)
+        ),
+        savePathDialog: (id, title, suggestedName) -> carafeHostSavePathDialog(
+          intToI32(id), title, suggestedName
+        ),
+        addMenuItem: (menuTitle, itemTitle, keyEquiv, modMask, actionId) -> carafeHostAddMenuItem(
+          menuTitle, itemTitle, keyEquiv, intToI32(modMask), intToI32(actionId)
+        ),
+        setFileDrop: (enabled, maxBytes) -> carafeHostSetFileDrop(
+          if (enabled) 1i32 else 0i32, intToI32(maxBytes)
+        ),
+        uploadImage: (url, dataBase64) -> carafeHostUploadImage(url, dataBase64),
+        configureFontSlot: (slot, familyName, scale, weightOffset, boldWeight) -> carafeHostConfigureFontSlot(
+          intToI32(slot), familyName, floatToF32(scale), intToI32(weightOffset), intToI32(boldWeight)
+        ),
+        invalidateFonts: () -> carafeHostInvalidateFonts(),
+      },
+      nowMs: () -> intToFloat(monotonicNanos()) / 1000000.0,
+      reducedMotion: () -> carafeHostReducedMotion() != 0i32,
+      systemLocale: () -> carafeHostSystemLocale(),
+      windowAction: act -> carafeHostWindowAction(intToI32(act)),
+      setWindowAppearance: (dark, bgRgba) -> carafeHostSetWindowAppearance(if (dark) 1i32 else 0i32, intToI32(bgRgba)),
+    }
+  },
 }
