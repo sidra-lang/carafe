@@ -141,12 +141,12 @@ EXPORTS=(
     carafe_touch_start carafe_touch_move carafe_touch_end carafe_touch_cancel
     carafe_pinch_touch carafe_pinch_zoom
     carafe_scroll_wheel carafe_scroll_wheel_end
-    carafe_key_down carafe_text_input carafe_ime_preedit carafe_ime_commit
+    carafe_key_down carafe_back_action carafe_text_input carafe_ime_preedit carafe_ime_commit
     carafe_ime_info carafe_ime_text carafe_ime_set_selection
     carafe_blur carafe_anim_step_ms
     carafe_on_http_response carafe_on_sse_event carafe_on_sse_chunk carafe_on_sse_error
     carafe_on_timer carafe_on_clipboard carafe_on_image_loaded
-    carafe_set_reduced_motion carafe_invalidate_gpu_state
+    carafe_set_reduced_motion carafe_set_system_locale carafe_invalidate_gpu_state
 )
 for sym in ${EXTRA_EXPORTS[@]+"${EXTRA_EXPORTS[@]}"}; do
     EXPORTS+=("$sym")
