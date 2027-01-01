@@ -37,48 +37,101 @@ import java.util.concurrent.Executors;
  * Thin Android platform IO adapter for `carafe_host_*` externs:
  * HTTP, SSE streaming, timers, clipboard, openUrl, image fetch, IME focus, and system queries.
  * Zero gesture/physics/layout/state logic.
+ *
+ * Process-scoped IO pool and timer registry survive Activity recreation (config changes,
+ * split-screen, or "Don't keep activities") so the long-lived Sidra runtime never hits a
+ * shut-down executor or loses active timers.
  */
 public final class CarafeHostBridge {
     public static final int REQ_CODE_PICK_FILES = 0x4346;
 
-    private final Activity activity;
-    private final CarafeView view;
+    // Process-scoped daemon pool: never shut down on Activity onDestroy().
+    private static final ExecutorService sIoPool = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "carafe-io");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Object sSingletonLock = new Object();
+    private static CarafeHostBridge sShared = null;
+
+    private final Context appContext;
     private final CarafeTextRasterizer rasterizer;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService ioPool = Executors.newCachedThreadPool();
+
+    private volatile Activity activity;
+    private volatile CarafeView view;
 
     private final ConcurrentHashMap<Integer, Runnable> timers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, HttpURLConnection> httpConns = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, HttpURLConnection> sseConns = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, String> fileHandles = new ConcurrentHashMap<>();
-    private int nextFileHandleId = 1;
     private int pendingPickReqId = 0;
     private int pendingPickMaxBytes = 16 * 1024 * 1024;
 
     public CarafeHostBridge(Activity activity, CarafeView view, CarafeTextRasterizer rasterizer) {
+        this.appContext = activity.getApplicationContext();
         this.activity = activity;
         this.view = view;
         this.rasterizer = rasterizer;
     }
 
+    /**
+     * Obtain or rebind the process-level bridge for a newly created `CarafeActivity`.
+     */
+    public static CarafeHostBridge obtain(Activity activity, CarafeView view, CarafeTextRasterizer rasterizer) {
+        synchronized (sSingletonLock) {
+            if (sShared == null) {
+                sShared = new CarafeHostBridge(activity, view, rasterizer);
+            } else {
+                sShared.attach(activity, view);
+            }
+            return sShared;
+        }
+    }
+
+    public void attach(Activity activity, CarafeView view) {
+        this.activity = activity;
+        this.view = view;
+    }
+
+    public void detach(Activity dyingActivity) {
+        if (dyingActivity == null || this.activity == dyingActivity) {
+            this.activity = null;
+            this.view = null;
+        }
+    }
+
+    private void requestViewRedraw() {
+        CarafeView v = this.view;
+        if (v != null) {
+            v.requestRedraw();
+        }
+    }
+
     public void requestRedraw() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            view.requestRedraw();
+            requestViewRedraw();
         } else {
-            mainHandler.post(view::requestRedraw);
+            mainHandler.post(this::requestViewRedraw);
         }
     }
 
     public void focusIme(int inputId, String text, float x, float y, float w, float h, String enterKeyHint) {
-        mainHandler.post(() -> view.focusIme(inputId, text, x, y, w, h, enterKeyHint));
+        mainHandler.post(() -> {
+            CarafeView v = this.view;
+            if (v != null) v.focusIme(inputId, text, x, y, w, h, enterKeyHint);
+        });
     }
 
     public void blurIme() {
-        mainHandler.post(view::blurIme);
+        mainHandler.post(() -> {
+            CarafeView v = this.view;
+            if (v != null) v.blurIme();
+        });
     }
 
     public void httpSend(int reqId, String method, String urlStr, String headersJson, byte[] body) {
-        ioPool.execute(() -> {
+        sIoPool.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(urlStr);
@@ -101,7 +154,7 @@ public final class CarafeHostBridge {
                 if (httpConns.remove(reqId) != null) {
                     mainHandler.post(() -> {
                         CarafeNative.nativeOnHttpResponse(reqId, status, respBody);
-                        view.requestRedraw();
+                        requestViewRedraw();
                     });
                 }
             } catch (Throwable t) {
@@ -109,7 +162,7 @@ public final class CarafeHostBridge {
                     String msg = t.getMessage() != null ? t.getMessage() : t.toString();
                     mainHandler.post(() -> {
                         CarafeNative.nativeOnHttpResponse(reqId, 0, msg);
-                        view.requestRedraw();
+                        requestViewRedraw();
                     });
                 }
             } finally {
@@ -125,11 +178,11 @@ public final class CarafeHostBridge {
         if (path == null) {
             mainHandler.post(() -> {
                 CarafeNative.nativeOnHttpResponse(reqId, 0, "invalid file handle");
-                view.requestRedraw();
+                requestViewRedraw();
             });
             return;
         }
-        ioPool.execute(() -> {
+        sIoPool.execute(() -> {
             try (FileInputStream fis = new FileInputStream(path)) {
                 if (offset > 0) {
                     long skipped = fis.skip(offset);
@@ -151,7 +204,7 @@ public final class CarafeHostBridge {
                 String msg = t.getMessage() != null ? t.getMessage() : "slice read error";
                 mainHandler.post(() -> {
                     CarafeNative.nativeOnHttpResponse(reqId, 0, msg);
-                    view.requestRedraw();
+                    requestViewRedraw();
                 });
             }
         });
@@ -160,7 +213,7 @@ public final class CarafeHostBridge {
     public void httpAbort(int reqId) {
         HttpURLConnection conn = httpConns.remove(reqId);
         if (conn != null) {
-            ioPool.execute(() -> {
+            sIoPool.execute(() -> {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
             });
         }
@@ -180,7 +233,7 @@ public final class CarafeHostBridge {
 
     public void sseOpen(int subId, String urlStr) {
         sseClose(subId);
-        ioPool.execute(() -> {
+        sIoPool.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(urlStr);
@@ -188,6 +241,8 @@ public final class CarafeHostBridge {
                 sseConns.put(subId, conn);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "text/event-stream");
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("Cache-Control", "no-cache");
                 conn.setConnectTimeout(20000);
                 conn.setReadTimeout(0);
                 int status = conn.getResponseCode();
@@ -201,14 +256,14 @@ public final class CarafeHostBridge {
                         final String chunk = new String(buf, 0, n, StandardCharsets.UTF_8);
                         mainHandler.post(() -> {
                             CarafeNative.nativeOnSseChunk(subId, chunk);
-                            view.requestRedraw();
+                            requestViewRedraw();
                         });
                     }
                 }
                 if (sseConns.remove(subId) != null) {
                     mainHandler.post(() -> {
                         CarafeNative.nativeOnSseError(subId, "sse closed");
-                        view.requestRedraw();
+                        requestViewRedraw();
                     });
                 }
             } catch (Throwable t) {
@@ -216,7 +271,7 @@ public final class CarafeHostBridge {
                     String msg = t.getMessage() != null ? t.getMessage() : "sse error";
                     mainHandler.post(() -> {
                         CarafeNative.nativeOnSseError(subId, msg);
-                        view.requestRedraw();
+                        requestViewRedraw();
                     });
                 }
             } finally {
@@ -230,7 +285,7 @@ public final class CarafeHostBridge {
     public void sseClose(int subId) {
         HttpURLConnection conn = sseConns.remove(subId);
         if (conn != null) {
-            ioPool.execute(() -> {
+            sIoPool.execute(() -> {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
             });
         }
@@ -248,7 +303,7 @@ public final class CarafeHostBridge {
                 mainHandler.postDelayed(box[0], delay);
             }
             CarafeNative.nativeOnTimer(timerId);
-            view.requestRedraw();
+            requestViewRedraw();
         };
         timers.put(timerId, box[0]);
         mainHandler.postDelayed(box[0], delay);
@@ -263,7 +318,7 @@ public final class CarafeHostBridge {
 
     public void clipboardWrite(String plain, String html) {
         mainHandler.post(() -> {
-            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipboardManager cm = (ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm == null) return;
             ClipData clip = (html != null && !html.isEmpty())
                 ? ClipData.newHtmlText("carafe", plain != null ? plain : "", html)
@@ -275,17 +330,17 @@ public final class CarafeHostBridge {
     public void clipboardRead() {
         mainHandler.post(() -> {
             String out = "";
-            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipboardManager cm = (ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip()) {
                 ClipData cd = cm.getPrimaryClip();
                 if (cd != null && cd.getItemCount() > 0) {
-                    CharSequence cs = cd.getItemAt(0).coerceToText(activity);
+                    CharSequence cs = cd.getItemAt(0).coerceToText(appContext);
                     if (cs != null) out = cs.toString();
                 }
             }
             final String text = out;
             CarafeNative.nativeOnClipboard(text);
-            view.requestRedraw();
+            requestViewRedraw();
         });
     }
 
@@ -294,7 +349,13 @@ public final class CarafeHostBridge {
         mainHandler.post(() -> {
             try {
                 Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                activity.startActivity(i);
+                Activity act = this.activity;
+                if (act != null && !act.isFinishing()) {
+                    act.startActivity(i);
+                } else {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    appContext.startActivity(i);
+                }
             } catch (Throwable ignored) {}
         });
     }
@@ -302,7 +363,7 @@ public final class CarafeHostBridge {
     public int reducedMotion() {
         try {
             float scale = Settings.Global.getFloat(
-                activity.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f
+                appContext.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f
             );
             return scale <= 0.0f ? 1 : 0;
         } catch (Throwable ignored) {
@@ -311,7 +372,9 @@ public final class CarafeHostBridge {
     }
 
     public int darkMode() {
-        int uiMode = activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        Activity act = this.activity;
+        Context ctx = act != null ? act : appContext;
+        int uiMode = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         return uiMode == Configuration.UI_MODE_NIGHT_YES ? 1 : 0;
     }
 
@@ -322,7 +385,9 @@ public final class CarafeHostBridge {
 
     public void setWindowAppearance(boolean dark, int bgRgba) {
         mainHandler.post(() -> {
-            Window w = activity.getWindow();
+            Activity act = this.activity;
+            if (act == null || act.isFinishing()) return;
+            Window w = act.getWindow();
             if (w == null) return;
             int r = (bgRgba >>> 24) & 0xFF;
             int g = (bgRgba >>> 16) & 0xFF;
@@ -349,17 +414,19 @@ public final class CarafeHostBridge {
     public void fetchImageAsync(String urlStr) {
         if (urlStr == null || urlStr.isEmpty()) return;
         if (urlStr.startsWith("data:")) {
-            Bitmap bmp = rasterizer.decodeImageBase64(urlStr);
-            mainHandler.post(() -> {
-                CarafeNative.nativeOnImageBitmap(
-                    urlStr, bmp, bmp != null ? bmp.getWidth() : -1, bmp != null ? bmp.getHeight() : -1
-                );
-                if (bmp != null) bmp.recycle();
-                view.requestRedraw();
+            sIoPool.execute(() -> {
+                Bitmap bmp = rasterizer.decodeImageBase64(urlStr);
+                mainHandler.post(() -> {
+                    CarafeNative.nativeOnImageBitmap(
+                        urlStr, bmp, bmp != null ? bmp.getWidth() : -1, bmp != null ? bmp.getHeight() : -1
+                    );
+                    if (bmp != null) bmp.recycle();
+                    requestViewRedraw();
+                });
             });
             return;
         }
-        ioPool.execute(() -> {
+        sIoPool.execute(() -> {
             Bitmap bmp = null;
             HttpURLConnection conn = null;
             try {
@@ -385,7 +452,7 @@ public final class CarafeHostBridge {
                     decoded != null ? decoded.getHeight() : -1
                 );
                 if (decoded != null) decoded.recycle();
-                view.requestRedraw();
+                requestViewRedraw();
             });
         });
     }
@@ -394,13 +461,18 @@ public final class CarafeHostBridge {
         pendingPickReqId = reqId;
         pendingPickMaxBytes = maxBytes > 0 ? maxBytes : (16 * 1024 * 1024);
         mainHandler.post(() -> {
+            Activity act = this.activity;
+            if (act == null || act.isFinishing()) {
+                CarafeNative.nativeOnFilePicked(reqId, "", "", 0, "", "picker unavailable");
+                return;
+            }
             try {
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 String mime = (accept != null && accept.contains("/") && !accept.contains(",")) ? accept.trim() : "*/*";
                 intent.setType(mime);
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
-                activity.startActivityForResult(intent, REQ_CODE_PICK_FILES);
+                act.startActivityForResult(intent, REQ_CODE_PICK_FILES);
             } catch (Throwable t) {
                 CarafeNative.nativeOnFilePicked(reqId, "", "", 0, "", "picker unavailable");
             }
@@ -413,8 +485,8 @@ public final class CarafeHostBridge {
         if (uri == null) return;
         final int reqId = pendingPickReqId;
         final int limit = pendingPickMaxBytes;
-        ioPool.execute(() -> {
-            try (InputStream is = activity.getContentResolver().openInputStream(uri)) {
+        sIoPool.execute(() -> {
+            try (InputStream is = appContext.getContentResolver().openInputStream(uri)) {
                 if (is == null) throw new java.io.IOException("cannot open uri");
                 byte[] raw = readAllBytes(is);
                 if (raw.length > limit) {
@@ -423,7 +495,7 @@ public final class CarafeHostBridge {
                     ));
                     return;
                 }
-                String mime = activity.getContentResolver().getType(uri);
+                String mime = appContext.getContentResolver().getType(uri);
                 String b64 = Base64.encodeToString(raw, Base64.NO_WRAP);
                 mainHandler.post(() -> {
                     CarafeNative.nativeOnFilePicked(
@@ -434,7 +506,7 @@ public final class CarafeHostBridge {
                         b64,
                         ""
                     );
-                    view.requestRedraw();
+                    requestViewRedraw();
                 });
             } catch (Throwable t) {
                 String msg = t.getMessage() != null ? t.getMessage() : "read failed";
@@ -443,18 +515,12 @@ public final class CarafeHostBridge {
         });
     }
 
+    /**
+     * Kept for backwards compatibility; detaches the current Activity/View without tearing down
+     * the process-level IO executor or Sidra timers.
+     */
     public void dispose() {
-        for (Runnable r : timers.values()) mainHandler.removeCallbacks(r);
-        timers.clear();
-        for (HttpURLConnection c : httpConns.values()) {
-            try { c.disconnect(); } catch (Throwable ignored) {}
-        }
-        httpConns.clear();
-        for (HttpURLConnection c : sseConns.values()) {
-            try { c.disconnect(); } catch (Throwable ignored) {}
-        }
-        sseConns.clear();
-        ioPool.shutdownNow();
+        detach(this.activity);
     }
 
     private static void applyHeaders(HttpURLConnection conn, String headersJson) {
