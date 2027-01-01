@@ -2,40 +2,52 @@ package org.sidralang.carafe;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.webkit.MimeTypeMap;
 
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Thin Android platform IO adapter for `carafe_host_*` externs:
- * HTTP, SSE streaming, timers, clipboard, openUrl, image fetch, IME focus, and system queries.
+ * HTTP, SSE streaming, timers, clipboard (+ image paste), FileProvider-safe openUrl,
+ * async image fetch/decode with recycle, streaming multi-file picker, IME focus, and system queries.
  * Zero gesture/physics/layout/state logic.
  *
  * Process-scoped IO pool and timer registry survive Activity recreation (config changes,
@@ -44,6 +56,8 @@ import java.util.concurrent.Executors;
  */
 public final class CarafeHostBridge {
     public static final int REQ_CODE_PICK_FILES = 0x4346;
+    private static final int MAX_FALLBACK_BASE64_BYTES = 4 * 1024 * 1024;
+    private static final long STALE_UPLOAD_TTL_MS = 2L * 3600L * 1000L;
 
     // Process-scoped daemon pool: never shut down on Activity onDestroy().
     private static final ExecutorService sIoPool = Executors.newCachedThreadPool(r -> {
@@ -53,6 +67,7 @@ public final class CarafeHostBridge {
     });
     private static final Object sSingletonLock = new Object();
     private static CarafeHostBridge sShared = null;
+    private static final AtomicInteger sFileHandleSeq = new AtomicInteger(1);
 
     private final Context appContext;
     private final CarafeTextRasterizer rasterizer;
@@ -65,14 +80,16 @@ public final class CarafeHostBridge {
     private final ConcurrentHashMap<Integer, HttpURLConnection> httpConns = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, HttpURLConnection> sseConns = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, String> fileHandles = new ConcurrentHashMap<>();
-    private int pendingPickReqId = 0;
-    private int pendingPickMaxBytes = 16 * 1024 * 1024;
+    private final ConcurrentHashMap<String, AtomicLong> imageDecodeGen = new ConcurrentHashMap<>();
+    private volatile int pendingPickReqId = 0;
+    private volatile int pendingPickMaxBytes = 16 * 1024 * 1024;
 
     public CarafeHostBridge(Activity activity, CarafeView view, CarafeTextRasterizer rasterizer) {
         this.appContext = activity.getApplicationContext();
         this.activity = activity;
         this.view = view;
         this.rasterizer = rasterizer;
+        sweepStaleUploadTempFilesAsync();
     }
 
     /**
@@ -85,6 +102,12 @@ public final class CarafeHostBridge {
             } else {
                 sShared.attach(activity, view);
             }
+            return sShared;
+        }
+    }
+
+    public static CarafeHostBridge shared() {
+        synchronized (sSingletonLock) {
             return sShared;
         }
     }
@@ -185,9 +208,13 @@ public final class CarafeHostBridge {
         sIoPool.execute(() -> {
             try (FileInputStream fis = new FileInputStream(path)) {
                 if (offset > 0) {
-                    long skipped = fis.skip(offset);
-                    if (skipped < offset) {
-                        throw new java.io.EOFException("short skip");
+                    long rem = offset;
+                    while (rem > 0) {
+                        long skipped = fis.skip(rem);
+                        if (skipped <= 0) {
+                            throw new java.io.EOFException("short skip");
+                        }
+                        rem -= skipped;
                     }
                 }
                 int want = Math.max(0, len);
@@ -247,7 +274,7 @@ public final class CarafeHostBridge {
                 conn.setReadTimeout(0);
                 int status = conn.getResponseCode();
                 if (status < 200 || status >= 300) {
-                    throw new java.io.IOException("HTTP " + status);
+                    throw new IOException("HTTP " + status);
                 }
                 try (InputStream is = conn.getInputStream()) {
                     byte[] buf = new byte[4096];
@@ -329,18 +356,53 @@ public final class CarafeHostBridge {
 
     public void clipboardRead() {
         mainHandler.post(() -> {
-            String out = "";
             ClipboardManager cm = (ClipboardManager) appContext.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip()) {
                 ClipData cd = cm.getPrimaryClip();
                 if (cd != null && cd.getItemCount() > 0) {
-                    CharSequence cs = cd.getItemAt(0).coerceToText(appContext);
-                    if (cs != null) out = cs.toString();
+                    ClipData.Item item = cd.getItemAt(0);
+                    Uri uri = item.getUri();
+                    if (uri != null && CarafeNative.nativeFilePasteInfo(0) > 0) {
+                        String mime = appContext.getContentResolver().getType(uri);
+                        if (mime != null && !mime.startsWith("text/")) {
+                            deliverPastedContentUri(uri, cd.getDescription(), null);
+                            return;
+                        }
+                    }
+                    CharSequence cs = item.coerceToText(appContext);
+                    String text = cs != null ? cs.toString() : "";
+                    CarafeNative.nativeOnClipboard(text);
+                    requestViewRedraw();
+                    return;
                 }
             }
-            final String text = out;
-            CarafeNative.nativeOnClipboard(text);
+            CarafeNative.nativeOnClipboard("");
             requestViewRedraw();
+        });
+    }
+
+    /**
+     * Stream a pasted image/file URI (from Android IME {@code commitContent} or clipboard) into a
+     * managed temp file and deliver it via {@code carafe_on_file_handle("paste", ...)} without OOM.
+     */
+    public void deliverPastedContentUri(Uri uri, ClipDescription desc, Runnable onFinished) {
+        if (uri == null) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+        int pasteNodeId = CarafeNative.nativeFilePasteInfo(1);
+        int pasteLimit = CarafeNative.nativeFilePasteInfo(2);
+        final int nodeId = pasteNodeId;
+        final int limit = pasteLimit > 0 ? pasteLimit : (16 * 1024 * 1024);
+
+        sIoPool.execute(() -> {
+            try {
+                deliverContentUriAsHandle("paste", nodeId, uri, desc, limit);
+            } finally {
+                if (onFinished != null) {
+                    try { onFinished.run(); } catch (Throwable ignored) {}
+                }
+            }
         });
     }
 
@@ -348,13 +410,28 @@ public final class CarafeHostBridge {
         if (url == null || url.isEmpty()) return;
         mainHandler.post(() -> {
             try {
-                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                Uri parsed = Uri.parse(url);
+                Intent intent;
+                if ("file".equalsIgnoreCase(parsed.getScheme())) {
+                    String path = parsed.getPath();
+                    if (path == null || path.isEmpty()) return;
+                    File f = new File(path);
+                    if (!f.exists() || !f.isFile()) return;
+                    String authority = appContext.getPackageName() + ".fileprovider";
+                    Uri contentUri = CarafeFileProvider.getUriForFile(appContext, authority, f);
+                    String mime = CarafeFileProvider.guessMimeType(f);
+                    intent = new Intent(Intent.ACTION_VIEW);
+                    intent.setDataAndType(contentUri, mime);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } else {
+                    intent = new Intent(Intent.ACTION_VIEW, parsed);
+                }
                 Activity act = this.activity;
                 if (act != null && !act.isFinishing()) {
-                    act.startActivity(i);
+                    act.startActivity(intent);
                 } else {
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    appContext.startActivity(i);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    appContext.startActivity(intent);
                 }
             } catch (Throwable ignored) {}
         });
@@ -411,19 +488,42 @@ public final class CarafeHostBridge {
         });
     }
 
+    /**
+     * Off-UI-thread Base64 image decoding for {@code carafe_host_upload_image} with per-URL
+     * latest-wins ordering and guaranteed {@link Bitmap#recycle()} after GL texture upload.
+     */
+    public void uploadImageBase64Async(String urlStr, String dataBase64) {
+        if (urlStr == null || urlStr.isEmpty() || dataBase64 == null || dataBase64.isEmpty()) return;
+        AtomicLong genBox = imageDecodeGen.computeIfAbsent(urlStr, k -> new AtomicLong(0));
+        final long myGen = genBox.incrementAndGet();
+        sIoPool.execute(() -> {
+            if (genBox.get() != myGen) return;
+            Bitmap bmp = rasterizer.decodeImageBase64(dataBase64);
+            if (genBox.get() != myGen) {
+                if (bmp != null) bmp.recycle();
+                return;
+            }
+            final Bitmap decoded = bmp;
+            mainHandler.post(() -> {
+                try {
+                    if (genBox.get() != myGen) return;
+                    CarafeNative.nativeOnImageBitmap(
+                        urlStr, decoded,
+                        decoded != null ? decoded.getWidth() : -1,
+                        decoded != null ? decoded.getHeight() : -1
+                    );
+                    requestViewRedraw();
+                } finally {
+                    if (decoded != null) decoded.recycle();
+                }
+            });
+        });
+    }
+
     public void fetchImageAsync(String urlStr) {
         if (urlStr == null || urlStr.isEmpty()) return;
         if (urlStr.startsWith("data:")) {
-            sIoPool.execute(() -> {
-                Bitmap bmp = rasterizer.decodeImageBase64(urlStr);
-                mainHandler.post(() -> {
-                    CarafeNative.nativeOnImageBitmap(
-                        urlStr, bmp, bmp != null ? bmp.getWidth() : -1, bmp != null ? bmp.getHeight() : -1
-                    );
-                    if (bmp != null) bmp.recycle();
-                    requestViewRedraw();
-                });
-            });
+            uploadImageBase64Async(urlStr, urlStr);
             return;
         }
         sIoPool.execute(() -> {
@@ -446,13 +546,16 @@ public final class CarafeHostBridge {
             }
             final Bitmap decoded = bmp;
             mainHandler.post(() -> {
-                CarafeNative.nativeOnImageBitmap(
-                    urlStr, decoded,
-                    decoded != null ? decoded.getWidth() : -1,
-                    decoded != null ? decoded.getHeight() : -1
-                );
-                if (decoded != null) decoded.recycle();
-                requestViewRedraw();
+                try {
+                    CarafeNative.nativeOnImageBitmap(
+                        urlStr, decoded,
+                        decoded != null ? decoded.getWidth() : -1,
+                        decoded != null ? decoded.getHeight() : -1
+                    );
+                    requestViewRedraw();
+                } finally {
+                    if (decoded != null) decoded.recycle();
+                }
             });
         });
     }
@@ -469,8 +572,15 @@ public final class CarafeHostBridge {
             try {
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
-                String mime = (accept != null && accept.contains("/") && !accept.contains(",")) ? accept.trim() : "*/*";
-                intent.setType(mime);
+                String[] mimes = parseAcceptMimeTypes(accept);
+                if (mimes.length == 1) {
+                    intent.setType(mimes[0]);
+                } else if (mimes.length > 1) {
+                    intent.setType("*/*");
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+                } else {
+                    intent.setType("*/*");
+                }
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
                 act.startActivityForResult(intent, REQ_CODE_PICK_FILES);
             } catch (Throwable t) {
@@ -481,37 +591,236 @@ public final class CarafeHostBridge {
 
     public void onFilePickerResult(int resultCode, Intent data) {
         if (resultCode != Activity.RESULT_OK || data == null) return;
-        Uri uri = data.getData();
-        if (uri == null) return;
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else {
+            Uri single = data.getData();
+            if (single != null) uris.add(single);
+        }
+        if (uris.isEmpty()) return;
+
         final int reqId = pendingPickReqId;
         final int limit = pendingPickMaxBytes;
         sIoPool.execute(() -> {
-            try (InputStream is = appContext.getContentResolver().openInputStream(uri)) {
-                if (is == null) throw new java.io.IOException("cannot open uri");
-                byte[] raw = readAllBytes(is);
-                if (raw.length > limit) {
-                    mainHandler.post(() -> CarafeNative.nativeOnFilePicked(
-                        reqId, "file", "application/octet-stream", raw.length, "", "file exceeds size limit"
-                    ));
-                    return;
+            for (Uri uri : uris) {
+                deliverContentUriAsHandle("pick", reqId, uri, null, limit);
+            }
+        });
+    }
+
+    private void deliverContentUriAsHandle(
+        String kind, int targetId, Uri uri, ClipDescription desc, int limitBytes
+    ) {
+        ContentResolver cr = appContext.getContentResolver();
+        String mime = null;
+        try { mime = cr.getType(uri); } catch (Throwable ignored) {}
+        if ((mime == null || mime.isEmpty()) && desc != null && desc.getMimeTypeCount() > 0) {
+            mime = desc.getMimeType(0);
+        }
+        if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+
+        String displayName = queryDisplayName(cr, uri, mime);
+        long reportedSize = queryReportedSize(cr, uri);
+        if (reportedSize > 0 && reportedSize > limitBytes) {
+            final int sz = reportedSize > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) reportedSize;
+            final String fName = displayName;
+            final String fMime = mime;
+            mainHandler.post(() -> {
+                if (!CarafeNative.nativeOnFileHandle(kind, targetId, 0, fName, fMime, sz, "file exceeds size limit")) {
+                    if ("paste".equals(kind)) {
+                        CarafeNative.nativeOnFilePasted(targetId, fName, fMime, sz, "", "file exceeds size limit");
+                    } else {
+                        CarafeNative.nativeOnFilePicked(targetId, fName, fMime, sz, "", "file exceeds size limit");
+                    }
                 }
-                String mime = appContext.getContentResolver().getType(uri);
-                String b64 = Base64.encodeToString(raw, Base64.NO_WRAP);
+                requestViewRedraw();
+            });
+            return;
+        }
+
+        File uploadDir = new File(appContext.getCacheDir(), "carafe_uploads");
+        uploadDir.mkdirs();
+        int handleId = sFileHandleSeq.getAndIncrement();
+        File tmpFile = new File(uploadDir, kind + "_" + handleId + "_" + System.currentTimeMillis() + ".bin");
+        long total = 0;
+        boolean exceeded = false;
+        try (InputStream is = cr.openInputStream(uri)) {
+            if (is == null) throw new IOException("cannot open uri");
+            try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    total += n;
+                    if (total > limitBytes) {
+                        exceeded = true;
+                        break;
+                    }
+                    fos.write(buf, 0, n);
+                }
+            }
+        } catch (Throwable t) {
+            tmpFile.delete();
+            String msg = t.getMessage() != null ? t.getMessage() : "read failed";
+            final String fName = displayName;
+            final String fMime = mime;
+            mainHandler.post(() -> {
+                if (!CarafeNative.nativeOnFileHandle(kind, targetId, 0, fName, fMime, 0, msg)) {
+                    if ("paste".equals(kind)) {
+                        CarafeNative.nativeOnFilePasted(targetId, fName, fMime, 0, "", msg);
+                    } else {
+                        CarafeNative.nativeOnFilePicked(targetId, fName, fMime, 0, "", msg);
+                    }
+                }
+                requestViewRedraw();
+            });
+            return;
+        }
+
+        if (exceeded) {
+            tmpFile.delete();
+            final int sz = total > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
+            final String fName = displayName;
+            final String fMime = mime;
+            mainHandler.post(() -> {
+                if (!CarafeNative.nativeOnFileHandle(kind, targetId, 0, fName, fMime, sz, "file exceeds size limit")) {
+                    if ("paste".equals(kind)) {
+                        CarafeNative.nativeOnFilePasted(targetId, fName, fMime, sz, "", "file exceeds size limit");
+                    } else {
+                        CarafeNative.nativeOnFilePicked(targetId, fName, fMime, sz, "", "file exceeds size limit");
+                    }
+                }
+                requestViewRedraw();
+            });
+            return;
+        }
+
+        fileHandles.put(handleId, tmpFile.getAbsolutePath());
+        final int finalSize = (int) total;
+        final String fName = displayName;
+        final String fMime = mime;
+        mainHandler.post(() -> {
+            boolean handled = CarafeNative.nativeOnFileHandle(kind, targetId, handleId, fName, fMime, finalSize, "");
+            if (handled) {
+                requestViewRedraw();
+                return;
+            }
+            // Fallback for simple Carafe apps that do not register an `onFileHandle` listener.
+            sIoPool.execute(() -> {
+                String b64 = "";
+                String err = "";
+                if (finalSize <= MAX_FALLBACK_BASE64_BYTES) {
+                    try (FileInputStream fis = new FileInputStream(tmpFile)) {
+                        byte[] raw = readAllBytes(fis);
+                        b64 = Base64.encodeToString(raw, Base64.NO_WRAP);
+                    } catch (Throwable t) {
+                        err = t.getMessage() != null ? t.getMessage() : "read failed";
+                    }
+                } else {
+                    err = "file handles unsupported";
+                }
+                fileClose(handleId);
+                final String fB64 = b64;
+                final String fErr = err;
                 mainHandler.post(() -> {
-                    CarafeNative.nativeOnFilePicked(
-                        reqId,
-                        uri.getLastPathSegment() != null ? uri.getLastPathSegment() : "file",
-                        mime != null ? mime : "application/octet-stream",
-                        raw.length,
-                        b64,
-                        ""
-                    );
+                    if ("paste".equals(kind)) {
+                        CarafeNative.nativeOnFilePasted(targetId, fName, fMime, finalSize, fB64, fErr);
+                    } else {
+                        CarafeNative.nativeOnFilePicked(targetId, fName, fMime, finalSize, fB64, fErr);
+                    }
                     requestViewRedraw();
                 });
-            } catch (Throwable t) {
-                String msg = t.getMessage() != null ? t.getMessage() : "read failed";
-                mainHandler.post(() -> CarafeNative.nativeOnFilePicked(reqId, "", "", 0, "", msg));
+            });
+        });
+    }
+
+    private static String[] parseAcceptMimeTypes(String accept) {
+        if (accept == null || accept.trim().isEmpty()) return new String[0];
+        String[] parts = accept.split(",");
+        List<String> out = new ArrayList<>();
+        for (String raw : parts) {
+            String s = raw.trim();
+            if (s.isEmpty() || "public.item".equals(s) || "*/*".equals(s)) {
+                return new String[0];
             }
+            if (s.contains("/")) {
+                out.add(s);
+            } else if (s.startsWith(".") && s.length() > 1) {
+                String mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(s.substring(1).toLowerCase(Locale.US));
+                if (mapped != null && !mapped.isEmpty()) out.add(mapped);
+            }
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static String queryDisplayName(ContentResolver cr, Uri uri, String mime) {
+        String name = null;
+        try (Cursor c = cr.query(uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) name = c.getString(idx);
+            }
+        } catch (Throwable ignored) {}
+        if (name != null) {
+            name = name.trim();
+            int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+            if (slash >= 0 && slash + 1 < name.length()) name = name.substring(slash + 1);
+        }
+        if (name == null || name.isEmpty()) {
+            String seg = uri.getLastPathSegment();
+            if (seg != null) {
+                int slash = seg.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < seg.length()) seg = seg.substring(slash + 1);
+                int colon = seg.lastIndexOf(':');
+                if (colon >= 0 && colon + 1 < seg.length()) seg = seg.substring(colon + 1);
+                name = seg.trim();
+            }
+        }
+        if (name == null || name.isEmpty()) {
+            name = (mime != null && mime.startsWith("image/")) ? "pasted-image" : "attachment";
+        }
+        if (!name.contains(".") && mime != null && !mime.isEmpty() && !"application/octet-stream".equals(mime)) {
+            String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime.toLowerCase(Locale.US));
+            if (ext == null || ext.isEmpty()) {
+                if ("image/png".equalsIgnoreCase(mime)) ext = "png";
+                else if ("image/jpeg".equalsIgnoreCase(mime)) ext = "jpg";
+                else if ("image/webp".equalsIgnoreCase(mime)) ext = "webp";
+                else if ("video/mp4".equalsIgnoreCase(mime)) ext = "mp4";
+            }
+            if (ext != null && !ext.isEmpty()) {
+                name = name + "." + ext;
+            }
+        }
+        return name;
+    }
+
+    private static long queryReportedSize(ContentResolver cr, Uri uri) {
+        try (Cursor c = cr.query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx);
+            }
+        } catch (Throwable ignored) {}
+        return -1L;
+    }
+
+    private void sweepStaleUploadTempFilesAsync() {
+        sIoPool.execute(() -> {
+            try {
+                File dir = new File(appContext.getCacheDir(), "carafe_uploads");
+                File[] files = dir.listFiles();
+                if (files == null) return;
+                long cutoff = System.currentTimeMillis() - STALE_UPLOAD_TTL_MS;
+                for (File f : files) {
+                    if (f.isFile() && f.lastModified() < cutoff) {
+                        f.delete();
+                    }
+                }
+            } catch (Throwable ignored) {}
         });
     }
 
@@ -536,7 +845,7 @@ public final class CarafeHostBridge {
         } catch (Throwable ignored) {}
     }
 
-    private static byte[] readAllBytes(InputStream is) throws java.io.IOException {
+    private static byte[] readAllBytes(InputStream is) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
@@ -544,7 +853,7 @@ public final class CarafeHostBridge {
         return out.toByteArray();
     }
 
-    private static String readAllUtf8(InputStream is) throws java.io.IOException {
+    private static String readAllUtf8(InputStream is) throws IOException {
         return new String(readAllBytes(is), StandardCharsets.UTF_8);
     }
 }

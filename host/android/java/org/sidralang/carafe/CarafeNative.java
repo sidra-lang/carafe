@@ -47,8 +47,9 @@ public final class CarafeNative {
     public static native void nativePointerMove(double x, double y);
     public static native void nativeScrollWheel(double x, double y, double dx, double dy);
 
-    // Keyboard & IME
+    // Keyboard, Back & IME
     public static native void nativeKeyDown(String key, boolean shift, boolean cmd);
+    public static native boolean nativeOnBackPressed();
     public static native void nativeTextInput(String text);
     public static native void nativeImePreedit(String preedit);
     public static native void nativeImeCommit(String text);
@@ -56,6 +57,13 @@ public final class CarafeNative {
     public static native String nativeImeText();
     public static native void nativeImeSetSelection(int anchorU16, int cursorU16);
     public static native void nativeBlur();
+    public static native int nativeFilePasteInfo(int field);
+    public static native void nativeOnFilePasted(
+        int nodeId, String name, String mime, int size, String base64, String err
+    );
+    public static native boolean nativeOnFileHandle(
+        String kind, int targetId, int handleId, String name, String mime, int size, String err
+    );
 
     // Viewport insets, appearance & lifecycle
     public static native void nativeSetSafeArea(double top, double right, double bottom, double left);

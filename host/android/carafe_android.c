@@ -81,6 +81,23 @@ __attribute__((weak)) void carafe_on_file_picked(
 ) {
     (void)reqId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv;
 }
+__attribute__((weak)) int32_t carafe_file_paste_info(int32_t field, void *fv) {
+    (void)fv; return field == 1 ? -1 : 0;
+}
+__attribute__((weak)) void carafe_on_file_pasted(
+    int32_t nodeId, const char *name, const char *mime, int32_t sz, const char *b64, const char *err, void *fv
+) {
+    (void)nodeId; (void)name; (void)mime; (void)sz; (void)b64; (void)err; (void)fv;
+}
+__attribute__((weak)) uint8_t carafe_on_file_handle(
+    const char *kind, int32_t targetId, int32_t handleId, const char *name, const char *mime, int32_t sz, const char *err, void *fv
+) {
+    (void)kind; (void)targetId; (void)handleId; (void)name; (void)mime; (void)sz; (void)err; (void)fv;
+    return 0;
+}
+__attribute__((weak)) uint8_t carafe_back_action(void *fv) {
+    (void)fv; return 0;
+}
 __attribute__((weak)) int32_t carafe_ime_info(int32_t field, void *fv) { (void)field; (void)fv; return -999999; }
 __attribute__((weak)) const char *carafe_ime_text(void *fv) { (void)fv; return ""; }
 __attribute__((weak)) void carafe_ime_set_selection(int32_t anchorU16, int32_t cursorU16, void *fv) {
@@ -112,6 +129,17 @@ static _Atomic int g_fonts_dirty = 0;
 static char    g_files_dir[1024] = {0};
 static char    g_cache_dir[1024] = {0};
 static char   *g_pending_open_url = NULL;
+static bool    g_has_pending_safe_area = false;
+static double  g_pending_sa_t = 0.0, g_pending_sa_r = 0.0, g_pending_sa_b = 0.0, g_pending_sa_l = 0.0;
+static bool    g_has_pending_keyboard_h = false;
+static double  g_pending_keyboard_h = 0.0;
+static bool    g_has_pending_dark = false;
+static uint8_t g_pending_dark = 0;
+static bool    g_has_pending_reduced_motion = false;
+static uint8_t g_pending_reduced_motion = 0;
+static char   *g_pending_locale = NULL;
+static bool    g_has_pending_lifecycle = false;
+static int32_t g_pending_lifecycle_fg = 1;
 static pthread_key_t  g_jni_detach_key;
 static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
 
@@ -135,6 +163,7 @@ static jmethodID g_m_darkMode = NULL;
 static jmethodID g_m_systemLocale = NULL;
 static jmethodID g_m_setWindowAppearance = NULL;
 static jmethodID g_m_fetchImageAsync = NULL;
+static jmethodID g_m_uploadImageBase64Async = NULL;
 static jmethodID g_m_pickFiles = NULL;
 
 static jmethodID g_m_configureFontSlot = NULL;
@@ -144,7 +173,6 @@ static jmethodID g_m_unregisterFontFile = NULL;
 static jmethodID g_m_measureText = NULL;
 static jmethodID g_m_rasterizeText = NULL;
 static jmethodID g_m_rasterizeIcon = NULL;
-static jmethodID g_m_decodeImageBase64 = NULL;
 
 static void carafe_jni_thread_detach(void *arg) {
     (void)arg;
@@ -503,12 +531,13 @@ typedef struct {
 } CarafeIconEntry;
 
 typedef struct {
-    uint8_t used;
-    uint8_t loading;
-    GLuint  tex;
-    int32_t width;
-    int32_t height;
-    char   *url;
+    uint8_t  used;
+    uint8_t  loading;
+    GLuint   tex;
+    int32_t  width;
+    int32_t  height;
+    uint64_t lastUsedFrame;
+    char    *url;
 } CarafeImageEntry;
 
 typedef struct {
@@ -1276,22 +1305,84 @@ static CarafeIconEntry *gl_get_icon(
 // Image Cache (`OP_IMAGE` & `carafe_host_upload_image`)
 // ============================================================================
 
+static void gl_invalidate_layers_using_tex(GLuint tex) {
+    if (tex == 0) return;
+    for (int32_t i = 0; i < CARAFE_MAX_LAYERS; i++) {
+        CarafeLayerEntry *ent = &g_gl.layers[i];
+        if (!ent->used) continue;
+        for (int32_t bi = 0; bi < ent->batchCount; bi++) {
+            if (ent->batches[bi].imgTex == tex) {
+                ent->contentGen = -1;
+                break;
+            }
+        }
+    }
+}
+
+static void gl_release_image_entry(CarafeImageEntry *e) {
+    if (!e || !e->used) return;
+    if (e->tex) {
+        GLuint oldTex = e->tex;
+        gl_invalidate_layers_using_tex(oldTex);
+        if (g_gl.boundImg == oldTex) g_gl.boundImg = 0;
+        if (g_gl.glReady) glDeleteTextures(1, &oldTex);
+    }
+    free(e->url);
+    memset(e, 0, sizeof(*e));
+}
+
+static CarafeImageEntry *gl_find_image(const char *url) {
+    if (!url || url[0] == '\0') return NULL;
+    for (int32_t i = 0; i < CARAFE_IMG_CAP; i++) {
+        if (g_gl.images[i].used && g_gl.images[i].url && strcmp(g_gl.images[i].url, url) == 0) {
+            g_gl.images[i].lastUsedFrame = g_gl.frameSeq;
+            return &g_gl.images[i];
+        }
+    }
+    return NULL;
+}
+
 static CarafeImageEntry *gl_find_or_alloc_image(const char *url, bool *outCreated) {
     if (outCreated) *outCreated = false;
     if (!url || url[0] == '\0') return NULL;
     int32_t freeIdx = -1;
+    int32_t lruIdleIdx = -1;
+    uint64_t lruIdleFrame = UINT64_MAX;
+    int32_t lruAnyIdx = -1;
+    uint64_t lruAnyFrame = UINT64_MAX;
+
     for (int32_t i = 0; i < CARAFE_IMG_CAP; i++) {
-        if (g_gl.images[i].used) {
-            if (strcmp(g_gl.images[i].url, url) == 0) return &g_gl.images[i];
+        CarafeImageEntry *cur = &g_gl.images[i];
+        if (cur->used) {
+            if (cur->url && strcmp(cur->url, url) == 0) {
+                cur->lastUsedFrame = g_gl.frameSeq;
+                return cur;
+            }
+            if (!cur->loading && cur->lastUsedFrame < lruIdleFrame) {
+                lruIdleFrame = cur->lastUsedFrame;
+                lruIdleIdx = i;
+            }
+            if (cur->lastUsedFrame < lruAnyFrame) {
+                lruAnyFrame = cur->lastUsedFrame;
+                lruAnyIdx = i;
+            }
         } else if (freeIdx < 0) {
             freeIdx = i;
         }
     }
-    if (freeIdx < 0) return NULL;
-    CarafeImageEntry *e = &g_gl.images[freeIdx];
+
+    int32_t slot = freeIdx;
+    if (slot < 0) {
+        slot = (lruIdleIdx >= 0) ? lruIdleIdx : lruAnyIdx;
+        if (slot < 0) return NULL;
+        gl_release_image_entry(&g_gl.images[slot]);
+    }
+
+    CarafeImageEntry *e = &g_gl.images[slot];
     memset(e, 0, sizeof(*e));
     e->used = 1;
     e->loading = 1;
+    e->lastUsedFrame = g_gl.frameSeq;
     e->url = strdup(url);
     if (outCreated) *outCreated = true;
     return e;
@@ -1306,8 +1397,13 @@ static void gl_upload_image_bitmap(CarafeImageEntry *e, JNIEnv *env, jobject bit
         return;
     }
     e->loading = 0;
+    e->lastUsedFrame = g_gl.frameSeq;
     if (!bitmap || natW <= 0 || natH <= 0) {
-        if (e->tex) { glDeleteTextures(1, &e->tex); e->tex = 0; }
+        if (e->tex) {
+            gl_invalidate_layers_using_tex(e->tex);
+            glDeleteTextures(1, &e->tex);
+            e->tex = 0;
+        }
         e->width = 0;
         e->height = 0;
         return;
@@ -2609,41 +2705,38 @@ void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, con
 
 void carafe_host_upload_image(const char *url, const char *dataBase64) {
     if (!url || url[0] == '\0') return;
+    // Empty data releases the cached GPU texture and frees the LRU slot immediately.
+    if (!dataBase64 || dataBase64[0] == '\0') {
+        CarafeImageEntry *existing = gl_find_image(url);
+        if (existing) gl_release_image_entry(existing);
+        return;
+    }
     if (!g_gl.glReady) {
         // Surface destroyed: do not record a dead tex=0 entry; image will re-upload after surfaceCreated.
         return;
     }
     CarafeImageEntry *e = gl_find_or_alloc_image(url, NULL);
     if (!e) return;
+    e->loading = 1;
+    e->lastUsedFrame = g_gl.frameSeq;
+
     JNIEnv *env = carafe_jni_env();
-    jobject rast = carafe_acquire_rasterizer(env);
-    if (!env || !rast || !g_m_decodeImageBase64) {
-        if (rast) (*env)->DeleteLocalRef(env, rast);
-        carafe_on_image_loaded(url, -1.0, -1.0, NULL);
+    jobject br = carafe_acquire_bridge(env);
+    if (env && br && g_m_uploadImageBase64Async) {
+        jstring ju = carafe_new_jstring(env, url);
+        jstring jd = carafe_new_jstring(env, dataBase64);
+        if (ju && jd) {
+            (*env)->CallVoidMethod(env, br, g_m_uploadImageBase64Async, ju, jd);
+            carafe_jni_clear_exc(env, "uploadImageBase64Async");
+        }
+        if (ju) (*env)->DeleteLocalRef(env, ju);
+        if (jd) (*env)->DeleteLocalRef(env, jd);
+        (*env)->DeleteLocalRef(env, br);
         return;
     }
-    jstring jd = carafe_new_jstring(env, dataBase64);
-    jobject bmp = jd ? (*env)->CallObjectMethod(env, rast, g_m_decodeImageBase64, jd) : NULL;
-    if (carafe_jni_clear_exc(env, "decodeImageBase64")) {
-        if (bmp) (*env)->DeleteLocalRef(env, bmp);
-        bmp = NULL;
-    }
-    if (jd) (*env)->DeleteLocalRef(env, jd);
-    (*env)->DeleteLocalRef(env, rast);
-    if (bmp) {
-        AndroidBitmapInfo info;
-        int32_t w = -1, h = -1;
-        if (AndroidBitmap_getInfo(env, bmp, &info) == ANDROID_BITMAP_RESULT_SUCCESS) {
-            w = (int32_t)info.width;
-            h = (int32_t)info.height;
-        }
-        gl_upload_image_bitmap(e, env, bmp, w, h);
-        (*env)->DeleteLocalRef(env, bmp);
-        carafe_on_image_loaded(url, (double)w, (double)h, NULL);
-    } else {
-        gl_upload_image_bitmap(e, env, NULL, -1, -1);
-        carafe_on_image_loaded(url, -1.0, -1.0, NULL);
-    }
+    if (br) (*env)->DeleteLocalRef(env, br);
+    gl_release_image_entry(e);
+    carafe_on_image_loaded(url, -1.0, -1.0, NULL);
 }
 
 void carafe_host_configure_font_slot(
@@ -2820,9 +2913,10 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeBoot(
         g_m_reducedMotion       = (*env)->GetMethodID(env, bCls, "reducedMotion", "()I");
         g_m_darkMode            = (*env)->GetMethodID(env, bCls, "darkMode", "()I");
         g_m_systemLocale        = (*env)->GetMethodID(env, bCls, "systemLocale", "()Ljava/lang/String;");
-        g_m_setWindowAppearance = (*env)->GetMethodID(env, bCls, "setWindowAppearance", "(ZI)V");
-        g_m_fetchImageAsync     = (*env)->GetMethodID(env, bCls, "fetchImageAsync", "(Ljava/lang/String;)V");
-        g_m_pickFiles           = (*env)->GetMethodID(env, bCls, "pickFiles", "(ILjava/lang/String;ZI)V");
+        g_m_setWindowAppearance    = (*env)->GetMethodID(env, bCls, "setWindowAppearance", "(ZI)V");
+        g_m_fetchImageAsync        = (*env)->GetMethodID(env, bCls, "fetchImageAsync", "(Ljava/lang/String;)V");
+        g_m_uploadImageBase64Async = (*env)->GetMethodID(env, bCls, "uploadImageBase64Async", "(Ljava/lang/String;Ljava/lang/String;)V");
+        g_m_pickFiles              = (*env)->GetMethodID(env, bCls, "pickFiles", "(ILjava/lang/String;ZI)V");
         carafe_jni_clear_exc(env, "nativeBoot.bridgeMethods");
         (*env)->DeleteLocalRef(env, bCls);
     }
@@ -2836,7 +2930,6 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeBoot(
         g_m_measureText        = (*env)->GetMethodID(env, rCls, "measureText", "(Ljava/lang/String;IFI)F");
         g_m_rasterizeText      = (*env)->GetMethodID(env, rCls, "rasterizeText", "(Ljava/lang/String;IFIFZIII[F)Landroid/graphics/Bitmap;");
         g_m_rasterizeIcon      = (*env)->GetMethodID(env, rCls, "rasterizeIcon", "(Ljava/lang/String;FFFIF[F)Landroid/graphics/Bitmap;");
-        g_m_decodeImageBase64  = (*env)->GetMethodID(env, rCls, "decodeImageBase64", "(Ljava/lang/String;)Landroid/graphics/Bitmap;");
         carafe_jni_clear_exc(env, "nativeBoot.rasterizerMethods");
         (*env)->DeleteLocalRef(env, rCls);
     }
@@ -2987,6 +3080,33 @@ JNIEXPORT jboolean JNICALL Java_org_sidralang_carafe_CarafeNative_nativeStepFram
     if (!g_inited) {
         g_inited = true;
         carafe_init((double)logicalW, (double)logicalH, NULL);
+        // Replay all cold-start system traits, insets, lifecycle, and deep-link state captured before `g_inited`.
+        if (g_has_pending_dark) {
+            g_has_pending_dark = false;
+            carafe_set_system_dark(g_pending_dark, NULL);
+        }
+        if (g_has_pending_reduced_motion) {
+            g_has_pending_reduced_motion = false;
+            carafe_set_reduced_motion(g_pending_reduced_motion, NULL);
+        }
+        if (g_pending_locale) {
+            char *loc = g_pending_locale;
+            g_pending_locale = NULL;
+            carafe_set_system_locale(loc, NULL);
+            free(loc);
+        }
+        if (g_has_pending_safe_area) {
+            g_has_pending_safe_area = false;
+            carafe_set_safe_area(g_pending_sa_t, g_pending_sa_r, g_pending_sa_b, g_pending_sa_l, NULL);
+        }
+        if (g_has_pending_keyboard_h) {
+            g_has_pending_keyboard_h = false;
+            carafe_set_keyboard_height(g_pending_keyboard_h, NULL);
+        }
+        if (g_has_pending_lifecycle) {
+            g_has_pending_lifecycle = false;
+            carafe_on_lifecycle(g_pending_lifecycle_fg, NULL);
+        }
         if (g_pending_open_url) {
             char *pending = g_pending_open_url;
             g_pending_open_url = NULL;
@@ -3100,48 +3220,130 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeImeSetSelect
     if (g_inited) carafe_ime_set_selection((int32_t)anchorU16, (int32_t)cursorU16, NULL);
 }
 
+JNIEXPORT jboolean JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnBackPressed(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    if (!g_inited) return JNI_FALSE;
+    return carafe_back_action(NULL) != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeBlur(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     if (g_inited) carafe_blur(NULL);
+}
+
+JNIEXPORT jint JNICALL Java_org_sidralang_carafe_CarafeNative_nativeFilePasteInfo(JNIEnv *env, jclass cls, jint field) {
+    (void)env; (void)cls;
+    return g_inited ? (jint)carafe_file_paste_info((int32_t)field, NULL) : (field == 1 ? -1 : 0);
+}
+
+JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnFilePasted(
+    JNIEnv *env, jclass cls, jint nodeId, jstring name, jstring mime, jint sz, jstring b64, jstring err
+) {
+    (void)cls;
+    if (!g_inited) return;
+    char *un = name ? carafe_jstring_to_utf8(env, name, NULL) : NULL;
+    char *um = mime ? carafe_jstring_to_utf8(env, mime, NULL) : NULL;
+    char *ub = b64 ? carafe_jstring_to_utf8(env, b64, NULL) : NULL;
+    char *ue = err ? carafe_jstring_to_utf8(env, err, NULL) : NULL;
+    carafe_on_file_pasted((int32_t)nodeId, un ? un : "", um ? um : "", (int32_t)sz, ub ? ub : "", ue ? ue : "", NULL);
+    free(un);
+    free(um);
+    free(ub);
+    free(ue);
+}
+
+JNIEXPORT jboolean JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnFileHandle(
+    JNIEnv *env, jclass cls, jstring kind, jint targetId, jint handleId, jstring name, jstring mime, jint sz, jstring err
+) {
+    (void)cls;
+    if (!g_inited) return JNI_FALSE;
+    char *uk = kind ? carafe_jstring_to_utf8(env, kind, NULL) : NULL;
+    char *un = name ? carafe_jstring_to_utf8(env, name, NULL) : NULL;
+    char *um = mime ? carafe_jstring_to_utf8(env, mime, NULL) : NULL;
+    char *ue = err ? carafe_jstring_to_utf8(env, err, NULL) : NULL;
+    uint8_t handled = carafe_on_file_handle(
+        uk ? uk : "", (int32_t)targetId, (int32_t)handleId,
+        un ? un : "", um ? um : "", (int32_t)sz, ue ? ue : "", NULL
+    );
+    free(uk);
+    free(un);
+    free(um);
+    free(ue);
+    return handled != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetSafeArea(
     JNIEnv *env, jclass cls, jdouble top, jdouble right, jdouble bottom, jdouble left
 ) {
     (void)env; (void)cls;
-    if (g_inited) carafe_set_safe_area((double)top, (double)right, (double)bottom, (double)left, NULL);
+    if (g_inited) {
+        carafe_set_safe_area((double)top, (double)right, (double)bottom, (double)left, NULL);
+    } else {
+        g_has_pending_safe_area = true;
+        g_pending_sa_t = (double)top;
+        g_pending_sa_r = (double)right;
+        g_pending_sa_b = (double)bottom;
+        g_pending_sa_l = (double)left;
+    }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetKeyboardHeight(
     JNIEnv *env, jclass cls, jdouble heightDp
 ) {
     (void)env; (void)cls;
-    if (g_inited) carafe_set_keyboard_height((double)heightDp, NULL);
+    if (g_inited) {
+        carafe_set_keyboard_height((double)heightDp, NULL);
+    } else {
+        g_has_pending_keyboard_h = true;
+        g_pending_keyboard_h = (double)heightDp;
+    }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetSystemDark(JNIEnv *env, jclass cls, jboolean dark) {
     (void)env; (void)cls;
-    if (g_inited) carafe_set_system_dark(dark ? 1 : 0, NULL);
+    uint8_t v = dark ? 1 : 0;
+    if (g_inited) {
+        carafe_set_system_dark(v, NULL);
+    } else {
+        g_has_pending_dark = true;
+        g_pending_dark = v;
+    }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetReducedMotion(JNIEnv *env, jclass cls, jboolean reduced) {
     (void)env; (void)cls;
-    if (g_inited) carafe_set_reduced_motion(reduced ? 1 : 0, NULL);
+    uint8_t v = reduced ? 1 : 0;
+    if (g_inited) {
+        carafe_set_reduced_motion(v, NULL);
+    } else {
+        g_has_pending_reduced_motion = true;
+        g_pending_reduced_motion = v;
+    }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetSystemLocale(JNIEnv *env, jclass cls, jstring loc) {
     (void)cls;
-    if (!g_inited || !loc) return;
+    if (!loc) return;
     char *u = carafe_jstring_to_utf8(env, loc, NULL);
-    if (u) {
+    if (!u) return;
+    if (g_inited) {
         carafe_set_system_locale(u, NULL);
         free(u);
+    } else {
+        free(g_pending_locale);
+        g_pending_locale = u;
     }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnLifecycle(JNIEnv *env, jclass cls, jboolean fg) {
     (void)env; (void)cls;
-    if (g_inited) carafe_on_lifecycle(fg ? 1 : 0, NULL);
+    int32_t v = fg ? 1 : 0;
+    if (g_inited) {
+        carafe_on_lifecycle(v, NULL);
+    } else {
+        g_has_pending_lifecycle = true;
+        g_pending_lifecycle_fg = v;
+    }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnHttpResponse(

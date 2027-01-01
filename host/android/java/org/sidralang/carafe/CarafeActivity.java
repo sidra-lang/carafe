@@ -10,6 +10,8 @@ import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 /**
  * Thin Android edge-to-edge Activity hosting a single `CarafeView`.
@@ -19,6 +21,7 @@ public class CarafeActivity extends Activity {
     private CarafeView carafeView;
     private CarafeHostBridge hostBridge;
     private CarafeTextRasterizer textRasterizer;
+    private Object backInvokedCallback;
 
     protected String nativeLibraryName() {
         return "carafe_app";
@@ -43,8 +46,43 @@ public class CarafeActivity extends Activity {
         CarafeNative.nativeBoot(hostBridge, textRasterizer);
 
         setContentView(carafeView);
+        registerBackCallback();
         syncSystemTraits();
         dispatchIntentUrl(getIntent());
+    }
+
+    private void registerBackCallback() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            OnBackInvokedCallback cb = this::handleSystemBack;
+            backInvokedCallback = cb;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+            );
+        }
+    }
+
+    private void unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT >= 33 && backInvokedCallback instanceof OnBackInvokedCallback) {
+            try {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                    (OnBackInvokedCallback) backInvokedCallback
+                );
+            } catch (Throwable ignored) {}
+            backInvokedCallback = null;
+        }
+    }
+
+    private void handleSystemBack() {
+        if (CarafeNative.nativeOnBackPressed()) {
+            if (carafeView != null) carafeView.requestRedraw();
+            return;
+        }
+        // Unconsumed at root: hand back to the Android OS instead of trapping the user in the app.
+        if (isTaskRoot()) {
+            moveTaskToBack(false);
+        } else {
+            finish();
+        }
     }
 
     private void dispatchIntentUrl(Intent intent) {
@@ -117,8 +155,11 @@ public class CarafeActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        CarafeNative.nativeKeyDown("Escape", false, false);
-        if (carafeView != null) carafeView.requestRedraw();
+        if (CarafeNative.nativeOnBackPressed()) {
+            if (carafeView != null) carafeView.requestRedraw();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -132,6 +173,7 @@ public class CarafeActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterBackCallback();
         if (hostBridge != null) {
             hostBridge.detach(this);
             hostBridge = null;
