@@ -37,9 +37,9 @@ public class CarafeActivity extends Activity {
             getCacheDir() != null ? getCacheDir().getAbsolutePath() : ""
         );
 
-        textRasterizer = new CarafeTextRasterizer();
+        textRasterizer = CarafeTextRasterizer.shared();
         carafeView = new CarafeView(this);
-        hostBridge = new CarafeHostBridge(this, carafeView, textRasterizer);
+        hostBridge = CarafeHostBridge.obtain(this, carafeView, textRasterizer);
         CarafeNative.nativeBoot(hostBridge, textRasterizer);
 
         setContentView(carafeView);
@@ -133,9 +133,10 @@ public class CarafeActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (hostBridge != null) {
-            hostBridge.dispose();
+            hostBridge.detach(this);
             hostBridge = null;
         }
+        CarafeNative.nativeDetachActivity(this);
         super.onDestroy();
     }
 }

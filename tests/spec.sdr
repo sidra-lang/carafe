@@ -9187,6 +9187,7 @@ def main(): Void = {
   testPushClipScrollOverscanPreservesFillQuads();
   testLetterSpacingAndTracking();
   testElasticOverscroll120HzGpuAndDisplayLinkCadence();
+  testGpuStateInvalidation();
   printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -21767,4 +21768,74 @@ def testWebUnphasedWheelClampsWithoutOverscroll(): Void = {
 
   runtimeDispose(t.rt);
   printLn("[PASS] unphased Web wheel clamps cleanly with zero overscroll; Web touch and macOS phased wheel retain 120Hz elastic overscroll")
+}
+
+def testGpuStateInvalidation(): Void = {
+  let t = testerNew(360.0, 640.0, () -> {
+    let _ = col(() -> {
+      let _ = text("Base layer content") |> size(16.0);
+      let _ = col(() -> {
+        let _ = text("Promoted card") |> size(14.0);
+        ()
+      }) |> layer |> width(200.0) |> height(80.0) |> bg(hex(0xF4F4F5));
+      let _ = overlay(true, () -> (), () -> {
+        let _ = col(() -> {
+          let _ = text("Overlay sheet") |> size(14.0);
+          ()
+        }) |> width(240.0) |> height(100.0) |> bg(hex(0xFFFFFF));
+        ()
+      });
+      ()
+    }) |> fill;
+    ()
+  });
+
+  // 1. Initial frame presents full layers
+  let p0 = testerPresentCount(t);
+  assert(p0 >= 1);
+
+  // 2. Identical frame skips present via sameAsShown
+  let _ = testerStep(t);
+  assert(testerPresentCount(t) == p0);
+
+  // 3. Simulate Android EGL surface destruction + recreation (`carafe_invalidate_gpu_state`)
+  carafe.runtimeInvalidateGpuState(t.rt);
+  let stepped = testerStep(t);
+  assert(stepped);
+  assert(testerPresentCount(t) == p0 + 1);
+
+  // 4. Every emitted OP_LAYER_DEF must be non-cached (`(flags & 1) == 0`) with full payload (`pOpN > 0`)
+  let fb = testerFrame(t);
+  assert(fb.opCount > 0);
+  let layerCount = cell 0;
+  let seenBase = cell false;
+  let seenOverlay = cell false;
+  let seenPromoted = cell false;
+  let oi = cell 0;
+  let fi = cell 0;
+  let ii = cell 0;
+  for () {
+    if (@oi < fb.opCount && i32ToInt(arrayGet(fb.ops, @oi)) == 6 && @ii + 6 <= fb.i32Count) {
+      let lid = i32ToInt(arrayGet(fb.i32s, @ii));
+      let pOpN = i32ToInt(arrayGet(fb.i32s, @ii + 2));
+      let pF32N = i32ToInt(arrayGet(fb.i32s, @ii + 3));
+      let pI32N = i32ToInt(arrayGet(fb.i32s, @ii + 4));
+      let flags = i32ToInt(arrayGet(fb.i32s, @ii + 5));
+      assert((flags & 1) == 0);
+      assert(pOpN > 0);
+      layerCount <- @layerCount + 1;
+      if (lid == 0) { seenBase <- true }
+      else if (lid == 1) { seenOverlay <- true }
+      else if (lid >= 16) { seenPromoted <- true };
+      oi <- @oi + 1 + pOpN;
+      fi <- @fi + 20 + pF32N;
+      ii <- @ii + 6 + pI32N;
+      continue()
+    }
+  };
+  assert(@layerCount >= 3);
+  assert(@seenBase && @seenOverlay && @seenPromoted);
+
+  runtimeDispose(t.rt);
+  printLn("[PASS] runtimeInvalidateGpuState clears frame hash & all cached layers for surface recreation")
 }

@@ -8,18 +8,32 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
-import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.fonts.Font;
+import android.graphics.fonts.FontFamily;
+import android.graphics.fonts.FontStyle;
 import android.os.Build;
 import android.util.Base64;
 
+import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Thin Android Paint/Canvas text measurer, glyph/SVG-icon rasterizer, and image decoder.
- * Called synchronously on the UI thread from `carafe_android.c` via JNI.
+ * Called synchronously on the UI thread from `carafe_android.c` via JNI, while dynamic
+ * font registration (`registerFontFile` / `unregisterFontFile`) may be called from worker threads.
  */
 public final class CarafeTextRasterizer {
+    private static final Object sSharedLock = new Object();
+    private static CarafeTextRasterizer sShared = null;
+
     private static final class FontSlot {
         String familyName = "";
         float scale = 1.0f;
@@ -27,8 +41,38 @@ public final class CarafeTextRasterizer {
         int boldWeight = 0;
     }
 
+    private static final class RegisteredFontFace {
+        final String path;
+        final File file;
+        final int weight;
+        final boolean italic;
+        final Typeface typeface;
+        final Set<String> familyKeys;
+
+        RegisteredFontFace(
+            String path, File file, int weight, boolean italic, Typeface typeface, Set<String> familyKeys
+        ) {
+            this.path = path;
+            this.file = file;
+            this.weight = weight;
+            this.italic = italic;
+            this.typeface = typeface;
+            this.familyKeys = familyKeys;
+        }
+    }
+
+    private static final class ParsedFontMeta {
+        final Set<String> families = new HashSet<>();
+        int weight = 400;
+        boolean italic = false;
+    }
+
+    private final Object fontLock = new Object();
     private final FontSlot[] slots = new FontSlot[8];
     private final HashMap<Long, Typeface> typefaceCache = new HashMap<>();
+    private final HashMap<String, RegisteredFontFace> registeredByPath = new HashMap<>();
+    private final HashMap<String, List<RegisteredFontFace>> registeredByFamily = new HashMap<>();
+
     private final Paint measurePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint drawPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -36,7 +80,6 @@ public final class CarafeTextRasterizer {
 
     private Bitmap scratchBitmap;
     private Canvas scratchCanvas;
-    private final float[] lastMetrics = new float[4]; // [adv, baselineOff, pxTop, pxBot]
 
     public CarafeTextRasterizer() {
         for (int i = 0; i < slots.length; i++) {
@@ -46,6 +89,19 @@ public final class CarafeTextRasterizer {
         iconPaint.setStrokeCap(Paint.Cap.ROUND);
         iconPaint.setStrokeJoin(Paint.Join.ROUND);
         ensureScratch(512, 128);
+    }
+
+    /**
+     * Process-level rasterizer retained across Activity recreations so configured font slots
+     * and dynamically registered on-demand CJK fonts stay intact.
+     */
+    public static CarafeTextRasterizer shared() {
+        synchronized (sSharedLock) {
+            if (sShared == null) {
+                sShared = new CarafeTextRasterizer();
+            }
+            return sShared;
+        }
     }
 
     private void ensureScratch(int w, int h) {
@@ -66,7 +122,7 @@ public final class CarafeTextRasterizer {
         return (familyId & 3) | ((familyId & 16) >> 2);
     }
 
-    private FontSlot effectiveSlot(int slotIdx) {
+    private FontSlot effectiveSlotLocked(int slotIdx) {
         FontSlot s = slots[slotIdx & 7];
         if (!s.familyName.isEmpty()) return s;
         FontSlot fb = null;
@@ -83,54 +139,433 @@ public final class CarafeTextRasterizer {
     }
 
     public void configureFontSlot(int familyId, String familyName, float scale, int weightOffset, int boldWeight) {
-        int idx = fontSlotOf(familyId);
-        FontSlot s = slots[idx];
-        s.familyName = familyName != null ? familyName.trim() : "";
-        s.scale = (scale > 0.0f && Float.isFinite(scale)) ? scale : 1.0f;
-        s.weightOffset = weightOffset;
-        s.boldWeight = boldWeight;
-        typefaceCache.clear();
+        synchronized (fontLock) {
+            int idx = fontSlotOf(familyId);
+            FontSlot s = slots[idx];
+            s.familyName = familyName != null ? familyName.trim() : "";
+            s.scale = (scale > 0.0f && Float.isFinite(scale)) ? scale : 1.0f;
+            s.weightOffset = weightOffset;
+            s.boldWeight = boldWeight;
+            typefaceCache.clear();
+        }
     }
 
     public void invalidateFonts() {
-        typefaceCache.clear();
+        synchronized (fontLock) {
+            typefaceCache.clear();
+        }
+    }
+
+    /**
+     * Load and register a downloaded `.ttf`/`.otf` font file on disk so `resolveTypeface()`
+     * resolves matching family names (e.g. "Noto Serif SC", "LXGW WenKai Lite") to it.
+     * Thread-safe: may be called from background font-download threads.
+     * Returns `0` on success, `-1` on failure.
+     */
+    public int registerFontFile(String path) {
+        if (path == null || path.isEmpty()) return -1;
+        File file = new File(path);
+        if (!file.isFile() || file.length() <= 16) return -1;
+
+        synchronized (fontLock) {
+            if (registeredByPath.containsKey(path)) return 0;
+        }
+
+        Typeface loaded;
+        try {
+            loaded = Typeface.createFromFile(file);
+        } catch (Throwable t) {
+            return -1;
+        }
+        if (loaded == null) return -1;
+
+        ParsedFontMeta meta = parseFontMetadata(file);
+        addFilenameAliases(file.getName(), meta);
+        if (meta.families.isEmpty()) {
+            String baseName = stripExtension(file.getName()).toLowerCase(Locale.US).trim();
+            if (!baseName.isEmpty()) meta.families.add(baseName);
+        }
+
+        RegisteredFontFace face = new RegisteredFontFace(
+            path, file, meta.weight, meta.italic, loaded, meta.families
+        );
+        synchronized (fontLock) {
+            if (registeredByPath.containsKey(path)) return 0;
+            registeredByPath.put(path, face);
+            for (String key : face.familyKeys) {
+                List<RegisteredFontFace> list = registeredByFamily.get(key);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    registeredByFamily.put(key, list);
+                }
+                list.add(face);
+            }
+            typefaceCache.clear();
+        }
+        return 0;
+    }
+
+    /**
+     * Unregister a previously registered font file by path. Thread-safe.
+     * Returns `0` on success (including if not registered).
+     */
+    public int unregisterFontFile(String path) {
+        if (path == null || path.isEmpty()) return -1;
+        synchronized (fontLock) {
+            RegisteredFontFace removed = registeredByPath.remove(path);
+            if (removed != null) {
+                for (String key : removed.familyKeys) {
+                    List<RegisteredFontFace> list = registeredByFamily.get(key);
+                    if (list != null) {
+                        list.remove(removed);
+                        if (list.isEmpty()) {
+                            registeredByFamily.remove(key);
+                        }
+                    }
+                }
+                typefaceCache.clear();
+            }
+        }
+        return 0;
+    }
+
+    private static String normalizeFamilyKey(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.replace("\"", "").replace("'", "").trim();
+        if (cleaned.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(cleaned.length());
+        boolean prevSpace = false;
+        for (int i = 0; i < cleaned.length(); i++) {
+            char c = cleaned.charAt(i);
+            if (c == ' ' || c == '\t') {
+                if (!prevSpace && sb.length() > 0) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(Character.toLowerCase(c));
+                prevSpace = false;
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static boolean isMonoAlias(String low) {
+        return "ui-monospace".equals(low)
+            || "monospace".equals(low)
+            || "sf mono".equals(low)
+            || "sfmono-regular".equals(low)
+            || "menlo".equals(low)
+            || "consolas".equals(low)
+            || "monaco".equals(low)
+            || "courier".equals(low)
+            || "courier new".equals(low)
+            || "jetbrains mono".equals(low)
+            || "fira code".equals(low)
+            || "maple mono".equals(low)
+            || "maple mono cn".equals(low);
+    }
+
+    private static boolean isSerifAlias(String low) {
+        return "ui-serif".equals(low)
+            || "serif".equals(low)
+            || "georgia".equals(low)
+            || "times".equals(low)
+            || "times new roman".equals(low)
+            || "charter".equals(low)
+            || "source serif 4".equals(low)
+            || "noto serif sc".equals(low)
+            || "songti sc".equals(low)
+            || "stsong".equals(low)
+            || "kaiti sc".equals(low)
+            || "stkaiti".equals(low)
+            || "kaiti".equals(low);
+    }
+
+    private static boolean isSansAlias(String low) {
+        return "ui-sans-serif".equals(low)
+            || "sans-serif".equals(low)
+            || "system-ui".equals(low)
+            || "-apple-system".equals(low)
+            || "roboto".equals(low);
+    }
+
+    private List<RegisteredFontFace> findRegisteredLocked(String key) {
+        if (key.isEmpty() || registeredByFamily.isEmpty()) return null;
+        List<RegisteredFontFace> exact = registeredByFamily.get(key);
+        if (exact != null && !exact.isEmpty()) return exact;
+        // Support shorthand alias like "lxgw wenkai" matching "lxgw wenkai lite".
+        for (HashMap.Entry<String, List<RegisteredFontFace>> entry : registeredByFamily.entrySet()) {
+            String regKey = entry.getKey();
+            List<RegisteredFontFace> list = entry.getValue();
+            if (list == null || list.isEmpty()) continue;
+            if (regKey.startsWith(key + " ") || key.startsWith(regKey + " ")) {
+                return list;
+            }
+        }
+        return null;
+    }
+
+    private static RegisteredFontFace pickBestFace(List<RegisteredFontFace> faces, int targetWeight, boolean italic) {
+        RegisteredFontFace best = null;
+        int bestScore = Integer.MAX_VALUE;
+        for (int i = 0; i < faces.size(); i++) {
+            RegisteredFontFace f = faces.get(i);
+            int score = Math.abs(f.weight - targetWeight) + (f.italic == italic ? 0 : 1000);
+            if (score < bestScore) {
+                bestScore = score;
+                best = f;
+            }
+        }
+        return best;
+    }
+
+    private static Typeface buildCustomFamilyTypeface(
+        List<RegisteredFontFace> faces, Typeface fallback, int effW, boolean isItalic
+    ) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                FontFamily.Builder fb = null;
+                for (int i = 0; i < faces.size(); i++) {
+                    RegisteredFontFace rf = faces.get(i);
+                    Font font = new Font.Builder(rf.file)
+                        .setWeight(rf.weight)
+                        .setSlant(rf.italic ? FontStyle.FONT_SLANT_ITALIC : FontStyle.FONT_SLANT_UPRIGHT)
+                        .build();
+                    if (fb == null) fb = new FontFamily.Builder(font);
+                    else fb.addFont(font);
+                }
+                if (fb != null) {
+                    Typeface.CustomFallbackBuilder cb = new Typeface.CustomFallbackBuilder(fb.build());
+                    if (fallback == Typeface.MONOSPACE) cb.setSystemFallback("monospace");
+                    else if (fallback == Typeface.SERIF) cb.setSystemFallback("serif");
+                    else cb.setSystemFallback("sans-serif");
+                    Typeface built = cb.build();
+                    return Typeface.create(built, effW, isItalic);
+                }
+            } catch (Throwable ignored) {
+                // Fall through to Typeface.createFromFile() selection below.
+            }
+        }
+        RegisteredFontFace chosen = pickBestFace(faces, effW, isItalic);
+        if (chosen == null) return null;
+        if (Build.VERSION.SDK_INT >= 28) {
+            // Avoid double-emboldening when the chosen file already matches the target weight.
+            if (Math.abs(chosen.weight - effW) <= 100 && chosen.italic == isItalic) {
+                return chosen.typeface;
+            }
+            return Typeface.create(chosen.typeface, effW, isItalic);
+        }
+        int style = ((effW - chosen.weight >= 150) ? Typeface.BOLD : Typeface.NORMAL)
+            | (isItalic && !chosen.italic ? Typeface.ITALIC : 0);
+        return style == Typeface.NORMAL ? chosen.typeface : Typeface.create(chosen.typeface, style);
     }
 
     private Typeface resolveTypeface(int familyId, int weight) {
-        int slotIdx = fontSlotOf(familyId);
-        boolean isMono = (slotIdx == 1);
-        boolean isItalic = (slotIdx == 2 || slotIdx == 6);
-        FontSlot slot = effectiveSlot(slotIdx);
-        int effW = (weight >= 600 && slot.boldWeight > 0) ? slot.boldWeight : (weight + slot.weightOffset);
-        if (effW < 100) effW = 100;
-        if (effW > 900) effW = 900;
-        long key = ((long) slotIdx << 16) | ((long) effW << 1) | (isItalic ? 1L : 0L);
-        Typeface cached = typefaceCache.get(key);
-        if (cached != null) return cached;
+        synchronized (fontLock) {
+            int slotIdx = fontSlotOf(familyId);
+            boolean isMono = (slotIdx == 1);
+            boolean isItalic = (slotIdx == 2 || slotIdx == 6);
+            FontSlot slot = effectiveSlotLocked(slotIdx);
+            int effW = (weight >= 600 && slot.boldWeight > 0) ? slot.boldWeight : (weight + slot.weightOffset);
+            if (effW < 100) effW = 100;
+            if (effW > 900) effW = 900;
+            long key = ((long) slotIdx << 16) | ((long) effW << 1) | (isItalic ? 1L : 0L);
+            Typeface cached = typefaceCache.get(key);
+            if (cached != null) return cached;
 
-        Typeface base = isMono ? Typeface.MONOSPACE : Typeface.SANS_SERIF;
-        if (!slot.familyName.isEmpty()) {
-            String first = slot.familyName.split(",")[0].replace("\"", "").replace("'", "").trim();
-            if (!first.isEmpty()) {
-                Typeface custom = Typeface.create(first, Typeface.NORMAL);
-                if (custom != null) base = custom;
+            Typeface defaultBase = isMono ? Typeface.MONOSPACE : Typeface.SANS_SERIF;
+            Typeface resolved = null;
+
+            if (!slot.familyName.isEmpty()) {
+                String[] parts = slot.familyName.split(",");
+
+                // Pass 1: prefer dynamically registered on-demand fonts matching any entry in the stack.
+                for (int i = 0; i < parts.length; i++) {
+                    String low = normalizeFamilyKey(parts[i]);
+                    if (low.isEmpty()) continue;
+                    List<RegisteredFontFace> reg = findRegisteredLocked(low);
+                    if (reg != null && !reg.isEmpty()) {
+                        resolved = buildCustomFamilyTypeface(reg, defaultBase, effW, isItalic);
+                        if (resolved != null) break;
+                    }
+                }
+
+                // Pass 2: resolve system font / CSS generic fallback without letting unknown names
+                // (e.g. "ui-monospace" -> Typeface.DEFAULT) clobber Typeface.MONOSPACE or SERIF.
+                if (resolved == null) {
+                    Typeface base = defaultBase;
+                    boolean lockedGeneric = false;
+                    for (int i = 0; i < parts.length; i++) {
+                        String raw = parts[i].replace("\"", "").replace("'", "").trim();
+                        String low = normalizeFamilyKey(raw);
+                        if (low.isEmpty()) continue;
+                        if (isMonoAlias(low)) {
+                            Typeface sys = Typeface.create(raw, Typeface.NORMAL);
+                            if (sys != null && !sys.equals(Typeface.DEFAULT) && !sys.equals(Typeface.SANS_SERIF)) {
+                                base = sys;
+                                break;
+                            }
+                            if (!lockedGeneric) {
+                                base = Typeface.MONOSPACE;
+                                lockedGeneric = true;
+                            }
+                        } else if (isSerifAlias(low)) {
+                            Typeface sys = Typeface.create(raw, Typeface.NORMAL);
+                            if (sys != null && !sys.equals(Typeface.DEFAULT) && !sys.equals(Typeface.SANS_SERIF)) {
+                                base = sys;
+                                break;
+                            }
+                            if (!isMono && !lockedGeneric) {
+                                base = Typeface.SERIF;
+                                lockedGeneric = true;
+                            }
+                        } else if (isSansAlias(low)) {
+                            if (!isMono && !lockedGeneric) {
+                                base = Typeface.SANS_SERIF;
+                                lockedGeneric = true;
+                            }
+                        } else {
+                            Typeface custom = Typeface.create(raw, Typeface.NORMAL);
+                            // On Android, unknown family names silently return Typeface.DEFAULT (Roboto).
+                            // Only accept `custom` if it actually resolved to a distinct system family.
+                            if (custom != null && !custom.equals(Typeface.DEFAULT) && !custom.equals(Typeface.SANS_SERIF)) {
+                                base = custom;
+                                break;
+                            }
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        resolved = Typeface.create(base, effW, isItalic);
+                    } else {
+                        int style = (effW >= 600 ? Typeface.BOLD : Typeface.NORMAL) | (isItalic ? Typeface.ITALIC : 0);
+                        resolved = Typeface.create(base, style);
+                    }
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    resolved = Typeface.create(defaultBase, effW, isItalic);
+                } else {
+                    int style = (effW >= 600 ? Typeface.BOLD : Typeface.NORMAL) | (isItalic ? Typeface.ITALIC : 0);
+                    resolved = Typeface.create(defaultBase, style);
+                }
             }
+
+            if (typefaceCache.size() < 256) typefaceCache.put(key, resolved);
+            return resolved;
         }
-        Typeface tf;
-        if (Build.VERSION.SDK_INT >= 28) {
-            tf = Typeface.create(base, effW, isItalic);
-        } else {
-            int style = (effW >= 600 ? Typeface.BOLD : Typeface.NORMAL) | (isItalic ? Typeface.ITALIC : 0);
-            tf = Typeface.create(base, style);
+    }
+
+    // Minimal OpenType/TrueType `name` + `OS/2` table parser (zero dependencies) so any
+    // downloaded `.ttf` / `.otf` automatically registers under its true typographic family & weight.
+    private static ParsedFontMeta parseFontMetadata(File file) {
+        ParsedFontMeta meta = new ParsedFontMeta();
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long fileLen = raf.length();
+            if (fileLen < 12) return meta;
+            raf.seek(4);
+            int numTables = raf.readUnsignedShort();
+            if (numTables <= 0 || numTables > 128) return meta;
+            raf.seek(12);
+            long nameOffset = -1, nameLen = 0;
+            long os2Offset = -1, os2Len = 0;
+            for (int i = 0; i < numTables; i++) {
+                int tag = raf.readInt();
+                raf.readInt(); // checksum
+                long off = raf.readInt() & 0xFFFFFFFFL;
+                long len = raf.readInt() & 0xFFFFFFFFL;
+                if (tag == 0x6E616D65) { // 'name'
+                    nameOffset = off;
+                    nameLen = len;
+                } else if (tag == 0x4F532F32) { // 'OS/2'
+                    os2Offset = off;
+                    os2Len = len;
+                }
+            }
+            if (os2Offset >= 0 && os2Len >= 6 && os2Offset + 6 <= fileLen) {
+                raf.seek(os2Offset + 4);
+                int w = raf.readUnsignedShort();
+                if (w >= 100 && w <= 900) meta.weight = w;
+                if (os2Len >= 64 && os2Offset + 64 <= fileLen) {
+                    raf.seek(os2Offset + 62);
+                    int fsSelection = raf.readUnsignedShort();
+                    meta.italic = (fsSelection & 1) != 0;
+                }
+            }
+            if (nameOffset >= 0 && nameLen >= 6 && nameOffset + nameLen <= fileLen) {
+                raf.seek(nameOffset + 2);
+                int count = raf.readUnsignedShort();
+                int stringOffset = raf.readUnsignedShort();
+                if (count > 2048) count = 2048;
+                for (int i = 0; i < count; i++) {
+                    long recPos = nameOffset + 6 + (long) i * 12L;
+                    if (recPos + 12 > nameOffset + nameLen) break;
+                    raf.seek(recPos);
+                    int platformId = raf.readUnsignedShort();
+                    int encodingId = raf.readUnsignedShort();
+                    raf.readUnsignedShort(); // languageId
+                    int nameId = raf.readUnsignedShort();
+                    int strLen = raf.readUnsignedShort();
+                    int strOff = raf.readUnsignedShort();
+                    if (nameId != 1 && nameId != 16) continue;
+                    if (strLen <= 0 || strLen > 512) continue;
+                    long dataPos = nameOffset + stringOffset + strOff;
+                    if (dataPos + strLen > fileLen) continue;
+                    byte[] raw = new byte[strLen];
+                    raf.seek(dataPos);
+                    raf.readFully(raw);
+                    String decoded = null;
+                    if (platformId == 3 || platformId == 0) {
+                        decoded = new String(raw, StandardCharsets.UTF_16BE);
+                    } else if (platformId == 1 && encodingId == 0) {
+                        decoded = new String(raw, StandardCharsets.ISO_8859_1);
+                    }
+                    String key = normalizeFamilyKey(decoded);
+                    if (!key.isEmpty()) meta.families.add(key);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return meta;
+    }
+
+    private static String stripExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static void addFilenameAliases(String fileName, ParsedFontMeta meta) {
+        if (fileName == null || fileName.isEmpty()) return;
+        String stem = stripExtension(fileName);
+        String lowStem = stem.toLowerCase(Locale.US);
+        int dash = stem.lastIndexOf('-');
+        String stylePart = dash > 0 ? stem.substring(dash + 1).toLowerCase(Locale.US) : "";
+        if (meta.weight == 400) {
+            if (stylePart.contains("bold")) meta.weight = 700;
+            else if (stylePart.contains("semibold") || stylePart.contains("demibold")) meta.weight = 600;
+            else if (stylePart.contains("medium")) meta.weight = 500;
+            else if (stylePart.contains("light")) meta.weight = 300;
         }
-        if (typefaceCache.size() < 256) typefaceCache.put(key, tf);
-        return tf;
+        if (stylePart.contains("italic") || stylePart.contains("oblique")) {
+            meta.italic = true;
+        }
+        if (lowStem.startsWith("notoserifsc")) {
+            meta.families.add("noto serif sc");
+        } else if (lowStem.startsWith("lxgwwenkailite")) {
+            meta.families.add("lxgw wenkai lite");
+            meta.families.add("lxgw wenkai");
+        } else if (lowStem.startsWith("sourceserif4")) {
+            meta.families.add("source serif 4");
+        }
     }
 
     private float configurePaint(Paint p, int familyId, float sizePx, int weight, float dpr) {
         int slotIdx = fontSlotOf(familyId);
-        FontSlot slot = effectiveSlot(slotIdx);
-        float effSize = sizePx * (slot.scale > 0.0f ? slot.scale : 1.0f);
+        float scale;
+        synchronized (fontLock) {
+            FontSlot slot = effectiveSlotLocked(slotIdx);
+            scale = slot.scale > 0.0f ? slot.scale : 1.0f;
+        }
+        float effSize = sizePx * scale;
         p.setTypeface(resolveTypeface(familyId, weight));
         p.setTextSize(effSize * dpr);
         boolean isTab = ((familyId & 4) != 0 && slotIdx != 1);
@@ -148,13 +583,7 @@ public final class CarafeTextRasterizer {
 
     /**
      * Rasterize `text` into the reusable premultiplied ARGB_8888 scratch bitmap.
-     * Writes `[advLogical, baselineOffLogical, pxTop, pxBot]` into `outMetrics` (length >= 6):
-     *   outMetrics[0] = adv (logical px)
-     *   outMetrics[1] = baselineOff (logical px)
-     *   outMetrics[2] = pxW (physical px)
-     *   outMetrics[3] = pxH (physical px)
-     *   outMetrics[4] = pxTop (physical px)
-     *   outMetrics[5] = padLPx (physical px)
+     * Writes `[advLogical, baselineOffLogical, pxW, pxH, pxTop, padLPx]` into `outMetrics` (length >= 6).
      */
     public Bitmap rasterizeText(
         String text, int familyId, float sizePx, int weight, float dpr,

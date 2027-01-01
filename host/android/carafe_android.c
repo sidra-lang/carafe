@@ -15,6 +15,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -91,17 +92,23 @@ __attribute__((weak)) uint8_t carafe_on_image_request(const char *url, void *fv)
 __attribute__((weak)) void carafe_on_open_url(const char *url, void *fv) {
     (void)url; (void)fv;
 }
+__attribute__((weak)) void carafe_invalidate_gpu_state(void *fv) {
+    (void)fv;
+}
 
 // ============================================================================
 // JNI State & Cached Method IDs (UI Thread + Safe Detached Worker Threads)
 // ============================================================================
 
 static JavaVM *g_jvm = NULL;
+static pthread_mutex_t g_jni_refs_mu = PTHREAD_MUTEX_INITIALIZER;
+static jobject g_app_context = NULL;
 static jobject g_activity = NULL;
 static jobject g_bridge = NULL;
 static jobject g_rasterizer = NULL;
 static bool    g_booted = false;
 static bool    g_inited = false;
+static _Atomic int g_fonts_dirty = 0;
 static char    g_files_dir[1024] = {0};
 static char    g_cache_dir[1024] = {0};
 static char   *g_pending_open_url = NULL;
@@ -132,6 +139,8 @@ static jmethodID g_m_pickFiles = NULL;
 
 static jmethodID g_m_configureFontSlot = NULL;
 static jmethodID g_m_invalidateFonts = NULL;
+static jmethodID g_m_registerFontFile = NULL;
+static jmethodID g_m_unregisterFontFile = NULL;
 static jmethodID g_m_measureText = NULL;
 static jmethodID g_m_rasterizeText = NULL;
 static jmethodID g_m_rasterizeIcon = NULL;
@@ -162,14 +171,206 @@ static JNIEnv *carafe_jni_env(void) {
     return NULL;
 }
 
+static bool carafe_jni_clear_exc(JNIEnv *env, const char *where) {
+    if (env && (*env)->ExceptionCheck(env)) {
+        LOGE("JNI exception in %s", where ? where : "unknown");
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return true;
+    }
+    return false;
+}
+
+static jobject carafe_acquire_bridge(JNIEnv *env) {
+    if (!env) return NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    jobject ref = g_bridge ? (*env)->NewLocalRef(env, g_bridge) : NULL;
+    pthread_mutex_unlock(&g_jni_refs_mu);
+    carafe_jni_clear_exc(env, "acquire_bridge");
+    return ref;
+}
+
+static jobject carafe_acquire_rasterizer(JNIEnv *env) {
+    if (!env) return NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    jobject ref = g_rasterizer ? (*env)->NewLocalRef(env, g_rasterizer) : NULL;
+    pthread_mutex_unlock(&g_jni_refs_mu);
+    carafe_jni_clear_exc(env, "acquire_rasterizer");
+    return ref;
+}
+
 // Thin accessors for downstream Android app host bridges linking into the same `.so`.
 JavaVM *carafe_android_jvm(void) { return g_jvm; }
-jobject carafe_android_activity(void) { return g_activity; }
+
+jobject carafe_android_app_context_ref(JNIEnv *env) {
+    if (!env) return NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    jobject src = g_app_context ? g_app_context : g_activity;
+    jobject ref = src ? (*env)->NewLocalRef(env, src) : NULL;
+    pthread_mutex_unlock(&g_jni_refs_mu);
+    carafe_jni_clear_exc(env, "app_context_ref");
+    return ref;
+}
+
+jobject carafe_android_activity_ref(JNIEnv *env) {
+    if (!env) return NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    jobject ref = g_activity ? (*env)->NewLocalRef(env, g_activity) : NULL;
+    pthread_mutex_unlock(&g_jni_refs_mu);
+    carafe_jni_clear_exc(env, "activity_ref");
+    return ref;
+}
+
+jobject carafe_android_activity(void) {
+    pthread_mutex_lock(&g_jni_refs_mu);
+    jobject ref = g_app_context ? g_app_context : g_activity;
+    pthread_mutex_unlock(&g_jni_refs_mu);
+    return ref;
+}
+
 const char *carafe_android_files_dir(void) { return g_files_dir; }
 const char *carafe_android_cache_dir(void) { return g_cache_dir; }
 
+// Standard RFC 3629 UTF-8 -> JNI UTF-16 (`NewString`), safe for Emoji & CJK Extension B.
+static jstring carafe_utf8_to_jstring_n(JNIEnv *env, const char *utf8, size_t len) {
+    if (!env) return NULL;
+    if (!utf8 || len == 0) {
+        jchar empty = 0;
+        jstring s = (*env)->NewString(env, &empty, 0);
+        carafe_jni_clear_exc(env, "NewString(empty)");
+        return s;
+    }
+    jchar stackBuf[256];
+    jchar *buf = (len <= 256) ? stackBuf : (jchar *)malloc(len * sizeof(jchar));
+    if (!buf) return NULL;
+
+    size_t i = 0;
+    jsize outLen = 0;
+    const uint8_t *p = (const uint8_t *)utf8;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c < 0x80) {
+            buf[outLen++] = (jchar)c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            uint8_t c1 = p[i + 1];
+            if ((c1 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(c1 & 0x3F);
+                if (cp >= 0x80) {
+                    buf[outLen++] = (jchar)cp;
+                    i += 2;
+                    continue;
+                }
+            }
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            uint8_t c1 = p[i + 1], c2 = p[i + 2];
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x0F) << 12)
+                    | ((uint32_t)(c1 & 0x3F) << 6)
+                    | (uint32_t)(c2 & 0x3F);
+                if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                    buf[outLen++] = (jchar)cp;
+                    i += 3;
+                    continue;
+                }
+            }
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            uint8_t c1 = p[i + 1], c2 = p[i + 2], c3 = p[i + 3];
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x07) << 18)
+                    | ((uint32_t)(c1 & 0x3F) << 12)
+                    | ((uint32_t)(c2 & 0x3F) << 6)
+                    | (uint32_t)(c3 & 0x3F);
+                if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                    cp -= 0x10000;
+                    buf[outLen++] = (jchar)(0xD800u | (cp >> 10));
+                    buf[outLen++] = (jchar)(0xDC00u | (cp & 0x3FFu));
+                    i += 4;
+                    continue;
+                }
+            }
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        } else {
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        }
+    }
+
+    jstring s = (*env)->NewString(env, buf, outLen);
+    carafe_jni_clear_exc(env, "NewString");
+    if (buf != stackBuf) free(buf);
+    return s;
+}
+
 static jstring carafe_new_jstring(JNIEnv *env, const char *utf8) {
-    return (*env)->NewStringUTF(env, utf8 ? utf8 : "");
+    return carafe_utf8_to_jstring_n(env, utf8, utf8 ? strlen(utf8) : 0);
+}
+
+// JNI UTF-16 (`GetStringChars`) -> Standard RFC 3629 UTF-8 (heap-allocated, caller frees).
+static char *carafe_jstring_to_utf8(JNIEnv *env, jstring js, size_t *outLen) {
+    if (outLen) *outLen = 0;
+    if (!env || !js) return NULL;
+    jsize u16Len = (*env)->GetStringLength(env, js);
+    if (carafe_jni_clear_exc(env, "GetStringLength") || u16Len < 0) return NULL;
+    if (u16Len == 0) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
+    if (carafe_jni_clear_exc(env, "GetStringChars") || !u16) return NULL;
+
+    size_t maxBytes = (size_t)u16Len * 3 + 1;
+    char *out = (char *)malloc(maxBytes);
+    if (!out) {
+        (*env)->ReleaseStringChars(env, js, u16);
+        return NULL;
+    }
+    size_t pos = 0;
+    for (jsize i = 0; i < u16Len; ) {
+        uint32_t c = u16[i];
+        uint32_t cp;
+        if (c >= 0xD800u && c <= 0xDBFFu && i + 1 < u16Len) {
+            uint32_t c2 = u16[i + 1];
+            if (c2 >= 0xDC00u && c2 <= 0xDFFFu) {
+                cp = 0x10000u + (((c - 0xD800u) << 10) | (c2 - 0xDC00u));
+                i += 2;
+            } else {
+                cp = 0xFFFDu;
+                i += 1;
+            }
+        } else if (c >= 0xD800u && c <= 0xDFFFu) {
+            cp = 0xFFFDu;
+            i += 1;
+        } else {
+            cp = c;
+            i += 1;
+        }
+        if (cp < 0x80u) {
+            out[pos++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[pos++] = (char)(0xC0u | (cp >> 6));
+            out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[pos++] = (char)(0xE0u | (cp >> 12));
+            out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[pos++] = (char)(0xF0u | (cp >> 18));
+            out[pos++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[pos] = '\0';
+    (*env)->ReleaseStringChars(env, js, u16);
+    if (outLen) *outLen = pos;
+    return out;
 }
 
 // ============================================================================
@@ -737,12 +938,21 @@ static bool gl_init_resources(void) {
     glUniform1f(g_gl.uScrollChild, 0.0f);
     glUniform1i(g_gl.uElasticCount, -1);
 
+    // Discard any stale image entries left over from between surfaceDestroyed and surfaceCreated.
+    for (int32_t i = 0; i < CARAFE_IMG_CAP; i++) {
+        if (g_gl.images[i].used) {
+            free(g_gl.images[i].url);
+            memset(&g_gl.images[i], 0, sizeof(g_gl.images[i]));
+        }
+    }
+
     g_gl.glViewportW = -1;
     g_gl.glViewportH = -1;
     g_gl.glClearBgValid = false;
     g_gl.glScrollActive = false;
     g_gl.glElasticActive = false;
     g_gl.glLayerXfActive = false;
+    g_gl.activeFrameLayerCount = 0;
     g_gl.glReady = true;
     return true;
 }
@@ -845,32 +1055,51 @@ static CarafeGlyphEntry *gl_get_glyph(
     }
 
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_rasterizer || !g_m_rasterizeText) return NULL;
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (!env || !rast || !g_m_rasterizeText) {
+        if (rast) (*env)->DeleteLocalRef(env, rast);
+        return NULL;
+    }
 
     char *tmp = (char *)malloc(len + 1);
-    if (!tmp) return NULL;
+    if (!tmp) {
+        (*env)->DeleteLocalRef(env, rast);
+        return NULL;
+    }
     memcpy(tmp, str, len);
     tmp[len] = '\0';
-    jstring jText = (*env)->NewStringUTF(env, tmp);
+    jstring jText = carafe_utf8_to_jstring_n(env, str, len);
     jfloatArray jOut = (*env)->NewFloatArray(env, 6);
-    if (!jText || !jOut) {
+    if (carafe_jni_clear_exc(env, "gl_get_glyph.alloc") || !jText || !jOut) {
         if (jText) (*env)->DeleteLocalRef(env, jText);
         if (jOut) (*env)->DeleteLocalRef(env, jOut);
+        (*env)->DeleteLocalRef(env, rast);
         free(tmp);
         return NULL;
     }
 
     jobject bmp = (*env)->CallObjectMethod(
-        env, g_rasterizer, g_m_rasterizeText,
+        env, rast, g_m_rasterizeText,
         jText, (jint)(fid & 19), (jfloat)sizePx, (jint)wNorm, (jfloat)dpr,
         (jboolean)(isEmoji ? JNI_TRUE : JNI_FALSE),
         (jint)lrintf(r * 255.0f), (jint)lrintf(g * 255.0f), (jint)lrintf(b * 255.0f),
         jOut
     );
+    if (carafe_jni_clear_exc(env, "rasterizeText")) {
+        if (bmp) (*env)->DeleteLocalRef(env, bmp);
+        bmp = NULL;
+    }
     jfloat m[6] = {0};
-    if (bmp) (*env)->GetFloatArrayRegion(env, jOut, 0, 6, m);
+    if (bmp) {
+        (*env)->GetFloatArrayRegion(env, jOut, 0, 6, m);
+        if (carafe_jni_clear_exc(env, "rasterizeText.GetFloatArrayRegion")) {
+            (*env)->DeleteLocalRef(env, bmp);
+            bmp = NULL;
+        }
+    }
     (*env)->DeleteLocalRef(env, jText);
     (*env)->DeleteLocalRef(env, jOut);
+    (*env)->DeleteLocalRef(env, rast);
 
     if (!bmp) {
         free(tmp);
@@ -956,29 +1185,48 @@ static CarafeIconEntry *gl_get_icon(
     }
 
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_rasterizer || !g_m_rasterizeIcon) return NULL;
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (!env || !rast || !g_m_rasterizeIcon) {
+        if (rast) (*env)->DeleteLocalRef(env, rast);
+        return NULL;
+    }
 
     char *tmp = (char *)malloc(len + 1);
-    if (!tmp) return NULL;
+    if (!tmp) {
+        (*env)->DeleteLocalRef(env, rast);
+        return NULL;
+    }
     memcpy(tmp, pathD, len);
     tmp[len] = '\0';
-    jstring jPath = (*env)->NewStringUTF(env, tmp);
+    jstring jPath = carafe_utf8_to_jstring_n(env, pathD, len);
     jfloatArray jOut = (*env)->NewFloatArray(env, 3);
-    if (!jPath || !jOut) {
+    if (carafe_jni_clear_exc(env, "gl_get_icon.alloc") || !jPath || !jOut) {
         if (jPath) (*env)->DeleteLocalRef(env, jPath);
         if (jOut) (*env)->DeleteLocalRef(env, jOut);
+        (*env)->DeleteLocalRef(env, rast);
         free(tmp);
         return NULL;
     }
 
     jobject bmp = (*env)->CallObjectMethod(
-        env, g_rasterizer, g_m_rasterizeIcon,
+        env, rast, g_m_rasterizeIcon,
         jPath, (jfloat)sizePx, (jfloat)strokePx, (jfloat)vb, (jint)flags, (jfloat)dpr, jOut
     );
+    if (carafe_jni_clear_exc(env, "rasterizeIcon")) {
+        if (bmp) (*env)->DeleteLocalRef(env, bmp);
+        bmp = NULL;
+    }
     jfloat m[3] = {0};
-    if (bmp) (*env)->GetFloatArrayRegion(env, jOut, 0, 3, m);
+    if (bmp) {
+        (*env)->GetFloatArrayRegion(env, jOut, 0, 3, m);
+        if (carafe_jni_clear_exc(env, "rasterizeIcon.GetFloatArrayRegion")) {
+            (*env)->DeleteLocalRef(env, bmp);
+            bmp = NULL;
+        }
+    }
     (*env)->DeleteLocalRef(env, jPath);
     (*env)->DeleteLocalRef(env, jOut);
+    (*env)->DeleteLocalRef(env, rast);
 
     if (!bmp) {
         free(tmp);
@@ -1051,8 +1299,14 @@ static CarafeImageEntry *gl_find_or_alloc_image(const char *url, bool *outCreate
 
 static void gl_upload_image_bitmap(CarafeImageEntry *e, JNIEnv *env, jobject bitmap, int32_t natW, int32_t natH) {
     if (!e) return;
+    if (!g_gl.glReady) {
+        // Surface is currently destroyed: drop the slot cleanly so it is re-fetched after recreation.
+        free(e->url);
+        memset(e, 0, sizeof(*e));
+        return;
+    }
     e->loading = 0;
-    if (!bitmap || natW <= 0 || natH <= 0 || !g_gl.glReady) {
+    if (!bitmap || natW <= 0 || natH <= 0) {
         if (e->tex) { glDeleteTextures(1, &e->tex); e->tex = 0; }
         e->width = 0;
         e->height = 0;
@@ -1093,11 +1347,16 @@ static CarafeImageEntry *gl_get_image(const char *url) {
         return e;
     }
     JNIEnv *env = carafe_jni_env();
-    if (env && g_bridge && g_m_fetchImageAsync) {
+    jobject br = carafe_acquire_bridge(env);
+    if (env && br && g_m_fetchImageAsync) {
         jstring ju = carafe_new_jstring(env, url);
-        (*env)->CallVoidMethod(env, g_bridge, g_m_fetchImageAsync, ju);
-        (*env)->DeleteLocalRef(env, ju);
+        if (ju) {
+            (*env)->CallVoidMethod(env, br, g_m_fetchImageAsync, ju);
+            carafe_jni_clear_exc(env, "fetchImageAsync");
+            (*env)->DeleteLocalRef(env, ju);
+        }
     }
+    if (br) (*env)->DeleteLocalRef(env, br);
     return e;
 }
 
@@ -1768,8 +2027,64 @@ static int32_t gl_present_comp_scroll(
 // Carafe Host ABI Extern Implementations (`src/host.sdr`)
 // ============================================================================
 
+static void carafe_flush_pending_fonts_ui(void) {
+    if (atomic_exchange_explicit(&g_fonts_dirty, 0, memory_order_acq_rel) != 0) {
+        carafe_mt_clear();
+        if (g_gl.glReady && g_gl.cachedDpr > 0.0f) {
+            gl_reset_all_pages(g_gl.cachedDpr);
+        }
+    }
+}
+
+int32_t carafe_android_register_font_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    JNIEnv *env = carafe_jni_env();
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (!env || !rast || !g_m_registerFontFile) {
+        if (rast) (*env)->DeleteLocalRef(env, rast);
+        return -1;
+    }
+    jstring jp = carafe_new_jstring(env, path);
+    if (!jp) {
+        (*env)->DeleteLocalRef(env, rast);
+        return -1;
+    }
+    jint rc = (*env)->CallIntMethod(env, rast, g_m_registerFontFile, jp);
+    if (carafe_jni_clear_exc(env, "registerFontFile")) rc = -1;
+    (*env)->DeleteLocalRef(env, jp);
+    (*env)->DeleteLocalRef(env, rast);
+    if (rc == 0) {
+        atomic_store_explicit(&g_fonts_dirty, 1, memory_order_release);
+    }
+    return (int32_t)rc;
+}
+
+int32_t carafe_android_unregister_font_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    JNIEnv *env = carafe_jni_env();
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (!env || !rast || !g_m_unregisterFontFile) {
+        if (rast) (*env)->DeleteLocalRef(env, rast);
+        return -1;
+    }
+    jstring jp = carafe_new_jstring(env, path);
+    if (!jp) {
+        (*env)->DeleteLocalRef(env, rast);
+        return -1;
+    }
+    jint rc = (*env)->CallIntMethod(env, rast, g_m_unregisterFontFile, jp);
+    if (carafe_jni_clear_exc(env, "unregisterFontFile")) rc = -1;
+    (*env)->DeleteLocalRef(env, jp);
+    (*env)->DeleteLocalRef(env, rast);
+    if (rc == 0) {
+        atomic_store_explicit(&g_fonts_dirty, 1, memory_order_release);
+    }
+    return (int32_t)rc;
+}
+
 float carafe_host_measure_text(const char *text, int32_t fontFamilyId, float sizePx, int32_t weight) {
     if (!text || text[0] == '\0') return 0.0f;
+    carafe_flush_pending_fonts_ui();
     size_t len = strlen(text);
     int32_t wNorm = weight >= 700 ? 700 : weight >= 600 ? 600 : weight >= 500 ? 500 : 400;
     uint32_t sk = ((uint32_t)(fontFamilyId & 31) << 21) | ((uint32_t)(wNorm & 1023) << 11) | ((uint32_t)lrintf(sizePx * 10.0f) & 2047u);
@@ -1784,10 +2099,21 @@ float carafe_host_measure_text(const char *text, int32_t fontFamilyId, float siz
         }
     }
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_rasterizer || !g_m_measureText) return (float)len * sizePx * 0.55f;
-    jstring js = carafe_new_jstring(env, text);
-    jfloat w = (*env)->CallFloatMethod(env, g_rasterizer, g_m_measureText, js, (jint)fontFamilyId, (jfloat)sizePx, (jint)wNorm);
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (!env || !rast || !g_m_measureText) {
+        if (rast) (*env)->DeleteLocalRef(env, rast);
+        return (float)len * sizePx * 0.55f;
+    }
+    jstring js = carafe_utf8_to_jstring_n(env, text, len);
+    if (!js) {
+        (*env)->DeleteLocalRef(env, rast);
+        return (float)len * sizePx * 0.55f;
+    }
+    jfloat w = (*env)->CallFloatMethod(env, rast, g_m_measureText, js, (jint)fontFamilyId, (jfloat)sizePx, (jint)wNorm);
+    bool exc = carafe_jni_clear_exc(env, "measureText");
     (*env)->DeleteLocalRef(env, js);
+    (*env)->DeleteLocalRef(env, rast);
+    if (exc) return (float)len * sizePx * 0.55f;
     if (len <= CARAFE_MT_MAXB) carafe_mt_insert(h, sk, text, len, (float)w);
     return (float)w;
 }
@@ -1909,23 +2235,41 @@ void carafe_host_set_cursor(const char *cursor) { (void)cursor; }
 
 void carafe_host_focus_ime(int32_t inputId, const char *text, float x, float y, float w, float h, const char *enterKeyHint) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_focusIme) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_focusIme) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring jt = carafe_new_jstring(env, text);
     jstring jh = carafe_new_jstring(env, enterKeyHint);
-    (*env)->CallVoidMethod(env, g_bridge, g_m_focusIme, (jint)inputId, jt, (jfloat)x, (jfloat)y, (jfloat)w, (jfloat)h, jh);
-    (*env)->DeleteLocalRef(env, jt);
-    (*env)->DeleteLocalRef(env, jh);
+    if (jt && jh) {
+        (*env)->CallVoidMethod(env, br, g_m_focusIme, (jint)inputId, jt, (jfloat)x, (jfloat)y, (jfloat)w, (jfloat)h, jh);
+        carafe_jni_clear_exc(env, "focusIme");
+    }
+    if (jt) (*env)->DeleteLocalRef(env, jt);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_blur_ime(void) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_blurIme) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_blurIme);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_blurIme) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_blurIme);
+    carafe_jni_clear_exc(env, "blurIme");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_http_send(int32_t reqId, const char *method, const char *url, const char *headersJson, const char *body) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_httpSend) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_httpSend) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring jm = carafe_new_jstring(env, method);
     jstring ju = carafe_new_jstring(env, url);
     jstring jh = carafe_new_jstring(env, headersJson);
@@ -1933,18 +2277,29 @@ void carafe_host_http_send(int32_t reqId, const char *method, const char *url, c
     if (body && body[0] != '\0') {
         jsize blen = (jsize)strlen(body);
         jb = (*env)->NewByteArray(env, blen);
-        if (jb) (*env)->SetByteArrayRegion(env, jb, 0, blen, (const jbyte *)body);
+        if (!carafe_jni_clear_exc(env, "httpSend.NewByteArray") && jb) {
+            (*env)->SetByteArrayRegion(env, jb, 0, blen, (const jbyte *)body);
+            carafe_jni_clear_exc(env, "httpSend.SetByteArrayRegion");
+        }
     }
-    (*env)->CallVoidMethod(env, g_bridge, g_m_httpSend, (jint)reqId, jm, ju, jh, jb);
-    (*env)->DeleteLocalRef(env, jm);
-    (*env)->DeleteLocalRef(env, ju);
-    (*env)->DeleteLocalRef(env, jh);
+    if (jm && ju && jh) {
+        (*env)->CallVoidMethod(env, br, g_m_httpSend, (jint)reqId, jm, ju, jh, jb);
+        carafe_jni_clear_exc(env, "httpSend");
+    }
+    if (jm) (*env)->DeleteLocalRef(env, jm);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
     if (jb) (*env)->DeleteLocalRef(env, jb);
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_http_send_bytes(int32_t reqId, const char *method, const char *url, const char *headersJson, const void *bodyArr, int32_t bodyLen) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_httpSend) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_httpSend) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring jm = carafe_new_jstring(env, method);
     jstring ju = carafe_new_jstring(env, url);
     jstring jh = carafe_new_jstring(env, headersJson);
@@ -1952,13 +2307,20 @@ void carafe_host_http_send_bytes(int32_t reqId, const char *method, const char *
     if (bodyArr && bodyLen > 0) {
         const jbyte *raw = (const jbyte *)((const char *)bodyArr + 8);
         jb = (*env)->NewByteArray(env, (jsize)bodyLen);
-        if (jb) (*env)->SetByteArrayRegion(env, jb, 0, (jsize)bodyLen, raw);
+        if (!carafe_jni_clear_exc(env, "httpSendBytes.NewByteArray") && jb) {
+            (*env)->SetByteArrayRegion(env, jb, 0, (jsize)bodyLen, raw);
+            carafe_jni_clear_exc(env, "httpSendBytes.SetByteArrayRegion");
+        }
     }
-    (*env)->CallVoidMethod(env, g_bridge, g_m_httpSend, (jint)reqId, jm, ju, jh, jb);
-    (*env)->DeleteLocalRef(env, jm);
-    (*env)->DeleteLocalRef(env, ju);
-    (*env)->DeleteLocalRef(env, jh);
+    if (jm && ju && jh) {
+        (*env)->CallVoidMethod(env, br, g_m_httpSend, (jint)reqId, jm, ju, jh, jb);
+        carafe_jni_clear_exc(env, "httpSendBytes");
+    }
+    if (jm) (*env)->DeleteLocalRef(env, jm);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
     if (jb) (*env)->DeleteLocalRef(env, jb);
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_http_send_file_slice(
@@ -1966,121 +2328,224 @@ void carafe_host_http_send_file_slice(
     int32_t fileHandleId, int32_t offset, int32_t len
 ) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_httpSendFileSlice) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_httpSendFileSlice) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring jm = carafe_new_jstring(env, method);
     jstring ju = carafe_new_jstring(env, url);
     jstring jh = carafe_new_jstring(env, headersJson);
-    (*env)->CallVoidMethod(env, g_bridge, g_m_httpSendFileSlice, (jint)reqId, jm, ju, jh, (jint)fileHandleId, (jint)offset, (jint)len);
-    (*env)->DeleteLocalRef(env, jm);
-    (*env)->DeleteLocalRef(env, ju);
-    (*env)->DeleteLocalRef(env, jh);
+    if (jm && ju && jh) {
+        (*env)->CallVoidMethod(env, br, g_m_httpSendFileSlice, (jint)reqId, jm, ju, jh, (jint)fileHandleId, (jint)offset, (jint)len);
+        carafe_jni_clear_exc(env, "httpSendFileSlice");
+    }
+    if (jm) (*env)->DeleteLocalRef(env, jm);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_http_abort(int32_t reqId) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_httpAbort) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_httpAbort, (jint)reqId);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_httpAbort) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_httpAbort, (jint)reqId);
+    carafe_jni_clear_exc(env, "httpAbort");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_file_close(int32_t fileHandleId) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_fileClose) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_fileClose, (jint)fileHandleId);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_fileClose) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_fileClose, (jint)fileHandleId);
+    carafe_jni_clear_exc(env, "fileClose");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 const char *carafe_host_file_path(int32_t fileHandleId) {
     static char pathBuf[2048];
     pathBuf[0] = '\0';
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_filePath) return pathBuf;
-    jstring jp = (jstring)(*env)->CallObjectMethod(env, g_bridge, g_m_filePath, (jint)fileHandleId);
-    if (jp) {
-        const char *u = (*env)->GetStringUTFChars(env, jp, NULL);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_filePath) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return pathBuf;
+    }
+    jstring jp = (jstring)(*env)->CallObjectMethod(env, br, g_m_filePath, (jint)fileHandleId);
+    if (!carafe_jni_clear_exc(env, "filePath") && jp) {
+        char *u = carafe_jstring_to_utf8(env, jp, NULL);
         if (u) {
             snprintf(pathBuf, sizeof(pathBuf), "%s", u);
-            (*env)->ReleaseStringUTFChars(env, jp, u);
+            free(u);
         }
         (*env)->DeleteLocalRef(env, jp);
+    } else if (jp) {
+        (*env)->DeleteLocalRef(env, jp);
     }
+    (*env)->DeleteLocalRef(env, br);
     return pathBuf;
 }
 
 void carafe_host_sse_open(int32_t subId, const char *url) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_sseOpen) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_sseOpen) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring ju = carafe_new_jstring(env, url);
-    (*env)->CallVoidMethod(env, g_bridge, g_m_sseOpen, (jint)subId, ju);
-    (*env)->DeleteLocalRef(env, ju);
+    if (ju) {
+        (*env)->CallVoidMethod(env, br, g_m_sseOpen, (jint)subId, ju);
+        carafe_jni_clear_exc(env, "sseOpen");
+        (*env)->DeleteLocalRef(env, ju);
+    }
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_sse_close(int32_t subId) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_sseClose) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_sseClose, (jint)subId);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_sseClose) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_sseClose, (jint)subId);
+    carafe_jni_clear_exc(env, "sseClose");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_timer_start(int32_t timerId, int32_t delayMs, int32_t repeat) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_timerStart) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_timerStart, (jint)timerId, (jint)delayMs, (jboolean)(repeat != 0 ? JNI_TRUE : JNI_FALSE));
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_timerStart) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_timerStart, (jint)timerId, (jint)delayMs, (jboolean)(repeat != 0 ? JNI_TRUE : JNI_FALSE));
+    carafe_jni_clear_exc(env, "timerStart");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_timer_stop(int32_t timerId) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_timerStop) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_timerStop, (jint)timerId);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_timerStop) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_timerStop, (jint)timerId);
+    carafe_jni_clear_exc(env, "timerStop");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_clipboard_write(const char *text) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_clipboardWrite) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_clipboardWrite) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring jp = carafe_new_jstring(env, text);
     jstring jh = carafe_new_jstring(env, "");
-    (*env)->CallVoidMethod(env, g_bridge, g_m_clipboardWrite, jp, jh);
-    (*env)->DeleteLocalRef(env, jp);
-    (*env)->DeleteLocalRef(env, jh);
+    if (jp && jh) {
+        (*env)->CallVoidMethod(env, br, g_m_clipboardWrite, jp, jh);
+        carafe_jni_clear_exc(env, "clipboardWrite");
+    }
+    if (jp) (*env)->DeleteLocalRef(env, jp);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_clipboard_write_rich(const char *plain, const char *html) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_clipboardWrite) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_clipboardWrite) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring jp = carafe_new_jstring(env, plain);
     jstring jh = carafe_new_jstring(env, html);
-    (*env)->CallVoidMethod(env, g_bridge, g_m_clipboardWrite, jp, jh);
-    (*env)->DeleteLocalRef(env, jp);
-    (*env)->DeleteLocalRef(env, jh);
+    if (jp && jh) {
+        (*env)->CallVoidMethod(env, br, g_m_clipboardWrite, jp, jh);
+        carafe_jni_clear_exc(env, "clipboardWriteRich");
+    }
+    if (jp) (*env)->DeleteLocalRef(env, jp);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_clipboard_read(void) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_clipboardRead) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_clipboardRead);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_clipboardRead) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_clipboardRead);
+    carafe_jni_clear_exc(env, "clipboardRead");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_open_url(const char *url) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_openUrl) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_openUrl) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring ju = carafe_new_jstring(env, url);
-    (*env)->CallVoidMethod(env, g_bridge, g_m_openUrl, ju);
-    (*env)->DeleteLocalRef(env, ju);
+    if (ju) {
+        (*env)->CallVoidMethod(env, br, g_m_openUrl, ju);
+        carafe_jni_clear_exc(env, "openUrl");
+        (*env)->DeleteLocalRef(env, ju);
+    }
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_request_redraw(void) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_requestRedraw) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_requestRedraw);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_requestRedraw) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_requestRedraw);
+    carafe_jni_clear_exc(env, "requestRedraw");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 int32_t carafe_host_reduced_motion(void) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_reducedMotion) return 0;
-    return (int32_t)(*env)->CallIntMethod(env, g_bridge, g_m_reducedMotion);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_reducedMotion) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return 0;
+    }
+    jint v = (*env)->CallIntMethod(env, br, g_m_reducedMotion);
+    if (carafe_jni_clear_exc(env, "reducedMotion")) v = 0;
+    (*env)->DeleteLocalRef(env, br);
+    return (int32_t)v;
 }
 
 int32_t carafe_host_dark_mode(void) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_darkMode) return 0;
-    return (int32_t)(*env)->CallIntMethod(env, g_bridge, g_m_darkMode);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_darkMode) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return 0;
+    }
+    jint v = (*env)->CallIntMethod(env, br, g_m_darkMode);
+    if (carafe_jni_clear_exc(env, "darkMode")) v = 0;
+    (*env)->DeleteLocalRef(env, br);
+    return (int32_t)v;
 }
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }
@@ -2090,25 +2555,40 @@ int32_t carafe_host_modifiers(void) { return 0; }
 const char *carafe_host_system_locale(void) {
     static char locBuf[64] = "en-US";
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_systemLocale) return locBuf;
-    jstring jl = (jstring)(*env)->CallObjectMethod(env, g_bridge, g_m_systemLocale);
-    if (jl) {
-        const char *u = (*env)->GetStringUTFChars(env, jl, NULL);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_systemLocale) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return locBuf;
+    }
+    jstring jl = (jstring)(*env)->CallObjectMethod(env, br, g_m_systemLocale);
+    if (!carafe_jni_clear_exc(env, "systemLocale") && jl) {
+        char *u = carafe_jstring_to_utf8(env, jl, NULL);
         if (u) {
             snprintf(locBuf, sizeof(locBuf), "%s", u);
-            (*env)->ReleaseStringUTFChars(env, jl, u);
+            free(u);
         }
         (*env)->DeleteLocalRef(env, jl);
+    } else if (jl) {
+        (*env)->DeleteLocalRef(env, jl);
     }
+    (*env)->DeleteLocalRef(env, br);
     return locBuf;
 }
 
 void carafe_host_pick_files(int32_t reqId, const char *accept, int32_t multiple, int32_t maxBytes) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_pickFiles) return;
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_pickFiles) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
     jstring ja = carafe_new_jstring(env, accept);
-    (*env)->CallVoidMethod(env, g_bridge, g_m_pickFiles, (jint)reqId, ja, (jboolean)(multiple != 0 ? JNI_TRUE : JNI_FALSE), (jint)maxBytes);
-    (*env)->DeleteLocalRef(env, ja);
+    if (ja) {
+        (*env)->CallVoidMethod(env, br, g_m_pickFiles, (jint)reqId, ja, (jboolean)(multiple != 0 ? JNI_TRUE : JNI_FALSE), (jint)maxBytes);
+        carafe_jni_clear_exc(env, "pickFiles");
+        (*env)->DeleteLocalRef(env, ja);
+    }
+    (*env)->DeleteLocalRef(env, br);
 }
 
 void carafe_host_set_file_drop(int32_t enabled, int32_t maxBytes) {
@@ -2129,16 +2609,27 @@ void carafe_host_add_menu_item(const char *menuTitle, const char *itemTitle, con
 
 void carafe_host_upload_image(const char *url, const char *dataBase64) {
     if (!url || url[0] == '\0') return;
+    if (!g_gl.glReady) {
+        // Surface destroyed: do not record a dead tex=0 entry; image will re-upload after surfaceCreated.
+        return;
+    }
     CarafeImageEntry *e = gl_find_or_alloc_image(url, NULL);
     if (!e) return;
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_rasterizer || !g_m_decodeImageBase64) {
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (!env || !rast || !g_m_decodeImageBase64) {
+        if (rast) (*env)->DeleteLocalRef(env, rast);
         carafe_on_image_loaded(url, -1.0, -1.0, NULL);
         return;
     }
     jstring jd = carafe_new_jstring(env, dataBase64);
-    jobject bmp = (*env)->CallObjectMethod(env, g_rasterizer, g_m_decodeImageBase64, jd);
-    (*env)->DeleteLocalRef(env, jd);
+    jobject bmp = jd ? (*env)->CallObjectMethod(env, rast, g_m_decodeImageBase64, jd) : NULL;
+    if (carafe_jni_clear_exc(env, "decodeImageBase64")) {
+        if (bmp) (*env)->DeleteLocalRef(env, bmp);
+        bmp = NULL;
+    }
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    (*env)->DeleteLocalRef(env, rast);
     if (bmp) {
         AndroidBitmapInfo info;
         int32_t w = -1, h = -1;
@@ -2159,23 +2650,33 @@ void carafe_host_configure_font_slot(
     int32_t familyId, const char *familyName, float scale, int32_t weightOffset, int32_t boldWeight
 ) {
     JNIEnv *env = carafe_jni_env();
-    if (env && g_rasterizer && g_m_configureFontSlot) {
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (env && rast && g_m_configureFontSlot) {
         jstring jf = carafe_new_jstring(env, familyName);
-        (*env)->CallVoidMethod(
-            env, g_rasterizer, g_m_configureFontSlot,
-            (jint)familyId, jf, (jfloat)scale, (jint)weightOffset, (jint)boldWeight
-        );
-        (*env)->DeleteLocalRef(env, jf);
+        if (jf) {
+            (*env)->CallVoidMethod(
+                env, rast, g_m_configureFontSlot,
+                (jint)familyId, jf, (jfloat)scale, (jint)weightOffset, (jint)boldWeight
+            );
+            carafe_jni_clear_exc(env, "configureFontSlot");
+            (*env)->DeleteLocalRef(env, jf);
+        }
     }
+    if (rast) (*env)->DeleteLocalRef(env, rast);
+    atomic_store_explicit(&g_fonts_dirty, 0, memory_order_release);
     carafe_mt_clear();
     if (g_gl.glReady && g_gl.cachedDpr > 0.0f) gl_reset_all_pages(g_gl.cachedDpr);
 }
 
 void carafe_host_invalidate_fonts(void) {
     JNIEnv *env = carafe_jni_env();
-    if (env && g_rasterizer && g_m_invalidateFonts) {
-        (*env)->CallVoidMethod(env, g_rasterizer, g_m_invalidateFonts);
+    jobject rast = carafe_acquire_rasterizer(env);
+    if (env && rast && g_m_invalidateFonts) {
+        (*env)->CallVoidMethod(env, rast, g_m_invalidateFonts);
+        carafe_jni_clear_exc(env, "invalidateFonts");
     }
+    if (rast) (*env)->DeleteLocalRef(env, rast);
+    atomic_store_explicit(&g_fonts_dirty, 0, memory_order_release);
     carafe_mt_clear();
     if (g_gl.glReady && g_gl.cachedDpr > 0.0f) gl_reset_all_pages(g_gl.cachedDpr);
 }
@@ -2184,8 +2685,14 @@ void carafe_host_window_action(int32_t action) { (void)action; }
 
 void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
     JNIEnv *env = carafe_jni_env();
-    if (!env || !g_bridge || !g_m_setWindowAppearance) return;
-    (*env)->CallVoidMethod(env, g_bridge, g_m_setWindowAppearance, (jboolean)(dark != 0 ? JNI_TRUE : JNI_FALSE), (jint)bgRgba);
+    jobject br = carafe_acquire_bridge(env);
+    if (!env || !br || !g_m_setWindowAppearance) {
+        if (br) (*env)->DeleteLocalRef(env, br);
+        return;
+    }
+    (*env)->CallVoidMethod(env, br, g_m_setWindowAppearance, (jboolean)(dark != 0 ? JNI_TRUE : JNI_FALSE), (jint)bgRgba);
+    carafe_jni_clear_exc(env, "setWindowAppearance");
+    (*env)->DeleteLocalRef(env, br);
 }
 
 // ============================================================================
@@ -2202,29 +2709,74 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetAppContex
     JNIEnv *env, jclass cls, jobject activity, jstring filesDir, jstring cacheDir
 ) {
     (void)cls;
-    if (g_activity) {
-        (*env)->DeleteGlobalRef(env, g_activity);
-        g_activity = NULL;
-    }
+    jobject newActGlobal = activity ? (*env)->NewGlobalRef(env, activity) : NULL;
+    carafe_jni_clear_exc(env, "nativeSetAppContext.NewGlobalRef(act)");
+
+    jobject newAppCtxGlobal = NULL;
     if (activity) {
-        g_activity = (*env)->NewGlobalRef(env, activity);
+        jclass actCls = (*env)->GetObjectClass(env, activity);
+        if (!carafe_jni_clear_exc(env, "nativeSetAppContext.GetObjectClass") && actCls) {
+            jmethodID mGetApp = (*env)->GetMethodID(env, actCls, "getApplicationContext", "()Landroid/content/Context;");
+            if (!carafe_jni_clear_exc(env, "nativeSetAppContext.getApplicationContext.mid") && mGetApp) {
+                jobject appCtx = (*env)->CallObjectMethod(env, activity, mGetApp);
+                if (!carafe_jni_clear_exc(env, "nativeSetAppContext.getApplicationContext") && appCtx) {
+                    newAppCtxGlobal = (*env)->NewGlobalRef(env, appCtx);
+                    carafe_jni_clear_exc(env, "nativeSetAppContext.NewGlobalRef(appCtx)");
+                    (*env)->DeleteLocalRef(env, appCtx);
+                }
+            }
+            (*env)->DeleteLocalRef(env, actCls);
+        }
     }
+
+    jobject oldAct = NULL;
+    jobject oldAppCtx = NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    oldAct = g_activity;
+    g_activity = newActGlobal;
+    if (newAppCtxGlobal) {
+        if (!g_app_context) {
+            g_app_context = newAppCtxGlobal;
+        } else {
+            oldAppCtx = newAppCtxGlobal;
+        }
+    }
+    pthread_mutex_unlock(&g_jni_refs_mu);
+
+    if (oldAct) (*env)->DeleteGlobalRef(env, oldAct);
+    if (oldAppCtx) (*env)->DeleteGlobalRef(env, oldAppCtx);
+
     if (filesDir) {
-        const char *u = (*env)->GetStringUTFChars(env, filesDir, NULL);
+        char *u = carafe_jstring_to_utf8(env, filesDir, NULL);
         if (u) {
             snprintf(g_files_dir, sizeof(g_files_dir), "%s", u);
             if (u[0] != '\0') setenv("HOME", u, 1);
-            (*env)->ReleaseStringUTFChars(env, filesDir, u);
+            free(u);
         }
     }
     if (cacheDir) {
-        const char *u = (*env)->GetStringUTFChars(env, cacheDir, NULL);
+        char *u = carafe_jstring_to_utf8(env, cacheDir, NULL);
         if (u) {
             snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", u);
             if (u[0] != '\0') setenv("TMPDIR", u, 1);
-            (*env)->ReleaseStringUTFChars(env, cacheDir, u);
+            free(u);
         }
     }
+}
+
+JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeDetachActivity(
+    JNIEnv *env, jclass cls, jobject activity
+) {
+    (void)cls;
+    jobject oldAct = NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    if (g_activity && (!activity || (*env)->IsSameObject(env, g_activity, activity))) {
+        oldAct = g_activity;
+        g_activity = NULL;
+    }
+    pthread_mutex_unlock(&g_jni_refs_mu);
+    carafe_jni_clear_exc(env, "nativeDetachActivity");
+    if (oldAct) (*env)->DeleteGlobalRef(env, oldAct);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnOpenUrl(
@@ -2232,58 +2784,78 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnOpenUrl(
 ) {
     (void)cls;
     if (!url) return;
-    const char *u = (*env)->GetStringUTFChars(env, url, NULL);
+    char *u = carafe_jstring_to_utf8(env, url, NULL);
     if (!u) return;
     if (g_inited) {
         carafe_on_open_url(u, NULL);
+        free(u);
     } else {
         free(g_pending_open_url);
-        g_pending_open_url = strdup(u);
+        g_pending_open_url = u;
     }
-    (*env)->ReleaseStringUTFChars(env, url, u);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeBoot(
     JNIEnv *env, jclass cls, jobject bridge, jobject rasterizer
 ) {
     (void)cls;
-    if (g_bridge) { (*env)->DeleteGlobalRef(env, g_bridge); g_bridge = NULL; }
-    if (g_rasterizer) { (*env)->DeleteGlobalRef(env, g_rasterizer); g_rasterizer = NULL; }
-    g_bridge = (*env)->NewGlobalRef(env, bridge);
-    g_rasterizer = (*env)->NewGlobalRef(env, rasterizer);
+    // Resolve all MethodIDs before publishing GlobalRefs under lock to prevent any init race.
+    jclass bCls = bridge ? (*env)->GetObjectClass(env, bridge) : NULL;
+    if (!carafe_jni_clear_exc(env, "nativeBoot.bCls") && bCls) {
+        g_m_requestRedraw       = (*env)->GetMethodID(env, bCls, "requestRedraw", "()V");
+        g_m_focusIme            = (*env)->GetMethodID(env, bCls, "focusIme", "(ILjava/lang/String;FFFFLjava/lang/String;)V");
+        g_m_blurIme             = (*env)->GetMethodID(env, bCls, "blurIme", "()V");
+        g_m_httpSend            = (*env)->GetMethodID(env, bCls, "httpSend", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)V");
+        g_m_httpSendFileSlice   = (*env)->GetMethodID(env, bCls, "httpSendFileSlice", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;III)V");
+        g_m_httpAbort           = (*env)->GetMethodID(env, bCls, "httpAbort", "(I)V");
+        g_m_fileClose           = (*env)->GetMethodID(env, bCls, "fileClose", "(I)V");
+        g_m_filePath            = (*env)->GetMethodID(env, bCls, "filePath", "(I)Ljava/lang/String;");
+        g_m_sseOpen             = (*env)->GetMethodID(env, bCls, "sseOpen", "(ILjava/lang/String;)V");
+        g_m_sseClose            = (*env)->GetMethodID(env, bCls, "sseClose", "(I)V");
+        g_m_timerStart          = (*env)->GetMethodID(env, bCls, "timerStart", "(IIZ)V");
+        g_m_timerStop           = (*env)->GetMethodID(env, bCls, "timerStop", "(I)V");
+        g_m_clipboardWrite      = (*env)->GetMethodID(env, bCls, "clipboardWrite", "(Ljava/lang/String;Ljava/lang/String;)V");
+        g_m_clipboardRead       = (*env)->GetMethodID(env, bCls, "clipboardRead", "()V");
+        g_m_openUrl             = (*env)->GetMethodID(env, bCls, "openUrl", "(Ljava/lang/String;)V");
+        g_m_reducedMotion       = (*env)->GetMethodID(env, bCls, "reducedMotion", "()I");
+        g_m_darkMode            = (*env)->GetMethodID(env, bCls, "darkMode", "()I");
+        g_m_systemLocale        = (*env)->GetMethodID(env, bCls, "systemLocale", "()Ljava/lang/String;");
+        g_m_setWindowAppearance = (*env)->GetMethodID(env, bCls, "setWindowAppearance", "(ZI)V");
+        g_m_fetchImageAsync     = (*env)->GetMethodID(env, bCls, "fetchImageAsync", "(Ljava/lang/String;)V");
+        g_m_pickFiles           = (*env)->GetMethodID(env, bCls, "pickFiles", "(ILjava/lang/String;ZI)V");
+        carafe_jni_clear_exc(env, "nativeBoot.bridgeMethods");
+        (*env)->DeleteLocalRef(env, bCls);
+    }
 
-    jclass bCls = (*env)->GetObjectClass(env, bridge);
-    g_m_requestRedraw      = (*env)->GetMethodID(env, bCls, "requestRedraw", "()V");
-    g_m_focusIme           = (*env)->GetMethodID(env, bCls, "focusIme", "(ILjava/lang/String;FFFFLjava/lang/String;)V");
-    g_m_blurIme            = (*env)->GetMethodID(env, bCls, "blurIme", "()V");
-    g_m_httpSend           = (*env)->GetMethodID(env, bCls, "httpSend", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)V");
-    g_m_httpSendFileSlice  = (*env)->GetMethodID(env, bCls, "httpSendFileSlice", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;III)V");
-    g_m_httpAbort          = (*env)->GetMethodID(env, bCls, "httpAbort", "(I)V");
-    g_m_fileClose          = (*env)->GetMethodID(env, bCls, "fileClose", "(I)V");
-    g_m_filePath           = (*env)->GetMethodID(env, bCls, "filePath", "(I)Ljava/lang/String;");
-    g_m_sseOpen            = (*env)->GetMethodID(env, bCls, "sseOpen", "(ILjava/lang/String;)V");
-    g_m_sseClose           = (*env)->GetMethodID(env, bCls, "sseClose", "(I)V");
-    g_m_timerStart         = (*env)->GetMethodID(env, bCls, "timerStart", "(IIZ)V");
-    g_m_timerStop          = (*env)->GetMethodID(env, bCls, "timerStop", "(I)V");
-    g_m_clipboardWrite     = (*env)->GetMethodID(env, bCls, "clipboardWrite", "(Ljava/lang/String;Ljava/lang/String;)V");
-    g_m_clipboardRead      = (*env)->GetMethodID(env, bCls, "clipboardRead", "()V");
-    g_m_openUrl            = (*env)->GetMethodID(env, bCls, "openUrl", "(Ljava/lang/String;)V");
-    g_m_reducedMotion      = (*env)->GetMethodID(env, bCls, "reducedMotion", "()I");
-    g_m_darkMode           = (*env)->GetMethodID(env, bCls, "darkMode", "()I");
-    g_m_systemLocale       = (*env)->GetMethodID(env, bCls, "systemLocale", "()Ljava/lang/String;");
-    g_m_setWindowAppearance = (*env)->GetMethodID(env, bCls, "setWindowAppearance", "(ZI)V");
-    g_m_fetchImageAsync    = (*env)->GetMethodID(env, bCls, "fetchImageAsync", "(Ljava/lang/String;)V");
-    g_m_pickFiles          = (*env)->GetMethodID(env, bCls, "pickFiles", "(ILjava/lang/String;ZI)V");
-    (*env)->DeleteLocalRef(env, bCls);
+    jclass rCls = rasterizer ? (*env)->GetObjectClass(env, rasterizer) : NULL;
+    if (!carafe_jni_clear_exc(env, "nativeBoot.rCls") && rCls) {
+        g_m_configureFontSlot  = (*env)->GetMethodID(env, rCls, "configureFontSlot", "(ILjava/lang/String;FII)V");
+        g_m_invalidateFonts    = (*env)->GetMethodID(env, rCls, "invalidateFonts", "()V");
+        g_m_registerFontFile   = (*env)->GetMethodID(env, rCls, "registerFontFile", "(Ljava/lang/String;)I");
+        g_m_unregisterFontFile = (*env)->GetMethodID(env, rCls, "unregisterFontFile", "(Ljava/lang/String;)I");
+        g_m_measureText        = (*env)->GetMethodID(env, rCls, "measureText", "(Ljava/lang/String;IFI)F");
+        g_m_rasterizeText      = (*env)->GetMethodID(env, rCls, "rasterizeText", "(Ljava/lang/String;IFIFZIII[F)Landroid/graphics/Bitmap;");
+        g_m_rasterizeIcon      = (*env)->GetMethodID(env, rCls, "rasterizeIcon", "(Ljava/lang/String;FFFIF[F)Landroid/graphics/Bitmap;");
+        g_m_decodeImageBase64  = (*env)->GetMethodID(env, rCls, "decodeImageBase64", "(Ljava/lang/String;)Landroid/graphics/Bitmap;");
+        carafe_jni_clear_exc(env, "nativeBoot.rasterizerMethods");
+        (*env)->DeleteLocalRef(env, rCls);
+    }
 
-    jclass rCls = (*env)->GetObjectClass(env, rasterizer);
-    g_m_configureFontSlot  = (*env)->GetMethodID(env, rCls, "configureFontSlot", "(ILjava/lang/String;FII)V");
-    g_m_invalidateFonts    = (*env)->GetMethodID(env, rCls, "invalidateFonts", "()V");
-    g_m_measureText        = (*env)->GetMethodID(env, rCls, "measureText", "(Ljava/lang/String;IFI)F");
-    g_m_rasterizeText      = (*env)->GetMethodID(env, rCls, "rasterizeText", "(Ljava/lang/String;IFIFZIII[F)Landroid/graphics/Bitmap;");
-    g_m_rasterizeIcon      = (*env)->GetMethodID(env, rCls, "rasterizeIcon", "(Ljava/lang/String;FFFIF[F)Landroid/graphics/Bitmap;");
-    g_m_decodeImageBase64  = (*env)->GetMethodID(env, rCls, "decodeImageBase64", "(Ljava/lang/String;)Landroid/graphics/Bitmap;");
-    (*env)->DeleteLocalRef(env, rCls);
+    jobject newBr = bridge ? (*env)->NewGlobalRef(env, bridge) : NULL;
+    jobject newRast = rasterizer ? (*env)->NewGlobalRef(env, rasterizer) : NULL;
+    carafe_jni_clear_exc(env, "nativeBoot.NewGlobalRef");
+
+    jobject oldBr = NULL;
+    jobject oldRast = NULL;
+    pthread_mutex_lock(&g_jni_refs_mu);
+    oldBr = g_bridge;
+    oldRast = g_rasterizer;
+    g_bridge = newBr;
+    g_rasterizer = newRast;
+    pthread_mutex_unlock(&g_jni_refs_mu);
+
+    if (oldBr) (*env)->DeleteGlobalRef(env, oldBr);
+    if (oldRast) (*env)->DeleteGlobalRef(env, oldRast);
 
     if (!g_booted) {
         g_booted = true;
@@ -2358,6 +2930,13 @@ JNIEXPORT jboolean JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSurfaceC
     if (!g_gl.glReady && !gl_init_resources()) {
         return JNI_FALSE;
     }
+    if (g_inited) {
+        // EGL/GLES resources were destroyed on surfaceDestroyed(): invalidate Sidra
+        // frame-dedup hash and all cached compositor layers so the next frame does a
+        // complete non-cached re-upload and present instead of staying blank.
+        g_gl.activeFrameLayerCount = 0;
+        carafe_invalidate_gpu_state(NULL);
+    }
     return JNI_TRUE;
 }
 
@@ -2415,6 +2994,7 @@ JNIEXPORT jboolean JNICALL Java_org_sidralang_carafe_CarafeNative_nativeStepFram
             free(pending);
         }
     }
+    carafe_flush_pending_fonts_ui();
     g_gl.presentedScrollThisStep = false;
     uint8_t changed = carafe_step_frame((double)logicalW, (double)logicalH, NULL);
     return (changed || g_gl.presentedScrollThisStep) ? JNI_TRUE : JNI_FALSE;
@@ -2469,37 +3049,37 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeKeyDown(
 ) {
     (void)cls;
     if (!g_inited || !key) return;
-    const char *u = (*env)->GetStringUTFChars(env, key, NULL);
+    char *u = carafe_jstring_to_utf8(env, key, NULL);
     if (u) {
         carafe_key_down(u, shift ? 1 : 0, cmd ? 1 : 0, NULL);
-        (*env)->ReleaseStringUTFChars(env, key, u);
+        free(u);
     }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeTextInput(JNIEnv *env, jclass cls, jstring txt) {
     (void)cls;
     if (!g_inited || !txt) return;
-    const char *u = (*env)->GetStringUTFChars(env, txt, NULL);
+    char *u = carafe_jstring_to_utf8(env, txt, NULL);
     if (u) {
         carafe_text_input(u, NULL);
-        (*env)->ReleaseStringUTFChars(env, txt, u);
+        free(u);
     }
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeImePreedit(JNIEnv *env, jclass cls, jstring pre) {
     (void)cls;
     if (!g_inited) return;
-    const char *u = pre ? (*env)->GetStringUTFChars(env, pre, NULL) : NULL;
+    char *u = pre ? carafe_jstring_to_utf8(env, pre, NULL) : NULL;
     carafe_ime_preedit(u ? u : "", NULL);
-    if (u) (*env)->ReleaseStringUTFChars(env, pre, u);
+    free(u);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeImeCommit(JNIEnv *env, jclass cls, jstring txt) {
     (void)cls;
     if (!g_inited) return;
-    const char *u = txt ? (*env)->GetStringUTFChars(env, txt, NULL) : NULL;
+    char *u = txt ? carafe_jstring_to_utf8(env, txt, NULL) : NULL;
     carafe_ime_commit(u ? u : "", NULL);
-    if (u) (*env)->ReleaseStringUTFChars(env, txt, u);
+    free(u);
 }
 
 JNIEXPORT jint JNICALL Java_org_sidralang_carafe_CarafeNative_nativeImeInfo(JNIEnv *env, jclass cls, jint field) {
@@ -2552,10 +3132,10 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetReducedMo
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeSetSystemLocale(JNIEnv *env, jclass cls, jstring loc) {
     (void)cls;
     if (!g_inited || !loc) return;
-    const char *u = (*env)->GetStringUTFChars(env, loc, NULL);
+    char *u = carafe_jstring_to_utf8(env, loc, NULL);
     if (u) {
         carafe_set_system_locale(u, NULL);
-        (*env)->ReleaseStringUTFChars(env, loc, u);
+        free(u);
     }
 }
 
@@ -2569,9 +3149,9 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnHttpRespon
 ) {
     (void)cls;
     if (!g_inited) return;
-    const char *u = body ? (*env)->GetStringUTFChars(env, body, NULL) : NULL;
+    char *u = body ? carafe_jstring_to_utf8(env, body, NULL) : NULL;
     carafe_on_http_response((int32_t)reqId, (int32_t)status, u ? u : "", NULL);
-    if (u) (*env)->ReleaseStringUTFChars(env, body, u);
+    free(u);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnSseChunk(
@@ -2579,10 +3159,10 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnSseChunk(
 ) {
     (void)cls;
     if (!g_inited || !chunk) return;
-    const char *u = (*env)->GetStringUTFChars(env, chunk, NULL);
+    char *u = carafe_jstring_to_utf8(env, chunk, NULL);
     if (u) {
         carafe_on_sse_chunk((int32_t)subId, u, NULL);
-        (*env)->ReleaseStringUTFChars(env, chunk, u);
+        free(u);
     }
 }
 
@@ -2591,9 +3171,9 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnSseError(
 ) {
     (void)cls;
     if (!g_inited) return;
-    const char *u = err ? (*env)->GetStringUTFChars(env, err, NULL) : NULL;
+    char *u = err ? carafe_jstring_to_utf8(env, err, NULL) : NULL;
     carafe_on_sse_error((int32_t)subId, u ? u : "sse error", NULL);
-    if (u) (*env)->ReleaseStringUTFChars(env, err, u);
+    free(u);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnTimer(JNIEnv *env, jclass cls, jint timerId) {
@@ -2604,9 +3184,9 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnTimer(JNIE
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnClipboard(JNIEnv *env, jclass cls, jstring txt) {
     (void)cls;
     if (!g_inited) return;
-    const char *u = txt ? (*env)->GetStringUTFChars(env, txt, NULL) : NULL;
+    char *u = txt ? carafe_jstring_to_utf8(env, txt, NULL) : NULL;
     carafe_on_clipboard(u ? u : "", NULL);
-    if (u) (*env)->ReleaseStringUTFChars(env, txt, u);
+    free(u);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnImageBitmap(
@@ -2614,12 +3194,16 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnImageBitma
 ) {
     (void)cls;
     if (!url) return;
-    const char *u = (*env)->GetStringUTFChars(env, url, NULL);
+    if (!g_gl.glReady) {
+        // Discard stale pending bitmap arriving while EGL surface is destroyed so it never poisons `g_gl.images[]`.
+        return;
+    }
+    char *u = carafe_jstring_to_utf8(env, url, NULL);
     if (!u) return;
     CarafeImageEntry *e = gl_find_or_alloc_image(u, NULL);
     if (e) gl_upload_image_bitmap(e, env, bitmap, (int32_t)naturalW, (int32_t)naturalH);
     if (g_inited) carafe_on_image_loaded(u, (double)naturalW, (double)naturalH, NULL);
-    (*env)->ReleaseStringUTFChars(env, url, u);
+    free(u);
 }
 
 JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnFilePicked(
@@ -2627,13 +3211,13 @@ JNIEXPORT void JNICALL Java_org_sidralang_carafe_CarafeNative_nativeOnFilePicked
 ) {
     (void)cls;
     if (!g_inited) return;
-    const char *un = name ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
-    const char *um = mime ? (*env)->GetStringUTFChars(env, mime, NULL) : NULL;
-    const char *ub = b64 ? (*env)->GetStringUTFChars(env, b64, NULL) : NULL;
-    const char *ue = err ? (*env)->GetStringUTFChars(env, err, NULL) : NULL;
+    char *un = name ? carafe_jstring_to_utf8(env, name, NULL) : NULL;
+    char *um = mime ? carafe_jstring_to_utf8(env, mime, NULL) : NULL;
+    char *ub = b64 ? carafe_jstring_to_utf8(env, b64, NULL) : NULL;
+    char *ue = err ? carafe_jstring_to_utf8(env, err, NULL) : NULL;
     carafe_on_file_picked((int32_t)reqId, un ? un : "", um ? um : "", (int32_t)sz, ub ? ub : "", ue ? ue : "", NULL);
-    if (un) (*env)->ReleaseStringUTFChars(env, name, un);
-    if (um) (*env)->ReleaseStringUTFChars(env, mime, um);
-    if (ub) (*env)->ReleaseStringUTFChars(env, b64, ub);
-    if (ue) (*env)->ReleaseStringUTFChars(env, err, ue);
+    free(un);
+    free(um);
+    free(ub);
+    free(ue);
 }

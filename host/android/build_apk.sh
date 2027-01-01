@@ -146,7 +146,7 @@ EXPORTS=(
     carafe_blur carafe_anim_step_ms
     carafe_on_http_response carafe_on_sse_event carafe_on_sse_chunk carafe_on_sse_error
     carafe_on_timer carafe_on_clipboard carafe_on_image_loaded
-    carafe_set_reduced_motion
+    carafe_set_reduced_motion carafe_invalidate_gpu_state
 )
 for sym in ${EXTRA_EXPORTS[@]+"${EXTRA_EXPORTS[@]}"}; do
     EXPORTS+=("$sym")

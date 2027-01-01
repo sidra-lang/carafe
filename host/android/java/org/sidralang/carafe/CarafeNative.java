@@ -25,6 +25,7 @@ public final class CarafeNative {
     }
 
     public static native void nativeSetAppContext(Activity activity, String filesDir, String cacheDir);
+    public static native void nativeDetachActivity(Activity activity);
     public static native void nativeBoot(CarafeHostBridge bridge, CarafeTextRasterizer rasterizer);
     public static native void nativeOnOpenUrl(String url);
 
