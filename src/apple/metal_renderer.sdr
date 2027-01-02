@@ -15,6 +15,7 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecSet, vecClear}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapContains, mapEntries, mapLen, mapClear}
 use std.math.{abs, floor, ceil, isNaN, isInfinite}
@@ -103,6 +104,8 @@ use apple_sdk.metal.{
   mtlResourceStorageMode,
   mtlDrawablePresent,
 }
+use carafe.color.{colorRaw}
+use carafe.paint.{FrameBuffers}
 use carafe.apple.ffi.{
   CGAffineTransform, CAFrameRateRange, cgAffineIdentity, cgAffineIsIdentity, cgAffineEqual,
   cgRectMake, cgRectApplyAffineTransform,
@@ -118,7 +121,7 @@ use carafe.apple.ffi.{
   cgContextDrawImage, cgPathRelease,
   cgImageSourceCreateWithData, cgImageSourceCreateImageAtIndex,
   cgImageGetWidth, cgImageGetHeight, cgImageRelease,
-  cgImageCreateFromBgra, cgImageWritePngToUrl,
+  cgImageCreateFromBgra, cgImageWritePngToUrl, cgImageEncodeToNsData,
   ctFontGetSize, ctFontGetAscent, ctFontGetDescent, ctFontGetCapHeight,
   ctFontGetSymbolicTraits, ctFontCopyTraits, ctFontGetBoundingRectForGlyph, ctFontDrawSingleGlyph,
   ctLineGetGlyphRuns, ctRunGetGlyphCount, ctRunGetAttributes, ctRunGetTextMatrix,
@@ -126,7 +129,7 @@ use carafe.apple.ffi.{
   mtlCreateSystemDefaultDevice,
   dispatchSemaphoreCreate, dispatchSemaphoreWaitForever, dispatchSemaphoreSignal,
   lmsg0, lmsgI64_0, lmsgF64_0, lmsgVoid0,
-  nsDataFromString, nsDataRawToString,
+  nsDataFromString, nsDataRawToString, nsDataToBytes, nsDataToBase64,
 }
 use carafe.apple.svg.{
   SvgBitmap, isSvgData, decodeDataUrl, decodeBase64IgnoreUnknown,
@@ -3495,12 +3498,45 @@ pub def appleMetalPresentElasticScroll(
     }
   }
 
-/// Offscreen Retina Metal PNG screenshot exporter (`--shot out.png`).
-pub def appleRenderOffscreenPng(outPath: String, w: Float, h: Float, dpr: Float): Int =
-  match metalDefaultDevice() {
-    None -> { eprintLn("carafe: no Metal device available"); 1 },
+def withTemporaryCapturedFrame(fb: FrameBuffers, f: () -> a): a = {
+  let prevOps = @gCapturedFrame.cfOps;
+  let prevOpN = @gCapturedFrame.cfOpCount;
+  let prevF32s = @gCapturedFrame.cfF32s;
+  let prevF32N = @gCapturedFrame.cfF32Count;
+  let prevI32s = @gCapturedFrame.cfI32s;
+  let prevI32N = @gCapturedFrame.cfI32Count;
+  let prevStrs = @gCapturedFrame.cfStrs;
+  let prevStrN = @gCapturedFrame.cfStrCount;
+  let prevBg = @gCapturedFrame.cfBgColor;
+  let prevSeq = @gCapturedFrame.cfSeq;
+  defer {
+    gCapturedFrame.cfOps <- prevOps;
+    gCapturedFrame.cfOpCount <- prevOpN;
+    gCapturedFrame.cfF32s <- prevF32s;
+    gCapturedFrame.cfF32Count <- prevF32N;
+    gCapturedFrame.cfI32s <- prevI32s;
+    gCapturedFrame.cfI32Count <- prevI32N;
+    gCapturedFrame.cfStrs <- prevStrs;
+    gCapturedFrame.cfStrCount <- prevStrN;
+    gCapturedFrame.cfBgColor <- prevBg;
+    gCapturedFrame.cfSeq <- prevSeq
+  };
+  appleCaptureFrameDirect(
+    fb.ops, fb.opCount,
+    fb.f32s, fb.f32Count,
+    fb.i32s, fb.i32Count,
+    fb.strs, fb.strCount,
+    colorRaw(fb.bgColor)
+  );
+  f()
+}
+
+def renderCapturedOffscreen(w: Float, h: Float, dpr: Float, usePixels: (local Ptr, Int, Int, Int) -> a, fallback: a): a =
+  if (w <= 0.0 || h <= 0.0 || dpr <= 0.0) fallback
+  else match metalDefaultDevice() {
+    None -> { eprintLn("carafe: no Metal device available"); fallback },
     Some(dev) -> match metalRendererNew(dev) {
-      None -> 1,
+      None -> fallback,
       Some(renderer) -> {
         let pxW = floatToInt(ceil(w * dpr));
         let pxH = floatToInt(ceil(h * dpr));
@@ -3513,26 +3549,67 @@ pub def appleRenderOffscreenPng(outPath: String, w: Float, h: Float, dpr: Float)
         mtlTextureDescriptorSetUsage(td, usage);
         mtlTextureDescriptorSetStorageMode(td, mtlStorageModeManaged());
         match mtlDeviceNewTextureWithDescriptor(dev, td) {
-          None -> 1,
+          None -> fallback,
           Some(tex) -> {
             metalRenderIntoTexture(renderer, tex, None, w, h, dpr, false);
             let bpr = pxW * 4;
             let pixels = foreignAlloc(bpr * pxH);
-            let ok = withForeign(pixels, (buf: local Ptr) -> {
+            withForeign(pixels, (buf: local Ptr) -> {
               mtlTextureGetBytesBytesPerRowFromRegionMipmapLevel(tex, buf, bpr, mtlRegion2D(0, 0, pxW, pxH), 0);
-              match cgImageCreateFromBgra(buf, pxW, pxH, bpr) {
-                None -> false,
-                Some(img) -> {
-                  let url = nsurlFileURLWithPath(nsString(outPath));
-                  let wrote = cgImageWritePngToUrl(img, unsafeCastId(url));
-                  cgImageRelease(img);
-                  wrote
-                },
-              }
-            });
-            if (ok) 0 else 1
+              usePixels(buf, pxW, pxH, bpr)
+            })
           },
         }
       },
     },
   }
+
+def renderCapturedOffscreenPngData(w: Float, h: Float, dpr: Float): Option (Id NSData) =
+  renderCapturedOffscreen(w, h, dpr, (buf: local Ptr, pxW: Int, pxH: Int, bpr: Int) -> {
+    match cgImageCreateFromBgra(buf, pxW, pxH, bpr) {
+      None -> None,
+      Some(img) -> {
+        let dataOpt = cgImageEncodeToNsData(img, "public.png");
+        cgImageRelease(img);
+        dataOpt
+      },
+    }
+  }, None)
+
+/// Offscreen Retina Metal PNG screenshot exporter (`--shot out.png`).
+pub def appleRenderOffscreenPng(outPath: String, w: Float, h: Float, dpr: Float): Int =
+  renderCapturedOffscreen(w, h, dpr, (buf: local Ptr, pxW: Int, pxH: Int, bpr: Int) -> {
+    match cgImageCreateFromBgra(buf, pxW, pxH, bpr) {
+      None -> 1,
+      Some(img) -> {
+        let url = nsurlFileURLWithPath(nsString(outPath));
+        let wrote = cgImageWritePngToUrl(img, unsafeCastId(url));
+        cgImageRelease(img);
+        if (wrote) 0 else 1
+      },
+    }
+  }, 1)
+
+/// Render an arbitrary Carafe `FrameBuffers` offscreen via Metal to a PNG file without mutating the live window.
+pub def appleRenderFrameOffscreenPng(fb: FrameBuffers, w: Float, h: Float, dpr: Float, outPath: String): Bool =
+  withTemporaryCapturedFrame(fb, () -> appleRenderOffscreenPng(outPath, w, h, dpr) == 0)
+
+/// Render an arbitrary Carafe `FrameBuffers` offscreen via Metal and return raw PNG bytes.
+pub def appleRenderFrameOffscreenPngBytes(fb: FrameBuffers, w: Float, h: Float, dpr: Float): Option Bytes =
+  withTemporaryCapturedFrame(fb, () -> match renderCapturedOffscreenPngData(w, h, dpr) {
+    Some(d) -> {
+      let b = nsDataToBytes(d);
+      if (std.bytes.bytesLen(b) > 0) Some(b) else None
+    },
+    None -> None,
+  })
+
+/// Render an arbitrary Carafe `FrameBuffers` offscreen via Metal and return a `data:image/png;base64,...` URL.
+pub def appleRenderFrameOffscreenPngDataUrl(fb: FrameBuffers, w: Float, h: Float, dpr: Float): Option String =
+  withTemporaryCapturedFrame(fb, () -> match renderCapturedOffscreenPngData(w, h, dpr) {
+    Some(d) -> {
+      let b64 = nsDataToBase64(d);
+      if (strLen(b64) > 0) Some("data:image/png;base64," + b64) else None
+    },
+    None -> None,
+  })
