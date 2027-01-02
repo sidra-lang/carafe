@@ -9189,6 +9189,7 @@ def main(): Void = {
   testElasticOverscroll120HzGpuAndDisplayLinkCadence();
   testGpuStateInvalidation();
   testBackActionAndInputSensitive();
+  testVirtualListMillionPxSpacerAndNavPopLiveScroll();
   printLn("ALL CARAFE M2 HEADLESS TESTS PASSED")
 }
 
@@ -21923,4 +21924,105 @@ def testBackActionAndInputSensitive(): Void = {
 
   runtimeDispose(t.rt);
   printLn("[PASS] runtimeBackAction priority chain and inputSensitive IME info(22)")
+}
+
+def testVirtualListMillionPxSpacerAndNavPopLiveScroll(): Void = {
+  setDarkTheme(false);
+  setReducedMotion(false);
+
+  // 1. VirtualList with > 1,000,000px total height (3000 items * 500px = 1,500,000px)
+  //    must NOT clamp topPad at the default 999,999px nodeMaxH when anchored at bottom.
+  let bigItemsRev: Cell (List Int) = cell Nil;
+  for (i = 0) {
+    if (i < 3000) {
+      bigItemsRev <- Cons(i, @bigItemsRev);
+      continue(i + 1)
+    }
+  };
+  let bigItemsSig = signal(std.list.listRev(@bigItemsRev));
+  let bigSc = scrollController();
+  let bigSpec = VirtualListSpec {
+    sizing: VariableHeight {
+      estimate: (_: Int) -> 500.0,
+      overscanPx: 800.0,
+      widthResetDelta: 24.0,
+    },
+    gap: 0.0,
+    anchorBottom: true,
+    shortPassThroughMax: 40,
+    controller: Some(bigSc),
+  };
+  let vt = testerNewDsl(390.0, 600.0, () ->
+    carafe.list.virtualList(bigItemsSig, (x: Int) -> x, bigSpec, itemSig ->
+      dsl.col([
+        dsl.text(() -> "ROW#" + intToStr(get(itemSig))) |> size(14.0),
+      ]) |> fillW |> height(500.0)
+    ) |> fill |> testId("big-vlist")
+  );
+  let _ = testerStep(vt);
+  let _ = testerSettleAnims(vt);
+  match testerFindTag(vt, "big-vlist") {
+    Some(sn) -> {
+      assert(nodeContentH(sn) >= 1499000.0);
+      assert(carafe.tree.nodePinnedBottom(sn));
+      assert(absFloat(nodeScrollY(sn) - (nodeContentH(sn) - (nodeInnerRect(sn)).h)) < 2.0);
+      // Child 0 (topPad) must exceed 999,999px and Child 2 (botPad) must be 0px!
+      match (nodeChildAt(sn, 0), nodeChildAt(sn, 2)) {
+        (Some(topId), Some(botId)) -> match (treeGet(vt.rt.tree, topId), treeGet(vt.rt.tree, botId)) {
+          (Some(topN), Some(botN)) -> {
+            assert((nodeLayoutRect(topN)).h > 1400000.0);
+            assert((nodeLayoutRect(botN)).h < 1.0)
+          },
+          _ -> panic("missing virtualList spacer nodes"),
+        },
+        _ -> panic("missing virtualList spacer child slots"),
+      }
+    },
+    None -> panic("missing big-vlist"),
+  };
+  assert(testerHasDrawnText(vt, "ROW#2999"));
+  runtimeDispose(vt.rt);
+
+  // 2. NavigationStack popping back to a still-mounted live baseSlot (`baseMatchesRoot`)
+  //    must preserve any programmatic scroll made to the live base scrollBox (e.g. jump-to-message)
+  //    and NEVER overwrite it with the stale pre-push saved offset upon pop completion.
+  let navCtrl = navController("root");
+  let rootSc = scrollController();
+  let nt = testerNewDsl(390.0, 600.0, () ->
+    navigationStack(navCtrl, NavSpec { ..navSpec(), durationMs: 200.0 }, (route: String) ->
+      if (route == "root") {
+        dsl.scrollBox([
+          dsl.emptyBox() |> fillW |> height(4000.0),
+        ]) |> bindScroll(rootSc) |> fill |> testId("nav-pop-root-scroll")
+      } else {
+        dsl.emptyBox() |> fill |> testId("nav-pop-detail")
+      }
+    )
+  );
+  let _ = testerStep(nt);
+  scrollToY(rootSc, 3000.0);
+  let _ = testerStep(nt);
+  assert(absFloat(scrollOffsetY(rootSc) - 3000.0) < 1.0);
+
+  // Push detail -> saves root scroll = 3000.0 while keeping root mounted in baseSlot.
+  navPush(navCtrl, "detail");
+  let _ = testerSettleAnims(nt);
+  assert(navDepth(navCtrl) == 2);
+
+  // Pop back to root AND programmatically jump root scroll to 420.0 during/before pop settles!
+  assert(navPop(navCtrl));
+  let _ = testerStep(nt);
+  testerAdvanceMs(nt, 32);
+  let _ = testerStep(nt);
+  scrollToY(rootSc, 420.0);
+  let _ = testerStep(nt);
+  assert(absFloat(scrollOffsetY(rootSc) - 420.0) < 1.0);
+
+  // Settle the full 200ms pop slide: live baseSlot scroll MUST stay at 420.0 (never snap back to 3000.0!).
+  let _ = testerSettleAnims(nt);
+  assert(navDepth(navCtrl) == 1);
+  assert(absFloat(scrollOffsetY(rootSc) - 420.0) < 1.0);
+  runtimeDispose(nt.rt);
+
+  printLn("[PASS] virtualList >1M px spacer unclamped & navigationStack pop preserves live base scroll")
 }
