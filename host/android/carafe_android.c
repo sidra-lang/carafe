@@ -1516,12 +1516,74 @@ static void gl_save_raw_layer(
         if (ent->raw.i32s) memcpy(ent->raw.i32s, i32s + startIi, (size_t)iN * sizeof(int32_t));
         ent->raw.i32Count = iN;
     }
-    if (strCount > 0) {
-        ent->raw.strs = (char **)calloc((size_t)strCount, sizeof(char *));
-        ent->raw.strCount = strCount;
-        for (int32_t k = 0; k < strCount; k++) {
-            ent->raw.strs[k] = strdup(strs[k] ? strs[k] : "");
+    // Compact only strings referenced by this layer (O(|ops| + |S_layer|) instead of O(L_dirty * S_total)).
+    if (strCount > 0 && ent->raw.ops && ent->raw.i32s && iN > 0) {
+        static int32_t *s_remap = NULL;
+        static int32_t s_remapCap = 0;
+        static int32_t *s_touched = NULL;
+        static int32_t s_touchedCap = 0;
+        if (strCount > s_remapCap) {
+            int32_t ncap = strCount * 2 + 64;
+            int32_t *nr = (int32_t *)realloc(s_remap, (size_t)ncap * sizeof(int32_t));
+            if (!nr) return;
+            for (int32_t k = s_remapCap; k < ncap; k++) nr[k] = -1;
+            s_remap = nr;
+            s_remapCap = ncap;
         }
+        int32_t touchedN = 0, localStrN = 0, localCap = 0;
+        char **localStrs = NULL;
+        int32_t lfi = 0, lii = 0;
+        for (int32_t k = 0; k < opN; k++) {
+            int32_t op = ent->raw.ops[k];
+            int32_t strSlot = -1;
+            if (op == 1 && lfi + 22 <= fN) {
+                lfi += 22;
+            } else if (op == 2 && lfi + 13 <= fN && lii + 3 <= iN) {
+                strSlot = lii;
+                lfi += 13; lii += 3;
+            } else if (op == 3 && lfi + 13 <= fN) {
+                lfi += 13;
+            } else if (op == 4 && lfi + 14 <= fN && lii + 1 <= iN) {
+                strSlot = lii;
+                lfi += 14; lii += 1;
+            } else if (op == 5 && lii + 4 <= iN) {
+                lii += 4;
+            } else if (op == 7 && lfi + 13 <= fN && lii + 2 <= iN) {
+                strSlot = lii;
+                lfi += 13; lii += 2;
+            } else if (op == 8 && lfi + 4 <= fN) {
+                lfi += 4;
+            }
+            if (strSlot >= 0) {
+                int32_t sid = ent->raw.i32s[strSlot];
+                if (sid >= 0 && sid < strCount) {
+                    int32_t mapped = s_remap[sid];
+                    if (mapped < 0) {
+                        if (localStrN >= localCap) {
+                            int32_t ncap = localCap > 0 ? localCap * 2 : 16;
+                            char **ns = (char **)realloc(localStrs, (size_t)ncap * sizeof(char *));
+                            if (!ns) { mapped = -1; }
+                            else { localStrs = ns; localCap = ncap; }
+                        }
+                        if (localStrN < localCap) {
+                            mapped = localStrN++;
+                            localStrs[mapped] = strdup(strs[sid] ? strs[sid] : "");
+                            s_remap[sid] = mapped;
+                            if (touchedN >= s_touchedCap) {
+                                int32_t tcap = s_touchedCap > 0 ? s_touchedCap * 2 : 64;
+                                int32_t *nt = (int32_t *)realloc(s_touched, (size_t)tcap * sizeof(int32_t));
+                                if (nt) { s_touched = nt; s_touchedCap = tcap; }
+                            }
+                            if (touchedN < s_touchedCap) s_touched[touchedN++] = sid;
+                        }
+                    }
+                    ent->raw.i32s[strSlot] = mapped;
+                }
+            }
+        }
+        for (int32_t k = 0; k < touchedN; k++) s_remap[s_touched[k]] = -1;
+        ent->raw.strs = localStrs;
+        ent->raw.strCount = localStrN;
     }
 }
 
@@ -2786,6 +2848,17 @@ void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
     (*env)->CallVoidMethod(env, br, g_m_setWindowAppearance, (jboolean)(dark != 0 ? JNI_TRUE : JNI_FALSE), (jint)bgRgba);
     carafe_jni_clear_exc(env, "setWindowAppearance");
     (*env)->DeleteLocalRef(env, br);
+}
+
+const char *carafe_host_render_offscreen_png(
+    const void *ops, int32_t op_count, const void *f32s, int32_t f32_count,
+    const void *i32s, int32_t i32_count, const void *strs, int32_t str_count,
+    int32_t bg_color, float w, float h, float dpr
+) {
+    (void)ops; (void)op_count; (void)f32s; (void)f32_count;
+    (void)i32s; (void)i32_count; (void)strs; (void)str_count;
+    (void)bg_color; (void)w; (void)h; (void)dpr;
+    return "";
 }
 
 // ============================================================================

@@ -45,3 +45,6 @@ void carafe_host_configure_font_slot(int32_t f, const char *n, float s, int32_t 
 void carafe_host_invalidate_fonts(void) {}
 void carafe_host_window_action(int32_t a) { (void)a; }
 void carafe_host_set_window_appearance(int32_t d, int32_t bg) { (void)d; (void)bg; }
+const char *carafe_host_render_offscreen_png(void *o, int32_t oc, void *f, int32_t fc, void *i, int32_t ic, void *s, int32_t sc, int32_t bg, float w, float h, float dpr) {
+  (void)o; (void)oc; (void)f; (void)fc; (void)i; (void)ic; (void)s; (void)sc; (void)bg; (void)w; (void)h; (void)dpr; return "";
+}

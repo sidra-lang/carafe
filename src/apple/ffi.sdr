@@ -8,7 +8,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.math.{sin, cos}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesToString}
-use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, MVar, mvarNew, mvarPut, mvarRead, mvarTake}
 use std.str.{intToStr}
 use sys.env.{hostOs}
 use sys.ffi.{
@@ -70,12 +70,6 @@ pub extern data UIEdgeInsets {
 pub extern data CFRange {
   location: Int,
   length: Int,
-}
-
-pub extern data CAFrameRateRange {
-  minimum: Float32,
-  maximum: Float32,
-  preferred: Float32,
 }
 
 pub def cgAffineIdentity(): CGAffineTransform =
@@ -155,8 +149,67 @@ pub def (Eq k) => assocRemove(xs: List (k, v), key: k): (List (k, v), Option v) 
   (listRev(@acc), @removed)
 }
 
-def gSymCache: MVar (List (String, Int)) = mvarNew(Nil)
+// Persistent hash-keyed binary search tree for Send-safe O(log S) dynamic symbol lookup.
+data SymTree {
+  SymEmpty,
+  SymNode { hash: Int, key: String, addr: Int, left: SymTree, right: SymTree },
+}
+
+def symHash(s: String): Int = {
+  let n = strLen(s);
+  for (i = 0, h = -3750763034362895579) {
+    if (i >= n) h
+    else {
+      let b = strByteAt(s, i);
+      continue(i + 1, (h ^ b) * 1099511628211)
+    }
+  }
+}
+
+def symTreeGet(t: SymTree, h: Int, key: String): Option Int = match t {
+  SymEmpty -> None,
+  SymNode { hash, key: k, addr, left, right } ->
+    if (h < hash) symTreeGet(left, h, key)
+    else if (h > hash) symTreeGet(right, h, key)
+    else if (key < k) symTreeGet(left, h, key)
+    else if (key > k) symTreeGet(right, h, key)
+    else Some(addr),
+}
+
+def symTreeSet(t: SymTree, h: Int, key: String, addr: Int): SymTree = match t {
+  SymEmpty -> SymNode { hash: h, key: key, addr: addr, left: SymEmpty, right: SymEmpty },
+  SymNode { hash, key: k, addr: a, left, right } ->
+    if (h < hash) SymNode { hash: hash, key: k, addr: a, left: symTreeSet(left, h, key, addr), right: right }
+    else if (h > hash) SymNode { hash: hash, key: k, addr: a, left: left, right: symTreeSet(right, h, key, addr) }
+    else if (key < k) SymNode { hash: hash, key: k, addr: a, left: symTreeSet(left, h, key, addr), right: right }
+    else if (key > k) SymNode { hash: hash, key: k, addr: a, left: left, right: symTreeSet(right, h, key, addr) }
+    else SymNode { hash: hash, key: k, addr: addr, left: left, right: right },
+}
+
+def gSymCache: MVar SymTree = mvarNew(SymEmpty)
 def gFrameworksLoaded: MVar Bool = mvarNew(false)
+
+/// Allocate a lock-free O(1) atomic slot for caching a single resolved C symbol pointer.
+pub def newSymSlot(): AtomicInt = atomicNew(0)
+
+/// Resolve a dynamic C symbol through a lock-free `AtomicInt` slot (`0`=unset, `-1`=missing).
+/// After the first call, every lookup is a single atomic load with zero lock or string compare.
+pub def resolveSymSlot(slot: AtomicInt, name: String): Option Ptr = {
+  let cached = atomicLoad(slot);
+  if (cached > 0) ptrFromInt(cached)
+  else if (cached == -1) None
+  else match resolveSym(name) {
+    Some(p) -> {
+      let addr = toInt(p);
+      if (addr > 0) atomicStore(slot, addr);
+      Some(p)
+    },
+    None -> {
+      atomicStore(slot, -1);
+      None
+    },
+  }
+}
 
 def ensureAppleFrameworksLoaded(): Void =
   if (!isAppleHost() || mvarRead(gFrameworksLoaded)) ()
@@ -188,15 +241,16 @@ def ensureAppleFrameworksLoaded(): Void =
   }
 
 pub def resolveSym(name: String): Option Ptr = {
+  let h = symHash(name);
   let snap = mvarRead(gSymCache);
-  match assocGet(snap, name) {
+  match symTreeGet(snap, h, name) {
     Some(addr) -> ptrFromInt(addr),
     None -> {
       ensureAppleFrameworksLoaded();
       match dlSymDefault(name) {
         Some(p) -> {
           let cur = mvarTake(gSymCache);
-          mvarPut(gSymCache, assocSet(cur, name, toInt(p)));
+          mvarPut(gSymCache, symTreeSet(cur, h, name, toInt(p)));
           Some(p)
         },
         None -> None,
@@ -229,22 +283,29 @@ extern ptr def c_cfI64_1Ptr(fp: Ptr, a0: Ptr): Int
 extern ptr def c_cfOptPtr2(fp: Ptr, a0: Ptr, idx: Int): Option Ptr
 extern ptr def c_cfDictVal(fp: Ptr, d: Ptr, k: Ptr): Option Ptr
 
+def gSymCFRelease: AtomicInt = newSymSlot()
+def gSymCFRetain: AtomicInt = newSymSlot()
+def gSymCFEqual: AtomicInt = newSymSlot()
+def gSymCFArrayGetCount: AtomicInt = newSymSlot()
+def gSymCFArrayGetValueAtIndex: AtomicInt = newSymSlot()
+def gSymCFDictionaryGetValue: AtomicInt = newSymSlot()
+
 pub def cfRelease(p: Ptr): Void =
-  if (ptrIsNonNull(p)) match resolveSym("CFRelease") {
+  if (ptrIsNonNull(p)) match resolveSymSlot(gSymCFRelease, "CFRelease") {
     Some(fp) -> c_cfVoid1Ptr(fp, p),
     None -> (),
   }
 
 pub def cfRetain(p: Ptr): Ptr =
   if (!ptrIsNonNull(p)) p
-  else match resolveSym("CFRetain") {
+  else match resolveSymSlot(gSymCFRetain, "CFRetain") {
     Some(fp) -> c_cfPtr1Ptr(fp, p),
     None -> p,
   }
 
 pub def cfRetainLocal(p: local Ptr): Option Ptr =
   if (!ptrIsNonNull(p)) None
-  else match resolveSym("CFRetain") {
+  else match resolveSymSlot(gSymCFRetain, "CFRetain") {
     Some(fp) -> c_cfOptPtr1LPtr(fp, p),
     None -> None,
   }
@@ -253,28 +314,28 @@ pub def cfEqual(a: Ptr, b: Ptr): Bool =
   if (!ptrIsNonNull(a) && !ptrIsNonNull(b)) true
   else if (!ptrIsNonNull(a) || !ptrIsNonNull(b)) false
   else if (toInt(a) == toInt(b)) true
-  else match resolveSym("CFEqual") {
+  else match resolveSymSlot(gSymCFEqual, "CFEqual") {
     Some(fp) -> c_cfBool2Ptr(fp, a, b),
     None -> false,
   }
 
 pub def cfArrayGetCount(arr: Ptr): Int =
   if (!ptrIsNonNull(arr)) 0
-  else match resolveSym("CFArrayGetCount") {
+  else match resolveSymSlot(gSymCFArrayGetCount, "CFArrayGetCount") {
     Some(fp) -> c_cfI64_1Ptr(fp, arr),
     None -> 0,
   }
 
 pub def cfArrayGetValueAtIndex(arr: Ptr, idx: Int): Option Ptr =
   if (!ptrIsNonNull(arr) || idx < 0) None
-  else match resolveSym("CFArrayGetValueAtIndex") {
+  else match resolveSymSlot(gSymCFArrayGetValueAtIndex, "CFArrayGetValueAtIndex") {
     Some(fp) -> c_cfOptPtr2(fp, arr, idx),
     None -> None,
   }
 
 pub def cfDictGetValue(dict: Ptr, key: Ptr): Option Ptr =
   if (!ptrIsNonNull(dict) || !ptrIsNonNull(key)) None
-  else match resolveSym("CFDictionaryGetValue") {
+  else match resolveSymSlot(gSymCFDictionaryGetValue, "CFDictionaryGetValue") {
     Some(fp) -> c_cfDictVal(fp, dict, key),
     None -> None,
   }
@@ -753,8 +814,21 @@ pub def ctFontGetBoundingRectForGlyph(font: local Ptr, glyph: Int): CGRect =
     None -> cgRectZero(),
   }
 
+def gSymCTFontDrawGlyphs: AtomicInt = newSymSlot()
+def gSymCTLineCreate: AtomicInt = newSymSlot()
+def gSymCTLineDraw: AtomicInt = newSymSlot()
+def gSymCTLineBounds: AtomicInt = newSymSlot()
+def gSymCTLineRuns: AtomicInt = newSymSlot()
+def gSymCTRunCount: AtomicInt = newSymSlot()
+def gSymCTRunAttrs: AtomicInt = newSymSlot()
+def gSymCTRunTextMatrix: AtomicInt = newSymSlot()
+def gSymCTRunGlyphsPtr: AtomicInt = newSymSlot()
+def gSymCTRunGlyphs: AtomicInt = newSymSlot()
+def gSymCTRunPositionsPtr: AtomicInt = newSymSlot()
+def gSymCTRunPositions: AtomicInt = newSymSlot()
+
 pub def ctFontDrawSingleGlyph(font: Ptr, glyph: Int, x: Float, y: Float, cg: Ptr): Void =
-  match resolveSym("CTFontDrawGlyphs") {
+  match resolveSymSlot(gSymCTFontDrawGlyphs, "CTFontDrawGlyphs") {
     Some(fp) -> withStack(4, (gBuf: local Ptr) -> withStack(16, (pBuf: local Ptr) -> {
       sys.ffi.setByte(gBuf, 0, glyph & 255);
       sys.ffi.setByte(gBuf, 1, (glyph >>> 8) & 255);
@@ -766,22 +840,22 @@ pub def ctFontDrawSingleGlyph(font: Ptr, glyph: Int, x: Float, y: Float, cg: Ptr
   }
 
 pub def ctLineCreateWithAttributedString(attrStr: local Ptr): Option Ptr =
-  match resolveSym("CTLineCreateWithAttributedString") {
+  match resolveSymSlot(gSymCTLineCreate, "CTLineCreateWithAttributedString") {
     Some(fp) -> c_ctLineCreate(fp, attrStr),
     None -> None,
   }
 
 pub def ctLineDraw(line: Ptr, cg: Ptr): Void =
-  match resolveSym("CTLineDraw") { Some(fp) -> c_ctLineDraw(fp, line, cg), None -> () }
+  match resolveSymSlot(gSymCTLineDraw, "CTLineDraw") { Some(fp) -> c_ctLineDraw(fp, line, cg), None -> () }
 
 pub def ctLineGetTypographicWidth(line: Ptr): Float =
-  match resolveSym("CTLineGetTypographicBounds") {
+  match resolveSymSlot(gSymCTLineBounds, "CTLineGetTypographicBounds") {
     Some(fp) -> c_ctLineBoundsNull(fp, line, None, None, None),
     None -> 0.0,
   }
 
 pub def ctLineGetTypographicBounds(line: Ptr): (Float, Float, Float, Float) =
-  match resolveSym("CTLineGetTypographicBounds") {
+  match resolveSymSlot(gSymCTLineBounds, "CTLineGetTypographicBounds") {
     Some(fp) -> withStack(8, (aBuf: local Ptr) -> withStack(8, (dBuf: local Ptr) -> withStack(8, (lBuf: local Ptr) -> {
       writeF64Le(aBuf, 0, 0.0);
       writeF64Le(dBuf, 0, 0.0);
@@ -793,28 +867,28 @@ pub def ctLineGetTypographicBounds(line: Ptr): (Float, Float, Float, Float) =
   }
 
 pub def ctLineGetGlyphRuns(line: Ptr): Option Ptr =
-  match resolveSym("CTLineGetGlyphRuns") { Some(fp) -> c_ctLineRuns(fp, line), None -> None }
+  match resolveSymSlot(gSymCTLineRuns, "CTLineGetGlyphRuns") { Some(fp) -> c_ctLineRuns(fp, line), None -> None }
 
 pub def ctRunGetGlyphCount(run: Ptr): Int =
-  match resolveSym("CTRunGetGlyphCount") { Some(fp) -> c_ctRunCount(fp, run), None -> 0 }
+  match resolveSymSlot(gSymCTRunCount, "CTRunGetGlyphCount") { Some(fp) -> c_ctRunCount(fp, run), None -> 0 }
 
 pub def ctRunGetAttributes(run: Ptr): Option Ptr =
-  match resolveSym("CTRunGetAttributes") { Some(fp) -> c_ctRunAttrs(fp, run), None -> None }
+  match resolveSymSlot(gSymCTRunAttrs, "CTRunGetAttributes") { Some(fp) -> c_ctRunAttrs(fp, run), None -> None }
 
 pub def ctRunGetTextMatrix(run: Ptr): CGAffineTransform =
-  match resolveSym("CTRunGetTextMatrix") { Some(fp) -> c_ctRunTextMatrix(fp, run), None -> cgAffineIdentity() }
+  match resolveSymSlot(gSymCTRunTextMatrix, "CTRunGetTextMatrix") { Some(fp) -> c_ctRunTextMatrix(fp, run), None -> cgAffineIdentity() }
 
 pub def ctRunGetGlyphsPtr(run: Ptr): Option Ptr =
-  match resolveSym("CTRunGetGlyphsPtr") { Some(fp) -> c_ctRunPtr(fp, run), None -> None }
+  match resolveSymSlot(gSymCTRunGlyphsPtr, "CTRunGetGlyphsPtr") { Some(fp) -> c_ctRunPtr(fp, run), None -> None }
 
 pub def ctRunGetGlyphs(run: Ptr, loc: Int, len: Int, dst: local Ptr): Void =
-  match resolveSym("CTRunGetGlyphs") { Some(fp) -> c_ctRunCopyBuf(fp, run, CFRange { location: loc, length: len }, dst), None -> () }
+  match resolveSymSlot(gSymCTRunGlyphs, "CTRunGetGlyphs") { Some(fp) -> c_ctRunCopyBuf(fp, run, CFRange { location: loc, length: len }, dst), None -> () }
 
 pub def ctRunGetPositionsPtr(run: Ptr): Option Ptr =
-  match resolveSym("CTRunGetPositionsPtr") { Some(fp) -> c_ctRunPtr(fp, run), None -> None }
+  match resolveSymSlot(gSymCTRunPositionsPtr, "CTRunGetPositionsPtr") { Some(fp) -> c_ctRunPtr(fp, run), None -> None }
 
 pub def ctRunGetPositions(run: Ptr, loc: Int, len: Int, dst: local Ptr): Void =
-  match resolveSym("CTRunGetPositions") { Some(fp) -> c_ctRunCopyBuf(fp, run, CFRange { location: loc, length: len }, dst), None -> () }
+  match resolveSymSlot(gSymCTRunPositions, "CTRunGetPositions") { Some(fp) -> c_ctRunCopyBuf(fp, run, CFRange { location: loc, length: len }, dst), None -> () }
 
 // ============================================================================
 // Metal C Entry Point
@@ -883,6 +957,7 @@ extern "objc_msgSend" def c_lmsgU32_0(o: local Ptr, s: Ptr): Int32
 extern "objc_msgSend" def c_msg1LPtr(c: Ptr, s: Ptr, a0: local Ptr): Ptr
 extern "objc_msgSend" def c_msgDataWithBytes(c: Ptr, s: Ptr, bytes: local Ptr, len: Int): Option Ptr
 extern "objc_msgSend" def c_msgNumI64(c: Ptr, s: Ptr, v: Int): Ptr
+extern "objc_msgSend" def c_lmsg1I64(o: local Ptr, s: Ptr, a0: Int): Ptr
 extern "objc_msgSend" def c_msgNumF64(c: Ptr, s: Ptr, v: Float): Ptr
 extern "objc_msgSend" def c_msgFontSysWt(c: Ptr, s: Ptr, sz: Float, wt: Float): Option Ptr
 extern "objc_msgSend" def c_msgFontDescSym(o: local Ptr, s: Ptr, traits: Int32): Option Ptr
@@ -973,6 +1048,34 @@ pub def nsDataToString(d: Id NSData): String =
       if (!ptrIsNonNull(bytesPtr)) ""
       else sliceToString(bytesPtr, n)
     }
+  })
+
+/// Copy raw bytes out of an `NSData` into a pure-Sidra `Bytes` buffer.
+pub def nsDataToBytes(d: Id NSData): Bytes =
+  withId(d, (dp: local Ptr) -> {
+    let n = lmsgI64_0(dp, "length");
+    if (n <= 0) bytesWithCap(0)
+    else {
+      let bytesPtr = lmsg0(dp, "bytes");
+      if (!ptrIsNonNull(bytesPtr)) bytesWithCap(0)
+      else {
+        let out = bytesWithCap(n);
+        for (i = 0) {
+          if (i < n) {
+            bytesPushByte(out, sys.ffi.byteAt(bytesPtr, i));
+            continue(i + 1)
+          }
+        };
+        out
+      }
+    }
+  })
+
+/// Encode an `NSData` into a standard base64 `String` via Foundation (`base64EncodedStringWithOptions:0`).
+pub def nsDataToBase64(d: Id NSData): String =
+  withId(d, (dp: local Ptr) -> {
+    let raw = c_lmsg1I64(dp, objcSel("base64EncodedStringWithOptions:"), 0);
+    if (ptrIsNonNull(raw)) fromNSStringPtr(Some(raw)) else ""
   })
 
 pub def nsDataRawToString(rawData: Ptr): String =

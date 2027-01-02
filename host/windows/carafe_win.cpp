@@ -1659,10 +1659,69 @@ static void win_save_raw_layer(WinLayerEntry *ent, int32_t oi, int32_t opN, int3
         ent->rawI32s = (int32_t *)malloc((size_t)i32N * sizeof(int32_t));
         memcpy(ent->rawI32s, &g_i32s[ii], (size_t)i32N * sizeof(int32_t));
     }
-    if (g_str_count > 0) {
-        ent->rawStrs = (char **)malloc((size_t)g_str_count * sizeof(char *));
-        ent->rawStrCount = g_str_count;
-        for (int32_t k = 0; k < g_str_count; k++) ent->rawStrs[k] = win_strdup(g_strs[k]);
+    // Compact only strings referenced by this layer (O(|ops| + |S_layer|) instead of O(L_dirty * S_total)).
+    if (g_str_count > 0 && ent->rawI32s && i32N > 0) {
+        static int32_t *s_remap = NULL;
+        static int32_t s_remapCap = 0;
+        static int32_t *s_touched = NULL;
+        static int32_t s_touchedCap = 0;
+        if (g_str_count > s_remapCap) {
+            int32_t ncap = g_str_count * 2 + 64;
+            int32_t *nr = (int32_t *)realloc(s_remap, (size_t)ncap * sizeof(int32_t));
+            if (!nr) return;
+            for (int32_t k = s_remapCap; k < ncap; k++) nr[k] = -1;
+            s_remap = nr;
+            s_remapCap = ncap;
+        }
+        int32_t touchedN = 0, localStrN = 0, localCap = 0;
+        char **localStrs = NULL;
+        int32_t lfi = 0, lii = 0;
+        for (int32_t k = 0; k < opN; k++) {
+            int32_t op = ent->rawOps[k];
+            int32_t strSlot = -1;
+            if (op == 1 && lfi + 22 <= f32N) {
+                lfi += 22;
+            } else if (op == 2 && lfi + 13 <= f32N && lii + 3 <= i32N) {
+                strSlot = lii; lfi += 13; lii += 3;
+            } else if (op == 3 && lfi + 13 <= f32N) {
+                lfi += 13;
+            } else if (op == 4 && lfi + 14 <= f32N && lii + 1 <= i32N) {
+                strSlot = lii; lfi += 14; lii += 1;
+            } else if (op == 7 && lfi + 13 <= f32N && lii + 2 <= i32N) {
+                strSlot = lii; lfi += 13; lii += 2;
+            } else if (op == 8 && lfi + 4 <= f32N) {
+                lfi += 4;
+            }
+            if (strSlot >= 0) {
+                int32_t sid = ent->rawI32s[strSlot];
+                if (sid >= 0 && sid < g_str_count) {
+                    int32_t mapped = s_remap[sid];
+                    if (mapped < 0) {
+                        if (localStrN >= localCap) {
+                            int32_t ncap = localCap > 0 ? localCap * 2 : 16;
+                            char **ns = (char **)realloc(localStrs, (size_t)ncap * sizeof(char *));
+                            if (!ns) { mapped = -1; }
+                            else { localStrs = ns; localCap = ncap; }
+                        }
+                        if (localStrN < localCap) {
+                            mapped = localStrN++;
+                            localStrs[mapped] = win_strdup(g_strs[sid]);
+                            s_remap[sid] = mapped;
+                            if (touchedN >= s_touchedCap) {
+                                int32_t tcap = s_touchedCap > 0 ? s_touchedCap * 2 : 64;
+                                int32_t *nt = (int32_t *)realloc(s_touched, (size_t)tcap * sizeof(int32_t));
+                                if (nt) { s_touched = nt; s_touchedCap = tcap; }
+                            }
+                            if (touchedN < s_touchedCap) s_touched[touchedN++] = sid;
+                        }
+                    }
+                    ent->rawI32s[strSlot] = mapped;
+                }
+            }
+        }
+        for (int32_t k = 0; k < touchedN; k++) s_remap[s_touched[k]] = -1;
+        ent->rawStrs = localStrs;
+        ent->rawStrCount = localStrN;
     }
 }
 
@@ -2986,6 +3045,17 @@ void carafe_host_set_window_appearance(int32_t dark, int32_t bgRgba) {
         BOOL d = dark ? TRUE : FALSE;
         DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof(d));
     }
+}
+
+const char *carafe_host_render_offscreen_png(
+    const void *ops, int32_t op_count, const void *f32s, int32_t f32_count,
+    const void *i32s, int32_t i32_count, const void *strs, int32_t str_count,
+    int32_t bg_color, float w, float h, float dpr
+) {
+    (void)ops; (void)op_count; (void)f32s; (void)f32_count;
+    (void)i32s; (void)i32_count; (void)strs; (void)str_count;
+    (void)bg_color; (void)w; (void)h; (void)dpr;
+    return "";
 }
 
 int32_t carafe_host_native_input_edit_menu(void) { return 0; }

@@ -2170,6 +2170,90 @@ export class CarafeWebGLRenderer {
     this.compositeUnifiedFrame(frameLayers, bgColor, w, h, dpr);
   }
 
+  renderOffscreenPngDataUrl(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, w, h, dpr) {
+    const gl = this.gl;
+    if (!gl || w <= 0 || h <= 0 || dpr <= 0 || typeof gl.createFramebuffer !== "function" || typeof gl.readPixels !== "function") return "";
+    if (typeof document === "undefined" || typeof document.createElement !== "function") return "";
+    const pxW = Math.max(1, Math.round(w * dpr)), pxH = Math.max(1, Math.round(h * dpr));
+    if (pxW > this.atlasSize || pxH > this.atlasSize) return "";
+    const fboObj = this.acquireFbo(null, pxW, pxH);
+    if (!fboObj) return "";
+    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const prevVpW = this.glViewportW, prevVpH = this.glViewportH;
+    const prevUW = this.glUniformW, prevUH = this.glUniformH, prevUDpr = this.glUniformDpr, prevBg = this.glClearBg;
+    const tempSlots = [];
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboObj.fbo);
+      gl.viewport(0, 0, pxW, pxH);
+      const invDpr = 1.0 / dpr, vpW = pxW * invDpr, vpH = pxH * invDpr;
+      gl.uniform2f(this.uViewport, vpW, vpH);
+      gl.uniform1f(this.uDpr, dpr);
+      const u = bgColor >>> 0;
+      gl.clearColor(((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      this.setBlitUniform(false);
+      this.setElasticUniform(null);
+      this.bindAtlasTextures();
+      const drawRange = (startOi, endOi, fi, ii, isOv, tx, ty, sc, op, cx, cy, cw, ch) => {
+        if (endOi <= startOi || op <= 0.001) return;
+        const preEv = this.atlasEvictions;
+        let res = this.packOpRange(ops, startOi, endOi, f32s, f32Count, fi, i32s, i32Count, ii, strs, strCount, dpr, isOv);
+        if (this.atlasEvictions !== preEv) {
+          this.bindAtlasTextures();
+          res = this.packOpRange(ops, startOi, endOi, f32s, f32Count, fi, i32s, i32Count, ii, strs, strCount, dpr, isOv);
+        }
+        if (res.len <= 0) return;
+        const slot = this.makeLayerVbo(res.len, gl.STREAM_DRAW);
+        tempSlots.push(slot);
+        this.uploadSlot(slot, isOv ? this.ovBuf : this.buf, res.len, gl.STREAM_DRAW);
+        this.setScrollUniform(isOv, 0, 0, isOv ? -1 : 0, isOv ? h : 0, 0, 0);
+        const hasLayerXform = tx !== 0 || ty !== 0 || Math.abs(sc - 1.0) > 0.0001 || cw > 0 || ch > 0;
+        this.setLayerUniform(hasLayerXform, tx, ty, sc, op, cx, cy, cw, ch);
+        this.drawLayerBatches(slot, res.batches, 0, 0, 0, 0, 0, false, tx, ty, sc, op, cx, cy, cw, ch, hasLayerXform);
+      };
+      if (opCount > 0 && ops[0] === 6) {
+        let oi = 0, fi = 0, ii = 0;
+        while (oi < opCount && ops[oi] === 6 && fi + 20 <= f32Count && ii + 6 <= i32Count) {
+          const tx = f32s[fi + 4], ty = f32s[fi + 5], sc = f32s[fi + 6], op = f32s[fi + 7];
+          const cx = f32s[fi + 10], cy = f32s[fi + 11], cw = f32s[fi + 12], ch = f32s[fi + 13];
+          const layerId = i32s[ii], pOpN = i32s[ii + 2], pF32N = i32s[ii + 3], pI32N = i32s[ii + 4], flags = i32s[ii + 5];
+          oi += 1; fi += 20; ii += 6;
+          if ((flags & 1) === 0 && pOpN > 0) {
+            const endOi = Math.min(opCount, oi + pOpN), endFi = Math.min(f32Count, fi + pF32N), endIi = Math.min(i32Count, ii + pI32N);
+            drawRange(oi, endOi, fi, ii, layerId !== 0, tx, ty, sc, op, cx, cy, cw, ch);
+            oi = endOi; fi = endFi; ii = endIi;
+          }
+        }
+      } else {
+        drawRange(0, opCount, 0, 0, false, 0, 0, 1.0, 1.0, 0, 0, 0, 0);
+      }
+      const pixels = new Uint8Array(pxW * pxH * 4);
+      gl.readPixels(0, 0, pxW, pxH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const out = document.createElement("canvas");
+      out.width = pxW; out.height = pxH;
+      const ctx = out.getContext("2d");
+      if (!ctx) return "";
+      const img = ctx.createImageData(pxW, pxH);
+      const rowBytes = pxW * 4;
+      for (let y = 0; y < pxH; y++) {
+        img.data.set(pixels.subarray((pxH - 1 - y) * rowBytes, (pxH - y) * rowBytes), y * rowBytes);
+      }
+      ctx.putImageData(img, 0, 0);
+      return out.toDataURL("image/png");
+    } finally {
+      for (const sl of tempSlots) {
+        if (sl.vao && typeof gl.deleteVertexArray === "function") gl.deleteVertexArray(sl.vao);
+        if (sl.vbo && typeof gl.deleteBuffer === "function") gl.deleteBuffer(sl.vbo);
+      }
+      this.releaseFbo(fboObj);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo || null);
+      if (prevVpW > 0 && prevVpH > 0) { gl.viewport(0, 0, prevVpW, prevVpH); this.glViewportW = prevVpW; this.glViewportH = prevVpH; }
+      if (prevUW > 0 && prevUH > 0) { gl.uniform2f(this.uViewport, prevUW, prevUH); this.glUniformW = prevUW; this.glUniformH = prevUH; }
+      if (prevUDpr > 0) { gl.uniform1f(this.uDpr, prevUDpr); this.glUniformDpr = prevUDpr; }
+      this.glClearBg = prevBg;
+    }
+  }
+
   canCompScroll(inOverlay = false) {
     const baseOk = inOverlay ? !!(this.lastOvSlot && this.ovCount > 0 && this.ovBatches.length > 0) : (this.lastCount > 0 && this.batches.length > 0);
     if (baseOk) return true;
@@ -3121,6 +3205,10 @@ export async function mountCarafe(canvas, glueUrl, opts) {
     },
     carafe_host_window_action: (_action) => {},
     carafe_host_set_window_appearance: (_dark, _bgRgba) => {},
+    carafe_host_render_offscreen_png: (ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, w, h, dpr) => {
+      if (gen !== instanceGen) return "";
+      return renderer.renderOffscreenPngDataUrl(ops, opCount, f32s, f32Count, i32s, i32Count, strs, strCount, bgColor, w, h, dpr);
+    },
   });
 
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
