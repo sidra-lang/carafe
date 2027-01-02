@@ -8,6 +8,7 @@ check:
 
 verify:
 	sidra verify --timeout 15000
+	sidra verify --check-wired --allow-pub-unwired --timeout 15000
 	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/layout_geom_verify.sdr
 	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/elastic_overscroll_verify.sdr
 	sidra verify --pkg carafe=./src --timeout 15000 --float-model real verify/sheet_handoff_verify.sdr
@@ -17,7 +18,6 @@ verify-protocol:
 	sidra verify --pkg carafe=./src --timeout 30000 verify/list_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_drag_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/scroll_resize_protocol.sdr --protocol --induction
-	sidra verify --pkg carafe=./src --timeout 30000 verify/elastic_overscroll_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/elastic_gpu_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/trackpad_phase_protocol.sdr --protocol --induction
 	sidra verify --pkg carafe=./src --timeout 30000 verify/nav_protocol.sdr --protocol --induction

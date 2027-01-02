@@ -237,7 +237,7 @@ pub opaque data NavController r {
   pendingPopStartScrim: Cell Float,
   pendingPopStartVel: Cell Float,
   hasPendingPopSeed: Cell Bool,
-  swipeActive: Cell Bool,
+  ctrlState: Cell NavCtrlState,
   swipeCanBeginHook: Cell (Option (() -> Bool)),
   swipeMoveHook: Cell (Option (Float -> Void)),
   swipeEndHook: Cell (Option ((Float, Bool, Bool) -> Bool)),
@@ -266,7 +266,7 @@ pub def navController(root: r): NavController r = {
     pendingPopStartScrim: cell 1.0,
     pendingPopStartVel: cell 0.0,
     hasPendingPopSeed: cell false,
-    swipeActive: cell false,
+    ctrlState: cell navCtrlInit(),
     swipeCanBeginHook: cell None,
     swipeMoveHook: cell None,
     swipeEndHook: cell None,
@@ -274,6 +274,12 @@ pub def navController(root: r): NavController r = {
 }
 
 def setNavAnimating(ctrl: NavController r, v: Bool): Void = {
+  ctrl.ctrlState <- if (v) {
+    let s = @ctrl.ctrlState;
+    NavCtrlState { ..s, animating: true }
+  } else {
+    navCtrlAnimFinish(@ctrl.ctrlState)
+  };
   let _ = setEq(ctrl.animatingSig, v);
   ()
 }
@@ -309,6 +315,7 @@ def navEntryIdAt(ctrl: NavController r, idx: Int): Int =
 pub def navPush(ctrl: NavController r, route: r): Void = {
   let curD = vecLen(ctrl.items);
   let _ = navDepthAfterPush(if (curD >= 1) curD else 1);
+  ctrl.ctrlState <- navCtrlPush(@ctrl.ctrlState, false);
   vecPush(ctrl.items, route);
   vecPush(ctrl.entryIds, allocEntryId(ctrl));
   vecPush(ctrl.scrollOffsets, 0.0);
@@ -331,6 +338,7 @@ pub def navPop(ctrl: NavController r): Bool = {
       ()
     };
     let _ = navDepthAfterPop(d);
+    ctrl.ctrlState <- navCtrlPop(@ctrl.ctrlState, false);
     syncNavSignals(ctrl, NavPopped);
     true
   }
@@ -355,6 +363,7 @@ pub def navReplace(ctrl: NavController r, route: r): Void = {
     vecPush(ctrl.entryIds, newEid);
     vecPush(ctrl.scrollOffsets, 0.0)
   };
+  ctrl.ctrlState <- navCtrlReplace(@ctrl.ctrlState);
   syncNavSignals(ctrl, NavReplaced)
 }
 
@@ -378,6 +387,7 @@ pub def navReset(ctrl: NavController r, routes: List r): Void = {
   };
   let candidateLen = vecLen(tmp);
   let _ = navDepthAfterReset(candidateLen);
+  ctrl.ctrlState <- navCtrlReset(@ctrl.ctrlState, candidateLen);
   if (candidateLen >= 1) {
     let oldItems = ctrl.items;
     let oldLen = vecLen(oldItems);
@@ -554,8 +564,9 @@ def navCanStartSwipeNow(ctrl: NavController r): Bool =
 /// or the active `NavSlideMode` disables sliding for the current viewport (e.g. `NavAdaptive` on desktop).
 pub def navSwipeBegin(ctrl: NavController r): Bool =
   if (navCanStartSwipeNow(ctrl)) {
-    ctrl.swipeActive <- true;
-    true
+    let ns = navCtrlSwipeStart(@ctrl.ctrlState, true);
+    ctrl.ctrlState <- ns;
+    ns.swipeActive
   } else false
 
 /// Drive live 1:1 interactive swipe-back progress (`progressRaw` in `[0.0, 1.0]`).
@@ -564,10 +575,10 @@ pub def navSwipeBegin(ctrl: NavController r): Bool =
 /// zero relayout, zero rebuilds).
 pub def navSwipeMove(ctrl: NavController r, progressRaw: Float): Void = {
   if (navIsFiniteFloat(progressRaw) && navCanPop(ctrl) && !(peek(ctrl.animatingSig))) {
-    let allowed = if (@ctrl.swipeActive) true else navCanStartSwipeNow(ctrl);
+    let allowed = if ((@ctrl.ctrlState).swipeActive) true else navCanStartSwipeNow(ctrl);
     if (allowed) {
       let p = clampFloat(0.0, 1.0, progressRaw);
-      ctrl.swipeActive <- true;
+      ctrl.ctrlState <- navCtrlSwipeStart(@ctrl.ctrlState, true);
       match @ctrl.swipeMoveHook {
         Some(fn) -> fn(p),
         None -> (),
@@ -581,8 +592,9 @@ pub def navSwipeMove(ctrl: NavController r, progressRaw: Float): Void = {
 /// Non-finite `progressRaw` (`NaN`/`Inf`) cancels the active swipe safely without injecting invalid coordinates.
 /// Returns `true` if a pop was triggered.
 pub def navSwipeEnd(ctrl: NavController r, progressRaw: Float, shouldComplete: Bool, cancelled: Bool): Bool = {
-  let wasActive = @ctrl.swipeActive;
-  ctrl.swipeActive <- false;
+  let wasActive = (@ctrl.ctrlState).swipeActive;
+  let nextSt = navCtrlSwipeFinish(@ctrl.ctrlState, shouldComplete, cancelled);
+  ctrl.ctrlState <- nextSt;
   if (wasActive && navCanPop(ctrl)) {
     if (!(navIsFiniteFloat(progressRaw))) {
       match @ctrl.swipeEndHook {
@@ -1002,7 +1014,7 @@ pub def (Eq r) => navigationStack(
     Some(rn) -> {
       let rootOwn = nodeEnsureOwner(rn);
       withOwner(rootOwn, () -> {
-        ctrl.swipeActive <- false;
+        ctrl.ctrlState <- navCtrlAnimFinish(@ctrl.ctrlState);
         ctrl.hasPendingPopSeed <- false;
         ctrl.pendingPopStartDx <- 0.0;
         ctrl.pendingPopStartScrim <- 1.0;
@@ -1021,7 +1033,7 @@ pub def (Eq r) => navigationStack(
           disposed <- true;
           animGen <- @animGen + 1;
           popExiting <- false;
-          ctrl.swipeActive <- false;
+          ctrl.ctrlState <- navCtrlAnimFinish(@ctrl.ctrlState);
           ctrl.hasPendingPopSeed <- false;
           ctrl.pendingPopStartDx <- 0.0;
           ctrl.pendingPopStartScrim <- 1.0;
@@ -1116,7 +1128,7 @@ pub def (Eq r) => navigationStack(
             ctrl.pendingPopStartDx <- 0.0;
             ctrl.pendingPopStartScrim <- 1.0;
             ctrl.pendingPopStartVel <- 0.0;
-            ctrl.swipeActive <- false;
+            ctrl.ctrlState <- navCtrlSwipeFinish(@ctrl.ctrlState, false, true);
             let wasPopExiting = @popExiting;
             if (ev == NavPopped && useSlide && @overlaySlotId >= 0) {
               // Isolate exiting overlay slot immediately; animate it off via unified GPU overlaySlide!
